@@ -1,6 +1,6 @@
 # Claude Code 源码解析
 
-![Claude Code 核心流：query.ts 的 while(true) 循环、两个分支、17 种出口](./cc-核心流.png)
+![Claude Code 核心流：query.ts 的 while(true) 循环、两个分支、17 种出口](./img/cc-核心流.png)
 
 ## 核心流
 
