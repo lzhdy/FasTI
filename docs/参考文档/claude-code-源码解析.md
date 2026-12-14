@@ -97,3 +97,141 @@ export type QueryDeps = {
 | 11 | `tokenBudget` 预算闸 | 5 | 0 |
 
 表 12 行（含表头）。多出来的几乎全是「出错之后怎么救回来」。主流程两边一样短，CC 贵在它假设模型会截断、会超长、会拒图、会连不上、会跑不停，并且每一种都写了一条不崩的退路。pi 的循环只有正常的下一步和 `break`。
+
+---
+
+## 核心循环
+
+出处：`src/query.ts`，全文 **1,729 行**，循环本体第 **307–1728 行**（1,422 行）。
+版本：`isboyjc/claude-code` 最新提交 `154d42e`（2026-04-01），**是第三方对 Claude Code v2.1.88 的源码重建，不是 Anthropic 官方仓库**——官方没开源。
+
+**一句话：也是记事本，但每轮重新拼一个；压缩就发生在循环里。**
+
+```ts
+async function* queryLoop(params) {
+  let state: State = { messages: params.messages, turnCount: 1, ... }   // 9 个字段，循环外
+
+  while (true) {                                                        // 第 307 行
+    const { messages, turnCount } = state
+
+    // ── 1. 把消息数组过 7 道 ──
+    let messagesForQuery = [...getMessagesAfterCompactBoundary(messages)]         // ① 切
+    messagesForQuery = await applyToolResultBudget(messagesForQuery)             // ② 裁
+    messagesForQuery = snip(messagesForQuery).messages                           // ③ 剪（空壳）
+    messagesForQuery = (await microcompact(messagesForQuery)).messages           // ④ 微压缩
+    messagesForQuery = (await applyCollapsesIfNeeded(messagesForQuery)).messages // ⑤ 折叠
+    const { compactionResult } = await autocompact(messagesForQuery)
+    if (compactionResult) messagesForQuery = postCompactMessages                  // ⑥ 整本压
+    // 换备用模型时：messagesForQuery = stripSignatureBlocks(...)                 // ⑦ 剥签名
+
+    const assistantMessages = []          // 本轮的筐：模型说的话
+    const toolResults = []                // 本轮的筐：工具结果
+    let needsFollowUp = false             // 第 558 行
+
+    // ── 2. 调模型 ──
+    for await (const message of deps.callModel({
+      messages: prependUserContext(messagesForQuery, userContext),
+      systemPrompt: fullSystemPrompt, tools, signal,
+    })) {
+      assistantMessages.push(message)
+      if (msgToolUseBlocks.length) { needsFollowUp = true; toolUseBlocks.push(...) }   // 第 834 行
+    }
+
+    // ── 3. 没要工具 → 收工 ──
+    if (!needsFollowUp) {                              // 第 1062 行
+      ...
+      return { reason: 'completed' }                   // 第 1357 行
+    }
+
+    // ── 4. 跑工具 ──
+    const toolUpdates = streamingToolExecutor?.getRemainingResults()
+      ?? runTools(toolUseBlocks, assistantMessages, canUseTool, toolUseContext)
+    for await (const update of toolUpdates) toolResults.push(...)
+
+    // ── 5. 轮次闸（pi 和 DSH 都没有）──
+    const nextTurnCount = turnCount + 1
+    if (maxTurns && nextTurnCount > maxTurns) {        // 第 1705 行
+      return { reason: 'max_turns', turnCount: nextTurnCount }
+    }
+
+    // ── 6. 回循环顶：拼一个全新的 state ──
+    state = {                                          // 第 1715 行
+      messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
+      turnCount: nextTurnCount,
+      transition: { reason: 'next_turn' },
+      ...
+    }
+  }
+}
+```
+
+三句话：
+
+- **也是记事本，但每轮重新拼。** 第 1716 行 `[...messagesForQuery, ...assistantMessages, ...toolResults]` 拼一个全新的数组，不是原地 push。
+- **压缩发生在循环里。** `messagesForQuery` 每轮从 `state.messages` 重新切出来，再被**重新赋值 7 次**。pi 一个都没有，DSH 是在日志层做的。
+- **有轮次闸。** 第 1705 行 `max_turns`——pi 和 DSH 都没有。
+
+## 例子：用户说「把 README 里的版本号改成 1.10.0，改完告诉我」
+
+| 轮 | 发生了什么 | 过完 7 道之后 | 拼出来的新 `state.messages` |
+|---|---|---|---|
+| 开局 | 你的话在 `state.messages` 里 | — | 1 条 |
+| 第 1 轮 | 过 7 道 → 调模型 → 模型要 2 个工具 → 跑完 | 1 条 | 1+1+2 = **4 条** |
+| 第 2 轮 | **重新过 7 道** → 模型要 1 个工具 → 跑完 | 4 条 | **6 条** |
+| 第 3 轮 | **再重新过 7 道** → 模型说「改好了」，没要工具 | 6 条 | — |
+| 收工 | 第 1062 行 `if (!needsFollowUp)` → 第 1357 行 `completed` | | |
+
+关键：**每一轮开头，`messagesForQuery` 都从 `state.messages` 重新切出来，再过一遍 7 道。** pi 是同一本一直加厚；DSH 是从账本现抄一张冻住的便签；CC 是每轮把上一轮拼好的数组重新过一遍压缩。
+
+## 7 道里只有 5 道真在压缩
+
+| # | 行号 | 大白话 | 具体 |
+|---|---|---|---|
+| ① | 365 | **切** | 上次压缩边界之前的东西全不要，只拿边界之后的 |
+| ② | 379 | **裁** | 单份工具结果太长（比如读了个大文件），砍掉一部分 |
+| ③ | 404 | **剪** | ⚠️ **空壳** |
+| ④ | 419 | **微压缩** | 把**老工具结果的内容**换成 `[Old tool result content cleared]`，结构留着 |
+| ⑤ | 446 | **折叠** | 一段对话折成摘要，**摘要存在别处、不占消息数组** |
+| ⑥ | 535 | **整本压** | 还是太长 → 整本历史换成一坨摘要 |
+| ⑦ | 928 | **剥签名** | ⚠️ **不是压缩** |
+
+**③ 是空壳。** `services/compact/snipCompact.ts` 全文 2 行：`isSnipRuntimeEnabled()` 永远返回 `false`，`snipCompactIfNeeded()` 函数体是空的。所以第 404 行这道在这份重建源码里什么都不做。
+
+**④ 只动 8 种工具。** `microCompact.ts` 写死白名单：读文件、跑命令、搜索、Glob、Web 搜索、Web 抓取、编辑文件、写文件。别的工具的结果不动。
+
+**⑦ 跟压缩无关。** 换备用模型时跑——思考签名绑模型，带签名块发给不支持的模型会直接 400。不减字数，是防报错。
+
+**顺序从轻到重**，原文注释给了三条硬理由：② 必须在 ④ 前（④ 只认工具调用 ID、不看内容）；⑤ 必须在 ⑥ 前（折叠够短的话整本压就跳过，保留细粒度上下文）；③ 和 ④ 不互斥。
+
+## 12 处出口
+
+`return { reason: ... }` 一共 **12 处、10 种 reason**。上一节那张「17 种」的表是把这 12 处出口和 7 种 `transition`（继续原因）加在一起算的，两边不重叠。
+
+| # | 行号 | reason | 什么时候 |
+|---|---|---|---|
+| 1 | 646 | `blocking_limit` | 调模型**之前**上下文就撞了硬墙 |
+| 2 | 977 | `image_error` | 图片太大或缩放失败 |
+| 3 | 996 | `model_error` | 模型调用抛了别的异常（注释说这本不该发生） |
+| 4 | 1051 | `aborted_streaming` | 流式读模型时用户按了取消 |
+| 5 | 1175 | `image_error` **或** `prompt_too_long` | 恢复手段用尽，看是不是媒体错误 |
+| 6 | 1182 | `prompt_too_long` | 折叠也救不回来 |
+| 7 | 1264 | `completed` | 最后一条是 API 错误消息，模型没产出真回复 |
+| 8 | 1279 | `stop_hook_prevented` | 停钩子说「别继续」 |
+| 9 | **1357** | `completed` | **正常出口**：模型没要工具 |
+| 10 | 1515 | `aborted_tools` | 跑工具时用户按了取消 |
+| 11 | 1520 | `hook_stopped` | 工具执行中的钩子说「别继续」 |
+| 12 | 1711 | `max_turns` | 轮次超了，唯一的硬上限 |
+
+**真正算「干完了」的只有第 9 条。** 第 7 条虽然也叫 `completed`，那是「模型没产出有效回复」的收场。
+
+**5、6、7 三条都刻意跳过停钩子。** 原文注释（1168–1172、1258–1261）给的理由是死亡螺旋：模型没产出有效回复时还让钩子评判，会变成 `error → 钩子拦下 → 重试 → error → …`，钩子每轮还往上下文塞更多 token。
+
+## 三家对比
+
+| | pi | DSH | Claude Code |
+|---|---|---|---|
+| 消息怎么来 | 原地 `push`，只增 | 每步从日志现抄，冻住 | **每轮重新拼** |
+| 压缩在哪 | 循环外（钩子） | 日志层 | **循环里，7 道（5 道真压）** |
+| 轮次闸 | 无 | 无 | **有** |
+| 出口 | 3 处 | 3 处 | **12 处** |
+| 循环本体 | 159 行 | 340 行 | **1,422 行** |
