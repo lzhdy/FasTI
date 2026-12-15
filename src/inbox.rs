@@ -32,4 +32,22 @@ impl Inbox {
     pub fn drain_steps(&mut self) -> Vec<String> {
         self.next_step.drain(..).collect()
     }
+
+    /// 把一条已认领但尚未入账的 turn 退回队首（步前取消 / 准入拒绝时不丢任务）。
+    pub fn return_turn_front(&mut self, text: String) {
+        self.next_turn.push_front(text);
+    }
+
+    /// 把一批已认领但尚未入账的 step 按原顺序退回队首。
+    pub fn return_steps_front(&mut self, texts: Vec<String>) {
+        for text in texts.into_iter().rev() {
+            self.next_step.push_front(text);
+        }
+    }
+
+    /// 清空两队列（如会话被废弃）；先清插队，再清 turn。
+    pub fn clear(&mut self) {
+        self.next_step.clear();
+        self.next_turn.clear();
+    }
 }
