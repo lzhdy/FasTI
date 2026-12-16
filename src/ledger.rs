@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::inbox_flow::{fold as fold_inbox, FlowError, InboxEvent, InboxFlow};
 use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd};
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
@@ -70,6 +71,10 @@ pub enum Event {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    /// 收件箱 / 提交状态机控制事实（问题 004）。不投影为对话消息，由
+    /// [`Ledger::inbox_flow`] 从同一日志 fold 出队列、认领与结算态；对齐 DSH
+    /// 把 `agent/inbox/*` 变更作为事件写进同一会话日志（而非另起存储）。
+    Inbox(InboxEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +190,18 @@ impl Ledger {
         &self.records
     }
 
+    /// 从账本中的收件箱控制事件重放当前队列 / 认领 / 结算投影（问题 004）。
+    ///
+    /// 只取 [`Event::Inbox`]，对话与工具事件不影响收件箱；非法状态流转由 fold
+    /// 返回 [`FlowError`]，重放 fail-closed。当前为全量重放，含历史运行已结算
+    /// 提交；按 turn / 崩溃边界截断、开步后中断批恢复尚未实现。
+    pub fn inbox_flow(&self) -> Result<InboxFlow, FlowError> {
+        fold_inbox(self.records.iter().filter_map(|r| match &r.event {
+            Event::Inbox(event) => Some(event.clone()),
+            _ => None,
+        }))
+    }
+
     /// 由账本投影出当前上下文。若存在压缩检查点，最早的那个生效区间用摘要替代。
     pub fn project(&self) -> Vec<Msg> {
         let checkpoint = self.records.iter().rev().find_map(|r| match &r.event {
@@ -283,7 +300,8 @@ impl Ledger {
             | Event::TurnEnded { .. }
             | Event::StepStarted { .. }
             | Event::StepEnded { .. }
-            | Event::Compaction { .. } => {}
+            | Event::Compaction { .. }
+            | Event::Inbox(_) => {}
         }
     }
 }
@@ -439,6 +457,59 @@ mod tests {
 
         let err = Ledger::open(&path, "recovery").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inbox_events_persist_replay_and_stay_out_of_dialog_projection() {
+        use crate::inbox_flow::{FlowStatus, InboxEvent};
+        use crate::store::{NewSubmission, QueueMode, SettleOutcome};
+
+        let path = temp_journal("inbox");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            let mut follow = NewSubmission::user_text("t1", "后续");
+            follow.mode = QueueMode::FollowUp;
+            let mut steer = NewSubmission::user_text("s1", "插队");
+            steer.mode = QueueMode::Steer;
+
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: follow,
+            }));
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 2,
+                draft: steer,
+            }));
+            ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![2] }));
+            ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            ledger.append(Event::Inbox(InboxEvent::Settled {
+                id: 2,
+                outcome: SettleOutcome::Done,
+                entry_seq: None,
+            }));
+        }
+
+        let mut reopened = Ledger::open(&path, "recovery").unwrap();
+        let flow = reopened.inbox_flow().unwrap();
+        assert_eq!(flow.turn, vec![1]);
+        assert!(flow.step.is_empty());
+        assert!(matches!(
+            flow.submissions[&2].status,
+            FlowStatus::Settled(SettleOutcome::Done)
+        ));
+        // 收件箱控制事件不产生给模型的对话消息。
+        assert!(reopened.project().is_empty());
+
+        // 重开后续号追加同 request_id 提交，fold 按幂等键去重，不重复入队。
+        reopened.append(Event::Inbox(InboxEvent::Submitted {
+            id: 9,
+            draft: NewSubmission::user_text("t1", "重复"),
+        }));
+        let flow = reopened.inbox_flow().unwrap();
+        assert_eq!(flow.turn, vec![1]);
+        assert_eq!(flow.submissions.len(), 2);
+
         let _ = fs::remove_file(&path);
     }
 }
