@@ -18,6 +18,10 @@ use crate::types::ImagePart;
 pub struct UserInput {
     pub text: String,
     pub images: Vec<ImagePart>,
+    /// 事件溯源收件箱（004）中对应提交的内部 id。只有经 `Agent::run` 持久化
+    /// 接线的外部 turn 携带；测试直灌队列与内部派生消息为 `None`。旧数据缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<u64>,
 }
 
 impl UserInput {
@@ -25,6 +29,7 @@ impl UserInput {
         Self {
             text: text.into(),
             images: Vec::new(),
+            flow_id: None,
         }
     }
 
@@ -32,6 +37,7 @@ impl UserInput {
         Self {
             text: text.into(),
             images,
+            flow_id: None,
         }
     }
 }

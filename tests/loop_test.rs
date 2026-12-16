@@ -153,6 +153,9 @@ fn events(agent: &Agent) -> Vec<Event> {
         .records()
         .iter()
         .map(|r| r.event.clone())
+        // 收件箱控制事件不投影为对话消息；既有断言只看对话 / 工具时序，
+        // 提交生命周期由专门的 inbox_flow 接线测试核对。
+        .filter(|e| !matches!(e, Event::Inbox(_)))
         .collect()
 }
 
@@ -1782,4 +1785,48 @@ async fn transform_messages_affects_only_outbound_request_not_ledger() {
         "变换产物不得回写账本；第二次投影不应携带临时消息：{:?}",
         seen[1].messages
     );
+}
+
+#[tokio::test]
+async fn turn_submission_lifecycle_folds_to_settled_answered() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
+    let mut agent = Agent::new(Box::new(model));
+
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
+
+    // 控制事件与对话共用账本；fold 出的提交走完认领 / 开步 / 结算。
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(flow.turn.is_empty() && flow.step.is_empty());
+    assert_eq!(flow.submissions.len(), 1);
+    let sub = flow.submissions.values().next().unwrap();
+    assert!(sub.request_id.starts_with("local-"));
+    assert_eq!(sub.draft.input.text, "你好");
+    assert!(matches!(
+        sub.status,
+        FlowStatus::Settled(SettleOutcome::Answered)
+    ));
+    assert_eq!(sub.entry_seq, None, "entry_seq 回填留下一刀");
+}
+
+#[tokio::test]
+async fn blocked_turn_returns_claim_and_stays_queued_in_flow() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let mut agent = Agent::new(Box::new(model)).admission(Box::new(DenyAdmission));
+
+    assert!(matches!(
+        agent.run("敏感操作").await,
+        RunOutcome::Blocked { .. }
+    ));
+
+    // 步前拒绝：Submitted → Claimed → ReturnClaimed，提交回到 Queued，未结算。
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert_eq!(flow.submissions.len(), 1);
+    let sub = flow.submissions.values().next().unwrap();
+    assert!(matches!(sub.status, FlowStatus::Queued));
+    assert_eq!(flow.turn, vec![sub.id]);
 }

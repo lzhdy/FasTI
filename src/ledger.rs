@@ -186,6 +186,11 @@ impl Ledger {
         seq
     }
 
+    /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     pub fn records(&self) -> &[Record] {
         &self.records
     }

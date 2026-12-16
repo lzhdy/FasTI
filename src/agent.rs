@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use crate::inbox::{Inbox, UserInput};
+use crate::inbox_flow::InboxEvent;
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
     Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, HookUpdate,
@@ -18,6 +19,7 @@ use crate::ports::{
     ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
+use crate::store::{NewSubmission, SettleOutcome};
 use crate::types::{
     CallOptions, CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd,
 };
@@ -236,7 +238,7 @@ impl Agent {
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
 
         self.recover_open_calls();
-        self.inbox.push_turn(text);
+        self.submit_turn(text);
 
         let mut outcome = RunOutcome::Completed;
         loop {
@@ -247,6 +249,12 @@ impl Agent {
             let Some(text) = self.inbox.pop_turn() else {
                 break;
             };
+
+            // 认领事实先于开轮落账（对齐 DSH claim → turn/start）；测试直灌、
+            // 未携带 flow_id 的消息不写收件箱事件，保持既有内存测试路径。
+            if let Some(id) = text.flow_id {
+                self.record(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+            }
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
@@ -319,6 +327,36 @@ impl Agent {
         }
     }
 
+    /// 接收一条外部 turn：先把完整提交作为 `Submitted` 事实落账（内容先持久），
+    /// 再进内存 follow-up 队列。提交 id 取该事件的账本序号，重开后续号不冲突。
+    ///
+    /// 004 换接的写侧第一步：当前执行仍由内存队列驱动，这里的事件用于审计 /
+    /// 重放投影，尚未承担出队原子性与崩溃 resume；`entry_seq` 在结算时暂不回填。
+    fn submit_turn(&mut self, text: impl Into<String>) {
+        let id = self.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+        draft.input.flow_id = Some(id);
+        let input = draft.input.clone();
+        self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        self.inbox.push_turn_parts(input);
+    }
+
+    /// 运行结果到收件箱结算终态的映射；未产生答复的结束统一记 `unanswered` 短码。
+    fn settle_outcome(outcome: &RunOutcome) -> SettleOutcome {
+        match outcome {
+            RunOutcome::Completed => SettleOutcome::Answered,
+            RunOutcome::Failed { .. } => SettleOutcome::Unanswered {
+                reason: "failed".into(),
+            },
+            RunOutcome::Aborted { .. } => SettleOutcome::Unanswered {
+                reason: "aborted".into(),
+            },
+            RunOutcome::Blocked { .. } => SettleOutcome::Unanswered {
+                reason: "blocked".into(),
+            },
+        }
+    }
+
     /// 把一条已认领的用户输入入账：无图走纯文本事件，有图走多模态事件。
     fn record_user_input(&mut self, input: UserInput) {
         if input.images.is_empty() {
@@ -339,6 +377,10 @@ impl Agent {
         outcome: RunOutcome,
     ) -> RunOutcome {
         if let Some(input) = turn_text {
+            // 仅持久化接线的 turn 有未开步认领批次可退回；先落退回事实再改内存。
+            if input.flow_id.is_some() {
+                self.record(Event::Inbox(InboxEvent::ReturnClaimed));
+            }
             self.inbox.return_turn_front(input);
         }
         self.inbox.return_steps_front(step_texts);
@@ -347,6 +389,8 @@ impl Agent {
 
     async fn run_turn(&mut self, turn: u64, first_user: UserInput) -> RunOutcome {
         let mut step = 0u64;
+        // 认领批次只在第一步开步时固化一次；id 随消息在退回 / 重认领间保持。
+        let flow_id = first_user.flow_id;
         let mut first_user = Some(first_user);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
         let mut bare_continue_used = false;
@@ -378,13 +422,28 @@ impl Agent {
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。
             step += 1;
             self.record(Event::StepStarted { turn, step });
+            if step == 1 && flow_id.is_some() {
+                self.record(Event::Inbox(InboxEvent::StepOpened));
+            }
             let exit = self
                 .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
                 .await;
             self.record(Event::StepEnded { turn, step });
 
             match exit {
-                StepExit::End(outcome) => return outcome,
+                StepExit::End(outcome) => {
+                    // 能走到 End 说明已过第一步开步；未开步的取消 / 准入拒绝走
+                    // return_claimed 提前返回，提交保持 Queued，不会到这里结算。
+                    if let Some(id) = flow_id {
+                        self.record(Event::Inbox(InboxEvent::Settled {
+                            id,
+                            outcome: Self::settle_outcome(&outcome),
+                            // entry_seq 回填（关联本 turn 首条 User 入账序号）留下一刀。
+                            entry_seq: None,
+                        }));
+                    }
+                    return outcome;
+                }
                 StepExit::Continue(info) => {
                     // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
                     // 换模型 / 思考档 / 工具集；返回的 notes 先入账，再应用覆盖。
