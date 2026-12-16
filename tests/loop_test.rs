@@ -856,6 +856,86 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[tokio::test]
+async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
+    let path = temp_journal("abort-reopen");
+
+    // 干净中止：流出半截后收到 Aborted 终态，Agent 落 Assistant(Aborted) 与 TurnEnded(Aborted)。
+    {
+        let partial = AssistantReply {
+            text: Some("说到一半".to_string()),
+            calls: vec![],
+            stop: Stop::Aborted,
+            reasoning: vec![],
+        };
+        let model = ScriptedModel::new(vec![Ok(partial)]);
+        let mut agent = Agent::new(Box::new(model))
+            .sleeper(Box::new(NoSleep))
+            .journal(&path, "abort")
+            .unwrap();
+        assert!(matches!(
+            agent.run("继续").await,
+            RunOutcome::Aborted { .. }
+        ));
+    }
+
+    // 重开并手动冷恢复：半截文本仍可投影；该轮已由 TurnEnded(Aborted) 闭合，
+    // 不能像崩溃轮那样再补一个 TurnEnded(Interrupted)。
+    let mut reopened = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "recovery")
+        .unwrap();
+    reopened.recover_open_calls();
+
+    let has_partial = reopened.ledger.project().iter().any(|m| {
+        matches!(
+            m,
+            Msg::Assistant {
+                text: Some(text),
+                calls,
+                ..
+            } if text == "说到一半" && calls.is_empty()
+        )
+    });
+    assert!(has_partial, "中止半截助手文本应跨重开保留在模型投影中");
+
+    let aborted_ends = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::TurnEnded {
+                    reason: TurnEnd::Aborted { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(aborted_ends, 1, "中止轮应保留恰好一个 Aborted 结束事件");
+
+    let interrupted = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::TurnEnded {
+                    reason: TurnEnd::Interrupted,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        interrupted, 0,
+        "已 Aborted 闭合的轮重开不应被误判为崩溃中断"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 /// 按顺序返回裁决；用完后默认停止，避免测试桩无限注入。
 struct ScriptedDecider {
     decisions: RefCell<Vec<Decision>>,
