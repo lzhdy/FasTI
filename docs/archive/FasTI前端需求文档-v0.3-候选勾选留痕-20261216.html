@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FasTI 前端需求文档 · 休闲模式</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700;900&display=swap" />
+<style>
+  :root{
+    --ink:#1f2329; --sub:#4e5969; --faint:#86909c; --line:#e5e6eb; --bg:#fff;
+    --side:#f7f8fa; --accent:#1f4e79; --accent-soft:#eef3f8;
+    --ok:#1a7f4b; --ok-bg:#f2faf5; --ok-line:#bfe3d0;
+    --tmp:#9a6a00; --tmp-bg:#fdf8ec; --tmp-line:#ecd9a8;
+    --todo:#5b6169; --todo-bg:#f4f5f7; --todo-line:#d8dbe0;
+    --cand:#3a5bd9; --cand-bg:#eef2fe; --cand-line:#c6d2f7;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;color:var(--ink);background:var(--bg);
+    font-family:"Noto Sans SC",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:15px;line-height:1.8;}
+  .layout{display:grid;grid-template-columns:250px minmax(0,1fr);min-height:100vh;}
+
+  aside{background:var(--side);border-right:1px solid var(--line);padding:26px 16px;
+    position:sticky;top:0;height:100vh;overflow-y:auto;}
+  .brand{font-size:17px;font-weight:900;padding:0 10px 2px;}
+  .brand-sub{font-size:12px;color:var(--faint);padding:0 10px 16px;margin-bottom:12px;border-bottom:1px solid var(--line);}
+  nav{display:flex;flex-direction:column;gap:1px;}
+  nav a{display:block;padding:7px 11px;border-radius:7px;color:var(--sub);text-decoration:none;font-size:13.5px;}
+  nav a .n{color:var(--faint);font-size:12px;margin-right:8px;font-variant-numeric:tabular-nums;}
+  nav a:hover{background:#eceef1;color:var(--ink);}
+  nav a.active{background:var(--accent-soft);color:var(--accent);font-weight:600;}
+  nav a.active .n{color:var(--accent);}
+  .side-note{margin-top:20px;padding:14px 10px 0;border-top:1px solid var(--line);font-size:12px;color:var(--faint);line-height:1.9;}
+
+  main{min-width:0;}
+  .page{display:none;max-width:900px;margin:0 auto;padding:50px 58px 60px;}
+  .page.active{display:block;}
+  .doc-head{border-bottom:1px solid var(--line);padding-bottom:22px;margin-bottom:26px;}
+  .doc-head h1{font-size:28px;font-weight:900;margin:0 0 8px;}
+  .doc-head .desc{color:var(--sub);margin:0;font-size:15px;}
+  h2{font-size:20px;font-weight:700;margin:34px 0 12px;}
+  h3{font-size:16px;font-weight:700;margin:26px 0 4px;}
+  p{margin:10px 0;}
+  ul,ol{padding-left:22px;margin:10px 0;}
+  li{margin:5px 0;}
+  code.utt{background:#f2f3f5;border:1px solid var(--line);border-radius:6px;padding:1px 7px;font-size:13px;white-space:nowrap;}
+
+  table{border-collapse:collapse;width:100%;margin:14px 0;font-size:13.8px;}
+  th,td{border:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top;}
+  th{background:#f7f8fa;font-weight:600;}
+  .meta td:first-child{width:130px;background:#fafbfc;color:var(--sub);}
+
+  .badge{display:inline-block;padding:1px 9px;border-radius:4px;font-size:12px;font-weight:500;border:1px solid;white-space:nowrap;}
+  .b-ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-bg);}
+  .b-tmp{color:var(--tmp);border-color:var(--tmp-line);background:var(--tmp-bg);}
+  .b-todo{color:var(--todo);border-color:var(--todo-line);background:var(--todo-bg);}
+  .b-cand{color:var(--cand);border-color:var(--cand-line);background:var(--cand-bg);}
+
+  .callout{border:1px solid var(--line);border-left:3px solid var(--accent);background:#fafbfc;
+    border-radius:0 8px 8px 0;padding:13px 18px;margin:16px 0;color:var(--sub);font-size:14px;}
+  .callout.warn{border-left-color:#d9a300;background:var(--tmp-bg);color:#6b5320;}
+  .callout.cand{border-left-color:var(--cand);background:var(--cand-bg);color:#2c3e80;}
+
+  .story{border:1px solid var(--line);border-radius:9px;padding:13px 18px;margin:11px 0;background:#fff;}
+  .story .id{font-size:12px;color:var(--faint);font-weight:600;letter-spacing:.5px;}
+  .story p{margin:5px 0 0;}
+
+  ol.flow{list-style:none;counter-reset:s;padding-left:0;margin:14px 0;}
+  ol.flow li{counter-increment:s;position:relative;padding:10px 12px 10px 46px;border:1px solid var(--line);
+    border-radius:8px;margin:8px 0;}
+  ol.flow li::before{content:counter(s);position:absolute;left:13px;top:50%;transform:translateY(-50%);
+    width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:12.5px;font-weight:700;
+    display:flex;align-items:center;justify-content:center;}
+
+  table.fr td.id{width:74px;font-weight:700;color:var(--accent);white-space:nowrap;}
+  table.fr td.st{width:96px;text-align:center;}
+  table.fr .req-title{font-weight:700;}
+  table.fr .ac{margin:6px 0 0;padding-left:18px;color:var(--sub);}
+  table.fr .ac li{margin:3px 0;}
+  tr.group td{background:#eef1f4;font-weight:700;font-size:13.5px;}
+
+  table.cand td.f{width:180px;font-weight:600;}
+  table.cand td.src{width:150px;color:var(--faint);font-size:12.5px;}
+  table.cand td.pick{width:92px;text-align:center;}
+  table.cand select{font:inherit;font-size:12.5px;padding:2px 4px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--sub);}
+  table.cand tr.want{background:var(--ok-bg);}
+  table.cand tr.no{opacity:.55;}
+  .src-list{font-size:13px;color:var(--sub);}
+  .src-list li{margin:4px 0;word-break:break-all;}
+  .src-list a{color:var(--accent);}
+
+  @media (max-width:920px){
+    .layout{grid-template-columns:1fr;}
+    aside{position:static;height:auto;border-right:none;border-bottom:1px solid var(--line);}
+    nav{flex-direction:row;flex-wrap:wrap;}
+    .page{padding:30px 22px 40px;}
+  }
+</style>
+<noscript>
+  <style>
+    .page{display:block !important;padding:30px 40px 40px;border-bottom:1px solid var(--line);}
+    .pick-bar,.pick-export-tip{display:none !important;}
+  </style>
+</noscript>
+</head>
+<body>
+<noscript>
+  <div style="background:#fff7e6;border-bottom:1px solid #f0d59a;color:#7a5b17;padding:10px 20px;font-size:13px;">
+    当前预览环境禁用了脚本，已自动切换为<b>长页阅读模式</b>，可直接滚动或用左侧目录跳转；勾选、复制结果等交互请把文件下载到本地，用 Chrome / Edge 打开。
+  </div>
+</noscript>
+<div class="layout">
+
+  <aside>
+    <div class="brand">FasTI</div>
+    <div class="brand-sub">前端需求文档 · 休闲模式</div>
+    <nav id="toc">
+      <a href="#overview" data-page="overview"><span class="n">00</span><span>概述</span></a>
+      <a href="#goals" data-page="goals"><span class="n">01</span><span>目标与范围</span></a>
+      <a href="#stories" data-page="stories"><span class="n">02</span><span>用户故事与流程</span></a>
+      <a href="#fr" data-page="fr"><span class="n">03</span><span>功能需求</span></a>
+      <a href="#candidates" data-page="candidates"><span class="n">04</span><span>同类功能候选库</span></a>
+      <a href="#commands" data-page="commands"><span class="n">05</span><span>语音指令表</span></a>
+      <a href="#states" data-page="states"><span class="n">06</span><span>状态与反馈</span></a>
+      <a href="#native" data-page="native"><span class="n">07</span><span>约束与桌面能力</span></a>
+      <a href="#outscope" data-page="outscope"><span class="n">08</span><span>范围外</span></a>
+      <a href="#open" data-page="open"><span class="n">09</span><span>决策与遗留</span></a>
+    </nav>
+    <div class="side-note">
+      <span class="badge b-ok">已确认</span> 明确口述<br/><br/>
+      <span class="badge b-tmp">暂定</span> 整理建议，可改<br/><br/>
+      <span class="badge b-todo">待补</span> 尚未定义<br/><br/>
+      <span class="badge b-cand">候选</span> 同类调研，待挑选
+    </div>
+  </aside>
+
+  <main>
+
+    <!-- 00 -->
+    <section class="page" id="overview">
+      <div class="doc-head">
+        <h1>概述</h1>
+        <p class="desc">FasTI 休闲模式：无固定窗口、以键盘语音键为主要入口、多个模型以桌宠形态共存于桌面的前端界面。</p>
+      </div>
+
+      <h2>文档信息</h2>
+      <table class="meta">
+        <tr><td>文档状态</td><td>休闲模式评审稿 v0.3（2026-12-16）：两轮口述决策已并入；Q3/Q4/Q5/Q7/Q10/Q13 为调研建议暂定，Q22 为收敛时新发现的待确认项。仍含「暂定」「待补」「候选」标记，非最终结论。</td></tr>
+        <tr><td>覆盖范围</td><td>本阶段只细化默认进入的休闲模式；已规划正常模式、工作模式，待休闲模式聊完后另立专题。</td></tr>
+        <tr><td>内容边界</td><td>只描述前端可感知的界面、交互与反馈；不含后端、模型协议、存储与技术选型。</td></tr>
+        <tr><td>更新日期</td><td>2026-12-16</td></tr>
+      </table>
+
+      <h2>怎么读这份文档</h2>
+      <p>第 02 章是用户故事与主流程；第 03 章中 FR-01～FR-13 为口述确认条目，3.5 节 FR-14～FR-61 为 2026-12-16 首轮勾选“想要”转入的需求（标注候选来源、细节待细化）；第 04 章保留调研来源、成熟度核实与逐项决策留痕；第 08 章记录明确“不要”、后置项与第一版工具边界；第 09 章记录两轮决策，其中 Q3/Q4/Q5/Q7/Q10/Q13 为调研建议暂定、待最终确认。</p>
+      <div class="callout">本文档是需求说明，不是可运行的桌宠实现；HTML 仅作为文档与评审勾选载体。</div>
+    </section>
+
+    <!-- 01 -->
+    <section class="page" id="goals">
+      <div class="doc-head">
+        <h1>目标与范围</h1>
+        <p class="desc">当前阶段要达成的体验方向，以及明确不覆盖的内容。</p>
+      </div>
+
+      <h2>当前目标</h2>
+      <ul>
+        <li>正常进入即为休闲模式，桌面本身是程序空间，而非传统固定窗口。</li>
+        <li>多个已连接模型同时在场，每个模型对应一只可在桌面活动的桌宠。</li>
+        <li>用户主要通过语音与单只或全体桌宠交流；语音由<b>键盘上的麦克风按键 / 全局按键</b>唤起，屏幕上不设悬浮麦克风按钮，对话不依赖鼠标点选与拖拽。</li>
+        <li>用户说的话有可见转写，可当场核对识别是否正确。</li>
+        <li>多只桌宠回应有序、可被打断；桌宠可按语音移动或休息，且不阻挡正常电脑操作。</li>
+      </ul>
+
+      <h2>三种模式的蓝图与推进顺序</h2>
+      <p>产品规划为三种模式。本版只定义休闲模式；正常模式、工作模式为下一步专题，下表后两行为<b>讨论起点建议，不是已确认需求</b>。</p>
+      <table>
+        <thead><tr><th style="width:104px;">模式</th><th>定位（休闲为已确认范围；其余为待讨论建议）</th><th style="width:96px;">状态</th></tr></thead>
+        <tbody>
+          <tr><td><b>休闲模式</b></td><td>无固定窗口、多只桌宠共存于桌面、以键盘语音键为主入口，陪伴与轻操作并存（第 02～07 章）。</td><td><span class="badge b-ok">定义中</span></td></tr>
+          <tr><td><b>正常模式</b></td><td>建议方向：可完整回看对话、管理会话 / 记忆 / 模型与素材配置的固定窗口形态，适合打字、浏览与集中设置；待专题确认。</td><td><span class="badge b-todo">待聊</span></td></tr>
+          <tr><td><b>工作模式</b></td><td>建议方向：以执行任务为主，桌宠更小、更靠边、更少主动发声，工具过程与授权确认更突出的专注形态；待专题确认。</td><td><span class="badge b-todo">待聊</span></td></tr>
+        </tbody>
+      </table>
+      <p>三模式是否共享同一会话、记忆与桌宠配置，切换时进行中的对话和任务是否延续，是下一阶段首先要定的问题（Q1）。</p>
+
+      <h2>非目标（本阶段不展开）</h2>
+      <ul>
+        <li>语音识别、对象路由、模型调用、消息存储等后端与客户端内部实现。</li>
+        <li>正常模式、工作模式及三模式切换：已明确为后续专题，待休闲模式定义完成后再展开，本阶段不写其界面与功能。</li>
+        <li>账号体系、计费商业化、移动端等尚未提及的部分；模型与配置管理已纳入 FR-50，不在此列。</li>
+        <li>可运行的桌宠程序或高保真动效实现；本文档不交付这些内容。</li>
+      </ul>
+      <div class="callout warn">成功指标、目标版本与排期尚未提供，本文档不代为设定。</div>
+    </section>
+
+    <!-- 02 -->
+    <section class="page" id="stories">
+      <div class="doc-head">
+        <h1>用户故事与主流程</h1>
+        <p class="desc">从使用者视角描述核心场景，以及一次语音交互的主路径。</p>
+      </div>
+
+      <h2>用户故事</h2>
+      <div class="story"><div class="id">US-1 · 单独对话</div><p>作为用户，我想叫某只桌宠的名字并对它说话，以便只和它交流而不影响其他桌宠。</p></div>
+      <div class="story"><div class="id">US-2 · 全体对话</div><p>作为用户，我想对所有桌宠一起说话，以便向它们统一传达内容。</p></div>
+      <div class="story"><div class="id">US-3 · 语音控制位置与休息</div><p>作为用户，我想直接说“到左边去”“休息吧”，以便不用动手拖拽，也能让桌宠让出桌面、降低打扰。</p></div>
+      <div class="story"><div class="id">US-4 · 核对转写</div><p>作为用户，我想看到自己语音转成的文字，以便确认识别（或翻译）有没有出错。</p></div>
+      <div class="story"><div class="id">US-5 · 掌控回应节奏</div><p>作为用户，我想打断当前发言、并让桌宠之间的交流停止，以便不被重叠声音或持续对话干扰。</p></div>
+      <div class="story"><div class="id">US-6 · 不被挡住操作</div><p>作为用户，我希望桌宠休息虚化且点击可穿透，以便它们在场时我仍能正常使用电脑。</p></div>
+
+      <h2>一次语音交互的主流程</h2>
+      <ol class="flow">
+        <li>用户按下键盘麦克风键（或按住说话）开始收音。</li>
+        <li>语音实时转写为文字并展示，供用户核对。</li>
+        <li>系统按话术中是否叫名，确定接收方为某只桌宠或全体（默认规则见 FR-05）。</li>
+        <li>对应桌宠作出回应，或执行移动、休息等指令。</li>
+        <li>回应遵循“同一时间仅一只发声”的秩序，用户可随时打断或停止。</li>
+      </ol>
+
+      <h2>异常与分支流程</h2>
+      <p>名字歧义与转写更正已有调研建议（Q13、Q5，待最终确认）；模型鉴权、限流、超时等故障统一通过桌宠台词表达（FR-29）；其余未定义分支见第 09 章，不在此虚构处理方案。</p>
+    </section>
+
+    <!-- 03 -->
+    <section class="page" id="fr">
+      <div class="doc-head">
+        <h1>功能需求</h1>
+        <p class="desc">FR-01～FR-13 为明确口述条目；3.5 节为首轮勾选纳入的需求，代表范围方向已选入，具体规则仍待细化。</p>
+      </div>
+
+      <table class="fr">
+        <thead><tr><th>需求与验收要点</th><th class="st">状态</th></tr></thead>
+        <tbody>
+          <tr class="group"><td colspan="2">3.1 输入与转写</td></tr>
+          <tr><td class="id">FR-01</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">键盘麦克风键作为语音入口</div>
+            <div>语音由键盘上的麦克风按键（专用硬件键或全局快捷键）唤起；屏幕上<b>不设悬浮麦克风按钮</b>，也不提供点选桌宠、选中高亮、鼠标拖拽等对话式操作。</div>
+            <ul class="ac">
+              <li>休闲模式界面不出现悬浮麦克风按钮；收音入口为键盘按键 / 全局热键。</li>
+              <li>指定对象、移动、休息等操作均通过语音完成。</li>
+              <li>专用麦克风键与可自定义全局热键均支持，可在设置中选择点按切换或按住说话（Q2 已确认，配置入口 FR-50）。</li>
+            </ul>
+          </td></tr>
+
+          <tr><td class="id">FR-02</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">语音实时转写可见</div>
+            <div>用户说出的话必须转成文字并展示，用于当场核对识别或翻译结果。</div>
+            <ul class="ac">
+              <li>说话过程中或结束后，界面可见对应的转写文字。</li>
+              <li>说话中先出临时转写、句末稳定；字幕跟随对应桌宠并进入会话历史，支持点按修改与重新说（Q5 调研建议，见第 09 章）。第一版仅中文（Q6）。</li>
+            </ul>
+          </td></tr>
+
+          <tr class="group"><td colspan="2">3.2 说话对象与路由</td></tr>
+          <tr><td class="id">FR-03</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">叫名字＝单独对该桌宠说</div>
+            <div>叫某只桌宠的名字即表示单独对它说话；名字是指定对象的方式，无需点击或高亮。</div>
+            <ul class="ac"><li>话术以某只桌宠名字称呼时，仅该桌宠接收并回应；不出现选中高亮。</li></ul>
+          </td></tr>
+
+          <tr><td class="id">FR-04</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">对全体说话</div>
+            <div>用户可以对所有桌宠一起说话（广播），所有桌宠按回应秩序接收或作答。“大家 / 所有人”等说法作为显式全体广播，不强制固定口令（Q4 调研建议·暂定）。</div>
+          </td></tr>
+
+          <tr><td class="id">FR-05</td><td class="st"><span class="badge b-tmp">暂定</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">未点名时的默认接收方</div>
+            <div><span class="badge b-tmp">调研建议·暂定</span> 一句话未出现名字时，若正处于与某只桌宠的连续对话，则默认延续该只；没有明确上下文时按全体广播处理。不设“默认主角”选中高亮。最终随 Q3 确认，全体口令见 Q4。</div>
+          </td></tr>
+
+          <tr><td class="id">FR-06</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2">
+            <div class="req-title">控制指令需点名</div>
+            <div>移动、休息等指令通过名字指定执行对象，如 <code class="utt">“XX，到屏幕左边去。”</code>、<code class="utt">“XX，休息吧。”</code>。</div>
+          </td></tr>
+
+          <tr class="group"><td colspan="2">3.3 桌宠行为与打扰控制</td></tr>
+          <tr><td class="id">FR-07</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">语音移动</div>被点名桌宠可按语音方位自行移动；可识别方位范围见 Q7。</td></tr>
+
+          <tr><td class="id">FR-08</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">语音休息与虚化</div>被点名桌宠可进入休息状态并改变形态（如虚化），降低遮挡；具体形态见 Q7。</td></tr>
+
+          <tr><td class="id">FR-09</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">不阻挡下层操作</div>桌宠活动与形态不应阻挡对下层窗口的操作；桌宠本体之外区域应可点击穿透，依赖桌面客户端能力（第 07 章）。</td></tr>
+
+          <tr><td class="id">FR-10</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">休息后唤醒</div>休息虚化中的桌宠通过键盘麦克风键或语音叫名唤醒并恢复形态；<b>不提供鼠标点击唤醒</b>。不做免按键常驻唤醒词（见第 08 章 C2）。</td></tr>
+
+          <tr class="group"><td colspan="2">3.4 回应秩序与桌宠交流</td></tr>
+          <tr><td class="id">FR-11</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">同一时间仅一只发声</div>其余桌宠以气泡、字幕等方式排队或表达，避免声音重叠。</td></tr>
+
+          <tr><td class="id">FR-12</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">自然打断（barge-in）</div>桌宠发言过程中，用户直接开口或再次按下麦克风键即停止当前播报、清空待播内容并转入聆听；不依赖固定“停止词”。</td></tr>
+
+          <tr><td class="id">FR-13</td><td class="st"><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td colspan="2"><div class="req-title">桌宠互聊可见且可停止</div>交流内容对用户可见，并可被停止。<span class="badge b-tmp">Q10 调研建议·暂定</span>：由用户指令触发（如“你们聊聊”），由单一主持调度、同一时间仅一只发声，设轮次 / 时长上限，用户可随时打断或停止；默认不自动互聊。</td></tr>
+        </tbody>
+      </table>
+
+      <h2>3.5 首轮评审选入需求（2026-12-16 勾选）</h2>
+      <div class="callout cand">下列由第 04 章勾选“想要”转入，代表<b>范围方向已选入</b>；除已明确口述的交互外，具体参数、阈值、授权与异常处理仍待细化（见第 09 章），不等同每个实现细节均已确认。“来源”列保留第 04 章候选编号以便追溯。与 FR-01～FR-13 重合的选择不重复编号，映射见本小节末尾。</div>
+      <table class="fr">
+        <thead><tr><th style="width:70px;">编号</th><th>需求</th><th style="width:96px;">来源</th><th style="width:112px;">状态</th></tr></thead>
+        <tbody>
+          <tr class="group"><td colspan="4">A 形象与动画</td></tr>
+          <tr><td class="id">FR-14</td><td><b>待机动画</b>：呼吸、眨眼、摇摆等循环动作，避免静态截图感。</td><td>A1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-15</td><td><b>说话与情绪表现</b>：发声时配合表情、动作与语气。</td><td>A3</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-16</td><td><b>形象格式与换装</b>：支持 Live2D / VRM / 序列帧等形象，以及皮肤、换装与配色。</td><td>A6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-17</td><td><b>多角色同屏</b>：多只桌宠可同时在桌面活动，对应多模型在场。</td><td>A7</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+
+          <tr class="group"><td colspan="4">B 桌面层级与打扰控制</td></tr>
+          <tr><td class="id">FR-18</td><td><b>透明无边框置顶层</b>：提供透明、无边框、置顶的桌面承载层。</td><td>B1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-19</td><td><b>穿透开关与游戏免打扰</b>：可切换点击穿透，并在全屏应用 / 游戏时自动免打扰或降隐。</td><td>B3</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-20</td><td><b>贴边隐藏与自动避让</b>：可贴边半隐藏，并避让活动窗口或操作区域。</td><td>B4</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-21</td><td><b>一键隐藏 / 唤回</b>：可快速隐藏指定或全部桌宠并再次唤回。</td><td>B5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-22</td><td><b>免打扰 / 安静模式</b>：可进入不主动发声、不弹提醒的安静状态。</td><td>B6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+
+          <tr class="group"><td colspan="4">C 语音、字幕与声音表现</td></tr>
+          <tr><td class="id">FR-23</td><td><b>独立音色与音量</b>：每只桌宠可设不同音色、语速、音量，可选语音克隆。</td><td>C5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-24</td><td><b>口型与表情同步</b>：发声时驱动形象口型与表情。</td><td>C6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-25</td><td><b>对话历史与会话切换</b>：保留字幕 / 对话记录，可新建、切换、搜索与清空会话。</td><td>C7</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-26</td><td><b>多语言识别与翻译配音（后置）</b>：第一版仅支持中文识别与中文字幕；外语互译、译文与异语配音不在本阶段，后续再评估。</td><td>C8 / Q6</td><td><span class="badge b-todo">暂缓·仅中文</span></td></tr>
+
+          <tr class="group"><td colspan="4">D 多模型与多桌宠协作</td></tr>
+          <tr><td class="id">FR-27</td><td><b>一桌宠绑定一模型</b>：每只独立绑定模型供应商、模型名与参数；配置入口见 FR-50。</td><td>D1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-28</td><td><b>独立人格与声音配置</b>：每只可单独设置名字、基础人设、语气与音色；不含重型角色卡 / 世界书导入（见第 08 章 E3）。</td><td>D5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-29</td><td><b>模型状态与故障反馈</b>：鉴权失败、限流、超时、离线等通过该桌宠的台词告知并给出重试入口；不另设独立错误弹窗或状态灯，与 Q17 三类呈现一致。</td><td>D6 / Q17</td><td><span class="badge b-ok">方向已确认</span></td></tr>
+          <tr><td class="id">FR-30</td><td><b>记忆隔离 / 共享</b>：每只桌宠记忆独立，或指定共享知识库 / 群聊上下文。</td><td>D8</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+
+          <tr class="group"><td colspan="4">E 记忆、主动性与表达</td></tr>
+          <tr><td class="id">FR-31</td><td><b>长期记忆</b>：跨会话记住用户偏好、人物与关键事件。</td><td>E1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-32</td><td><b>记忆可见 / 可改 / 可删</b>：提供记忆列表，支持查看、编辑、删除单条与清空。</td><td>E2</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-33</td><td><b>主动搭话与频率调节</b>：桌宠可主动发言，频率可设为安静、自适应或关闭。</td><td>E4</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-34</td><td><b>屏幕 / 上下文感知授权</b>：截屏或读取活动窗口需明确授权，区分“用户告知”与“系统观察”，可限定范围、时机并关闭。</td><td>E5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-35</td><td><b>情绪与关系表达</b>：以动作、神态表达关系与情绪变化，不依赖数值条；数值养成见 Q15 / Q19。</td><td>E6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-36</td><td><b>工具动作短语（原“想法 / 旁白”收敛）</b>：第一版仅保留工具执行短语（如“正在读文件”），即 Q17 第三类文字。原候选中的“内心想法 / 未说出口旁白”不单独开小字通道；如要展示，只能并入桌宠台词，随 Q17 最终确认。涉及文件名、命令或输出时可脱敏、可关闭。</td><td>E7 / J2 / Q17</td><td><span class="badge b-tmp">按 Q17 收敛</span></td></tr>
+
+          <tr class="group"><td colspan="4">F 效率工具与语音动作</td></tr>
+          <tr><td class="id">FR-37</td><td><b>提醒 / 闹钟 / 倒计时</b>：语音设定提醒、番茄钟与倒计时，以动作或声音提示。</td><td>F1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-38</td><td><b>日程 / 待办 / 天气时间</b>：查询天气、时间、日程并管理简单待办。</td><td>F2</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-39</td><td><b>联网搜索与网页总结</b>：回答时检索网络并总结指定网页。</td><td>F3</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-40</td><td><b>应用 / 文件 / 媒体控制</b>：语音打开应用或文件、控制音乐播放等系统操作；需授权并受 FR-44 确认约束。</td><td>F4</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-41</td><td><b>文件与办公操作</b>：读写文档、表格并整理文件；危险操作前必须确认。</td><td>F5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-42</td><td><b>屏幕问答与指引</b>：针对当前屏幕内容回答，或以视觉层指示按钮 / 区域，但不接管用户鼠标。</td><td>F6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-43</td><td><b>计算 / 剪贴板 / 中文文本工具</b>：提供计算、剪贴板整理与中文文本处理等轻工具；中外互译随 FR-26 后置，不在第一版。</td><td>F7 / Q6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-44</td><td><b>过程可见与危险操作确认</b>：展示“正在搜索 / 打开”等过程；删除、支付、发送等动作需二次确认。</td><td>F8</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-45</td><td><b>定时与例行任务</b>：按时间或重复规则主动播报、提醒或执行例程。</td><td>F9</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+
+          <tr class="group"><td colspan="4">H 系统、数据与隐私</td></tr>
+          <tr><td class="id">FR-46</td><td><b>开机自启与托盘菜单</b>：开机启动，托盘提供显示 / 隐藏 / 设置 / 退出。</td><td>H1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-47</td><td><b>全局快捷键</b>：为隐藏、穿透、静音、清屏等提供热键；语音入口仍为 FR-01。</td><td>H2</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-48</td><td><b>主题 / 日夜模式 / 字号</b>：界面与字幕支持明暗主题、字号与配色。</td><td>H3</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-49</td><td><b>收音与隐私指示</b>：明确显示何时收音 / 上传，并说明麦克风权限用途；不做免按键常驻唤醒词（C2），收音由麦克风键 / 热键触发，收音模式在设置窗口配置。</td><td>H4 / Q2</td><td><span class="badge b-ok">方向已确认</span></td></tr>
+          <tr><td class="id">FR-50</td><td><b>独立设置窗口</b>：所有配置集中在独立设置窗口完成，休闲桌面上不放配置面板；至少包含模型供应商 / Key / 代理 / 本地地址，模型与桌宠名字、形象、音色的绑定，素材包与状态映射，默认尺寸 / 透明度 / 热键 / 收音模式等。</td><td>H5 / Q11 / Q18</td><td><span class="badge b-ok">方向已确认</span></td></tr>
+          <tr><td class="id">FR-51</td><td><b>数据本地存储 / 导出 / 清除</b>：对话、记忆与配置存本地，支持导出与一键清除。</td><td>H6</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-52</td><td><b>全屏与性能策略</b>：全屏应用 / 游戏时自动免打扰、降帧或隐藏，限制 CPU 与内存占用。</td><td>H7</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-53</td><td><b>多语言界面</b>：界面与字幕语言；Q6 仅明确语音识别 / 配音第一版为中文，界面是否同步仅中文见 Q22。</td><td>H8 / Q22</td><td><span class="badge b-tmp">待 Q22</span></td></tr>
+          <tr><td class="id">FR-54</td><td><b>自动更新与诊断</b>：支持版本更新、崩溃日志与一键诊断，默认不上传隐私内容。</td><td>H9</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+
+          <tr class="group"><td colspan="4">I 素材与扩展生态</td></tr>
+          <tr><td class="id">FR-55</td><td><b>形象 / 动作 / 语音包导入</b>：支持导入 Live2D、VRM、动作包、语音包等素材。</td><td>I1</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-56</td><td><b>第三方插件 / 外部工具协议（后置）</b>：本阶段不做插件市场与第三方协议接入；第一版可代操作的能力限定为内置基础文件、命令与检索类操作，边界与确认见第 08 章“第一版工具边界”和 FR-44。</td><td>I2 / Q20</td><td><span class="badge b-todo">后续再做</span></td></tr>
+
+          <tr class="group"><td colspan="4">J Agent 状态联动</td></tr>
+          <tr><td class="id">FR-57</td><td><b>会话状态驱动动作（动画层）</b>：形象动作可随空闲、思考、工具执行、等待授权、出错、完成等状态变化；但屏幕文字只按 Q17 三类呈现，授权 / 异常 / 完成的具体告知走桌宠台词（FR-58）。多模型下每只按各自会话状态表现。</td><td>J1 / Q17</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-58</td><td><b>授权 / 异常 / 完成告知</b>：需要确认、出错或任务完成时，通过桌宠台词（必要时配合动作或提示音）告知；休息或免打扰状态下不主动发声打扰。危险动作的二次确认规则见 FR-44。</td><td>J3 / Q17</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-59</td><td><b>形象包与状态映射可配置</b>：形象素材与“状态 → 动作”映射分离、可导入替换，并支持多开与位置 / 尺寸配置。</td><td>J4</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-60</td><td><b>尺寸 / 显隐 / 停止控制</b>：可通过语音或快捷键调节尺寸、显示 / 隐藏与停止桌宠；休息形态见 FR-08，发言打断见 FR-12。</td><td>J5</td><td><span class="badge b-cand">选入·待细化</span></td></tr>
+          <tr><td class="id">FR-61</td><td><b>养成 / 鼠标互动 / 小游戏（后续专题）</b>：喂食数值、摸头拖拽等鼠标互动、迷你游戏及 Q19 中的增强项本阶段不细化、不排期；情绪仅以动作表达（FR-35），必要的鼠标操作仅限系统托盘与设置窗口。</td><td>J6 / Q14 / Q15 / Q19 / Q21</td><td><span class="badge b-todo">后续再议</span></td></tr>
+        </tbody>
+      </table>
+      <div class="callout">重合映射（不重复编号）：C1→FR-01；C3→FR-02；C4→FR-12；D2→FR-03 / FR-04 / FR-05；D3→FR-13；D4→FR-11；B2→FR-09；B7→FR-08；J2 与 E7 合并为 FR-36。第 04 章保留每个候选的原始描述、来源与最终勾选结论。</div>
+    </section>
+
+    <!-- 04 候选库 -->
+    <section class="page" id="candidates">
+      <div class="doc-head">
+        <h1>同类功能候选库</h1>
+        <p class="desc">调研 VPet、Open LLM VTuber、Desktop Maid、Desktop Companion、Phase Pal、Pixie 及 pi / DSH 社区插件整理；本章保留来源、成熟度核实与逐项决策留痕，转入需求的条目见第 03 章 3.5。</p>
+      </div>
+
+      <div class="callout" style="border-left-color:var(--ok);background:var(--ok-bg);color:#1f5130;">
+        <b>首轮评审结论（2026-12-16）：</b>想要 57 项、不要 11 项、再议 10 项，78 项均有标记。“想要”已转入第 03 章 FR-14～FR-61（与 FR-01～13 重合者按映射合并）；“不要”见第 08 章；“再议”见 Q19。下方下拉为决策留痕，仍可修改并用顶部按钮重新导出。
+      </div>
+
+      <div class="callout">
+        用法：每行右侧可标记 <b>想要 / 不要 / 再议</b>，选择自动保存在<b>当前浏览器</b>；直接回传原始 HTML、换浏览器或换电脑不会带走勾选，勾完请用下方按钮导出。
+        首轮遗留方向已有结论：鼠标触摸 / 物理互动、游戏化养成与小游戏、Q19 增强项均列入<b>后续专题</b>（Q14/Q15/Q19/Q21、FR-61）；多语言语音与第三方插件后置（FR-26、FR-56）。
+      </div>
+
+      <div style="margin:12px 0 4px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <button type="button" id="btnCopyPicks" style="padding:8px 14px;border-radius:8px;border:1px solid #1f2937;background:#1f2937;color:#fff;font-size:14px;cursor:pointer;">复制勾选结果</button>
+        <button type="button" id="btnSaveHtml" style="padding:8px 14px;border-radius:8px;border:1px solid #d0d5dd;background:#fff;color:#1f2937;font-size:14px;cursor:pointer;">保存带勾选的 HTML</button>
+        <span id="pickSummary" style="font-size:13px;color:#667085;"></span>
+        <textarea id="pickExport" readonly rows="4" placeholder="点“复制勾选结果”后，这里会生成可直接粘贴的文本；若浏览器拦截自动复制，可在此框手动全选复制。" style="flex-basis:100%;width:100%;margin-top:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;padding:10px;border:1px solid #d0d5dd;border-radius:8px;resize:vertical;box-sizing:border-box;"></textarea>
+      </div>
+
+      <h3>A. 形象与动画表现</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="A1"><td class="f">待机动画</td><td>呼吸、眨眼、摇摆、打哈欠等循环动作，避免像静态截图。</td><td class="src">多数桌宠</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="A2"><td class="f">移动与攀爬</td><td>在屏幕底部行走、爬窗口边缘、贴边半隐藏。</td><td class="src">VPet / Shimeji 类</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="A3"><td class="f">说话与情绪表现</td><td>口型同步、表情变化、动作配合语气。</td><td class="src">LLM VTuber / Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="A4"><td class="f">触摸互动</td><td>摸头、捏脸、被拎起时的反应动画。</td><td class="src">VPet / Pixie / Petz</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="A5"><td class="f">物理互动</td><td>抓起、拖拽、扔掷后掉落或晃动。</td><td class="src">Phase Pal / Pixie</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="A6"><td class="f">模型格式与换装</td><td>Live2D、VRM 3D、像素或序列帧；皮肤、换装、配色主题。</td><td class="src">Maid / AniMate / VPet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="A7"><td class="f">多角色同屏</td><td>多只桌宠同时活动，对应 FasTI 多模型。</td><td class="src">Buddy / Maid / FasTI 已确认方向</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="A8"><td class="f">尺寸 / 缩放 / 透明度</td><td>多档大小、透明度调节，记住每只的位置与尺寸。</td><td class="src">Companion / AniMate / VPet</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>B. 桌面层级与打扰控制</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="B1"><td class="f">透明无边框置顶层</td><td>桌宠浮在所有窗口之上，无传统边框。</td><td class="src">AniMate / LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B2"><td class="f">透明区点击穿透</td><td>桌宠本体之外不拦截鼠标，可正常操作下层软件。</td><td class="src">AniMate / Companion（Ghost）</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B3"><td class="f">穿透快捷键 / 游戏模式</td><td>一键冻结交互并完全穿透，适合全屏游戏或演示。</td><td class="src">Companion（Ctrl+I）</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B4"><td class="f">贴边隐藏与自动避让</td><td>靠近屏幕边缘时半隐藏，或避让当前活动窗口。</td><td class="src">VPet / Phase Pal</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B5"><td class="f">一键隐藏 / 唤回</td><td>通过键盘键或系统托盘隐藏全部桌宠并唤回。</td><td class="src">AniMate / 多数产品</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B6"><td class="f">免打扰 / 安静模式</td><td>减少主动搭话、动画与声音，可暂停活动。</td><td class="src">Asiden / VPet 专注计时</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B7"><td class="f">休息 / 睡眠形态</td><td>虚化、趴下或睡眠动画，降低存在感（FasTI 已确认要休息）。</td><td class="src">FasTI 口述 / Pixie / VPet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="B8"><td class="f">坐在窗口上 / 随窗移动</td><td>桌宠可停靠在窗口边缘，窗口移动时跟随。</td><td class="src">Maid / Phase Pal</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="B9"><td class="f">多显示器与位置记忆</td><td>选择所在屏幕，重启后恢复原位置、大小与状态。</td><td class="src">Companion / AniMate</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>C. 语音、字幕与发声</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="C1"><td class="f">键盘键收音</td><td>专用麦克风键或全局热键，点按开关 / 按住说话。</td><td class="src">FasTI 口述（区别于悬浮按钮）</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C2"><td class="f">可选唤醒词</td><td>除按键外，支持“嘿 XX”免按键唤醒（涉及常驻收音与隐私提示）。</td><td class="src">多数语音助手</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C3"><td class="f">实时字幕 / 转写</td><td>用户语音与桌宠回复均以字幕或气泡展示，可回看。</td><td class="src">FasTI 口述 / Companion / Soul</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C4"><td class="f">自然打断（barge-in）</td><td>桌宠说话时用户直接开口或按键即可打断，无需等待。</td><td class="src">LLM VTuber / Soul / AniMate</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C5"><td class="f">独立音色与音量</td><td>每只桌宠不同 TTS 音色、语速、音量；可选语音克隆。</td><td class="src">Soul / Companion / LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C6"><td class="f">口型与表情同步</td><td>发声时驱动 Live2D / VRM 口型与表情。</td><td class="src">AniMate / LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C7"><td class="f">对话历史与会话切换</td><td>保留字幕 / 聊天记录，可新建、切换、搜索或清空会话。</td><td class="src">LLM VTuber / Buddy</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C8"><td class="f">多语言识别与翻译配音</td><td>识别一种语言、显示译文，并用另一种语言配音。</td><td class="src">LLM VTuber（中译日配音）</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="C9"><td class="f">语音输入到任意输入框</td><td>听写结果可直接输入到当前光标所在应用，而不只是对话。</td><td class="src">Phase Pal 听写</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>D. 多模型与多桌宠协作（FasTI 差异点）</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="D1"><td class="f">一桌宠一模型</td><td>每只桌宠独立绑定模型供应商、模型名、密钥与参数。</td><td class="src">FasTI 多模型方向 / BYO Key 类</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D2"><td class="f">名字定向与全体广播</td><td>叫名单聊、不点名或叫“大家”广播（规则待 Q3/Q4）。</td><td class="src">FasTI 已确认</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D3"><td class="f">多角色群聊</td><td>多只桌宠彼此识别、互相对话，用户可旁观与介入。</td><td class="src">Maid 群聊 / LLM VTuber Group</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D4"><td class="f">发言排队与主持</td><td>同一时间仅一只发声，其余排队；可设主持或轮流规则。</td><td class="src">FasTI 已确认 / 群聊类</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D5"><td class="f">独立人格与声音配置</td><td>每只桌宠单独设置名字、人设、语气、音色、形象。</td><td class="src">Maid / Asiden / Soul</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D6"><td class="f">模型状态与故障反馈</td><td>表现思考中、限流、鉴权失败、超时、离线等状态并可重试。</td><td class="src">工程通用，桌宠产品较少做好</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D7"><td class="f">模型能力差异呈现</td><td>不同模型是否支持语音、视觉、思考档、工具调用，在形象或设置上区分。</td><td class="src">FasTI 适配层相关（仅前端呈现）</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="D8"><td class="f">记忆隔离 / 共享</td><td>每只桌宠独立记忆，或指定共享知识库 / 群聊上下文。</td><td class="src">Soul 记忆 / 群聊产品</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>E. 记忆、人格与主动性</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="E1"><td class="f">长期记忆</td><td>记住用户偏好、人物、历史事件，跨会话延续。</td><td class="src">LLM VTuber / Companion / Asiden</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E2"><td class="f">记忆可见 / 可改 / 可删</td><td>提供记忆列表，用户可查看、编辑、删除单条或清空。</td><td class="src">Asiden / Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E3"><td class="f">角色卡 / 人设 / 世界书</td><td>用文本定义性格、背景、关系与固定设定，支持导入角色卡。</td><td class="src">Soul / AniMate 世界书</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E4"><td class="f">主动搭话与频率调节</td><td>桌宠可主动开口；频率可设为安静、自适应或关闭。</td><td class="src">Companion / Asiden / Soul</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E5"><td class="f">屏幕 / 上下文感知授权</td><td>按需截屏或读取活动窗口，区分“用户告知”与“系统观察”，可限定区域与时机。</td><td class="src">Asiden / Soul / Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E6"><td class="f">情绪与关系演化</td><td>根据互动积累好感、情绪与关系，并通过动作而非数值条表达。</td><td class="src">Petz / VPet（游戏化）</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="E7"><td class="f">内心想法 / 动作旁白</td><td>以小字展示未说出口的想法、正在执行的动作或工具调用过程。</td><td class="src">LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>F. 效率工具与语音动作</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="F1"><td class="f">提醒 / 闹钟 / 倒计时</td><td>语音设定提醒、番茄钟、倒计时，桌宠以动作或声音提示。</td><td class="src">Buddy / VPet / Phase Pal</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F2"><td class="f">日程 / 待办 / 天气时间</td><td>查询天气、时间、日程，管理简单待办。</td><td class="src">Desktop Pet / Buddy</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F3"><td class="f">联网搜索与网页总结</td><td>回答时联网检索、读取并总结指定网页。</td><td class="src">Companion / Phase Pal / LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F4"><td class="f">打开应用 / 文件 / 控制音乐</td><td>语音启动程序、播放暂停音乐等系统操作，需授权与边界。</td><td class="src">Soul / Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F5"><td class="f">文件与办公操作</td><td>读写文档、表格，整理文件；危险操作前需确认。</td><td class="src">Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F6"><td class="f">屏幕问答与指引</td><td>针对当前屏幕内容回答，或高亮指向某个按钮 / 区域。</td><td class="src">Phase Pal / Companion</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F7"><td class="f">翻译 / 计算 / 剪贴板</td><td>划词或语音翻译、计算、剪贴板整理等轻工具。</td><td class="src">通用助手类</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F8"><td class="f">工具调用过程可见与确认</td><td>展示“正在搜索 / 正在打开”，对删除、支付、发送等动作要求二次确认。</td><td class="src">Agent 类产品通用安全设计</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="F9"><td class="f">定时任务 / 例行程序</td><td>按时间或重复规则主动执行播报、提醒、签到等。</td><td class="src">Soul / Phase Pal</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>G. 养成与游戏化（独立方向，谨慎纳入）</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="G1"><td class="f">生理 / 情绪数值</td><td>体力、心情、饱腹、口渴等状态，并影响动作表现。</td><td class="src">VPet / Buddy</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="G2"><td class="f">喂食 / 喂水 / 洗澡 / 睡觉</td><td>通过操作或语音照顾桌宠（与“纯语音、无点击”需协调）。</td><td class="src">VPet / Buddy</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="G3"><td class="f">等级 / 成长阶段</td><td>经验、升级、突破，或幼年到成年的形态变化。</td><td class="src">VPet / Buddy</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="G4"><td class="f">货币 / 购物 / 道具 Buff</td><td>打工赚钱、购买食物礼物，道具带来增益或减益。</td><td class="src">VPet</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="G5"><td class="f">迷你游戏</td><td>内置跑酷、猜谜、石头剪刀布等小游戏。</td><td class="src">Buddy / Pixie / VPet Mod</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="G6"><td class="f">成就 / 收集 / 图鉴</td><td>成就系统、角色收集、拍照相册与节日内容。</td><td class="src">Buddy / VPet / Pixie</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="G7"><td class="f">拍照 / 录像 / 分享</td><td>录制桌宠短视频或截图，不含用户摄像头原始画面。</td><td class="src">Pixie</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="G8"><td class="f">好友串门 / 联机</td><td>多用户桌宠互相访问、投喂或同屏。</td><td class="src">VPet 联机</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>H. 个性化、系统与隐私</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="H1"><td class="f">开机自启与托盘菜单</td><td>开机启动，托盘提供显示 / 隐藏 / 设置 / 退出。</td><td class="src">AniMate / 多数产品</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H2"><td class="f">全局快捷键</td><td>除麦克风键外，定义隐藏、穿透、静音、清屏等热键。</td><td class="src">Companion / AniMate</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H3"><td class="f">主题 / 日夜模式 / 字号</td><td>界面与字幕的明暗主题、字号、配色。</td><td class="src">Desktop Pet / Buddy</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H4"><td class="f">收音与隐私指示</td><td>明确显示何时在收音 / 上传，麦克风权限与唤醒开关。</td><td class="src">系统隐私规范 / Asiden</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H5"><td class="f">模型与密钥配置</td><td>供应商、API Key、代理、本地模型地址等配置入口（可放在非休闲模式）。</td><td class="src">Buddy BYO Key / LLM VTuber</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H6"><td class="f">数据本地存储 / 导出 / 清除</td><td>对话、记忆、配置存本地，支持导出与一键清除。</td><td class="src">Companion / AniMate</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H7"><td class="f">全屏与性能策略</td><td>全屏应用 / 游戏时自动免打扰、降帧或隐藏，限制 CPU / 内存占用。</td><td class="src">Companion Ghost / VPet 低占用</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H8"><td class="f">多语言界面</td><td>中 / 英 / 日等界面与字幕语言。</td><td class="src">VPet / Maid</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="H9"><td class="f">自动更新与诊断</td><td>版本更新、崩溃日志与一键诊断（不上传隐私内容）。</td><td class="src">VPet 修复工具</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>I. 扩展与外部联动（可选生态）</h3>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="I1"><td class="f">模型 / 动作 / 角色包导入</td><td>导入 Live2D、VRM、动作包、语音包或创意工坊内容。</td><td class="src">AniMate / VPet 工坊</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="I2"><td class="f">插件 / 工具协议</td><td>通过插件或 MCP 类协议接入搜索、家居、办公等外部能力。</td><td class="src">LLM VTuber MCP / VPet 代码插件</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="I3"><td class="f">直播联动</td><td>读取弹幕、朗读观众留言、作为直播虚拟形象。</td><td class="src">Companion Twitch / LLM VTuber 直播</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="I4"><td class="f">游戏 / 应用联动</td><td>读取游戏事件或接入其他应用，桌宠随内容反应。</td><td class="src">Phase Pal Minecraft</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option>不要</option><option selected>再议</option></select></td></tr>
+        <tr data-id="I5"><td class="f">分享与预设导出</td><td>导出角色人格、形象与配置预设并分享。</td><td class="src">Maid 预设分享</td><td class="pick"><select data-pick><option>待选</option><option>想要</option><option selected>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h3>J. Agent 状态联动（pi / DSH 社区插件中反复出现的模式）</h3>
+      <p class="desc" style="margin:4px 0 12px;">这类插件把桌宠动作绑定到 Agent 运行状态。FasTI 为多模型，下列每一项都应按“每只桌宠各自反映所绑定的会话 / 模型状态”理解；仅为前端表现候选，不含事件来源等实现约定。</p>
+      <table class="cand"><thead><tr><th>功能</th><th>典型做法</th><th>常见于</th><th class="pick">取舍</th></tr></thead><tbody>
+        <tr data-id="J1"><td class="f">会话状态驱动动作</td><td>空闲、思考、读文件、编辑、执行命令、搜索、等待授权、报错、完成等状态对应不同动画或字幕。</td><td class="src">pi-pokepet / pi-clawd-pet / dsh-pet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="J2"><td class="f">动作旁白 / 状态气泡</td><td>在桌宠旁显示“编辑中 · 文件名”等当前动作；涉及文件名、命令或输出时可脱敏或关闭。</td><td class="src">pi-clawd-pet / dsh-pet / YierPet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="J3"><td class="f">等待确认 / 异常 / 完成提醒</td><td>需要授权、出错或任务完成时用气泡、动画或音效提醒；支持免打扰与休息态不打扰。</td><td class="src">YierPet / dsh 系插件</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="J4"><td class="f">形象包与状态映射可配置</td><td>每个宠物由形象素材（图集 / Live2D）和一份“状态 → 动作”映射清单组成，可导入、换皮、多开。</td><td class="src">dsh-pet / pi-dsh-pet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="J5"><td class="f">尺寸 / 显隐 / 停止控制</td><td>用语音、命令或快捷键切换大小、隐藏、停止全部桌宠，与“移到一边 / 休息虚化”统一。</td><td class="src">pi-dsh-pet / dsh-pet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+        <tr data-id="J6"><td class="f">轻互动与小游戏</td><td>点击反应、喂食、好感、内置小游戏等；是否保留与“语音 / 键盘为唯一操控”存在冲突，并入 Q14/Q15 决定。</td><td class="src">dsh-pet / pi-clawd-pet</td><td class="pick"><select data-pick><option>待选</option><option selected>想要</option><option>不要</option><option>再议</option></select></td></tr>
+      </tbody></table>
+
+      <h2>调研来源与成熟度核实（2026-12-16）</h2>
+      <p class="desc">候选来自真实上架产品、开源仓库与社区插件。下表只列能查到公开信号的对象；查不到权威用户量的，不做“热门”断言。</p>
+      <table>
+        <thead><tr><th style="width:170px;">参考对象</th><th>可核实的公开信号（检索时点口径，会随时间变化）</th><th style="width:210px;">在本文中的用途</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><a href="https://store.steampowered.com/app/1920960/VPet/">VPet 虚拟桌宠模拟器</a></td>
+            <td>Steam 累计约 5.2 万条评测、约 98% 好评（不同语言镜像当时显示约 4.7 万–5.3 万条）；免费开源、支持创意工坊，2026 年仍有更新与 DLC。</td>
+            <td>传统桌宠动作量、养成与创意工坊的成熟标杆。</td>
+          </tr>
+          <tr>
+            <td><a href="https://heatdrop.ai/repo/Open-LLM-VTuber/Open-LLM-VTuber">Open LLM VTuber</a></td>
+            <td>GitHub 约 1.2 万–1.5 万 star（第三方统计，时间与口径不一）；语音打断、Live2D、透明置顶与点击穿透桌宠模式完整。但项目自述处于早期，2026 年更新放缓、v2 重写中，长期记忆一度下线。</td>
+            <td>AI 语音 + 形象 + 桌面穿透的交互参考；不作为“稳定成品”背书。</td>
+          </tr>
+          <tr>
+            <td><a href="https://vgbase.net/en/app/phase-pal-ai-desktop-assistant">Phase Pal</a></td>
+            <td>2026-01 上线 Steam；第三方统计约 77% 好评，同时在线仅个位数、一年峰值约 25 人。</td>
+            <td>语音 / 屏幕指引 / 提醒等交互细节参考；用户规模小。</td>
+          </tr>
+          <tr>
+            <td><a href="https://club.steam250.com/app/3861360">Desktop Maid</a></td>
+            <td>第三方统计约 18 条评测、约 50% 好评；近期玩家反馈配置 API 困难、启动与回复不稳定。</td>
+            <td>仅取功能点，不作为成熟度标杆。</td>
+          </tr>
+          <tr>
+            <td>Pixie 等其余产品</td>
+            <td><a href="https://store.steampowered.com/app/5014840/Pixie_Desktop_Pet_That_Mirrors_You/">Pixie</a>、Desktop Companion、Asiden、Soul of Waifu、AniMate 等未取得权威销量或活跃数据，多为小团队 / 单人作品。</td>
+            <td>单点创意与功能清单参考，不代表经过大规模验证。</td>
+          </tr>
+          <tr>
+            <td>pi / DSH 桌宠插件</td>
+            <td>确有其物，但均为<b>第三方社区插件</b>，非 harness 官方内置：pi 侧如 <a href="https://pi.dev/packages/pi-pokepet">pi-pokepet</a>、<a href="https://www.npmjs.com/package/pi-clawd-pet">pi-clawd-pet</a>、<a href="http://raw.githubusercontent.com/SOMWHY/pi-dsh-pet/HEAD/README.en.md">pi-dsh-pet</a>；DSH 侧如 <a href="https://www.npmjs.com/package/@linxin666/dsh-pet">dsh-pet（鲸鱼娘）</a>、<a href="https://www.dshplugin.store/category/fun">趣味插件分类</a>、<a href="https://awesome-dsh-plugin.com/fun/">Awesome DSH 列表</a>、<a href="https://dpharness.com/plugin/wusai2333/YierPet">YierPet</a>。插件市场的“总数 / star”来自第三方导航站（如 <a href="https://www.dsh.so/artifacts/?uc=life">dsh.so</a>），未经官方核实；个别插件被安全扫描指出本地 HTTP 接口缺少访问校验。</td>
+            <td>重点借鉴“会话状态驱动表现 + 素材 / 映射包 + 显隐控制”，不直接视为成熟或可安全依赖。</td>
+          </tr>
+          <tr>
+            <td>本地 pi / DSH 源码副本</td>
+            <td>当前参考副本为 harness 核心程序，按文件名与代码内容检索未发现内置桌宠；pi 插件经 npm / 包市场分发，因此核心仓库内检索为空。</td>
+            <td>区分“核心内置”与“社区插件”，避免把插件生态误记为官方能力。</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="callout">评测数、在线人数与 star 均为 2026-12-16 检索到的商店页或第三方站点口径，会随时间变化；拿不到权威数据的产品不做用户量断言。社区插件只证明某种交互已被实现，不代表 FasTI 应采用其代码、依赖或默认权限。</p>
+    </section>
+
+    <!-- 05 指令 -->
+    <section class="page" id="commands">
+      <div class="doc-head">
+        <h1>语音指令表</h1>
+        <p class="desc">目前口述中出现的说法示例；不是最终唤醒词表，完整词表待 Q7 定义。</p>
+      </div>
+      <table>
+        <thead><tr><th style="width:96px;">意图</th><th>说法 / 操作示例</th><th style="width:110px;">对象</th><th style="width:90px;">状态</th></tr></thead>
+        <tbody>
+          <tr><td>开始收音</td><td>按键盘麦克风键或自定义全局热键；点按 / 按住模式可在设置切换。</td><td>全局</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>单独对话</td><td><code class="utt">“XX，……”</code></td><td>单只</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>全体 / 延续对话</td><td>连续对话中不点名默认延续当前桌宠，无上下文时按全体；<code class="utt">“大家……”</code> 为显式广播（Q3/Q4 建议暂定）。</td><td>当前对象 / 全体</td><td><span class="badge b-tmp">建议暂定</span></td></tr>
+          <tr><td>移动</td><td><code class="utt">“XX，到屏幕左边去。”</code></td><td>单只</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>休息</td><td><code class="utt">“XX，休息吧。”</code></td><td>单只</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>打断</td><td>桌宠发言时直接开口，或再按一次麦克风键；自然打断，不依赖固定停止词（FR-12）。</td><td>发言者</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>唤醒</td><td>叫名字或按键盘麦克风键；不支持鼠标点击唤醒（FR-10）。</td><td>单只</td><td><span class="badge b-ok">已确认</span></td></tr>
+        </tbody>
+      </table>
+      <div class="callout warn">打断不依赖固定停止词（FR-12）；方位、休息等指令的具体词表与虚化程度仍待 Q7 细化。提醒、搜索、应用与文件操作等工具类指令随对应能力进入词表，第一版工具范围以第 08 章“内置基础操作”为界。</div>
+    </section>
+
+    <!-- 06 状态 -->
+    <section class="page" id="states">
+      <div class="doc-head">
+        <h1>状态与反馈</h1>
+        <p class="desc">用户在各场景下应看到或听到的反馈；未定义的状态不做臆测。</p>
+      </div>
+      <table>
+        <thead><tr><th style="width:150px;">场景</th><th>用户可感知反馈</th><th style="width:90px;">状态</th></tr></thead>
+        <tbody>
+          <tr><td>收音中</td><td>键盘触发后给出收音反馈；转写文字实时可见。不使用悬浮麦克风按钮。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>对象被点名</td><td>由该桌宠响应；不使用选中高亮。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>多桌宠应答</td><td>仅一只发声，其余以气泡 / 字幕等方式排队或表达。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>桌宠休息</td><td>形态改变（如虚化），降低遮挡。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>桌宠互聊</td><td>交流内容可见，并可被停止。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>桌宠台词</td><td>完整显示桌宠要说的话；错误、鉴权 / 限流 / 超时、授权询问、完成告知等都通过这一台词通道表达，不另设状态灯或弹窗种类。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>思考中</td><td>等待模型生成时仅显示“思考中”一类进行态，不展开内部推理。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>执行工具</td><td>调用能力时显示动作短语，例如“正在读文件”；具体工具过程可见与确认见 FR-44。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>打断后</td><td>用户开口或再按麦克风键后立即停止播报，回到收音 / 转写反馈。</td><td><span class="badge b-ok">已确认</span></td></tr>
+          <tr><td>移动 / 休息形态</td><td>移动、贴边、虚化、睡眠等以桌宠形态与位置变化表达，不额外占用文字状态。</td><td><span class="badge b-tmp">词表待细化</span></td></tr>
+        </tbody>
+      </table>
+      <div class="callout"><b>第一版状态呈现只有三类信息：</b>① 桌宠完整台词；② “思考中”；③ “正在读文件”这类工具动作短语（Q17）。其余反馈尽量归入台词或形态变化，不扩张状态种类。</div>
+    </section>
+
+    <!-- 07 原生 -->
+    <section class="page" id="native">
+      <div class="doc-head">
+        <h1>约束与桌面能力</h1>
+        <p class="desc">休闲模式成立所依赖的客户端与系统能力；普通浏览器网页无法真正提供。</p>
+      </div>
+      <ul>
+        <li><b>平台：第一版仅 Windows 10 / 11</b>；macOS、Linux 与移动端后置（Q12）。</li>
+        <li>无固定窗口、透明无边框、置顶覆盖在所有应用之上的桌面层；</li>
+        <li>桌宠本体之外区域的鼠标穿透，以及一键穿透 / 游戏免打扰；</li>
+        <li><b>键盘麦克风键 / 全局热键监听</b>：专用硬件键与可自定义快捷键都支持，可在设置中切换点按 / 按住模式；</li>
+        <li>麦克风权限与收音中的隐私指示；不做免按键常驻唤醒词监听（C2）；</li>
+        <li>桌宠在真实桌面上的移动、层级、停靠与形态渲染；</li>
+        <li>系统托盘、开机自启、全屏 / 游戏感知与 Windows 权限申请。</li>
+      </ul>
+      <p>多显示器与位置记忆、随窗口移动等增强项随 Q19 后置。HTML 原型仅用于验证界面与交互流程，不代表上述原生能力已具备。</p>
+    </section>
+
+    <!-- 08 范围外 -->
+    <section class="page" id="outscope">
+      <div class="doc-head">
+        <h1>范围外</h1>
+        <p class="desc">以下内容不属于当前前端需求文档的交付范围。</p>
+      </div>
+      <ul>
+        <li>语音识别、语义路由、模型适配、对话编排、记忆与存储等后端 / 客户端内部实现。</li>
+        <li>正常模式、工作模式及其切换界面：已列入产品蓝图，但在休闲模式专题完成前不展开、不排期。</li>
+        <li>多模型账号、密钥与配置管理的具体实现（仅记录其入口与状态呈现需求）。</li>
+        <li>桌宠形象、动效、配音等具体美术与音频产出。</li>
+        <li>第 04 章中尚未被勾选确认的候选功能，不进入开发范围。</li>
+        <li>可运行程序、安装包与发布排期。</li>
+      </ul>
+      <h2>首轮勾选“不要”（本阶段不纳入）</h2>
+      <p>以下为 2026-12-16 标记“不要”的 11 项；仅代表本阶段不做，后续可重新评估。</p>
+      <ul>
+        <li><b>C2 常驻语音唤醒词</b>：不做免按键常驻唤醒；语音入口为键盘麦克风键 / 热键（FR-01），休息后同样由麦克风键或叫名唤醒、不支持鼠标点醒（FR-10）。</li>
+        <li><b>D7 模型能力差异的专门呈现</b>：不单独做模型能力标签 / 差异展示；故障与状态反馈仍保留（FR-29）。</li>
+        <li><b>E3 角色卡 / 人设 / 世界书导入</b>：不做重型角色卡与世界书系统；基础名字、人设与音色配置保留（FR-28）。</li>
+        <li><b>G2 喂食 / 喂水 / 洗澡 / 睡觉</b>、<b>G3 等级 / 成长阶段</b>、<b>G4 货币 / 购物 / 道具 Buff</b>、<b>G6 成就 / 收集 / 图鉴</b>、<b>G7 拍照 / 录像 / 分享</b>、<b>G8 好友串门 / 联机</b>：本阶段不做数值养成、收集、拍摄分享与联机玩法。</li>
+        <li><b>I3 直播联动</b>：不接弹幕 / 直播虚拟形象场景。</li>
+        <li><b>I5 预设分享导出</b>：不做角色 / 人格预设的社区分享与导出；用户个人数据的导出与清除保留（FR-51），二者不是同一项。</li>
+      </ul>
+      <h2>第二轮明确后置与第一版边界（2026-12-16）</h2>
+      <ul>
+        <li><b>语种</b>：第一版仅中文识别与字幕；多语言互译 / 译文配音后置（FR-26）。</li>
+        <li><b>第三方插件与外部协议</b>：插件市场、MCP 等第三方接入后置（FR-56）。第一版语音可代操作的能力限定为<b>内置基础操作</b>：文件读取 / 写入 / 编辑、命令执行、文件与内容检索等用户可感知的本地操作；不包含第三方服务与插件生态。</li>
+        <li><b>授权与可见性不后置</b>：长期记忆可见可删（FR-31/32）、屏幕 / 上下文感知授权（FR-34）、主动搭话频率控制（FR-33）、危险操作确认与工具过程可见（FR-44）仍在第一版；后置的是第三方扩展，不是安全确认。</li>
+        <li><b>养成与非语音互动</b>：数值养成、鼠标触摸 / 物理互动、迷你游戏、游戏 / 应用联动，以及 Q19 的桌面增强项，统一后续专题（FR-61）；第一版必要的鼠标操作仅限系统托盘与独立设置窗口。</li>
+      </ul>
+      <div class="callout">范围外不等于永不做；被标“不要”“后置”或“再议”的项在方向变化后可重新评估并转入 FR。</div>
+    </section>
+
+    <!-- 09 开放问题 -->
+    <section class="page" id="open">
+      <div class="doc-head">
+        <h1>决策记录与遗留问题</h1>
+        <p class="desc">2026-12-16 两轮口述后，多数问题已关闭。标 <span class="badge b-tmp">调研建议·暂定</span> 的 Q3 / Q4 / Q5 / Q7 / Q10 / Q13 参考成熟产品与多智能体群聊做法整理，尚待最终点头；标 <span class="badge b-cand">后续</span> 的项本阶段不细化。</p>
+      </div>
+      <table>
+        <thead><tr><th style="width:56px;">编号</th><th>待决议问题</th><th style="width:190px;">当前暂定 / 关联</th></tr></thead>
+        <tbody>
+          <tr><td>Q1</td><td>正常模式、工作模式的定位与界面形态，以及三模式切换时会话、记忆、桌宠配置和进行中任务是否连续。</td><td><span class="badge b-tmp">专题待聊</span>：蓝图见第 01 章；休闲模式范围已定，正常 / 工作模式随后展开。</td></tr>
+          <tr><td>Q2</td><td>键盘语音入口与收音反馈。</td><td><span class="badge b-ok">已确认</span>：专用麦克风键与可自定义全局热键都支持、可设置点按 / 按住。<span class="badge b-tmp">反馈形式为建议</span>：桌宠旁轻量收音指示 + 实时转写，不做屏幕悬浮麦克风键。· FR-01 / 第 06 章</td></tr>
+          <tr><td>Q3</td><td>未点名时的默认接收方。</td><td><span class="badge b-tmp">调研建议·暂定</span>：有名字定向给该只；未点名时若处于与某只的连续对话则延续该只，否则按全体广播处理；不使用选中高亮。· FR-05</td></tr>
+          <tr><td>Q4</td><td>对全体说话是否需要固定口令。</td><td><span class="badge b-tmp">调研建议·暂定</span>：不强制口令；“大家 / 所有人”等显式说法作为全体广播，其余按 Q3 路由。· FR-04</td></tr>
+          <tr><td>Q5</td><td>转写位置、历史与纠错。</td><td><span class="badge b-tmp">调研建议·暂定</span>：说话中显示临时转写、句末稳定；字幕跟随对应桌宠并进入会话历史；支持点按修改与重新说，历史按会话留存。· FR-02 / FR-25</td></tr>
+          <tr><td>Q6</td><td>是否多语言互译与配音。</td><td><span class="badge b-ok">已确认</span>：第一版仅中文；外语能力后置。· FR-26</td></tr>
+          <tr><td>Q7</td><td>移动 / 休息指令词与形态。</td><td><span class="badge b-tmp">调研建议·暂定</span>：支持“左边 / 右边 / 中间 / 靠边 / 角落”等方位说法；休息为降低透明度、不拦截鼠标并切换休息形态；具体词表与虚化程度评审细化。· FR-07/08</td></tr>
+          <tr><td>Q8</td><td>休息后的唤醒方式。</td><td><span class="badge b-ok">已确认</span>：仅麦克风键或语音叫名唤醒，<b>不要鼠标点击唤醒</b>。· FR-10</td></tr>
+          <tr><td>Q9</td><td>打断方式。</td><td><span class="badge b-ok">已确认</span>：自然打断，开口或再按麦克风键即停。· FR-12</td></tr>
+          <tr><td>Q10</td><td>桌宠互聊的触发与结束。</td><td><span class="badge b-tmp">调研建议·暂定</span>：由用户指令触发（如“你们聊聊”），单一主持调度、同一时间仅一只发声，设轮次 / 时长上限并可随时打断或停止；默认不自动互聊。· FR-11/13</td></tr>
+          <tr><td>Q11</td><td>多模型与映射配置入口。</td><td><span class="badge b-ok">已确认</span>：统一放进独立设置窗口。· FR-50</td></tr>
+          <tr><td>Q12</td><td>第一版平台与原生能力。</td><td><span class="badge b-ok">已确认</span>：仅 Windows 10/11；macOS / Linux 后置。· 第 07 章</td></tr>
+          <tr><td>Q13</td><td>名字识别不清、重名、多对象指向时如何澄清。</td><td><span class="badge b-tmp">调研建议·暂定</span>：不猜测路由；由被触发的桌宠用台词反问（如“你是叫我吗？”），用户确认后再执行。</td></tr>
+          <tr><td>Q14</td><td>鼠标互动（摸头、拖拽、物理）。</td><td><span class="badge b-cand">后续专题</span>：第一版以语音 / 键盘为主，必要鼠标操作仅限托盘与设置窗口。· FR-61</td></tr>
+          <tr><td>Q15</td><td>游戏化养成方向。</td><td><span class="badge b-cand">后续专题</span>：第一版不做数值养成与玩法系统。· FR-61 / 第 08 章</td></tr>
+          <tr><td>Q16</td><td>记忆、屏幕感知、主动搭话、代操作是否要做。</td><td><span class="badge b-ok">已确认方向</span>：四项第一版都要有；分别配套可见可删（FR-31/32）、感知授权（FR-34）、频率控制（FR-33）与操作确认（FR-44）。</td></tr>
+          <tr><td>Q17</td><td>状态呈现种类。</td><td><span class="badge b-ok">已确认</span>：仅三类——桌宠完整台词、“思考中”、工具动作短语（如“正在读文件”）；授权 / 异常 / 完成并入台词。· 第 06 章</td></tr>
+          <tr><td>Q18</td><td>素材包、多开与其余配置。</td><td><span class="badge b-ok">已确认</span>：支持素材包导入（FR-55）与多只同屏（FR-59）；尺寸、热键、状态映射等其余配置进独立设置窗口；运行时语音移动 / 休息仍保留。· FR-50/60</td></tr>
+          <tr><td>Q19</td><td>首轮“再议”10 项。</td><td><span class="badge b-cand">后续统一评估</span>：A2/A4/A5/A8 复杂交互、B8/B9、C9、G1/G5、I4 本阶段不细化；其中基础尺寸 / 透明度与热键设置随 Q18 设置窗口保留。</td></tr>
+          <tr><td>Q20</td><td>代操作、屏幕感知与插件授权边界。</td><td><span class="badge b-ok">第一版边界已确认</span>：工具仅限内置基础文件 / 命令 / 检索操作，危险动作二次确认、屏幕与文件访问需授权；第三方插件 / 协议后置（FR-56）。</td></tr>
+          <tr><td>Q21</td><td>轻互动 / 小游戏与语音键盘主线的张力。</td><td><span class="badge b-cand">后续专题</span>：随 Q14/Q15/Q19 一并评估，第一版不做。· FR-61</td></tr>
+          <tr><td>Q22</td><td>第一版界面语言是否也仅中文：Q6 只明确了语音识别 / 配音为中文，而 H8 / FR-53“多语言界面”仍为勾选“想要”。</td><td><span class="badge b-tmp">待确认</span> · FR-53</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">所有「暂定」「待补」「候选」内容均不作为既定结论；确认后转为正式 FR 并关闭对应问题。</div>
+    </section>
+
+  </main>
+</div>
+
+<script>
+(function(){
+  var order=["overview","goals","stories","fr","candidates","commands","states","native","outscope","open"];
+  function cur(){var h=(location.hash||"#overview").slice(1);return order.indexOf(h)===-1?"overview":h;}
+  function show(c){
+    if(order.indexOf(c)===-1) c="overview";
+    document.querySelectorAll(".page").forEach(function(p){p.classList.toggle("active",p.id===c);});
+    document.querySelectorAll("#toc a").forEach(function(a){
+      a.classList.toggle("active",a.getAttribute("data-page")===c);
+    });
+    try{window.scrollTo(0,0);}catch(e){}
+  }
+  function render(){ show(cur()); }
+  window.addEventListener("hashchange",render);
+  // 直接接管目录点击，避免部分内置预览拦截锚点/hash 导航导致“点了不切页”
+  var toc=document.getElementById("toc");
+  if(toc){
+    toc.addEventListener("click",function(e){
+      var a=(e.target && e.target.closest)?e.target.closest("a[data-page]"):null;
+      if(!a) return;
+      e.preventDefault();
+      var id=a.getAttribute("data-page");
+      show(id);
+      try{history.replaceState(null,"","#"+id);}catch(err){
+        try{location.hash=id;}catch(err2){}
+      }
+    });
+  }
+  render();
+
+  // 候选勾选：仅本地保存，用于评审
+  try{
+    var KEY="fasti-candidate-picks-v2";
+    var saved=JSON.parse(localStorage.getItem(KEY)||"{}");
+    document.querySelectorAll("tr[data-id]").forEach(function(tr){
+      var id=tr.getAttribute("data-id"), sel=tr.querySelector("select[data-pick]");
+      if(saved[id]){ sel.value=saved[id]; }
+      function paint(){
+        tr.classList.toggle("want",sel.value==="想要");
+        tr.classList.toggle("no",sel.value==="不要");
+      }
+      paint();
+      sel.addEventListener("change",function(){
+        saved[id]=sel.value;
+        localStorage.setItem(KEY,JSON.stringify(saved));
+        paint();
+      });
+    });
+  }catch(e){/* 本地存储不可用时勾选仍可临时使用 */}
+
+  // 导出勾选：复制文本 / 固化 selected 后下载 HTML
+  function pickName(tr){ var f=tr.querySelector("td.f"); return f?f.textContent.trim():""; }
+  function collectPicks(){
+    var g={"想要":[],"不要":[],"再议":[]};
+    document.querySelectorAll("tr[data-id]").forEach(function(tr){
+      var sel=tr.querySelector("select[data-pick]"); if(!sel||!g[sel.value]) return;
+      g[sel.value].push(tr.getAttribute("data-id")+" "+pickName(tr));
+    });
+    var L=["FasTI 第04章勾选结果  "+new Date().toLocaleString()];
+    ["想要","不要","再议"].forEach(function(k){
+      L.push(""); L.push("【"+k+"】"+g[k].length+" 项");
+      g[k].forEach(function(x){ L.push(x); });
+    });
+    var n=g["想要"].length+g["不要"].length+g["再议"].length;
+    L.push(""); L.push("已标记 "+n+" 项；未列出的编号仍为“待选”。");
+    return {text:L.join("\n"), n:n, want:g["想要"].length};
+  }
+  var ta=document.getElementById("pickExport"), sum=document.getElementById("pickSummary");
+  function refreshSummary(){ if(!sum) return; var r=collectPicks(); sum.textContent="已标记 "+r.n+" 项（其中想要 "+r.want+"）"; }
+  if(ta){
+    document.getElementById("btnCopyPicks").addEventListener("click",function(){
+      var r=collectPicks(); ta.value=r.text; ta.focus(); ta.select();
+      var ok=false;
+      try{ ok=document.execCommand("copy"); }catch(e){}
+      if(!ok && navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(r.text); ok=true; }
+      sum.textContent = ok ? "已复制，直接粘贴到对话即可（共 "+r.n+" 项）" : "请在下方文本框手动全选复制（共 "+r.n+" 项）";
+    });
+    document.getElementById("btnSaveHtml").addEventListener("click",function(){
+      document.querySelectorAll("select[data-pick]").forEach(function(sel){
+        Array.prototype.forEach.call(sel.options,function(o){
+          if(o.value===sel.value){ o.setAttribute("selected","selected"); } else { o.removeAttribute("selected"); }
+        });
+      });
+      var html="<!DOCTYPE html>\n"+document.documentElement.outerHTML;
+      var a=document.createElement("a");
+      a.href=URL.createObjectURL(new Blob([html],{type:"text/html;charset=utf-8"}));
+      a.download="FasTI前端需求文档-已勾选.html";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){URL.revokeObjectURL(a.href);},1500);
+      sum.textContent="已生成带勾选的 HTML，请把下载的文件发回（共 "+collectPicks().n+" 项）";
+    });
+    document.querySelectorAll("select[data-pick]").forEach(function(sel){ sel.addEventListener("change",refreshSummary); });
+    refreshSummary();
+  }
+})();
+</script>
+</body>
+</html>
