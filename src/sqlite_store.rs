@@ -1,0 +1,619 @@
+//! [`DurableStore`] 的 SQLite(WAL) 适配器（问题 004）。
+//!
+//! 四对象落四张表：`entries`（只追加）、`submissions`（幂等提交与状态）、
+//! `queue`（step/turn 两队列顺序）、`meta`（序号计数器与单行 [`RunState`]）。
+//! 一次 [`DurableStore::commit`] 对应一个 SQLite 事务：闭包返回错误或提交失败时
+//! 整体回滚，进程崩溃后已 commit 的事实不丢；WAL 提供单写者下的崩溃恢复。
+//!
+//! 这是当前首个真实持久后端；[`crate::store::MemoryStore`] 用于纯单元测试，
+//! 二者实现同一端口。循环内核尚未切换到本存储（Agent 换接是 004 的下一刀）。
+
+use std::collections::VecDeque;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::inbox::UserInput;
+use crate::ledger::Event;
+
+use super::store::{
+    Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, QueueMode, RunState,
+    SettleOutcome, Snapshot, StoreError, StoreTx, Submission, SubmissionStatus,
+};
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        StoreError::Backend(error.to_string())
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, StoreError> {
+    serde_json::to_string(value).map_err(|e| StoreError::Backend(format!("序列化失败：{e}")))
+}
+
+fn from_json<T: for<'de> serde::Deserialize<'de>>(text: &str) -> Result<T, StoreError> {
+    serde_json::from_str(text).map_err(|e| StoreError::Backend(format!("反序列化失败：{e}")))
+}
+
+fn queue_kind(mode: QueueMode) -> &'static str {
+    match mode {
+        QueueMode::Steer => "step",
+        QueueMode::FollowUp => "turn",
+    }
+}
+
+/// SQLite 事务存储。
+pub struct SqliteStore {
+    conn: Connection,
+}
+
+impl SqliteStore {
+    /// 打开（或创建）数据库文件并初始化表结构与 WAL。
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Self::init(conn)
+    }
+
+    /// 进程内内存库（测试用；连接关闭即消失，不能验证跨重开持久）。
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS entries (
+                seq        INTEGER PRIMARY KEY,
+                event_json TEXT NOT NULL,
+                actor_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS submissions (
+                id            INTEGER PRIMARY KEY,
+                request_id    TEXT UNIQUE NOT NULL,
+                input_json    TEXT NOT NULL,
+                mode_json     TEXT NOT NULL,
+                source_json   TEXT NOT NULL,
+                audience_json TEXT NOT NULL,
+                status_json   TEXT NOT NULL,
+                entry_seq     INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS queue (
+                kind          TEXT NOT NULL,
+                pos           INTEGER NOT NULL,
+                submission_id INTEGER NOT NULL,
+                PRIMARY KEY (kind, pos)
+            );
+            INSERT OR IGNORE INTO meta(key, value) VALUES
+                ('next_seq', '0'),
+                ('next_submission_id', '1');
+            "#,
+        )?;
+        let run_json = to_json(&RunState::default())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('run_state', ?1)",
+            params![run_json],
+        )?;
+        Ok(Self { conn })
+    }
+
+    fn load_meta_i64(&self, key: &str) -> Result<i64, StoreError> {
+        let value: String =
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                    r.get(0)
+                })?;
+        value
+            .parse()
+            .map_err(|e| StoreError::Backend(format!("meta {key} 不是整数：{e}")))
+    }
+
+    fn load_run(&self) -> Result<RunState, StoreError> {
+        let json: String =
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key='run_state'", [], |r| {
+                    r.get(0)
+                })?;
+        from_json(&json)
+    }
+
+    fn save_run(conn: &Connection, run: &RunState) -> Result<(), StoreError> {
+        let json = to_json(run)?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('run_state', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+}
+
+/// 事务内操作句柄；生命周期绑定到 [`rusqlite::Transaction`]。
+struct SqliteTx<'a> {
+    tx: &'a rusqlite::Transaction<'a>,
+    run: RunState,
+}
+
+impl StoreTx for SqliteTx<'_> {
+    fn append_entry(&mut self, event: Event, actor: Option<Actor>) -> u64 {
+        let seq: i64 = self
+            .tx
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("meta.next_seq 存在且为整数");
+        let event_json = to_json(&event).expect("事件可序列化");
+        let actor_json = actor
+            .as_ref()
+            .map(to_json)
+            .transpose()
+            .expect("作者可序列化");
+        self.tx
+            .execute(
+                "INSERT INTO entries(seq, event_json, actor_json) VALUES (?1, ?2, ?3)",
+                params![seq, event_json, actor_json],
+            )
+            .expect("插入 entry 成功");
+        self.tx
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='next_seq'",
+                params![(seq + 1).to_string()],
+            )
+            .expect("更新 next_seq");
+        seq as u64
+    }
+
+    fn submit(&mut self, draft: NewSubmission) -> Result<u64, StoreError> {
+        if let Some(existing) = self
+            .tx
+            .query_row(
+                "SELECT id FROM submissions WHERE request_id=?1",
+                params![draft.request_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(existing as u64);
+        }
+
+        let id: i64 = self.tx.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_submission_id'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let input_json = to_json(&draft.input)?;
+        let mode_json = to_json(&draft.mode)?;
+        let source_json = to_json(&draft.source)?;
+        let audience_json = to_json(&draft.audience)?;
+        let status_json = to_json(&SubmissionStatus::Queued)?;
+
+        self.tx.execute(
+            "INSERT INTO submissions
+             (id, request_id, input_json, mode_json, source_json, audience_json, status_json, entry_seq)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+            params![
+                id,
+                draft.request_id,
+                input_json,
+                mode_json,
+                source_json,
+                audience_json,
+                status_json
+            ],
+        )?;
+
+        let kind = queue_kind(draft.mode);
+        let pos: i64 = self.tx.query_row(
+            "SELECT COALESCE(MAX(pos)+1, 0) FROM queue WHERE kind=?1",
+            params![kind],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "INSERT INTO queue(kind, pos, submission_id) VALUES (?1,?2,?3)",
+            params![kind, pos, id],
+        )?;
+
+        self.tx.execute(
+            "UPDATE meta SET value=?1 WHERE key='next_submission_id'",
+            params![(id + 1).to_string()],
+        )?;
+        Ok(id as u64)
+    }
+
+    fn claim(&mut self, target: ClaimTarget) -> Option<Claimed> {
+        let kind = match target {
+            ClaimTarget::NextStep => "step",
+            ClaimTarget::NextTurn => "turn",
+        };
+
+        let id: i64 = self
+            .tx
+            .query_row(
+                "SELECT submission_id FROM queue WHERE kind=?1 ORDER BY pos LIMIT 1",
+                params![kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+
+        self.tx
+            .execute(
+                "DELETE FROM queue WHERE kind=?1 AND submission_id=?2",
+                params![kind, id],
+            )
+            .ok()?;
+        let status_json = to_json(&SubmissionStatus::Placed).ok()?;
+        self.tx
+            .execute(
+                "UPDATE submissions SET status_json=?1 WHERE id=?2",
+                params![status_json, id],
+            )
+            .ok()?;
+
+        let row = self
+            .tx
+            .query_row(
+                "SELECT request_id, input_json, mode_json FROM submissions WHERE id=?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .ok()?;
+        let input: UserInput = from_json(&row.1).ok()?;
+        let mode: QueueMode = from_json(&row.2).ok()?;
+
+        Some(Claimed {
+            id: id as u64,
+            request_id: row.0,
+            mode,
+            input,
+        })
+    }
+
+    fn requeue_front(&mut self, id: u64) -> Result<(), StoreError> {
+        let row: Option<(String, String)> = self
+            .tx
+            .query_row(
+                "SELECT mode_json, status_json FROM submissions WHERE id=?1",
+                params![id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((mode_json, status_json)) = row else {
+            return Err(StoreError::NotFound(id));
+        };
+        let status: SubmissionStatus = from_json(&status_json)?;
+        if !matches!(status, SubmissionStatus::Placed) {
+            return Err(StoreError::InvalidState(
+                id,
+                "只有已认领（Placed）未结算的提交才能退回".to_string(),
+            ));
+        }
+        let mode: QueueMode = from_json(&mode_json)?;
+        let kind = queue_kind(mode);
+
+        let queued_json = to_json(&SubmissionStatus::Queued)?;
+        self.tx.execute(
+            "UPDATE submissions SET status_json=?1 WHERE id=?2",
+            params![queued_json, id as i64],
+        )?;
+        self.tx
+            .execute("UPDATE queue SET pos=pos+1 WHERE kind=?1", params![kind])?;
+        self.tx.execute(
+            "INSERT INTO queue(kind, pos, submission_id) VALUES (?1, 0, ?2)",
+            params![kind, id as i64],
+        )?;
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        id: u64,
+        outcome: SettleOutcome,
+        entry_seq: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let status_json: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT status_json FROM submissions WHERE id=?1",
+                params![id as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(status_json) = status_json else {
+            return Err(StoreError::NotFound(id));
+        };
+        let status: SubmissionStatus = from_json(&status_json)?;
+        if !matches!(status, SubmissionStatus::Placed) {
+            return Err(StoreError::InvalidState(
+                id,
+                format!("当前状态 {status_json}，不能结算"),
+            ));
+        }
+        let next = to_json(&SubmissionStatus::Settled(outcome))?;
+        self.tx.execute(
+            "UPDATE submissions SET status_json=?1, entry_seq=?2 WHERE id=?3",
+            params![next, entry_seq.map(|s| s as i64), id as i64],
+        )?;
+        Ok(())
+    }
+
+    fn run_state(&mut self) -> &mut RunState {
+        &mut self.run
+    }
+}
+
+impl DurableStore for SqliteStore {
+    fn commit<R>(
+        &mut self,
+        work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let tx = self.conn.transaction()?;
+        let run = load_run_from_conn(&tx)?;
+        let mut handle = SqliteTx { tx: &tx, run };
+
+        // work 返回 Err 时 `?` 提前返回，未 commit 的 Transaction 随 drop 回滚。
+        let result = work(&mut handle)?;
+        SqliteStore::save_run(&tx, &handle.run)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn replay(&self) -> Snapshot {
+        self.replay_inner().expect("replay 只读查询应成功")
+    }
+}
+
+fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
+    let json: String = conn.query_row("SELECT value FROM meta WHERE key='run_state'", [], |r| {
+        r.get(0)
+    })?;
+    from_json(&json)
+}
+
+impl SqliteStore {
+    fn replay_inner(&self) -> Result<Snapshot, StoreError> {
+        let next_seq = self.load_meta_i64("next_seq")? as u64;
+        let next_submission_id = self.load_meta_i64("next_submission_id")? as u64;
+        let run = self.load_run()?;
+
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, event_json, actor_json FROM entries ORDER BY seq")?;
+        let entries = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .map(|row| {
+                let (seq, event_json, actor_json) = row?;
+                let event: Event = from_json(&event_json)?;
+                let actor = actor_json.map(|j| from_json(&j)).transpose()?;
+                Ok(Entry {
+                    seq: seq as u64,
+                    event,
+                    actor,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, request_id, input_json, mode_json, source_json,
+                    audience_json, status_json, entry_seq
+             FROM submissions ORDER BY id",
+        )?;
+        let submissions = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            })?
+            .map(|row| {
+                let (
+                    id,
+                    request_id,
+                    input_json,
+                    mode_json,
+                    source_json,
+                    audience_json,
+                    status_json,
+                    entry_seq,
+                ) = row?;
+                Ok(Submission {
+                    id: id as u64,
+                    request_id,
+                    input: from_json(&input_json)?,
+                    mode: from_json(&mode_json)?,
+                    source: from_json(&source_json)?,
+                    audience: from_json(&audience_json)?,
+                    status: from_json(&status_json)?,
+                    entry_seq: entry_seq.map(|s| s as u64),
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+
+        let mut step_queue = VecDeque::new();
+        let mut turn_queue = VecDeque::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT kind, submission_id FROM queue ORDER BY kind, pos")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (kind, id) = row?;
+                match kind.as_str() {
+                    "step" => step_queue.push_back(id as u64),
+                    _ => turn_queue.push_back(id as u64),
+                }
+            }
+        }
+
+        Ok(Snapshot {
+            next_seq,
+            next_submission_id,
+            entries,
+            submissions,
+            step_queue,
+            turn_queue,
+            run,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Audience, InputSource, NewSubmission, Phase, SettleOutcome};
+
+    fn temp_db() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("fasti_sqlite_{}_{nanos}.db", std::process::id()))
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn persists_submissions_queue_entries_and_run_across_reopen() {
+        let path = temp_db();
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store
+                .commit(|tx| {
+                    let mut t1 = NewSubmission::user_text("t1", "后续任务");
+                    t1.mode = QueueMode::FollowUp;
+                    tx.submit(t1)?;
+                    let mut s1 = NewSubmission::user_text("s1", "插队");
+                    s1.mode = QueueMode::Steer;
+                    s1.source = InputSource::Voice;
+                    s1.audience = Audience::All;
+                    tx.submit(s1)?;
+
+                    let claimed = tx.claim(ClaimTarget::NextStep).expect("先取插队");
+                    assert_eq!(claimed.request_id, "s1");
+                    let seq = tx.append_entry(Event::User("插队".into()), None);
+                    tx.settle(claimed.id, SettleOutcome::Answered, Some(seq))?;
+
+                    let run = tx.run_state();
+                    run.turn = 1;
+                    run.phase = Phase::ExecutingTools;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        // 完全关闭连接后重开，模拟进程重启。
+        let reopened = SqliteStore::open(&path).unwrap();
+        let snap = reopened.replay();
+        assert_eq!(snap.turn_queue, VecDeque::from([1]));
+        assert!(snap.step_queue.is_empty());
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].seq, 0);
+        assert_eq!(snap.run.turn, 1);
+        assert_eq!(snap.run.phase, Phase::ExecutingTools);
+
+        let voice = snap
+            .submissions
+            .iter()
+            .find(|s| s.request_id == "s1")
+            .unwrap();
+        assert_eq!(voice.source, InputSource::Voice);
+        assert_eq!(voice.audience, Audience::All);
+        assert!(matches!(
+            voice.status,
+            SubmissionStatus::Settled(SettleOutcome::Answered)
+        ));
+        assert_eq!(voice.entry_seq, Some(0));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn requeue_front_and_idempotent_submit_work_in_sql() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .commit(|tx| {
+                tx.submit(NewSubmission::user_text("t1", "一"))?;
+                tx.submit(NewSubmission::user_text("t2", "二"))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let first = store
+            .commit(|tx| Ok(tx.claim(ClaimTarget::NextTurn)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.request_id, "t1");
+        store.commit(|tx| tx.requeue_front(first.id)).unwrap();
+
+        // 重复幂等提交不新增。
+        let id_again = store
+            .commit(|tx| tx.submit(NewSubmission::user_text("t1", "一")))
+            .unwrap();
+        assert_eq!(id_again, first.id);
+
+        let snap = store.replay();
+        assert_eq!(snap.turn_queue, VecDeque::from([1, 2]));
+        let again = store
+            .commit(|tx| Ok(tx.claim(ClaimTarget::NextTurn)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.request_id, "t1");
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_sql_writes() {
+        let path = temp_db();
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            let err = store
+                .commit(|tx| {
+                    tx.submit(NewSubmission::user_text("r1", "hi"))?;
+                    tx.append_entry(Event::User("hi".into()), None);
+                    tx.settle(999, SettleOutcome::Done, None)
+                })
+                .unwrap_err();
+            assert!(matches!(err, StoreError::NotFound(999)));
+        }
+        let reopened = SqliteStore::open(&path).unwrap();
+        let snap = reopened.replay();
+        assert!(snap.submissions.is_empty());
+        assert!(snap.entries.is_empty());
+        assert_eq!(snap.next_seq, 0);
+        assert_eq!(snap.next_submission_id, 1);
+        cleanup(&path);
+    }
+}

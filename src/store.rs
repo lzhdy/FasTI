@@ -261,13 +261,16 @@ pub trait StoreTx {
     fn run_state(&mut self) -> &mut RunState;
 }
 
-/// 存储操作的状态错误（非 IO 错误）。真实适配器的连接 / 磁盘错误另行上抛。
+/// 存储操作的状态错误（非 IO 错误）。真实适配器的连接 / SQL / 磁盘错误用
+/// [`StoreError::Backend`] 上抛；存储提交失败按致命错误处理，不做进程内盲目重试。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     /// 提交 id 不存在。
     NotFound(u64),
     /// 当前状态不允许该流转（如对 Queued 提交结算、重复结算）。
     InvalidState(u64, String),
+    /// 底层数据库 / 序列化 / IO 失败。
+    Backend(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -275,6 +278,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::NotFound(id) => write!(f, "提交 {id} 不存在"),
             StoreError::InvalidState(id, msg) => write!(f, "提交 {id} 状态非法：{msg}"),
+            StoreError::Backend(msg) => write!(f, "存储后端错误：{msg}"),
         }
     }
 }
