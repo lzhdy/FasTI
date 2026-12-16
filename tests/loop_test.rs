@@ -1842,3 +1842,61 @@ async fn blocked_turn_returns_claim_and_stays_queued_in_flow() {
     assert_eq!(sub.entry_seq, None, "未开步入账不应有 entry_seq");
     assert_eq!(flow.turn, vec![sub.id]);
 }
+
+#[tokio::test]
+async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
+    use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
+    use fasthi_loop::store::SettleOutcome;
+
+    // 模型流出半截后以 Aborted 终态结束：此时第一步已开步、User 已入账。
+    let partial = AssistantReply {
+        text: Some("说到一半".to_string()),
+        calls: vec![],
+        stop: Stop::Aborted,
+        reasoning: vec![],
+    };
+    let model = ScriptedModel::new(vec![Ok(partial)]);
+    let mut agent = Agent::new(Box::new(model));
+
+    assert!(matches!(
+        agent.run("继续").await,
+        RunOutcome::Aborted { .. }
+    ));
+
+    // 对齐 DSH：开步后的中止不把认领批次退回队列，而是结算为未答复并保留入账关联。
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(flow.turn.is_empty() && flow.step.is_empty());
+    assert_eq!(flow.submissions.len(), 1);
+    let sub = flow.submissions.values().next().unwrap();
+    assert!(
+        matches!(
+            &sub.status,
+            FlowStatus::Settled(SettleOutcome::Unanswered { reason })
+                if reason == "aborted"
+        ),
+        "开步后中止应结算为 unanswered/aborted，实际 {:?}",
+        sub.status
+    );
+    let entry_seq = sub
+        .entry_seq
+        .expect("开步后中止已写入 User，应回填 entry_seq");
+    let entry_event = &agent
+        .ledger
+        .records()
+        .iter()
+        .find(|r| r.seq == entry_seq)
+        .unwrap()
+        .event;
+    assert!(
+        matches!(entry_event, Event::User(text) if text == "继续"),
+        "entry_seq 应指向本 turn 的 User 入账事件，实际 {entry_event:?}"
+    );
+
+    let returned = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(&r.event, Event::Inbox(InboxEvent::ReturnClaimed)))
+        .count();
+    assert_eq!(returned, 0, "已开步批次不得写 ReturnClaimed 退回事件");
+}

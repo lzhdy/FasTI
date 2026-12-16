@@ -332,7 +332,8 @@ impl Agent {
     /// 再进内存 follow-up 队列。提交 id 取该事件的账本序号，重开后续号不冲突。
     ///
     /// 004 换接的写侧第一步：当前执行仍由内存队列驱动，这里的事件用于审计 /
-    /// 重放投影，尚未承担出队原子性与崩溃 resume；`entry_seq` 在结算时暂不回填。
+    /// 重放投影，尚未承担出队原子性与崩溃 resume；首条 User 入账序号在
+    /// `run_turn` 结算时经 `Settled.entry_seq` 回填。
     fn submit_turn(&mut self, text: impl Into<String>) {
         let id = self.ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
