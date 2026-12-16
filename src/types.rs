@@ -8,15 +8,107 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// 厂商在该调用所在内容块上给出的加密思考签名（当前为 Google
+    /// `thoughtSignature`）。多轮历史必须在**同一个** functionCall part 原样回传，
+    /// 不能跨调用合并或移动。内核只存取、不解释；非该形态的协议为 `None`。
+    /// 旧账本缺该字段时按 `None` 反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
+}
+
+/// 需在后续请求中原样回放的厂商思考内容（对齐 pi thinking block / reasoning replay）。
+///
+/// 内核不解释 [`ReasoningBlock::payload`]，只负责落账、投影与透传；各协议翻译器按
+/// [`ReasoningBlock::kind`] 取自己认得的形态写回线上字段。这样 DeepSeek 的
+/// `reasoning_content`、Google 的加密 `thoughtSignature`、OpenAI Responses 的
+/// reasoning item 可以共用同一条账本/投影通道，而不必让内核枚举各家私有结构。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningBlock {
+    /// 块形态。当前稳定形态：
+    /// - `"text"`：通用思考全文，`payload = {"text": "..."}`。
+    ///
+    /// 厂商不透明形态（加密签名、`reasoning_details` 等）使用各自带前缀的 kind，
+    /// 内核只存取 JSON，不保证能跨厂商互换。
+    pub kind: String,
+    pub payload: serde_json::Value,
+}
+
+impl ReasoningBlock {
+    /// 构造一段通用文本思考块。
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            kind: "text".to_string(),
+            payload: serde_json::json!({ "text": content.into() }),
+        }
+    }
+
+    /// 若是通用文本块，返回其内容；厂商不透明块返回 `None`。
+    pub fn as_text(&self) -> Option<&str> {
+        if self.kind == "text" {
+            self.payload.get("text").and_then(|v| v.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+/// 一条内联图片（对齐 pi `ImageContent`：base64 + MIME，不引外部图床）。
+///
+/// 内核只存取字节与类型，不做解码/压缩；各协议翻译器负责拼成自己的 part 形态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// 不带 `data:` 前缀的标准 base64 编码字节。
+    pub data_b64: String,
+    /// 如 `image/png`、`image/jpeg`、`image/gif`、`image/webp`。
+    pub mime_type: String,
+}
+
+impl ImagePart {
+    pub fn new(data_b64: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            data_b64: data_b64.into(),
+            mime_type: mime_type.into(),
+        }
+    }
+
+    /// 拼成 `data:{mime};base64,{data}` 形式的 data URL（OpenAI `image_url.url` 等使用）。
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime_type, self.data_b64)
+    }
+
+    /// 解析 `data:{mime};base64,{data}` 输入；非 base64 data URL 返回错误说明。
+    pub fn from_data_url(url: &str) -> Result<Self, String> {
+        let Some(rest) = url.strip_prefix("data:") else {
+            return Err("仅支持 data: URL 形式的内联图片".to_string());
+        };
+        let Some((meta, data)) = rest.split_once(',') else {
+            return Err("data URL 缺少逗号分隔的载荷".to_string());
+        };
+        let mime_type = meta.split(';').next().unwrap_or("").trim().to_string();
+        if mime_type.is_empty() || !meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+            return Err("data URL 必须声明 MIME 且为 base64 编码".to_string());
+        }
+        Ok(Self::new(data.trim(), mime_type))
+    }
 }
 
 /// 投影后发给模型的一条消息。与账本事件不是一回事：这是投影结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
+    /// 纯文本用户消息（对应 pi `content` 为字符串）。
     User(String),
+    /// 带文本与内联图片的用户消息（对应 pi `content` 为
+    /// `(TextContent | ImageContent)[]` 块数组）。纯文本历史仍用 [`Msg::User`]。
+    UserParts {
+        text: String,
+        images: Vec<ImagePart>,
+    },
     Assistant {
         text: Option<String>,
         calls: Vec<ToolCall>,
+        /// 需在多轮历史中回放的思考块（DeepSeek reasoning_content / 签名等）。
+        /// 投影层原样携带；不支持的协议翻译器自行忽略，不发未知字段。
+        reasoning: Vec<ReasoningBlock>,
     },
     Tool {
         call_id: String,
@@ -49,12 +141,70 @@ pub struct ToolSpec {
     pub json_schema: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// 含 CallOptions（f64 温度与 JSON 透传字典），浮点/JSON 不满足 Eq，故只派生 PartialEq。
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelRequest {
     /// 系统提示（请求级，不进账本投影消息）；由外层装配，内核只透传。
     pub system: Option<String>,
     pub messages: Vec<Msg>,
     pub tools: Vec<ToolSpec>,
+    /// 厂商无关的统一调用选项（思考强度、缓存、工具选择等）。
+    pub options: CallOptions,
+}
+
+/// 思考强度统一刻度（对齐 pi `ThinkingLevel` 候选档）。
+///
+/// 厂商不支持某一档时，由该厂商翻译器按自己的能力表就近映射（pi 的做法是
+/// 先往高找、再往低找），内核不感知各家私有参数名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+/// 提示缓存统一三词（对齐 pi `cacheRetention`：不缓存 / 短缓存 / 长缓存）。
+/// 各家翻译器把它映射成自己的缓存标记（贴便签、插路标、报会员卡号）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheRetention {
+    None,
+    Short,
+    Long,
+}
+
+/// 工具选择的统一口径（对齐 pi `ToolChoice`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
+/// 与消息内容分开的调用选项（对齐 pi `StreamOptions` / `SimpleStreamOptions`）。
+/// 内核只给厂商无关的统一值，具体请求 JSON 由翻译器映射。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallOptions {
+    pub thinking: Option<ThinkingLevel>,
+    pub cache: Option<CacheRetention>,
+    pub tool_choice: ToolChoice,
+    /// 会话标识（对齐 pi `StreamOptions.sessionId`）：用作 OpenAI 系 `prompt_cache_key`
+    /// 与会话路由头（如 `x-opencode-session`）的稳定来源。由外层会话/接入层注入，
+    /// agent loop 自身不产生它；`None` 时各翻译器不发送依赖会话的缓存键。
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 采样温度（对齐 pi 一等字段 `temperature`）。`None` 时不发送，沿用服务端默认。
+    /// 注意：部分家族在开启扩展思考时不接受温度，由对应翻译器按门控决定是否发送。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// 其余厂商相关采样参数（对齐 pi `samplingParams` 自由字典，如 `top_p`、
+    /// `frequency_penalty`）。翻译器不解释键含义，只放到该协议规定的采样位置；
+    /// 为空时不序列化，保持历史请求形态。
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub sampling: serde_json::Map<String, serde_json::Value>,
 }
 
 /// 模型这一次开口是怎么停的。
@@ -75,6 +225,109 @@ pub struct AssistantReply {
     pub text: Option<String>,
     pub calls: Vec<ToolCall>,
     pub stop: Stop,
+    /// 本次回复累积、需要在后续轮次回放的思考块。
+    pub reasoning: Vec<ReasoningBlock>,
+}
+
+/// 一次模型响应的 token 用量（对齐 DSH `TokenUsage`）。
+/// 只随流出给观察 / 计量口；是否、何时入账由计量与投影层决定，不进对话投影。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+/// 模型正常收尾的直接原因（对齐 pi `done.reason` 的 `stop/length/toolUse`）。
+///
+/// pi 另有 `deferred`（异步延迟响应句柄），它依赖调度与跨请求续取，归问题 005
+/// 一起定；当前循环不产生也不消费该终态，故先不放进本枚举，避免臆造句柄结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneReason {
+    Stop,
+    Length,
+    ToolUse,
+}
+
+/// 错误终态的性质（对齐 pi `error.reason` 的 `error/aborted`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorTerm {
+    Error,
+    Aborted,
+}
+
+/// 统一流式报告：12 种事件（对齐 pi `AssistantMessageEvent`）。
+///
+/// 三类内容（正文 / 思考 / 工具调用）各有 `start/delta/end`，外加整体的
+/// [`ModelEvent::Start`]、[`ModelEvent::Done`]、[`ModelEvent::Error`]：
+/// 1 + 3×3 + 1 + 1 = 12。每个内容块带 `index`（块序号），`end` 带权威全文 / 调用。
+///
+/// 与 pi 的唯一表示差别：pi 在每个事件里塞同一份可变 `partial` 消息引用，界面直接
+/// 替换；Rust 不能把跨 await 累积的可变消息借进每个事件，因此事件只带序号、增量与
+/// 权威内容，“目前为止的完整消息”由 `llm::Assembler` 聚合后给出，信息不丢。
+///
+/// 终态只有 [`Done`](ModelEvent::Done) 或 [`Error`](ModelEvent::Error)，之后流关闭。
+/// 翻译器必须 catch 内部错误并转成 [`Error`](ModelEvent::Error) 事件，而不是让异常
+/// 穿出（pi 的 stream 硬约束）；同步配置错误（缺密钥等）在发起时直接返回 `Err`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelEvent {
+    /// 响应开始；必先于任何内容事件（对齐 pi `start`）。
+    Start,
+    TextStart {
+        index: u32,
+    },
+    TextDelta {
+        index: u32,
+        delta: String,
+    },
+    /// 该文本块的权威全文（对齐 pi `text_end.content`）。
+    TextEnd {
+        index: u32,
+        content: String,
+    },
+    ThinkingStart {
+        index: u32,
+    },
+    ThinkingDelta {
+        index: u32,
+        delta: String,
+    },
+    ThinkingEnd {
+        index: u32,
+        content: String,
+    },
+    ToolCallStart {
+        index: u32,
+        /// 首片可能已给出调用 id / 名字；缺失时等 `ToolCallEnd` 权威补齐。
+        id: Option<String>,
+        name: Option<String>,
+    },
+    /// 工具参数 JSON 的字符串增量，需按序拼接（对齐 pi `toolcall_delta.delta`）。
+    ToolCallDelta {
+        index: u32,
+        arguments_delta: String,
+    },
+    /// 该工具调用的权威完整形态（对齐 pi `toolcall_end.toolCall`）。
+    ToolCallEnd {
+        index: u32,
+        call: ToolCall,
+    },
+    /// 正常结束；`usage` 是收尾给出的最终用量（对齐 pi `done.message.usage`）。
+    Done {
+        reason: DoneReason,
+        usage: Option<Usage>,
+        /// 厂商私有的块级回放数据（Google 文本/思考签名、OpenAI Responses
+        /// reasoning item 等），按线上 part/output 顺序排列；内核只透传落账。
+        /// 没有这类数据时为空。
+        replay: Vec<ReasoningBlock>,
+    },
+    /// 异常 / 中止终态；之后不再有事件（对齐 pi `error`）。
+    Error {
+        term: ErrorTerm,
+        error: ModelError,
+    },
 }
 
 /// 一轮（turn）的结束原因。`Interrupted` 只在崩溃恢复时由账本补出。

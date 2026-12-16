@@ -4,11 +4,14 @@
 //! 输出：`target/loop-journal.jsonl`（可用第二个参数覆盖路径），
 //! 一行一个带版本 / 序号 / 来源运行的事件，可被 `Ledger::open` 重新读回。
 //!
-//! 这里的模型、工具、等待全是同步假件：只用来把 loop 主干从头跑到尾，
-//! 不代表已经接了真实模型、子进程隔离、持久事务或调度（对应问题 002/004/005/006）。
+//! 这里的模型是把脚本回复一次性发出的内存流，工具 / 等待也是假件：
+//! 只用来把异步流式 loop 主干从头跑到尾，不代表已经接了真实 HTTP 模型、
+//! 子进程隔离、持久事务或调度（对应问题 002/004/005/006）。
 
 use std::cell::RefCell;
 use std::fs;
+
+use futures_util::stream::{self, StreamExt};
 
 use fasthi_loop::*;
 
@@ -17,13 +20,65 @@ struct ScriptedModel {
     steps: RefCell<Vec<Result<AssistantReply, ModelError>>>,
 }
 
+/// 把一条完整脚本回复还原成一次性事件流。
+fn reply_events(reply: AssistantReply) -> Vec<ModelEvent> {
+    let mut events = vec![ModelEvent::Start];
+    let mut index = 0u32;
+    if let Some(text) = reply.text.filter(|t| !t.is_empty()) {
+        events.push(ModelEvent::TextStart { index });
+        events.push(ModelEvent::TextDelta {
+            index,
+            delta: text.clone(),
+        });
+        events.push(ModelEvent::TextEnd {
+            index,
+            content: text,
+        });
+        index += 1;
+    }
+    for call in reply.calls {
+        events.push(ModelEvent::ToolCallStart {
+            index,
+            id: Some(call.id.clone()),
+            name: Some(call.name.clone()),
+        });
+        events.push(ModelEvent::ToolCallDelta {
+            index,
+            arguments_delta: call.arguments.clone(),
+        });
+        events.push(ModelEvent::ToolCallEnd { index, call });
+        index += 1;
+    }
+    let reason = match reply.stop {
+        Stop::MaxTokens => DoneReason::Length,
+        Stop::ToolCalls => DoneReason::ToolUse,
+        _ => DoneReason::Stop,
+    };
+    events.push(ModelEvent::Done {
+        reason,
+        usage: None,
+        replay: vec![],
+    });
+    events
+}
+
 impl Model for ScriptedModel {
-    fn complete(&self, _request: &ModelRequest) -> Result<AssistantReply, ModelError> {
-        let mut steps = self.steps.borrow_mut();
-        if steps.is_empty() {
-            panic!("脚本模型的回复已用完：loop 发起了超出脚本的请求");
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let next = {
+            let mut steps = self.steps.borrow_mut();
+            if steps.is_empty() {
+                panic!("脚本模型的回复已用完：loop 发起了超出脚本的请求");
+            }
+            steps.remove(0)
+        };
+        match next {
+            Ok(reply) => Ok(stream::iter(reply_events(reply)).boxed_local()),
+            Err(error) => Err(error),
         }
-        steps.remove(0)
     }
 }
 
@@ -35,7 +90,7 @@ impl Tool for CountLines {
         "count_lines"
     }
 
-    fn run(&self, arguments: &str) -> Result<ToolOutput, String> {
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
         if arguments.contains("missing") {
             Err("No such file: missing.txt".to_string())
         } else {
@@ -64,6 +119,7 @@ fn parse_scenario(text: &str) -> (Vec<String>, Vec<Result<AssistantReply, ModelE
                 text: Some(rest.to_string()),
                 calls: vec![],
                 stop: Stop::Completed,
+                reasoning: vec![],
             })),
             "CALL" => {
                 // CALL <id> <工具名> <JSON 参数>，JSON 内部可能有空格，只切前三刀。
@@ -77,8 +133,10 @@ fn parse_scenario(text: &str) -> (Vec<String>, Vec<Result<AssistantReply, ModelE
                         id,
                         name,
                         arguments,
+                        thought_signature: None,
                     }],
                     stop: Stop::ToolCalls,
+                    reasoning: vec![],
                 }));
             }
             "ERROR" => {
@@ -109,7 +167,8 @@ fn parse_error_code(s: &str) -> ErrorCode {
     }
 }
 
-fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
     let input_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "dev/scenario.txt".to_string());
@@ -135,7 +194,7 @@ fn main() {
 
     let mut report = String::new();
     for user in &users {
-        let outcome = agent.run(user.clone());
+        let outcome = agent.run(user.clone()).await;
         report.push_str(&format!("USER {user:?} -> {outcome:?}\n"));
     }
 

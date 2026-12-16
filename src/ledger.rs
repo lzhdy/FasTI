@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ErrorCode, Msg, Stop, ToolCall, TurnEnd};
+use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd};
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
 const JOURNAL_VERSION: u32 = 1;
@@ -18,11 +18,20 @@ const JOURNAL_VERSION: u32 = 1;
 pub enum Event {
     /// 用户消息（claim 到任务后才入账，重试不重复写）。
     User(String),
+    /// 带内联图片的用户消息；旧账本无此变体，反序列化不受影响。
+    UserParts {
+        text: String,
+        #[serde(default)]
+        images: Vec<ImagePart>,
+    },
     /// 模型一次完整回复。
     Assistant {
         text: Option<String>,
         calls: Vec<ToolCall>,
         stop: Stop,
+        /// 需在后续多轮请求中回放的思考块；旧账本缺该字段时按空处理。
+        #[serde(default)]
+        reasoning: Vec<ReasoningBlock>,
     },
     /// 工具已开始执行，用于崩溃后区分“结果未知”和“根本没启动”。
     ToolStarted { call_id: String },
@@ -51,6 +60,16 @@ pub enum Event {
     Compaction { up_to_seq: u64, summary: String },
     /// 运行时上下文（时间、目录、环境等），每个 turn 首次入账一次。
     RuntimeContext { turn: u64, text: String },
+    /// 内核钩子（prepareNextTurn 等）注入的上下文，区别于用户原话，投影为 Context。
+    InjectedContext { turn: u64, text: String },
+    /// 可执行工具集相对上次请求发生增删；投影成一条 Context 告知模型（对齐 pi
+    /// declareToolChanges），工具清单本身仍走请求的 tools 字段。
+    ToolCatalogChanged {
+        turn: u64,
+        step: u64,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,16 +208,39 @@ impl Ledger {
     fn map_event(event: &Event, out: &mut Vec<Msg>, hidden_calls: &HashSet<&str>) {
         match event {
             Event::User(text) => out.push(Msg::User(text.clone())),
+            Event::UserParts { text, images } => out.push(Msg::UserParts {
+                text: text.clone(),
+                images: images.clone(),
+            }),
             Event::RuntimeContext { text, .. } => out.push(Msg::Context(text.clone())),
+            Event::InjectedContext { text, .. } => out.push(Msg::Context(text.clone())),
+            Event::ToolCatalogChanged { added, removed, .. } => {
+                let mut text = String::from("可用工具集已变更。");
+                if !added.is_empty() {
+                    text.push_str(&format!("新增：{}。", added.join(", ")));
+                }
+                if !removed.is_empty() {
+                    text.push_str(&format!("移除：{}。", removed.join(", ")));
+                }
+                out.push(Msg::Context(text));
+            }
             // 中止的回复只保留文本：其工具参数可能残缺、也不会执行，
             // 投影出 tool_calls 却没有配对结果会让模型接口报错。原始 calls 仍留在账本事件里。
-            Event::Assistant { text, calls, stop } => out.push(Msg::Assistant {
+            Event::Assistant {
+                text,
+                calls,
+                stop,
+                reasoning,
+            } => out.push(Msg::Assistant {
                 text: text.clone(),
                 calls: if *stop == Stop::Aborted {
                     Vec::new()
                 } else {
                     calls.clone()
                 },
+                // 思考回放与正文同生命周期：中止回复的正文仍保留，思考块也保留；
+                // 残的是工具调用参数（已在上面清空 calls），不是思考文本。
+                reasoning: reasoning.clone(),
             }),
             Event::ToolResult {
                 call_id,
@@ -231,4 +273,51 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_parts_projects_to_message_with_images() {
+        let event = Event::UserParts {
+            text: "看图".into(),
+            images: vec![ImagePart::new("QUJD", "image/png")],
+        };
+        let mut out = Vec::new();
+        Ledger::map_event(&event, &mut out, &HashSet::new());
+        assert_eq!(
+            out[0],
+            Msg::UserParts {
+                text: "看图".into(),
+                images: vec![ImagePart::new("QUJD", "image/png")],
+            }
+        );
+    }
+
+    #[test]
+    fn user_parts_json_roundtrip_and_legacy_user_still_reads() {
+        let event = Event::UserParts {
+            text: "看图".into(),
+            images: vec![ImagePart::new("QUJD", "image/png")],
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let back: Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, event);
+
+        // 旧账本的纯字符串用户事件仍可反序列化。
+        let legacy: Event = serde_json::from_str(r#"{"User":"你好"}"#).unwrap();
+        assert_eq!(legacy, Event::User("你好".into()));
+
+        // 缺 images 字段的 UserParts 按空图片读取（向前兼容）。
+        let minimal: Event = serde_json::from_str(r#"{"UserParts":{"text":"无图"}}"#).unwrap();
+        assert_eq!(
+            minimal,
+            Event::UserParts {
+                text: "无图".into(),
+                images: vec![]
+            }
+        );
+    }
 }

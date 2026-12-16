@@ -1,19 +1,26 @@
 //! 核心 agent loop：账本 + 两队列 + turn/step 双层循环。
 //!
 //! 一个任务轮（turn）处理一条认领的输入；轮内模型每开口一次是一个步（step），
-//! 调工具、收结果、再开口，直到没有工具调用、没有插队、判官也不要求继续。
-//! 本模块只做循环编排；持久事务、调度、工具隔离与真流式分别在外层（002/004/005/006）。
+//! 流式收块、调工具、收结果、再开口，直到没有工具调用、没有插队、判官也不要求继续。
+//! 本模块只做循环编排；持久事务、调度、工具隔离与具体网络传输分别在外层
+//! （002/004/005/006）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::mpsc;
+use std::sync::Arc;
 
-use crate::inbox::Inbox;
+use crate::inbox::{Inbox, UserInput};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
-    Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, Model, NoCompaction,
-    NoHook, Registry, Sleeper, StdSleeper, ToolHook,
+    Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, HookUpdate,
+    InProcessRunner, LoopEvent, LoopSink, Model, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink,
+    Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink, ToolCtx, ToolExecutionMode,
+    ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
-use crate::types::{CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd};
+use crate::types::{
+    CallOptions, CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -48,6 +55,19 @@ impl From<&RunOutcome> for TurnEnd {
     }
 }
 
+/// 一个 step 执行完后，loop 是结束本轮还是带着事实进入下一步。
+enum StepExit {
+    End(RunOutcome),
+    Continue(StepInfo),
+}
+
+/// 工作线程回报的工具进度（跨线程通道消息）。
+struct ProgressMsg {
+    call_id: String,
+    name: String,
+    text: String,
+}
+
 pub struct Agent {
     pub ledger: Ledger,
     pub inbox: Inbox,
@@ -59,11 +79,20 @@ pub struct Agent {
     recovery: Box<dyn RecoveryPolicy>,
     hook: Box<dyn ToolHook>,
     admission: Box<dyn Admission>,
+    sink: Box<dyn StreamSink>,
+    loop_sink: Box<dyn LoopSink>,
+    runner: Box<dyn ToolRunner>,
+    hooks: Box<dyn TurnHooks>,
+    execution_mode: ToolExecutionMode,
     cancel: CancelToken,
+    /// 随每次请求下发的厂商无关调用选项（思考强度 / 缓存 / 工具选择）。
+    call_options: CallOptions,
     /// 随每次请求下发的系统提示；由外层装配，内核不把它写进对话账本。
     system_prompt: Option<String>,
     /// 每个 turn 首次入账一次的运行时上下文（时间 / 目录 / 环境）。
     runtime_context: Option<String>,
+    /// 已向模型声明过的工具名集合；`None` 表示首个请求前尚未建立基线。
+    announced_tools: Option<BTreeSet<String>>,
     /// 本次进程内已开启的轮序号；跨重启的全局 id / RunState 归持久层（004）。
     turn_no: u64,
 }
@@ -81,9 +110,16 @@ impl Agent {
             recovery: Box::new(BoundedRetry::default()),
             hook: Box::new(NoHook),
             admission: Box::new(AllowAll),
+            sink: Box::new(NoSink),
+            loop_sink: Box::new(NoLoopSink),
+            runner: Box::new(InProcessRunner),
+            hooks: Box::new(NoHooks),
+            execution_mode: ToolExecutionMode::default(),
             cancel: CancelToken::default(),
+            call_options: CallOptions::default(),
             system_prompt: None,
             runtime_context: None,
+            announced_tools: None,
             turn_no: 0,
         }
     }
@@ -116,6 +152,42 @@ impl Agent {
     /// 步前准入：在用户输入入账、调用模型前检查，可拒绝并结束本轮。
     pub fn admission(mut self, gate: Box<dyn Admission>) -> Self {
         self.admission = gate;
+        self
+    }
+
+    /// 注入模型流式事件出口（逐字 / 逐块）；不注入则事件只聚合、不外发。
+    pub fn event_sink(mut self, sink: Box<dyn StreamSink>) -> Self {
+        self.sink = sink;
+        self
+    }
+
+    /// 注入 loop 生命周期事件出口（轮次 / 步 / 消息 / 工具进度）。
+    pub fn loop_sink(mut self, sink: Box<dyn LoopSink>) -> Self {
+        self.loop_sink = sink;
+        self
+    }
+
+    /// 替换工具执行后端（超时 / 子进程 / WASM 隔离，问题 005）。
+    pub fn tool_runner(mut self, runner: Box<dyn ToolRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    /// 注入 step 间 / 请求前准备钩子（对应 pi prepareNextTurn / prepareRequest）。
+    pub fn turn_hooks(mut self, hooks: Box<dyn TurnHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// 设置一批工具的执行模式（默认串行；可显式选并行）。
+    pub fn tool_execution(mut self, mode: ToolExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    /// 设置随每次请求下发的统一调用选项（思考强度 / 缓存 / 工具选择）。
+    pub fn call_options(mut self, options: CallOptions) -> Self {
+        self.call_options = options;
         self
     }
 
@@ -160,7 +232,9 @@ impl Agent {
     }
 
     /// 放入一条新的用户任务并把队列跑完。失败 / 中止时停下，未处理的后续任务留在队列。
-    pub fn run(&mut self, text: impl Into<String>) -> RunOutcome {
+    pub async fn run(&mut self, text: impl Into<String>) -> RunOutcome {
+        self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
+
         self.recover_open_calls();
         self.inbox.push_turn(text);
 
@@ -177,11 +251,11 @@ impl Agent {
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
             let turn = self.turn_no;
-            self.ledger.append(Event::TurnStarted { turn });
+            self.record(Event::TurnStarted { turn });
 
-            outcome = self.run_turn(turn, text);
+            outcome = self.run_turn(turn, text).await;
 
-            self.ledger.append(Event::TurnEnded {
+            self.record(Event::TurnEnded {
                 turn,
                 reason: TurnEnd::from(&outcome),
             });
@@ -191,6 +265,10 @@ impl Agent {
                 break;
             }
         }
+
+        self.loop_sink.on_loop_event(&LoopEvent::RunEnded {
+            reason: TurnEnd::from(&outcome),
+        });
         outcome
     }
 
@@ -207,21 +285,67 @@ impl Agent {
         }
     }
 
+    /// 追加一条账本事实并把同一事件实时广播给 loop 出口。
+    fn record(&mut self, event: Event) {
+        let seq = self.ledger.append(event);
+        if let Some(record) = self.ledger.records().last() {
+            self.loop_sink.on_loop_event(&LoopEvent::Recorded {
+                seq,
+                event: record.event.clone(),
+            });
+        }
+    }
+
+    /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
+    fn apply_update(
+        &mut self,
+        system: Option<String>,
+        options: Option<CallOptions>,
+        model: Option<Box<dyn Model>>,
+        tools: Option<Registry>,
+    ) {
+        if let Some(prompt) = system {
+            self.system_prompt = Some(prompt);
+        }
+        if let Some(options) = options {
+            self.call_options = options;
+        }
+        if let Some(model) = model {
+            self.model = model;
+        }
+        if let Some(tools) = tools {
+            // 不重置 announced_tools：下一次请求前的差异声明要相对旧集合算出增删。
+            self.tools = tools;
+        }
+    }
+
+    /// 把一条已认领的用户输入入账：无图走纯文本事件，有图走多模态事件。
+    fn record_user_input(&mut self, input: UserInput) {
+        if input.images.is_empty() {
+            self.record(Event::User(input.text));
+        } else {
+            self.record(Event::UserParts {
+                text: input.text,
+                images: input.images,
+            });
+        }
+    }
+
     /// 把已认领但未入账的一批输入退回队列，并返回给定的轮结果。
     fn return_claimed(
         &mut self,
-        turn_text: Option<String>,
-        step_texts: Vec<String>,
+        turn_text: Option<UserInput>,
+        step_texts: Vec<UserInput>,
         outcome: RunOutcome,
     ) -> RunOutcome {
-        if let Some(text) = turn_text {
-            self.inbox.return_turn_front(text);
+        if let Some(input) = turn_text {
+            self.inbox.return_turn_front(input);
         }
         self.inbox.return_steps_front(step_texts);
         outcome
     }
 
-    fn run_turn(&mut self, turn: u64, first_user: String) -> RunOutcome {
+    async fn run_turn(&mut self, turn: u64, first_user: UserInput) -> RunOutcome {
         let mut step = 0u64;
         let mut first_user = Some(first_user);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
@@ -239,8 +363,8 @@ impl Agent {
             }
             let admission_inputs: Vec<String> = turn_text
                 .iter()
-                .cloned()
-                .chain(step_texts.iter().cloned())
+                .map(|input| input.text.clone())
+                .chain(step_texts.iter().map(|input| input.text.clone()))
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
                 let outcome = RunOutcome::Blocked { reason };
@@ -253,50 +377,95 @@ impl Agent {
 
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。
             step += 1;
-            self.ledger.append(Event::StepStarted { turn, step });
-            let done = self.run_step(turn, turn_text, step_texts, &mut bare_continue_used);
-            self.ledger.append(Event::StepEnded { turn, step });
+            self.record(Event::StepStarted { turn, step });
+            let exit = self
+                .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
+                .await;
+            self.record(Event::StepEnded { turn, step });
 
-            if let Some(outcome) = done {
-                return outcome;
+            match exit {
+                StepExit::End(outcome) => return outcome,
+                StepExit::Continue(info) => {
+                    // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
+                    // 换模型 / 思考档 / 工具集；返回的 notes 先入账，再应用覆盖。
+                    if let Some(update) = self.hooks.prepare_next_step(&info).await {
+                        let HookUpdate {
+                            system,
+                            options,
+                            model,
+                            tools,
+                            notes,
+                        } = update;
+                        for text in notes {
+                            self.record(Event::InjectedContext { turn, text });
+                        }
+                        self.apply_update(system, options, model, tools);
+                    }
+                }
             }
         }
     }
 
     /// 执行一个已准入的步：输入入账、装配请求、调用模型、闭合本次工具批次。
-    /// 返回 `None` 表示工具结果 / 注入消息已就绪，应进入下一步；
-    /// 返回 `Some` 表示本轮以此结果结束。
-    fn run_step(
+    async fn run_step(
         &mut self,
         turn: u64,
-        turn_text: Option<String>,
-        step_texts: Vec<String>,
+        step: u64,
+        turn_text: Option<UserInput>,
+        step_texts: Vec<UserInput>,
         bare_continue_used: &mut bool,
-    ) -> Option<RunOutcome> {
+    ) -> StepExit {
         // 认领的消息只在入账后进入事实源；模型重试发生在调用内部，不会重入这里重复写。
         // 每个 turn 的第一步先落一次运行时上下文（时间 / 目录 / 环境），再落用户消息。
-        if let Some(text) = turn_text {
+        if let Some(input) = turn_text {
             if let Some(context) = self.runtime_context.clone() {
-                self.ledger.append(Event::RuntimeContext {
+                self.record(Event::RuntimeContext {
                     turn,
                     text: context,
                 });
             }
-            self.ledger.append(Event::User(text));
+            self.record_user_input(input);
         }
-        for text in step_texts {
-            self.ledger.append(Event::User(text));
+        for input in step_texts {
+            self.record_user_input(input);
         }
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。
         let mut overflow_retried = false;
         let reply = loop {
-            // 请求前最后时机：先按最新账本落主动压缩检查点，再投影上下文 + 工具清单。
-            self.maybe_compact();
+            // 请求前最后时机：先按最新账本落主动压缩检查点。
+            self.maybe_compact().await;
+
+            // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
+            if self.cancel.is_cancelled() {
+                return StepExit::End(self.aborted(String::new()));
+            }
+
+            // 压缩 / 异步准备期间可能又有插队消息：二次取队列（对齐 pi 在
+            // prepareNextTurn 之后再 poll 一次 steering），在本次请求前入账。
+            for input in self.inbox.drain_steps() {
+                self.record_user_input(input);
+            }
+
+            // 每次请求前钩子：可换系统提示 / 选项 / 模型 / 工具集。
+            let req_info = RequestInfo { turn, step };
+            if let Some(update) = self.hooks.prepare_request(&req_info).await {
+                self.apply_update(update.system, update.options, update.model, update.tools);
+            }
+
+            // 工具集相对上次请求有增删时，先落变更声明，再投影，保证本次上下文可见。
+            self.announce_tool_changes(turn, step);
+
+            // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
+            // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
+            let mut messages = self.ledger.project();
+            messages = self.hooks.transform_messages(messages, &self.cancel).await;
+
             let request = ModelRequest {
                 system: self.system_prompt.clone(),
-                messages: self.ledger.project(),
+                messages,
                 tools: self.tools.specs(),
+                options: self.call_options.clone(),
             };
 
             match recovery::complete_with_retry(
@@ -305,22 +474,32 @@ impl Agent {
                 self.recovery.as_mut(),
                 &mut self.ledger,
                 self.sleeper.as_ref(),
+                self.sink.as_mut(),
+                self.loop_sink.as_mut(),
                 &self.cancel,
-            ) {
+            )
+            .await
+            {
                 Ok(reply) => break reply,
                 // 取消不是模型故障：记中止并退出，不写 TurnFailed。
                 Err(error) if error.code == ErrorCode::Aborted => {
-                    return Some(self.aborted(String::new()));
+                    return StepExit::End(self.aborted(String::new()));
                 }
                 Err(error) if error.code == ErrorCode::ContextTooLong && !overflow_retried => {
                     overflow_retried = true;
-                    let checkpoint = self.compactor.compact_on_overflow(&self.ledger);
+                    let checkpoint = self
+                        .compactor
+                        .compact_on_overflow(&self.ledger, &self.cancel)
+                        .await;
+                    if self.cancel.is_cancelled() {
+                        return StepExit::End(self.aborted(String::new()));
+                    }
                     if let Some((up_to_seq, summary)) = checkpoint {
-                        self.ledger.append(Event::Compaction { up_to_seq, summary });
+                        self.record(Event::Compaction { up_to_seq, summary });
                         continue;
                     }
                     // 压缩器不支持 / 无法再压：按普通失败结束，不无限重试。
-                    return Some(RunOutcome::Failed {
+                    return StepExit::End(RunOutcome::Failed {
                         code: error.code,
                         message: error.message,
                     });
@@ -328,7 +507,7 @@ impl Agent {
                 Err(error) => {
                     // 请求错不伪装成工具结果：到顶 / 不可重试即结束本轮；
                     // 失败原因由 run 统一落成 TurnEnded::Failed。
-                    return Some(RunOutcome::Failed {
+                    return StepExit::End(RunOutcome::Failed {
                         code: error.code,
                         message: error.message,
                     });
@@ -337,15 +516,16 @@ impl Agent {
         };
 
         // 模型这一次开口先完整落账（含中止半截）；投影层负责规整残片调用。
-        self.ledger.append(Event::Assistant {
+        self.record(Event::Assistant {
             text: reply.text.clone(),
             calls: reply.calls.clone(),
             stop: reply.stop,
+            reasoning: reply.reasoning.clone(),
         });
 
         // 流出阶段被中止：不执行工具，直接结束本轮。
         if reply.stop == Stop::Aborted {
-            return Some(self.aborted(reply.text.clone().unwrap_or_default()));
+            return StepExit::End(self.aborted(reply.text.clone().unwrap_or_default()));
         }
 
         // 模型没有调工具：默认停；判官可注入下一步内容，或要求一次性裸续步。
@@ -356,37 +536,116 @@ impl Agent {
                 for text in decision.inject_steps {
                     self.inbox.push_step(text);
                 }
-                return None;
+                return StepExit::Continue(StepInfo {
+                    turn,
+                    step,
+                    reply,
+                    tool_results: Vec::new(),
+                });
             }
 
             if decision.continue_once && !*bare_continue_used {
                 *bare_continue_used = true;
-                return None;
+                return StepExit::Continue(StepInfo {
+                    turn,
+                    step,
+                    reply,
+                    tool_results: Vec::new(),
+                });
             }
 
-            return Some(RunOutcome::Completed);
+            return StepExit::End(RunOutcome::Completed);
         }
 
-        // 有工具调用：逐个闭合，并聚合终止标记与附加上下文。
+        // 有工具调用：按执行模式闭合批次，并聚合终止标记、附加上下文与 step 事实。
         let truncated = reply.stop == Stop::MaxTokens;
         let mut all_terminate = true;
         let mut contexts = Vec::new();
+        let mut tool_results: Vec<(String, bool, String)> = Vec::new();
 
-        for call in &reply.calls {
-            let output = self.run_one_tool(call, truncated);
+        // 对齐 pi：全局串行，或本批任一工具自身声明串行，则整批串行。
+        let forced_sequential = reply.calls.iter().any(|call| {
+            self.tools
+                .get(&call.name)
+                .and_then(|tool| tool.execution_mode())
+                == Some(ToolExecutionMode::Sequential)
+        });
+        let execution_mode =
+            if self.execution_mode == ToolExecutionMode::Sequential || forced_sequential {
+                ToolExecutionMode::Sequential
+            } else {
+                ToolExecutionMode::Parallel
+            };
 
-            if !output.terminate {
-                all_terminate = false;
+        match execution_mode {
+            ToolExecutionMode::Sequential => {
+                // 逐个准备、启动、执行、落结果，保持账本 Started/Result 交错顺序。
+                for call in &reply.calls {
+                    let output = match self.prepare_call(call, truncated) {
+                        Err(output) => output,
+                        Ok(()) => {
+                            self.record(Event::ToolStarted {
+                                call_id: call.id.clone(),
+                            });
+                            let ran = self.run_tool_threaded(turn, step, call);
+                            self.hook.after(call, ran)
+                        }
+                    };
+                    self.close_tool(
+                        &call.id,
+                        &output,
+                        &mut all_terminate,
+                        &mut contexts,
+                        &mut tool_results,
+                    );
+                }
             }
-            if let Some(context) = output.context.clone() {
-                contexts.push(context);
-            }
+            ToolExecutionMode::Parallel => {
+                // 准备串行（取消 / 未知 / before 钩子），通过的调用并发执行，
+                // 最终结果仍按模型给出的原始顺序落账与回灌（对齐 pi）。
+                let mut prepared: Vec<(ToolCall, Option<ToolOutput>)> = Vec::new();
+                for call in &reply.calls {
+                    match self.prepare_call(call, truncated) {
+                        Err(output) => prepared.push((call.clone(), Some(output))),
+                        Ok(()) => {
+                            self.record(Event::ToolStarted {
+                                call_id: call.id.clone(),
+                            });
+                            prepared.push((call.clone(), None));
+                        }
+                    }
+                }
 
-            self.ledger.append(Event::ToolResult {
-                call_id: call.id.clone(),
-                is_error: output.is_error,
-                content: output.content,
-            });
+                let runnable: Vec<ToolCall> = prepared
+                    .iter()
+                    .filter(|(_, immediate)| immediate.is_none())
+                    .map(|(call, _)| call.clone())
+                    .collect();
+                let executed = if runnable.is_empty() {
+                    Vec::new()
+                } else {
+                    self.run_tools_parallel(turn, step, &runnable)
+                };
+
+                let mut exec_index = 0;
+                for (call, immediate) in prepared {
+                    let output = match immediate {
+                        Some(output) => output,
+                        None => {
+                            let raw = executed[exec_index].clone();
+                            exec_index += 1;
+                            self.hook.after(&call, raw)
+                        }
+                    };
+                    self.close_tool(
+                        &call.id,
+                        &output,
+                        &mut all_terminate,
+                        &mut contexts,
+                        &mut tool_results,
+                    );
+                }
+            }
         }
 
         // 工具附加上下文进入下一步插队，下一个步边界入账。
@@ -396,45 +655,210 @@ impl Agent {
 
         // 批次执行期间收到取消：剩余调用已补闭合结果，不再发起下一次模型请求。
         if self.cancel.is_cancelled() {
-            return Some(self.aborted(reply.text.clone().unwrap_or_default()));
+            return StepExit::End(self.aborted(reply.text.clone().unwrap_or_default()));
+        }
+
+        let info = StepInfo {
+            turn,
+            step,
+            reply,
+            tool_results,
+        };
+
+        // 宿主在工具批次后的统一裁决（对应 pi finishTurn 的 end / 注入）。
+        if let Some(decision) = self.hooks.after_tool_batch(&info).await {
+            // 显式结束优先：工具结果已落账，但不再回灌模型。
+            if decision.end_turn {
+                return StepExit::End(RunOutcome::Completed);
+            }
+            if !decision.inject_steps.is_empty() {
+                for text in decision.inject_steps {
+                    self.inbox.push_step(text);
+                }
+                return StepExit::Continue(info);
+            }
         }
 
         // 对齐 pi：一批调用全部要求 terminate 才结束本轮；否则结果回灌，进入下一步。
         if all_terminate {
-            return Some(RunOutcome::Completed);
+            return StepExit::End(RunOutcome::Completed);
         }
 
-        None
+        StepExit::Continue(info)
     }
 
-    /// 闭合单个工具调用。截断残参、取消后未启动、未知工具都不真正执行，
-    /// 也不写 `ToolStarted`；正常调用经 before 钩子、执行（含 panic 兜底）、after 钩子。
-    fn run_one_tool(&mut self, call: &ToolCall, truncated: bool) -> ToolOutput {
+    /// 单个调用执行前的统一闸门：截断残参、已取消、未知工具、before 钩子。
+    /// 返回 `Err(output)` 表示不真正启动（不写 `ToolStarted`）。
+    fn prepare_call(&mut self, call: &ToolCall, truncated: bool) -> Result<(), ToolOutput> {
         if truncated {
-            return ToolOutput::error("输出被长度截断，参数不完整，该调用未执行");
+            return Err(ToolOutput::error(
+                "输出被长度截断，参数不完整，该调用未执行",
+            ));
         }
         if self.cancel.is_cancelled() {
-            return ToolOutput::error("操作已取消，该工具调用未执行");
+            return Err(ToolOutput::error("操作已取消，该工具调用未执行"));
         }
         if !self.tools.has(&call.name) {
-            return ToolOutput::error(format!("未知工具：{}", call.name));
+            return Err(ToolOutput::error(format!("未知工具：{}", call.name)));
         }
+        self.hook.before(call)?;
+        Ok(())
+    }
 
-        if let Err(blocked) = self.hook.before(call) {
-            return blocked;
+    /// 落一条工具结果并聚合终止标记、附加上下文与 step 事实。
+    fn close_tool(
+        &mut self,
+        call_id: &str,
+        output: &ToolOutput,
+        all_terminate: &mut bool,
+        contexts: &mut Vec<String>,
+        tool_results: &mut Vec<(String, bool, String)>,
+    ) {
+        if !output.terminate {
+            *all_terminate = false;
         }
-
-        self.ledger.append(Event::ToolStarted {
-            call_id: call.id.clone(),
+        if let Some(context) = output.context.clone() {
+            contexts.push(context);
+        }
+        self.record(Event::ToolResult {
+            call_id: call_id.to_string(),
+            is_error: output.is_error,
+            content: output.content.clone(),
         });
-        let output = self.tools.execute(call);
-        self.hook.after(call, output)
+        tool_results.push((call_id.to_string(), output.is_error, output.content.clone()));
+    }
+
+    /// 在独立工作线程执行一个已放行的调用，进度经通道实时转回 loop 出口。
+    /// 即使是串行模式也走同一通道，保证工具进度回报路径一致。
+    fn run_tool_threaded(&mut self, turn: u64, step: u64, call: &ToolCall) -> ToolOutput {
+        let tools = &self.tools;
+        let runner = self.runner.as_ref();
+        let cancel = self.cancel.clone();
+        let sink = &mut *self.loop_sink;
+        let (tx, rx) = mpsc::channel::<ProgressMsg>();
+
+        let result = std::thread::scope(|scope| {
+            let tool = tools.get(&call.name).expect("prepare_call 已确认工具存在");
+            let handle = scope.spawn(move || {
+                let pid = call.id.clone();
+                let pname = call.name.clone();
+                let ctx = ToolCtx::new(
+                    call.id.clone(),
+                    cancel,
+                    Arc::new(move |text: &str| {
+                        let _ = tx.send(ProgressMsg {
+                            call_id: pid.clone(),
+                            name: pname.clone(),
+                            text: text.to_string(),
+                        });
+                    }),
+                );
+                runner.execute(tool, call, &ctx)
+            });
+
+            while let Ok(progress) = rx.recv() {
+                sink.on_loop_event(&LoopEvent::ToolProgress {
+                    turn,
+                    step,
+                    call_id: progress.call_id,
+                    name: progress.name,
+                    text: progress.text,
+                });
+            }
+
+            handle
+                .join()
+                .unwrap_or_else(|_| ToolOutput::error(format!("工具 {} 执行线程异常", call.name)))
+        });
+
+        result
+    }
+
+    /// 并发执行一批已放行的调用；进度实时外发，结果按 `calls` 原序返回。
+    fn run_tools_parallel(&mut self, turn: u64, step: u64, calls: &[ToolCall]) -> Vec<ToolOutput> {
+        let tools = &self.tools;
+        let runner = self.runner.as_ref();
+        let cancel = self.cancel.clone();
+        let sink = &mut *self.loop_sink;
+        let (tx, rx) = mpsc::channel::<ProgressMsg>();
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(calls.len());
+            for call in calls {
+                let tool = tools.get(&call.name).expect("prepare_call 已确认工具存在");
+                let tx = tx.clone();
+                let cancel = cancel.clone();
+                let call = call.clone();
+                handles.push(scope.spawn(move || {
+                    let pid = call.id.clone();
+                    let pname = call.name.clone();
+                    let ctx = ToolCtx::new(
+                        call.id.clone(),
+                        cancel,
+                        Arc::new(move |text: &str| {
+                            let _ = tx.send(ProgressMsg {
+                                call_id: pid.clone(),
+                                name: pname.clone(),
+                                text: text.to_string(),
+                            });
+                        }),
+                    );
+                    runner.execute(tool, &call, &ctx)
+                }));
+            }
+            // 主线程不持有发送端；工作线程全部结束后通道关闭，recv 循环退出。
+            drop(tx);
+
+            while let Ok(progress) = rx.recv() {
+                sink.on_loop_event(&LoopEvent::ToolProgress {
+                    turn,
+                    step,
+                    call_id: progress.call_id,
+                    name: progress.name,
+                    text: progress.text,
+                });
+            }
+
+            let mut outputs = Vec::with_capacity(handles.len());
+            for (index, handle) in handles.into_iter().enumerate() {
+                outputs.push(handle.join().unwrap_or_else(|_| {
+                    let name = &calls[index].name;
+                    ToolOutput::error(format!("工具 {name} 执行线程异常"))
+                }));
+            }
+            outputs
+        })
+    }
+
+    /// 检测工具集增删并落一条变更声明；首个请求只建立基线，不把全量工具当“新增”。
+    fn announce_tool_changes(&mut self, turn: u64, step: u64) {
+        let current: BTreeSet<String> = self.tools.names().into_iter().collect();
+        let Some(previous) = self.announced_tools.clone() else {
+            self.announced_tools = Some(current);
+            return;
+        };
+
+        let added: Vec<String> = current.difference(&previous).cloned().collect();
+        let removed: Vec<String> = previous.difference(&current).cloned().collect();
+        if !added.is_empty() || !removed.is_empty() {
+            self.record(Event::ToolCatalogChanged {
+                turn,
+                step,
+                added,
+                removed,
+            });
+        }
+        self.announced_tools = Some(current);
     }
 
     /// 按压缩策略落一个检查点；策略自身需保证已压缩过的区间不重复落。
-    fn maybe_compact(&mut self) {
-        if let Some((up_to_seq, summary)) = self.compactor.maybe_compact(&self.ledger) {
-            self.ledger.append(Event::Compaction { up_to_seq, summary });
+    async fn maybe_compact(&mut self) {
+        let checkpoint = self
+            .compactor
+            .maybe_compact(&self.ledger, &self.cancel)
+            .await;
+        if let Some((up_to_seq, summary)) = checkpoint {
+            self.record(Event::Compaction { up_to_seq, summary });
         }
     }
 
@@ -481,7 +905,7 @@ impl Agent {
             } else {
                 ("TOOL_NOT_STARTED", "工具未启动即中断，可安全重试")
             };
-            self.ledger.append(Event::ToolResult {
+            self.record(Event::ToolResult {
                 call_id,
                 is_error: true,
                 content: format!("[{code}] {message}"),
@@ -490,7 +914,7 @@ impl Agent {
 
         // 工具结果先闭合，再结束崩溃时仍打开的轮次。
         if let Some(turn) = open_turn {
-            self.ledger.append(Event::TurnEnded {
+            self.record(Event::TurnEnded {
                 turn,
                 reason: TurnEnd::Interrupted,
             });

@@ -4,7 +4,61 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
+
 use fasthi_loop::*;
+
+/// 测试辅助：把一条完整回复还原成一次性事件流（start/增量/end/done）。
+fn reply_events(reply: AssistantReply) -> Vec<ModelEvent> {
+    let mut events = vec![ModelEvent::Start];
+    let mut index = 0u32;
+    if let Some(text) = reply.text.filter(|t| !t.is_empty()) {
+        events.push(ModelEvent::TextStart { index });
+        events.push(ModelEvent::TextDelta {
+            index,
+            delta: text.clone(),
+        });
+        events.push(ModelEvent::TextEnd {
+            index,
+            content: text,
+        });
+        index += 1;
+    }
+    for call in reply.calls {
+        events.push(ModelEvent::ToolCallStart {
+            index,
+            id: Some(call.id.clone()),
+            name: Some(call.name.clone()),
+        });
+        events.push(ModelEvent::ToolCallDelta {
+            index,
+            arguments_delta: call.arguments.clone(),
+        });
+        events.push(ModelEvent::ToolCallEnd { index, call });
+        index += 1;
+    }
+    // 中止在 pi 协议里是 error/aborted 终态，不是 done；前面的增量已进聚合器，
+    // 消费侧据此保留半截内容。
+    if reply.stop == Stop::Aborted {
+        events.push(ModelEvent::Error {
+            term: ErrorTerm::Aborted,
+            error: ModelError::new(ErrorCode::Aborted, "脚本中止"),
+        });
+        return events;
+    }
+
+    let reason = match reply.stop {
+        Stop::MaxTokens => DoneReason::Length,
+        Stop::ToolCalls => DoneReason::ToolUse,
+        _ => DoneReason::Stop,
+    };
+    events.push(ModelEvent::Done {
+        reason,
+        usage: None,
+        replay: vec![],
+    });
+    events
+}
 
 /// 按预设顺序返回结果的假模型，并记录每次收到的请求。
 #[derive(Clone)]
@@ -27,17 +81,28 @@ impl ScriptedModel {
 }
 
 impl Model for ScriptedModel {
-    fn complete(&self, request: &ModelRequest) -> Result<AssistantReply, ModelError> {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
         self.seen.borrow_mut().push(request.clone());
-        let mut steps = self.steps.borrow_mut();
-        steps.remove(0)
+        let next = self.steps.borrow_mut().remove(0);
+        match next {
+            Ok(reply) => Ok(stream::iter(reply_events(reply)).boxed_local()),
+            Err(error) => Err(error),
+        }
     }
 }
 
 struct AlwaysFail;
 
 impl Model for AlwaysFail {
-    fn complete(&self, _request: &ModelRequest) -> Result<AssistantReply, ModelError> {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
         Err(ModelError::new(ErrorCode::RateLimit, "429"))
     }
 }
@@ -50,7 +115,7 @@ impl Tool for CountLines {
         "count_lines"
     }
 
-    fn run(&self, arguments: &str) -> Result<ToolOutput, String> {
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
         if arguments.contains("missing") {
             Err("No such file: missing.txt".to_string())
         } else {
@@ -66,8 +131,10 @@ fn call_reply(id: &str, name: &str, args: &str) -> AssistantReply {
             id: id.to_string(),
             name: name.to_string(),
             arguments: args.to_string(),
+            thought_signature: None,
         }],
         stop: Stop::ToolCalls,
+        reasoning: vec![],
     }
 }
 
@@ -76,6 +143,7 @@ fn final_reply(text: &str) -> AssistantReply {
         text: Some(text.to_string()),
         calls: vec![],
         stop: Stop::Completed,
+        reasoning: vec![],
     }
 }
 
@@ -103,8 +171,8 @@ fn count_interrupted(agent: &Agent) -> usize {
         .count()
 }
 
-#[test]
-fn tool_call_runs_and_result_goes_back_with_id() {
+#[tokio::test]
+async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#)),
         Ok(final_reply("a.txt 有 3 行")),
@@ -113,7 +181,7 @@ fn tool_call_runs_and_result_goes_back_with_id() {
         .tool(Box::new(CountLines))
         .sleeper(Box::new(NoSleep));
 
-    let outcome = agent.run("看下 a.txt 多少行");
+    let outcome = agent.run("看下 a.txt 多少行").await;
     assert_eq!(outcome, RunOutcome::Completed);
 
     let evs = events(&agent);
@@ -176,8 +244,8 @@ fn tool_call_runs_and_result_goes_back_with_id() {
     }
 }
 
-#[test]
-fn tool_error_is_fed_back_as_error_result_not_crash() {
+#[tokio::test]
+async fn tool_error_is_fed_back_as_error_result_not_crash() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", r#"{"path":"missing.txt"}"#)),
         Ok(final_reply("文件不存在，我换个文件")),
@@ -186,7 +254,7 @@ fn tool_error_is_fed_back_as_error_result_not_crash() {
         .tool(Box::new(CountLines))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("看 missing.txt"), RunOutcome::Completed);
+    assert_eq!(agent.run("看 missing.txt").await, RunOutcome::Completed);
 
     let last_tool = events(&agent)
         .into_iter()
@@ -205,8 +273,8 @@ fn tool_error_is_fed_back_as_error_result_not_crash() {
     assert!(last_tool.2.contains("No such file"));
 }
 
-#[test]
-fn retryable_error_retries_without_duplicating_user_message() {
+#[tokio::test]
+async fn retryable_error_retries_without_duplicating_user_message() {
     let model = ScriptedModel::new(vec![
         Err(ModelError::new(ErrorCode::RateLimit, "429")),
         Err(ModelError::new(ErrorCode::Server, "503")),
@@ -220,7 +288,7 @@ fn retryable_error_retries_without_duplicating_user_message() {
         .sleeper(Box::new(NoSleep))
         .retry_config(cfg);
 
-    assert_eq!(agent.run("你好"), RunOutcome::Completed);
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 3);
 
     let evs = events(&agent);
@@ -237,8 +305,8 @@ fn retryable_error_retries_without_duplicating_user_message() {
     );
 }
 
-#[test]
-fn retry_gives_up_at_limit_and_records_failure() {
+#[tokio::test]
+async fn retry_gives_up_at_limit_and_records_failure() {
     let cfg = RetryConfig {
         max_retries: 1,
         ..RetryConfig::default()
@@ -247,7 +315,7 @@ fn retry_gives_up_at_limit_and_records_failure() {
         .sleeper(Box::new(NoSleep))
         .retry_config(cfg);
 
-    match agent.run("你好") {
+    match agent.run("你好").await {
         RunOutcome::Failed { code, .. } => assert_eq!(code, ErrorCode::RateLimit),
         other => panic!("期望失败退出，实际 {other:?}"),
     }
@@ -268,8 +336,8 @@ fn retry_gives_up_at_limit_and_records_failure() {
     )));
 }
 
-#[test]
-fn recovery_closes_dangling_calls_and_is_idempotent() {
+#[tokio::test]
+async fn recovery_closes_dangling_calls_and_is_idempotent() {
     let mut agent = Agent::new(Box::new(AlwaysFail));
     agent.ledger.append(Event::Assistant {
         text: None,
@@ -278,14 +346,17 @@ fn recovery_closes_dangling_calls_and_is_idempotent() {
                 id: "not-started".into(),
                 name: "count_lines".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "started-unknown".into(),
                 name: "count_lines".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ],
         stop: Stop::ToolCalls,
+        reasoning: vec![],
     });
     agent.ledger.append(Event::ToolStarted {
         call_id: "started-unknown".into(),
@@ -318,8 +389,8 @@ fn recovery_closes_dangling_calls_and_is_idempotent() {
     assert_eq!(count, 2);
 }
 
-#[test]
-fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
+#[tokio::test]
+async fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
     let mut agent = Agent::new(Box::new(AlwaysFail));
     agent.ledger.append(Event::TurnStarted { turn: 1 });
 
@@ -334,15 +405,16 @@ fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
 /// 第一次退避等待就触发取消的假等待口。
 struct CancelOnWait;
 
+#[async_trait::async_trait(?Send)]
 impl Sleeper for CancelOnWait {
-    fn sleep(&self, _duration: Duration, cancel: &CancelToken) -> bool {
+    async fn sleep(&self, _duration: Duration, cancel: &CancelToken) -> bool {
         cancel.cancel();
         false
     }
 }
 
-#[test]
-fn cancellation_interrupts_retry_wait_without_another_call() {
+#[tokio::test]
+async fn cancellation_interrupts_retry_wait_without_another_call() {
     // 只准备一个可重试错误：若取消没拦住第二次调用，脚本模型会因取空而 panic。
     let model = ScriptedModel::new(vec![Err(ModelError::new(ErrorCode::RateLimit, "429"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
@@ -353,7 +425,7 @@ fn cancellation_interrupts_retry_wait_without_another_call() {
         });
     let token = agent.cancellation();
 
-    match agent.run("你好") {
+    match agent.run("你好").await {
         RunOutcome::Aborted { .. } => {}
         other => panic!("期望中止退出，实际 {other:?}"),
     }
@@ -385,16 +457,20 @@ fn cancellation_interrupts_retry_wait_without_another_call() {
     )));
 }
 
-#[test]
-fn aborted_partial_is_projected_as_assistant_text() {
+#[tokio::test]
+async fn aborted_partial_is_projected_as_assistant_text() {
     let model = ScriptedModel::new(vec![Ok(AssistantReply {
         text: Some("说到一半".to_string()),
         calls: vec![],
         stop: Stop::Aborted,
+        reasoning: vec![],
     })]);
     let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
 
-    assert!(matches!(agent.run("继续"), RunOutcome::Aborted { .. }));
+    assert!(matches!(
+        agent.run("继续").await,
+        RunOutcome::Aborted { .. }
+    ));
 
     let projected = agent.ledger.project();
     assert!(projected.iter().any(|m| matches!(
@@ -402,12 +478,13 @@ fn aborted_partial_is_projected_as_assistant_text() {
         Msg::Assistant {
             text: Some(text),
             calls,
+            ..
         } if text == "说到一半" && calls.is_empty()
     )));
 }
 
-#[test]
-fn aborted_undispatched_calls_are_not_closed_by_recovery() {
+#[tokio::test]
+async fn aborted_undispatched_calls_are_not_closed_by_recovery() {
     // 流出中断时可能带着残缺调用：它们从未派发，恢复时也不应补结果，
     // 否则投影会出现“有工具结果、没有工具请求”的孤立消息。
     let mut partial = call_reply("c1", "count_lines", "{残缺参数");
@@ -415,7 +492,10 @@ fn aborted_undispatched_calls_are_not_closed_by_recovery() {
     let model = ScriptedModel::new(vec![Ok(partial)]);
     let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
 
-    assert!(matches!(agent.run("继续"), RunOutcome::Aborted { .. }));
+    assert!(matches!(
+        agent.run("继续").await,
+        RunOutcome::Aborted { .. }
+    ));
     agent.recover_open_calls();
 
     assert!(!events(&agent)
@@ -432,15 +512,20 @@ fn aborted_undispatched_calls_are_not_closed_by_recovery() {
 #[derive(Clone)]
 struct CountCompaction(Rc<Cell<usize>>);
 
+#[async_trait::async_trait(?Send)]
 impl Compactor for CountCompaction {
-    fn maybe_compact(&self, _ledger: &Ledger) -> Option<(u64, String)> {
+    async fn maybe_compact(
+        &self,
+        _ledger: &Ledger,
+        _cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
         self.0.set(self.0.get() + 1);
         None
     }
 }
 
-#[test]
-fn compactor_is_checked_before_each_model_request() {
+#[tokio::test]
+async fn compactor_is_checked_before_each_model_request() {
     let checks = Rc::new(Cell::new(0));
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", "{}")),
@@ -451,7 +536,7 @@ fn compactor_is_checked_before_each_model_request() {
         .compactor(Box::new(CountCompaction(checks.clone())))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("看下"), RunOutcome::Completed);
+    assert_eq!(agent.run("看下").await, RunOutcome::Completed);
     // 两次模型请求（工具前、工具结果后）前各判定一次，而不是每轮仅一次。
     assert_eq!(checks.get(), 2);
 }
@@ -472,14 +557,14 @@ impl Tool for CancelOnRun {
         "cancel_on_run"
     }
 
-    fn run(&self, _arguments: &str) -> Result<ToolOutput, String> {
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
         self.cancel.cancel();
         Ok(ToolOutput::ok("ran"))
     }
 }
 
-#[test]
-fn cancellation_mid_tool_batch_closes_remaining_calls_without_running_them() {
+#[tokio::test]
+async fn cancellation_mid_tool_batch_closes_remaining_calls_without_running_them() {
     // 一条助手消息带两个调用；取消后不得再请求模型，所以只准备一个回复。
     let model = ScriptedModel::new(vec![Ok(AssistantReply {
         text: None,
@@ -488,20 +573,26 @@ fn cancellation_mid_tool_batch_closes_remaining_calls_without_running_them() {
                 id: "c1".into(),
                 name: "cancel_on_run".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
             ToolCall {
                 id: "c2".into(),
                 name: "cancel_on_run".into(),
                 arguments: "{}".into(),
+                thought_signature: None,
             },
         ],
         stop: Stop::ToolCalls,
+        reasoning: vec![],
     })]);
     let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
     let token = agent.cancellation();
     agent = agent.tool(Box::new(CancelOnRun::new(token)));
 
-    assert!(matches!(agent.run("执行两个"), RunOutcome::Aborted { .. }));
+    assert!(matches!(
+        agent.run("执行两个").await,
+        RunOutcome::Aborted { .. }
+    ));
     assert_eq!(model.calls(), 1);
 
     let evs = events(&agent);
@@ -545,8 +636,8 @@ impl ToolHook for BlockHook {
     }
 }
 
-#[test]
-fn before_hook_blocks_tool_without_started_event() {
+#[tokio::test]
+async fn before_hook_blocks_tool_without_started_event() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", "{}")),
         Ok(final_reply("好吧，不调了")),
@@ -556,7 +647,7 @@ fn before_hook_blocks_tool_without_started_event() {
         .tool_hook(Box::new(BlockHook))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("看下"), RunOutcome::Completed);
+    assert_eq!(agent.run("看下").await, RunOutcome::Completed);
 
     let evs = events(&agent);
     assert!(!evs.iter().any(|e| matches!(e, Event::ToolStarted { .. })));
@@ -579,20 +670,20 @@ impl Tool for TerminateTool {
         "finish"
     }
 
-    fn run(&self, _arguments: &str) -> Result<ToolOutput, String> {
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
         Ok(ToolOutput::ok("收尾").terminate())
     }
 }
 
-#[test]
-fn all_terminate_tools_end_turn_without_another_model_call() {
+#[tokio::test]
+async fn all_terminate_tools_end_turn_without_another_model_call() {
     // 只准备一个工具回复：若 terminate 没生效，loop 会再次请求模型并因脚本为空而 panic。
     let model = ScriptedModel::new(vec![Ok(call_reply("c1", "finish", "{}"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(TerminateTool))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("做完就停"), RunOutcome::Completed);
+    assert_eq!(agent.run("做完就停").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 1);
 }
 
@@ -604,13 +695,13 @@ impl Tool for ContextTool {
         "note"
     }
 
-    fn run(&self, _arguments: &str) -> Result<ToolOutput, String> {
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
         Ok(ToolOutput::ok("已记录").with_context("附加上下文：文件编码是 GBK"))
     }
 }
 
-#[test]
-fn tool_additional_context_is_injected_into_next_step() {
+#[tokio::test]
+async fn tool_additional_context_is_injected_into_next_step() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "note", "{}")),
         Ok(final_reply("知道编码了")),
@@ -619,7 +710,7 @@ fn tool_additional_context_is_injected_into_next_step() {
         .tool(Box::new(ContextTool))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("记一下"), RunOutcome::Completed);
+    assert_eq!(agent.run("记一下").await, RunOutcome::Completed);
 
     let seen = model.seen.borrow();
     assert_eq!(seen.len(), 2);
@@ -641,8 +732,8 @@ fn temp_journal(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("fasthi_{tag}_{}_{nanos}.jsonl", std::process::id()))
 }
 
-#[test]
-fn journal_writes_versioned_lines_and_replays_on_reopen() {
+#[tokio::test]
+async fn journal_writes_versioned_lines_and_replays_on_reopen() {
     let path = temp_journal("replay");
 
     {
@@ -655,7 +746,7 @@ fn journal_writes_versioned_lines_and_replays_on_reopen() {
             .sleeper(Box::new(NoSleep))
             .journal(&path, "run-1")
             .unwrap();
-        assert_eq!(agent.run("看下 a.txt"), RunOutcome::Completed);
+        assert_eq!(agent.run("看下 a.txt").await, RunOutcome::Completed);
     }
 
     let raw = std::fs::read_to_string(&path).unwrap();
@@ -678,7 +769,7 @@ fn journal_writes_versioned_lines_and_replays_on_reopen() {
     assert_eq!(count, line_count);
     assert_eq!(agent.ledger.records().last().unwrap().seq, count as u64 - 1);
 
-    assert_eq!(agent.run("再问一句"), RunOutcome::Completed);
+    assert_eq!(agent.run("再问一句").await, RunOutcome::Completed);
     let raw2 = std::fs::read_to_string(&path).unwrap();
     assert!(
         raw2.contains("\"run\":\"run-2\""),
@@ -688,8 +779,8 @@ fn journal_writes_versioned_lines_and_replays_on_reopen() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[test]
-fn reopen_journal_runs_cold_recovery_once_and_persists() {
+#[tokio::test]
+async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     let path = temp_journal("recover");
 
     // 模拟崩溃：工具已开始但没有结果，轮次也没有结束事件。
@@ -705,8 +796,10 @@ fn reopen_journal_runs_cold_recovery_once_and_persists() {
                 id: "c9".to_string(),
                 name: "count_lines".to_string(),
                 arguments: "{}".to_string(),
+                thought_signature: None,
             }],
             stop: Stop::ToolCalls,
+            reasoning: vec![],
         });
         agent.ledger.append(Event::ToolStarted {
             call_id: "c9".to_string(),
@@ -720,7 +813,7 @@ fn reopen_journal_runs_cold_recovery_once_and_persists() {
         .sleeper(Box::new(NoSleep))
         .journal(&path, "recovery")
         .unwrap();
-    assert_eq!(agent.run("新任务"), RunOutcome::Completed);
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
 
     let c9_results = agent
         .ledger
@@ -787,8 +880,8 @@ impl Decider for ScriptedDecider {
     }
 }
 
-#[test]
-fn bare_continue_is_honored_only_once_even_if_decider_keeps_asking() {
+#[tokio::test]
+async fn bare_continue_is_honored_only_once_even_if_decider_keeps_asking() {
     let model = ScriptedModel::new(vec![
         Ok(final_reply("第一次说完")),
         Ok(final_reply("第二次说完")),
@@ -801,12 +894,12 @@ fn bare_continue_is_honored_only_once_even_if_decider_keeps_asking() {
         ])))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("继续试试"), RunOutcome::Completed);
+    assert_eq!(agent.run("继续试试").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2, "无消息裸续步每轮最多兑现一次");
 }
 
-#[test]
-fn decider_injected_message_enters_next_request() {
+#[tokio::test]
+async fn decider_injected_message_enters_next_request() {
     let model = ScriptedModel::new(vec![
         Ok(final_reply("初步回答")),
         Ok(final_reply("补充后回答")),
@@ -817,7 +910,7 @@ fn decider_injected_message_enters_next_request() {
         )])))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("看下文件"), RunOutcome::Completed);
+    assert_eq!(agent.run("看下文件").await, RunOutcome::Completed);
 
     let seen = model.seen.borrow();
     assert_eq!(seen.len(), 2);
@@ -828,14 +921,14 @@ fn decider_injected_message_enters_next_request() {
     assert!(injected, "判官注入的内容应作为下一步用户消息进入请求");
 }
 
-#[test]
-fn system_prompt_is_passed_with_every_request() {
+#[tokio::test]
+async fn system_prompt_is_passed_with_every_request() {
     let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .system("你是测试助手")
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("你好"), RunOutcome::Completed);
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
     assert_eq!(
         model.seen.borrow()[0].system.as_deref(),
         Some("你是测试助手")
@@ -864,18 +957,21 @@ impl Admission for CancelInAdmission {
     }
 }
 
-#[test]
-fn admission_block_returns_turn_without_model_call() {
+#[tokio::test]
+async fn admission_block_returns_turn_without_model_call() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .admission(Box::new(DenyAdmission))
         .sleeper(Box::new(NoSleep));
 
-    let outcome = agent.run("敏感操作");
+    let outcome = agent.run("敏感操作").await;
     assert!(matches!(outcome, RunOutcome::Blocked { .. }));
 
     // 已认领但未入账的 turn 退回队列，不丢消息。
-    assert_eq!(agent.inbox.pop_turn().as_deref(), Some("敏感操作"));
+    assert_eq!(
+        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
+        Some("敏感操作")
+    );
     assert_eq!(model.calls(), 0);
 
     let evs = events(&agent);
@@ -893,8 +989,8 @@ fn admission_block_returns_turn_without_model_call() {
     )));
 }
 
-#[test]
-fn cancel_before_claim_records_source_and_keeps_message() {
+#[tokio::test]
+async fn cancel_before_claim_records_source_and_keeps_message() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();
     token.cancel_by(CancelSource::Parent);
@@ -903,7 +999,7 @@ fn cancel_before_claim_records_source_and_keeps_message() {
         .cancel_token(token)
         .sleeper(Box::new(NoSleep));
 
-    let outcome = agent.run("留在队列");
+    let outcome = agent.run("留在队列").await;
     assert_eq!(
         outcome,
         RunOutcome::Aborted {
@@ -911,12 +1007,15 @@ fn cancel_before_claim_records_source_and_keeps_message() {
             partial: String::new(),
         }
     );
-    assert_eq!(agent.inbox.pop_turn().as_deref(), Some("留在队列"));
+    assert_eq!(
+        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
+        Some("留在队列")
+    );
     assert_eq!(model.calls(), 0);
 }
 
-#[test]
-fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
+#[tokio::test]
+async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();
     let mut agent = Agent::new(Box::new(model.clone()))
@@ -927,7 +1026,7 @@ fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
         .cancel_token(token)
         .sleeper(Box::new(NoSleep));
 
-    let outcome = agent.run("入账前取消");
+    let outcome = agent.run("入账前取消").await;
     assert_eq!(
         outcome,
         RunOutcome::Aborted {
@@ -935,7 +1034,10 @@ fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
             partial: String::new(),
         }
     );
-    assert_eq!(agent.inbox.pop_turn().as_deref(), Some("入账前取消"));
+    assert_eq!(
+        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
+        Some("入账前取消")
+    );
     assert_eq!(model.calls(), 0);
 
     let evs = events(&agent);
@@ -955,8 +1057,8 @@ fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     )));
 }
 
-#[test]
-fn runtime_context_is_recorded_once_before_first_user() {
+#[tokio::test]
+async fn runtime_context_is_recorded_once_before_first_user() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#)),
         Ok(final_reply("3 行")),
@@ -966,7 +1068,7 @@ fn runtime_context_is_recorded_once_before_first_user() {
         .runtime_context("工作目录：/tmp")
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("看下 a.txt"), RunOutcome::Completed);
+    assert_eq!(agent.run("看下 a.txt").await, RunOutcome::Completed);
 
     let evs = events(&agent);
     let ctx_count = evs
@@ -998,20 +1100,29 @@ struct OverflowCompactor {
     forced: Rc<Cell<u32>>,
 }
 
+#[async_trait::async_trait(?Send)]
 impl Compactor for OverflowCompactor {
-    fn maybe_compact(&self, _ledger: &Ledger) -> Option<(u64, String)> {
+    async fn maybe_compact(
+        &self,
+        _ledger: &Ledger,
+        _cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
         None
     }
 
-    fn compact_on_overflow(&self, ledger: &Ledger) -> Option<(u64, String)> {
+    async fn compact_on_overflow(
+        &self,
+        ledger: &Ledger,
+        _cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
         self.forced.set(self.forced.get() + 1);
         let up_to_seq = ledger.records().last().map(|r| r.seq).unwrap_or(0);
         Some((up_to_seq, "旧对话摘要".to_string()))
     }
 }
 
-#[test]
-fn context_too_long_triggers_reactive_compaction_then_retry() {
+#[tokio::test]
+async fn context_too_long_triggers_reactive_compaction_then_retry() {
     let model = ScriptedModel::new(vec![
         Err(ModelError::new(ErrorCode::ContextTooLong, "context length")),
         Ok(final_reply("压缩后回答")),
@@ -1024,7 +1135,7 @@ fn context_too_long_triggers_reactive_compaction_then_retry() {
         }))
         .sleeper(Box::new(NoSleep));
 
-    assert_eq!(agent.run("很长的任务"), RunOutcome::Completed);
+    assert_eq!(agent.run("很长的任务").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2, "超长后应压缩并重试一次");
     assert_eq!(forced.get(), 1);
 
@@ -1044,12 +1155,551 @@ fn context_too_long_triggers_reactive_compaction_then_retry() {
     ));
 }
 
-#[test]
-fn returned_steps_keep_original_order() {
+#[tokio::test]
+async fn returned_steps_keep_original_order() {
     let mut inbox = Inbox::default();
     inbox.push_step("a");
     inbox.push_step("b");
     let steps = inbox.drain_steps();
     inbox.return_steps_front(steps);
-    assert_eq!(inbox.drain_steps(), vec!["a", "b"]);
+    let steps = inbox.drain_steps();
+    assert_eq!(
+        steps.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+}
+
+/// 先吐出正文增量、再报可重试错误的模型；记录流被发起的次数。
+struct FailAfterDelta {
+    calls: Rc<Cell<u32>>,
+}
+
+impl Model for FailAfterDelta {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.calls.set(self.calls.get() + 1);
+        let items = vec![
+            ModelEvent::Start,
+            ModelEvent::TextDelta {
+                index: 0,
+                delta: "已外发的半截".into(),
+            },
+            ModelEvent::Error {
+                term: ErrorTerm::Error,
+                error: ModelError::new(ErrorCode::RateLimit, "流出中断"),
+            },
+        ];
+        Ok(stream::iter(items).boxed_local())
+    }
+}
+
+#[tokio::test]
+async fn error_after_any_delta_is_not_retried_to_avoid_duplicate_output() {
+    let calls = Rc::new(Cell::new(0));
+    let mut agent = Agent::new(Box::new(FailAfterDelta {
+        calls: calls.clone(),
+    }))
+    .sleeper(Box::new(NoSleep))
+    .retry_config(RetryConfig {
+        max_retries: 5,
+        ..RetryConfig::default()
+    });
+
+    // 即使错误码本身可重试，只要已经开始出流，就不再发起第二次请求。
+    match agent.run("你好").await {
+        RunOutcome::Failed { code, .. } => assert_eq!(code, ErrorCode::RateLimit),
+        other => panic!("期望失败结束，实际 {other:?}"),
+    }
+    assert_eq!(calls.get(), 1, "已出字后的流错误不得自动重发");
+}
+
+/// 收集正文增量的界面出口。
+#[derive(Clone, Default)]
+struct CollectSink {
+    texts: Rc<RefCell<Vec<String>>>,
+}
+
+impl StreamSink for CollectSink {
+    fn on_event(&mut self, event: &ModelEvent) {
+        if let ModelEvent::TextDelta { delta, .. } = event {
+            self.texts.borrow_mut().push(delta.clone());
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_deltas_are_forwarded_to_sink_in_order() {
+    let sink = CollectSink::default();
+    let model = ScriptedModel::new(vec![Ok(final_reply("完整回答"))]);
+    let mut agent = Agent::new(Box::new(model))
+        .sleeper(Box::new(NoSleep))
+        .event_sink(Box::new(sink.clone()));
+
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
+    assert_eq!(sink.texts.borrow().join(""), "完整回答");
+}
+
+// ---------- 工具并发、进度与 loop 生命周期事件 ----------
+
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+
+/// 记录执行期最大同时在跑的工具数，并回报一次进度。
+struct ConcurrencyTool {
+    active: Arc<AtomicI32>,
+    max_active: Arc<AtomicI32>,
+}
+
+impl Tool for ConcurrencyTool {
+    fn name(&self) -> &str {
+        "concurrency_tool"
+    }
+
+    fn run(&self, _arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        ctx.progress("halfway");
+        let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(current, Ordering::SeqCst);
+        // 留出重叠窗口，让串行 / 并行的最大并发差异稳定显现。
+        std::thread::sleep(Duration::from_millis(200));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(ToolOutput::ok("done"))
+    }
+}
+
+/// 收集 loop 生命周期事件的粗粒度标签。
+#[derive(Default)]
+struct LoopCollect {
+    tags: Rc<RefCell<Vec<String>>>,
+}
+
+fn event_tag(event: &LoopEvent) -> String {
+    match event {
+        LoopEvent::RunStarted => "run_start".to_string(),
+        LoopEvent::RunEnded { .. } => "run_end".to_string(),
+        LoopEvent::ToolProgress { call_id, text, .. } => {
+            format!("progress:{call_id}:{text}")
+        }
+        LoopEvent::Recorded { event, .. } => match event {
+            Event::TurnStarted { .. } => "turn_started".to_string(),
+            Event::StepStarted { .. } => "step_started".to_string(),
+            Event::ToolStarted { call_id } => format!("started:{call_id}"),
+            Event::ToolResult { call_id, .. } => format!("result:{call_id}"),
+            Event::StepEnded { .. } => "step_ended".to_string(),
+            Event::TurnEnded { .. } => "turn_ended".to_string(),
+            _ => "record_other".to_string(),
+        },
+    }
+}
+
+impl LoopSink for LoopCollect {
+    fn on_loop_event(&mut self, event: &LoopEvent) {
+        self.tags.borrow_mut().push(event_tag(event));
+    }
+}
+
+#[tokio::test]
+async fn parallel_tools_run_concurrently_keep_order_and_emit_progress() {
+    let active = Arc::new(AtomicI32::new(0));
+    let max_active = Arc::new(AtomicI32::new(0));
+    let loop_sink = LoopCollect::default();
+    let tags = loop_sink.tags.clone();
+
+    let model = ScriptedModel::new(vec![
+        Ok(AssistantReply {
+            text: None,
+            calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "concurrency_tool".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "concurrency_tool".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                },
+            ],
+            stop: Stop::ToolCalls,
+            reasoning: vec![],
+        }),
+        Ok(final_reply("都完成了")),
+    ]);
+
+    let mut agent = Agent::new(Box::new(model))
+        .tool(Box::new(ConcurrencyTool {
+            active: active.clone(),
+            max_active: max_active.clone(),
+        }))
+        .tool_execution(ToolExecutionMode::Parallel)
+        .loop_sink(Box::new(loop_sink))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("并发跑两个").await, RunOutcome::Completed);
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "并行模式下两个工具应同时在跑，实际最大并发 {}",
+        max_active.load(Ordering::SeqCst)
+    );
+
+    let tags = tags.borrow();
+    // 进度按调用实时外发。
+    assert!(tags.iter().any(|t| t == "progress:c1:halfway"));
+    assert!(tags.iter().any(|t| t == "progress:c2:halfway"));
+
+    // 结果仍按模型给出的原始顺序落账。
+    let result_pos = |id: &str| {
+        tags.iter()
+            .position(|t| t == &format!("result:{id}"))
+            .unwrap_or_else(|| panic!("缺少 {id} 结果事件"))
+    };
+    assert!(result_pos("c1") < result_pos("c2"));
+}
+
+#[tokio::test]
+async fn loop_sink_emits_full_lifecycle_in_order() {
+    let loop_sink = LoopCollect::default();
+    let tags = loop_sink.tags.clone();
+
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("3 行")),
+    ]);
+    let mut agent = Agent::new(Box::new(model))
+        .tool(Box::new(CountLines))
+        .loop_sink(Box::new(loop_sink))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("看下").await, RunOutcome::Completed);
+
+    let tags = tags.borrow();
+    let seq = [
+        "run_start",
+        "turn_started",
+        "step_started",
+        "started:c1",
+        "result:c1",
+        "step_ended",
+        "step_started",
+        "step_ended",
+        "turn_ended",
+        "run_end",
+    ];
+    let mut cursor = 0;
+    for expected in seq {
+        let pos = tags[cursor..]
+            .iter()
+            .position(|t| t == expected)
+            .unwrap_or_else(|| panic!("在 {cursor} 之后找不到 {expected}；实际 {tags:?}"));
+        cursor += pos + 1;
+    }
+}
+
+// ---------- prepare_request / prepare_next_step 钩子 ----------
+
+/// 每次请求前把思考档统一改成 High。
+struct ForceHighThinking;
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for ForceHighThinking {
+    async fn prepare_request(&mut self, _info: &RequestInfo) -> Option<HookUpdate> {
+        Some(HookUpdate {
+            options: Some(CallOptions {
+                thinking: Some(ThinkingLevel::High),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn prepare_request_can_override_thinking_level() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .turn_hooks(Box::new(ForceHighThinking))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
+    assert_eq!(
+        model.seen.borrow()[0].options.thinking,
+        Some(ThinkingLevel::High)
+    );
+}
+
+/// 被 prepare_next_step 换上的新工具。
+struct NewTool;
+
+impl Tool for NewTool {
+    fn name(&self) -> &str {
+        "new_tool"
+    }
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        Ok(ToolOutput::ok("new"))
+    }
+}
+
+/// 第一个 step 结束后整体替换工具集，并注入一条说明。
+struct SwapToolsOnce {
+    swapped: Cell<bool>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for SwapToolsOnce {
+    async fn prepare_next_step(&mut self, _info: &StepInfo) -> Option<HookUpdate> {
+        if self.swapped.get() {
+            return None;
+        }
+        self.swapped.set(true);
+
+        let mut tools = Registry::new();
+        tools.register(Box::new(NewTool));
+
+        Some(HookUpdate {
+            tools: Some(tools),
+            notes: vec!["下一步启用新工具".to_string()],
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn prepare_next_step_swaps_tools_and_declares_changes() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("换完工具后收尾")),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(Box::new(SwapToolsOnce {
+            swapped: Cell::new(false),
+        }))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("先旧工具").await, RunOutcome::Completed);
+
+    let seen = model.seen.borrow();
+    assert_eq!(seen.len(), 2);
+
+    // 第二次请求的可执行工具集已被整体替换。
+    let names: Vec<String> = seen[1].tools.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, vec!["new_tool".to_string()]);
+
+    // 变更声明与钩子 notes 都作为 Context 进入第二次请求。
+    let contexts: Vec<&str> = seen[1]
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Msg::Context(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        contexts
+            .iter()
+            .any(|t| t.contains("新增") && t.contains("new_tool")),
+        "应声明新增工具：{contexts:?}"
+    );
+    assert!(
+        contexts
+            .iter()
+            .any(|t| t.contains("移除") && t.contains("count_lines")),
+        "应声明移除工具：{contexts:?}"
+    );
+    assert!(
+        contexts.iter().any(|t| t.contains("下一步启用新工具")),
+        "钩子 notes 应作为上下文入账：{contexts:?}"
+    );
+}
+
+// ---------- 每工具 executionMode 与工具批次后裁决 ----------
+
+/// 即使全局开并行，只要工具自报串行，整批也不得并发。
+struct SerialAwareTool {
+    active: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    max_active: std::sync::Arc<std::sync::atomic::AtomicI32>,
+}
+
+impl Tool for SerialAwareTool {
+    fn name(&self) -> &str {
+        "serial_aware"
+    }
+
+    fn execution_mode(&self) -> Option<ToolExecutionMode> {
+        Some(ToolExecutionMode::Sequential)
+    }
+
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        use std::sync::atomic::Ordering;
+        let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(current, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(ToolOutput::ok("done"))
+    }
+}
+
+#[tokio::test]
+async fn tool_declaring_sequential_forces_whole_batch_serial() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+
+    let active = Arc::new(AtomicI32::new(0));
+    let max_active = Arc::new(AtomicI32::new(0));
+
+    let model = ScriptedModel::new(vec![
+        Ok(AssistantReply {
+            text: None,
+            calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "serial_aware".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "serial_aware".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                },
+            ],
+            stop: Stop::ToolCalls,
+            reasoning: vec![],
+        }),
+        Ok(final_reply("收尾")),
+    ]);
+
+    let mut agent = Agent::new(Box::new(model))
+        .tool(Box::new(SerialAwareTool {
+            active: active.clone(),
+            max_active: max_active.clone(),
+        }))
+        .tool_execution(ToolExecutionMode::Parallel)
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("跑两个").await, RunOutcome::Completed);
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "自报串行的工具必须逐个执行"
+    );
+}
+
+/// 工具批次后宿主直接收尾：结果落账，但不再请求模型。
+struct EndAfterBatch;
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for EndAfterBatch {
+    async fn after_tool_batch(&mut self, _info: &StepInfo) -> Option<BatchDecision> {
+        Some(BatchDecision::end())
+    }
+}
+
+#[tokio::test]
+async fn after_tool_batch_can_end_before_next_model_request() {
+    // 只给一次带工具的回复；若钩子没刹住，第二次请求会因脚本耗尽而失败。
+    let model = ScriptedModel::new(vec![Ok(call_reply("c1", "count_lines", "{}"))]);
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(Box::new(EndAfterBatch))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("调完工具就停").await, RunOutcome::Completed);
+    assert_eq!(model.seen.borrow().len(), 1, "不应发起第二次模型请求");
+}
+
+/// 自报 terminate 的工具（复用前文 `finish`），在批次后被钩子注入时仍要再走一步。
+struct InjectAfterBatch;
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for InjectAfterBatch {
+    async fn after_tool_batch(&mut self, _info: &StepInfo) -> Option<BatchDecision> {
+        Some(BatchDecision::inject(vec!["批次后补充".to_string()]))
+    }
+}
+
+#[tokio::test]
+async fn after_tool_batch_injection_forces_another_step_even_when_terminated() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "finish", "{}")),
+        Ok(final_reply("看到补充后收尾")),
+    ]);
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(TerminateTool))
+        .turn_hooks(Box::new(InjectAfterBatch))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("终止工具").await, RunOutcome::Completed);
+    assert_eq!(model.seen.borrow().len(), 2);
+
+    let has_injected = model.seen.borrow()[1]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Msg::User(text) if text == "批次后补充"));
+    assert!(has_injected, "注入消息应作为下一步用户输入进入第二次请求");
+}
+
+// ---------- transform_messages 请求期投影 ----------
+
+/// 只在第一次请求追加一条临时上下文；不写账本，因此第二步不应再出现。
+struct EphemeralTransform {
+    first: Cell<bool>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for EphemeralTransform {
+    async fn transform_messages(
+        &mut self,
+        mut messages: Vec<Msg>,
+        _cancel: &CancelToken,
+    ) -> Vec<Msg> {
+        if self.first.get() {
+            self.first.set(false);
+            messages.push(Msg::Context("EPHEMERAL_ONLY".to_string()));
+        }
+        messages
+    }
+}
+
+#[tokio::test]
+async fn transform_messages_affects_only_outbound_request_not_ledger() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("第二步")),
+    ]);
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(Box::new(EphemeralTransform {
+            first: Cell::new(true),
+        }))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("触发两步").await, RunOutcome::Completed);
+
+    let seen = model.seen.borrow();
+    assert_eq!(seen.len(), 2);
+
+    let first_has = seen[0]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Msg::Context(t) if t == "EPHEMERAL_ONLY"));
+    assert!(first_has, "变换应作用于第一次出站请求");
+
+    let second_has = seen[1]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Msg::Context(t) if t == "EPHEMERAL_ONLY"));
+    assert!(
+        !second_has,
+        "变换产物不得回写账本；第二次投影不应携带临时消息：{:?}",
+        seen[1].messages
+    );
 }

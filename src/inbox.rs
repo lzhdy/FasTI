@@ -9,39 +9,84 @@
 
 use std::collections::VecDeque;
 
+use crate::types::ImagePart;
+
+/// 一条用户输入：文本加可选内联图片。纯文本路径用 [`UserInput::text`] / `From<String>`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInput {
+    pub text: String,
+    pub images: Vec<ImagePart>,
+}
+
+impl UserInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn with_images(text: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        Self {
+            text: text.into(),
+            images,
+        }
+    }
+}
+
+impl From<String> for UserInput {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<&str> for UserInput {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Inbox {
-    next_turn: VecDeque<String>,
-    next_step: VecDeque<String>,
+    next_turn: VecDeque<UserInput>,
+    next_step: VecDeque<UserInput>,
 }
 
 impl Inbox {
     pub fn push_turn(&mut self, text: impl Into<String>) {
-        self.next_turn.push_back(text.into());
+        self.next_turn.push_back(UserInput::text(text));
+    }
+
+    pub fn push_turn_parts(&mut self, input: UserInput) {
+        self.next_turn.push_back(input);
     }
 
     pub fn push_step(&mut self, text: impl Into<String>) {
-        self.next_step.push_back(text.into());
+        self.next_step.push_back(UserInput::text(text));
     }
 
-    pub fn pop_turn(&mut self) -> Option<String> {
+    pub fn push_step_parts(&mut self, input: UserInput) {
+        self.next_step.push_back(input);
+    }
+
+    pub fn pop_turn(&mut self) -> Option<UserInput> {
         self.next_turn.pop_front()
     }
 
     /// 取出步边界上的全部插队消息。
-    pub fn drain_steps(&mut self) -> Vec<String> {
+    pub fn drain_steps(&mut self) -> Vec<UserInput> {
         self.next_step.drain(..).collect()
     }
 
     /// 把一条已认领但尚未入账的 turn 退回队首（步前取消 / 准入拒绝时不丢任务）。
-    pub fn return_turn_front(&mut self, text: String) {
-        self.next_turn.push_front(text);
+    pub fn return_turn_front(&mut self, input: UserInput) {
+        self.next_turn.push_front(input);
     }
 
     /// 把一批已认领但尚未入账的 step 按原顺序退回队首。
-    pub fn return_steps_front(&mut self, texts: Vec<String>) {
-        for text in texts.into_iter().rev() {
-            self.next_step.push_front(text);
+    pub fn return_steps_front(&mut self, inputs: Vec<UserInput>) {
+        for input in inputs.into_iter().rev() {
+            self.next_step.push_front(input);
         }
     }
 

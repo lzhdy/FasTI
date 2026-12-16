@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FasTI 前端需求文档 v0.2 · 休闲模式</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700;900&display=swap" />
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#ffffff; --ink:#1c1e23; --sub:#5b6169; --faint:#8a8f99;
+    --line:#e8eaed; --ok:#1a7f4b; --ok-bg:#eaf7f0; --tmp:#9a6a00; --tmp-bg:#fdf4e0;
+    --todo:#3a5bd9; --todo-bg:#eef2fe; --warn-bg:#fff8ec; --warn-line:#f0d9a8;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:"Noto Sans SC",-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.75; font-size:15px;
+  }
+  .wrap{max-width:880px; margin:0 auto; padding:40px 24px 80px;}
+  header.doc{margin-bottom:28px;}
+  h1{font-size:28px; font-weight:900; margin:0 0 8px; letter-spacing:.5px;}
+  .meta{color:var(--faint); font-size:13px;}
+  .legend{display:flex; flex-wrap:wrap; gap:8px; margin-top:16px;}
+  .tag{display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:500; white-space:nowrap;}
+  .tag.ok{color:var(--ok); background:var(--ok-bg);}
+  .tag.tmp{color:var(--tmp); background:var(--tmp-bg);}
+  .tag.todo{color:var(--todo); background:var(--todo-bg);}
+  section.card{
+    background:var(--card); border:1px solid var(--line); border-radius:14px;
+    padding:22px 26px; margin:16px 0;
+  }
+  h2{font-size:18px; font-weight:700; margin:0 0 14px; display:flex; align-items:center; gap:10px;}
+  h2 .no{color:var(--faint); font-weight:500; font-size:13px;}
+  ul.req{list-style:none; margin:0; padding:0;}
+  ul.req > li{padding:10px 0; border-top:1px dashed var(--line);}
+  ul.req > li:first-child{border-top:none; padding-top:2px;}
+  .id{color:var(--faint); font-size:12px; font-variant-numeric:tabular-nums; margin-right:8px;}
+  .say{color:var(--sub);}
+  .say b{color:var(--ink); font-weight:600;}
+  .note{
+    background:var(--warn-bg); border:1px solid var(--warn-line); border-radius:10px;
+    padding:14px 18px; color:#6b5320; font-size:14px;
+  }
+  .note ul{margin:8px 0 0; padding-left:20px;}
+  ol.todo{margin:0; padding-left:22px;}
+  ol.todo li{padding:5px 0;}
+  footer{color:var(--faint); font-size:12px; margin-top:24px; text-align:center;}
+  code.k{background:#f0f1f3; border-radius:5px; padding:1px 7px; font-size:13px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="doc">
+    <h1>FasTI 前端需求文档 <span style="font-size:16px;color:var(--faint);font-weight:500;">v0.2</span></h1>
+    <div class="meta">范围：休闲模式 · 语音桌宠　|　更新日期：2026-12-16　|　状态：持续补充中</div>
+    <div class="legend">
+      <span class="tag ok">已确认＝你明确说的</span>
+      <span class="tag tmp">暂定＝助手补的默认，可改</span>
+      <span class="tag todo">待补＝还没定 / 还没讲</span>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2><span class="no">0</span>这份文档写什么</h2>
+    <ul class="req">
+      <li>只描述<b>前端看得见、点得到、听得见</b>的界面、交互与反馈要求。</li>
+      <li>不写后端实现、模型协议、数据存储或技术选型；“需要桌面客户端能力”的部分仅在第 8 节标注边界。</li>
+      <li>标 <span class="tag tmp">暂定</span> 的是助手给的默认建议，<b>不是你已经确定的规则</b>，你一句话即可改。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">1</span>产品形态</h2>
+    <ul class="req">
+      <li><span class="id">F-01</span><span class="tag ok">已确认</span> 程序有多种模式，正常进入时为<b>休闲模式</b>。</li>
+      <li><span class="id">F-02</span><span class="tag ok">已确认</span> 休闲模式<b>没有固定应用窗口</b>，整个桌面就是程序的运行空间。</li>
+      <li><span class="id">F-03</span><span class="tag ok">已确认</span> 可连接多个模型；每个模型化身一个<b>桌宠</b>，在桌面自由活动。</li>
+      <li><span class="id">F-04</span><span class="tag todo">待补</span> 除休闲模式外还有哪些模式、彼此如何切换。</li>
+      <li><span class="id">F-05</span><span class="tag todo">待补</span> 多个模型从哪里添加 / 连接 / 配置；模型与桌宠的名字、形象、声音如何对应（这部分可能放在非休闲的设置界面里）。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">2</span>唯一操作入口：麦克风键</h2>
+    <ul class="req">
+      <li><span class="id">F-10</span><span class="tag ok">已确认</span> 界面上只有<b>一个按键</b>：打开麦克风开始喊话。</li>
+      <li><span class="id">F-11</span><span class="tag ok">已确认</span> <b>不做</b>点选桌宠、选中高亮、鼠标拖拽移动等点击式操作；对桌宠的选择和控制都通过语音完成。</li>
+      <li><span class="id">F-12</span><span class="tag todo">待补</span> 这个键的手势：点一下开麦 / 再点结束，还是按住说话；键的位置与形态。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">3</span>说话对象：靠叫名字路由</h2>
+    <ul class="req">
+      <li><span class="id">F-20</span><span class="tag ok">已确认</span> 叫某只桌宠的名字，就是单独对它说；<b>名字是指定对象的唯一方式</b>，不需要点击，也不做选中高亮。</li>
+      <li><span class="id">F-21</span><span class="tag ok">已确认</span> 移动、休息等指令同样要带名字，例如“XX，到屏幕左边去”“XX，休息吧”。</li>
+      <li><span class="id">F-22</span><span class="tag ok">已确认</span> 可以对所有桌宠一起说话（广播）。</li>
+      <li><span class="id">F-23</span><span class="tag tmp">暂定</span> 一句话里<b>没有出现任何名字</b>时，先默认当作对“全体”说；也可以改成存在一个“默认主角”。此条待你拍板。</li>
+      <li><span class="id">F-24</span><span class="tag todo">待补</span> “全体”是否需要固定口令（如叫“大家”），还是不点名即全体。</li>
+      <li><span class="id">F-25</span><span class="tag todo">待补</span> 桌宠之间可以互相交流：由你撮合还是它们主动开始、聊多久、如何结束。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">4</span>语音转写与核对</h2>
+    <ul class="req">
+      <li><span class="id">F-30</span><span class="tag ok">已确认</span> 人说的话要<b>实时转成文字显示</b>，以便当场看出识别（或翻译）有没有错。</li>
+      <li><span class="id">F-31</span><span class="tag todo">待补</span> 文字显示在屏幕什么位置、是否保留对话记录、保留多久。</li>
+      <li><span class="id">F-32</span><span class="tag todo">待补</span> 纯语音操作下，发现转写错误后如何更正（例如直接说“不对，我刚才是说……”）。</li>
+      <li><span class="id">F-33</span><span class="tag todo">待补</span> 你提到的“翻译”是否还包含不同语言之间的互译；若包含，需要单独定义译文怎么展示。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">5</span>桌宠行为：移动、休息与不挡操作</h2>
+    <ul class="req">
+      <li><span class="id">F-40</span><span class="tag ok">已确认</span> 语音指令移动：例如“到屏幕左边去”，被点名的桌宠自行移动到对应位置。</li>
+      <li><span class="id">F-41</span><span class="tag ok">已确认</span> 语音指令休息：例如“休息吧”，桌宠改变形态（如虚化），降低对正常操作的遮挡和干扰。</li>
+      <li><span class="id">F-42</span><span class="tag ok">已确认</span> 桌宠在桌面自由活动，但<b>不能挡住用户正常使用电脑</b>，不应拦截对下层窗口的操作。</li>
+      <li><span class="id">F-43</span><span class="tag tmp">暂定</span> 休息 / 虚化后仍可被名字或麦克风唤醒；唤醒后恢复成什么形态待定义。</li>
+      <li><span class="id">F-44</span><span class="tag todo">待补</span> 完整的位置 / 动作 / 状态指令清单，以及活动、说话、休息等状态分别长什么样。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">6</span>回应秩序（已认可）</h2>
+    <ul class="req">
+      <li><span class="id">F-50</span><span class="tag ok">已确认</span> 同一时间只有一只桌宠发声，其余用气泡 / 字幕等方式排队或表达。</li>
+      <li><span class="id">F-51</span><span class="tag ok">已确认</span> 用户可以打断当前发言。</li>
+      <li><span class="id">F-52</span><span class="tag ok">已确认</span> 桌宠之间自行交流时，用户能看到交流内容，并能让它们停止。</li>
+      <li><span class="id">F-53</span><span class="tag todo">待补</span> 打断 / 停止用什么语音说法，是否由唯一的麦克风键兼任“停止”。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">7</span>桌面能力边界（HTML 文档做不到的部分）</h2>
+    <div class="note">
+      以下要求依赖<b>桌面客户端 / 系统权限</b>，普通浏览器网页无法真正实现。本文件只是需求说明，不代表网页原型能交付这些能力：
+      <ul>
+        <li>无固定窗口、悬浮覆盖在所有应用之上的桌面层；</li>
+        <li>桌宠以外区域的鼠标穿透，可正常操作下层软件；</li>
+        <li>程序不在前台时的全局麦克风收音 / 唤醒；</li>
+        <li>全局可用的麦克风快捷键或悬浮键；</li>
+        <li>桌宠在真实桌面上的移动与形态变化。</li>
+      </ul>
+      <div style="margin-top:10px;"><span class="tag todo">待补</span> 第一版哪些必须原生支持，哪些可以先用普通窗口或网页模拟。</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2><span class="no">8</span>待你拍板 / 补充清单</h2>
+    <ol class="todo">
+      <li>除休闲模式外的其他模式，以及怎么切换。</li>
+      <li>唯一麦克风键的手势（点按开关 / 按住说话）与位置。</li>
+      <li>不点名时默认对谁：暂定“全体”，还是设一个默认主角。</li>
+      <li>转写文字的位置、是否留历史、识别错误后怎么改。</li>
+      <li>“翻译”是否指多语言互译。</li>
+      <li>桌宠之间什么时候自己聊、聊多久、怎么停。</li>
+      <li>移动 / 休息 / 唤醒等语音指令词，以及休息和各状态的视觉形态。</li>
+      <li>多模型的配置入口，以及模型与桌宠名字、形象、声音的对应。</li>
+      <li>第一版必须具备哪些桌面原生能力。</li>
+    </ol>
+  </section>
+
+  <footer>FasTI 前端需求记录 · 仅整理用户口述与明确标注的暂定项，未确认内容不作为既定结论。</footer>
+
+</div>
+</body>
+</html>

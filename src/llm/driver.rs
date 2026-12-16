@@ -1,0 +1,217 @@
+//! 标准 HTTP+SSE 聊天协议的共用流式驱动（对应 pi 里 `iterateSseMessages` 那层）。
+//!
+//! 复用边界（核实 pi 源码后确定）：字节读取、SSE 分帧、建连 / 响应头错误分类、
+//! 块间取消、`Start` 前后的重试边界在所有“HTTP 拿文本事件流”的协议间同构，
+//! 收敛到这里一份；**请求怎么拼、每个 data 帧翻译成什么事件、如何收尾**由
+//! [`ChatProtocol`] / [`FrameDecoder`] 的各协议实现决定（OpenAI、Anthropic 各一套）。
+//!
+//! 非标准传输（AWS Bedrock SDK、Google Vertex 鉴权 + 区域端点、Cloudflare binding）
+//! 不套这个驱动，直接实现 [`crate::ports::Model`] 与 [`crate::llm::transport::HttpTransport`]。
+//! 重试仍归 [`crate::recovery`]，本驱动不重发。
+
+use std::collections::VecDeque;
+
+use futures_util::{stream::unfold, StreamExt};
+
+use crate::ports::{CancelToken, Model, ModelStream};
+use crate::types::{ErrorCode, ErrorTerm, ModelError, ModelEvent, ModelRequest};
+
+use super::sse::SseFramer;
+use super::transport::{ByteStream, HttpTransport, WireRequest};
+
+/// 一家协议的帧翻译器：吃 SSE data 负载，吐统一事件。
+///
+/// 实现自己认识结束哨兵（OpenAI 的 `[DONE]`、Anthropic 的 `message_stop`）；
+/// [`FrameDecoder::finish`] 在连接关闭时兜底，且必须幂等。
+pub trait FrameDecoder {
+    /// 处理一个已剥 `data:` 前缀的负载（可能是 `[DONE]` 这类哨兵）。
+    fn feed(&mut self, payload: &str) -> Vec<ModelEvent>;
+
+    /// 流正常关闭时产出唯一终态（Done / Error）；已终态则返回空。
+    fn finish(&mut self) -> Vec<ModelEvent>;
+}
+
+/// 一家聊天协议的请求构造与解码器工厂。
+pub trait ChatProtocol {
+    type Decoder: FrameDecoder;
+
+    /// 把内核请求翻译成线上 HTTP 请求（含鉴权头）。纯配置错误（缺密钥等）同步返回 `Err`。
+    fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError>;
+
+    /// 2xx 建连后创建一个全新的帧解码器。
+    fn decoder(&self) -> Self::Decoder;
+}
+
+/// 走标准 HTTP+SSE 的模型网关：协议 `P` 负责翻译，传输 `T` 负责字节。
+pub struct HttpChatModel<P, T> {
+    pub(crate) protocol: P,
+    pub(crate) transport: T,
+}
+
+impl<P: ChatProtocol, T: HttpTransport> HttpChatModel<P, T> {
+    pub fn new(protocol: P, transport: T) -> Self {
+        Self {
+            protocol,
+            transport,
+        }
+    }
+}
+
+impl<P: ChatProtocol, T: HttpTransport> Model for HttpChatModel<P, T> {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let wire = self.protocol.build_wire(request)?;
+        let machine = Machine {
+            transport: &self.transport,
+            cancel,
+            framer: SseFramer::new(),
+            decoder: self.protocol.decoder(),
+            phase: Phase::New(wire),
+            out: VecDeque::new(),
+        };
+        Ok(Box::pin(unfold(machine, step)))
+    }
+}
+
+enum Phase {
+    New(WireRequest),
+    Reading(ByteStream),
+    Ended,
+}
+
+struct Machine<'a, D, T> {
+    transport: &'a T,
+    cancel: &'a CancelToken,
+    framer: SseFramer,
+    decoder: D,
+    phase: Phase,
+    /// 一次 IO 推进可能产生多个事件，排队逐个产出，调用方得以在块间取消。
+    out: VecDeque<ModelEvent>,
+}
+
+impl<'a, D: FrameDecoder, T> Machine<'a, D, T> {
+    /// 喂一个完整 data 负载；返回是否已出现终态（应停止读后续字节）。
+    fn dispatch(&mut self, payload: &str) -> bool {
+        let events = self.decoder.feed(payload);
+        let terminal = events.iter().any(is_terminal);
+        self.out.extend(events);
+        terminal
+    }
+}
+
+fn is_terminal(event: &ModelEvent) -> bool {
+    matches!(event, ModelEvent::Done { .. } | ModelEvent::Error { .. })
+}
+
+fn error_event(error: ModelError) -> ModelEvent {
+    ModelEvent::Error {
+        term: ErrorTerm::Error,
+        error,
+    }
+}
+
+fn aborted_event() -> ModelEvent {
+    ModelEvent::Error {
+        term: ErrorTerm::Aborted,
+        error: ModelError::new(ErrorCode::Aborted, "模型调用被取消"),
+    }
+}
+
+async fn step<'a, D: FrameDecoder, T: HttpTransport>(
+    mut m: Machine<'a, D, T>,
+) -> Option<(ModelEvent, Machine<'a, D, T>)> {
+    // 先排空上一次 IO 已产生的事件，让调用方在块间有机会取消。
+    if let Some(event) = m.out.pop_front() {
+        return Some((event, m));
+    }
+
+    loop {
+        match std::mem::replace(&mut m.phase, Phase::Ended) {
+            Phase::Ended => return None,
+
+            Phase::New(wire) => {
+                if m.cancel.is_cancelled() {
+                    m.out.push_back(aborted_event());
+                    m.phase = Phase::Ended;
+                } else {
+                    match m.transport.send(wire).await {
+                        Err(error) => {
+                            // Start 之前：建连 / 超时类错误，恢复层可重试。
+                            m.out.push_back(error_event(error));
+                            m.phase = Phase::Ended;
+                        }
+                        Ok(response) if !(200..300).contains(&response.status) => {
+                            let mut error = ModelError::new(
+                                ErrorCode::from_http(response.status),
+                                format!("模型网关返回 HTTP {}", response.status),
+                            );
+                            if let Some(wait_ms) = response.retry_after_ms {
+                                error = error.with_retry_after(wait_ms);
+                            }
+                            m.out.push_back(error_event(error));
+                            m.phase = Phase::Ended;
+                        }
+                        Ok(response) => {
+                            // 响应头成功才算“开始出流”，先发整体 Start。
+                            m.out.push_back(ModelEvent::Start);
+                            m.phase = Phase::Reading(response.body);
+                        }
+                    }
+                }
+                if let Some(event) = m.out.pop_front() {
+                    return Some((event, m));
+                }
+            }
+
+            Phase::Reading(mut body) => {
+                // 块间取消：不再读下一块，已聚合内容由上层 aborted 收口。
+                if m.cancel.is_cancelled() {
+                    m.out.push_back(aborted_event());
+                    m.phase = Phase::Ended;
+                    return m.out.pop_front().map(|e| (e, m));
+                }
+
+                match body.next().await {
+                    None => {
+                        // 连接关闭：冲出最后一个无换行帧，再让协议兜底收尾（幂等）。
+                        if let Some(last) = m.framer.finish() {
+                            m.dispatch(&last);
+                        }
+                        m.out.extend(m.decoder.finish());
+                        m.phase = Phase::Ended;
+                    }
+                    Some(Err(error)) => {
+                        // 已发 Start：出流后的传输错误不自动重发。
+                        m.out.push_back(error_event(error));
+                        m.phase = Phase::Ended;
+                    }
+                    Some(Ok(bytes)) => {
+                        let payloads = m.framer.push(&bytes);
+                        let mut terminal = false;
+                        for payload in payloads {
+                            if m.dispatch(&payload) {
+                                terminal = true;
+                            }
+                        }
+                        m.phase = if terminal {
+                            Phase::Ended
+                        } else {
+                            Phase::Reading(body)
+                        };
+                    }
+                }
+
+                if let Some(event) = m.out.pop_front() {
+                    return Some((event, m));
+                }
+                if let Phase::Ended = m.phase {
+                    return None;
+                }
+                // 本块只有心跳 / 空帧且仍在 Reading：继续读下一块。
+            }
+        }
+    }
+}
