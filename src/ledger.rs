@@ -110,12 +110,28 @@ impl Ledger {
         let mut next_seq = 0u64;
 
         if path.exists() {
-            let text = fs::read_to_string(path)?;
-            for (idx, raw) in text.lines().enumerate() {
+            let bytes = fs::read(path)?;
+            // 换行是一行的提交边界：末尾没有换行说明最后一次写入在换行 / flush
+            // 完成前崩溃，按 pi JSONL `readLines` 口径在可写打开时截掉这段撕裂尾行。
+            let valid_len = complete_prefix_len(&bytes);
+            if valid_len < bytes.len() {
+                let trunc = OpenOptions::new().write(true).open(path)?;
+                trunc.set_len(valid_len as u64)?;
+                trunc.sync_all()?;
+            }
+            let text = std::str::from_utf8(&bytes[..valid_len]).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} 完整行不是合法 UTF-8：{e}", path.display()),
+                )
+            })?;
+            for (idx, raw) in text.split('\n').enumerate() {
                 if raw.trim().is_empty() {
                     continue;
                 }
                 let line: JournalLine<Event> = serde_json::from_str(raw).map_err(|e| {
+                    // 能走到这里的行都以换行闭合；闭合行损坏属于更严重的问题，
+                    // fail-closed 报错，不按撕裂尾行静默丢弃（对齐 pi JsonlCorruptionError）。
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("{} 第 {} 行无法解析：{e}", path.display(), idx + 1),
@@ -151,10 +167,14 @@ impl Ledger {
                 run: self.run_id.clone(),
                 event: &event,
             };
-            // 序列化失败属于程序缺陷；写盘 / flush 失败按存储致命错误处理，不静默丢账。
+            // 序列化失败属于程序缺陷；写盘 / flush / fsync 失败按存储致命错误处理，不静默丢账。
+            // 先 flush 把 BufWriter 缓冲推入内核，再 sync_all 落盘；append 返回即视为已持久确认，
+            // 对应 004“先持久再发布”。当前单文件事件频率低，逐事件 fsync 的代价可接受；
+            // 接 SQLite 后改由事务提交点统一 fsync（pi durable 即由 SQLite 事务 / 可选 JSONL fsync 负责）。
             serde_json::to_writer(writer.by_ref(), &line).expect("账本事件序列化失败");
             writer.write_all(b"\n").expect("账本追加写盘失败");
             writer.flush().expect("账本 flush 失败");
+            writer.get_ref().sync_all().expect("账本 fsync 失败");
         }
 
         self.records.push(Record { seq, event });
@@ -268,6 +288,19 @@ impl Ledger {
     }
 }
 
+/// 返回以换行闭合的完整前缀长度。末尾若不是换行，最后一行视为未闭合的撕裂写入，
+/// 回退到最后一个换行之后；整个文件没有换行时返回 0（全部是未完成尾行）。
+fn complete_prefix_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
+        return bytes.len();
+    }
+    bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -319,5 +352,93 @@ mod tests {
                 images: vec![]
             }
         );
+    }
+
+    fn temp_journal(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "fasti-ledger-{}-{nanos}-{tag}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn torn_unterminated_tail_is_truncated_and_journal_continues() {
+        let path = temp_journal("torn");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("一".into()));
+            ledger.append(Event::User("二".into()));
+        }
+        // 崩溃在最后一行的换行 / flush 完成前：追加一段没有换行的残缺 JSON。
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            use std::io::Write;
+            f.write_all(br#"{"v":1,"seq":2,"event":{"User":"half"#)
+                .unwrap();
+        }
+
+        let mut recovered = Ledger::open(&path, "recovery").unwrap();
+        assert_eq!(recovered.records().len(), 2);
+        assert_eq!(recovered.records()[0].seq, 0);
+        assert_eq!(recovered.records()[1].seq, 1);
+
+        // 截断后续号从 2 继续，新行完整可解析。
+        let seq = recovered.append(Event::User("三".into()));
+        assert_eq!(seq, 2);
+        drop(recovered);
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            serde_json::from_str::<JournalLine<Event>>(line).unwrap();
+        }
+        assert!(lines[2].contains("三"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_without_any_newline_resets_to_empty_prefix() {
+        let path = temp_journal("only-torn");
+        fs::write(&path, br#"{"v":1,"seq":0"#).unwrap();
+
+        let mut ledger = Ledger::open(&path, "recovery").unwrap();
+        assert!(ledger.records().is_empty());
+        assert_eq!(ledger.append(Event::User("新".into())), 0);
+        drop(ledger);
+
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("新"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_closed_line_fails_closed_instead_of_truncation() {
+        let path = temp_journal("corrupt");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("好".into()));
+        }
+        // 已用换行闭合但内容损坏：不是撕裂尾行，必须报错而不是静默丢弃。
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            use std::io::Write;
+            f.write_all(b"this-is-not-json-but-terminated\n").unwrap();
+        }
+
+        let err = Ledger::open(&path, "recovery").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = fs::remove_file(&path);
     }
 }
