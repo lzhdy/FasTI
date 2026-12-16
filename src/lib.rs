@@ -17,6 +17,7 @@ pub mod ledger;
 pub mod llm;
 pub mod ports;
 pub mod recovery;
+pub mod store;
 pub mod tools;
 pub mod types;
 
