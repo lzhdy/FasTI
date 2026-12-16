@@ -1,0 +1,62 @@
+{
+  "schema": "fasthi.pi_family_overrides.v1",
+  "source": "pi packages/ai/catalog/families/*.ts 与 catalog/providers/*.ts 的手写修正。models.dev 只提供通用能力，厂商家族的兼容开关由 pi 按模型 id 二次修正；本表只收录 FasTI 当前翻译器已有对应开关、可离线消费的部分。",
+  "anthropic": {
+    "force_adaptive": {
+      "source_ref": "catalog/families/anthropic.ts:41-67,105-107；catalog/providers/fireworks.ts ADAPTIVE_THINKING_FALLBACK_MODELS（其它托管商按 effort 元数据判定，不复制易变名单）",
+      "any_contains": [
+        "opus-4-6",
+        "opus-4.6",
+        "opus-4-7",
+        "opus-4.7",
+        "opus-4-8",
+        "opus-4.8",
+        "opus-5",
+        "opus.5",
+        "sonnet-4-6",
+        "sonnet-4.6",
+        "sonnet-5",
+        "sonnet.5",
+        "haiku-5",
+        "haiku.5",
+        "fable-5",
+        "mythos-5"
+      ],
+      "all_contains": [
+        ["~anthropic/claude-", "-latest"]
+      ],
+      "note": "id 子串匹配（大小写不敏感）。命中则 thinking 走 {type:\"adaptive\"}+output_config.effort，而非 budget_tokens。OpenRouter 的 ~anthropic/claude-*-latest 用 all_contains 表达 pi 正则 /^~anthropic\\/claude-[a-z]+-latest$/ 的稳定前后缀。"
+    },
+    "thinking_level_reference": {
+      "source_ref": "catalog/families/anthropic.ts:94-102,136-143",
+      "status": "reference_only_not_wired",
+      "reason": "MAX_EFFORT_ONLY / XHIGH_AND_MAX_EFFORT 的 xhigh/max 开放与 cannotTurnThinkingOff 的 off:null 依赖 pi 运行时读取 models.dev canonical 条目的 reasoning toggle；档位主数据已由 data/model-capabilities.json 的 effort 表达，剩余的‘禁止关闭思考’需在能力管道补 toggle 归一后再合并，此处不按猜测的模型范围硬接。",
+      "claude_55_levels": {
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      }
+    }
+  },
+  "openai_responses": {
+    "cache": {
+      "source_ref": "src/api/openai-responses.ts:93-138,356-366；catalog/providers/openai.ts:122",
+      "long_retention_default": true,
+      "explicit_mode_when": "model.cost.cacheWrite > 0；抽取脚本已将正缓存写价归一为 model-capabilities.json 的 supports_explicit_cache=true",
+      "wire": {
+        "legacy_long": "cache=long 且支持长保留且未开显式模式 -> prompt_cache_retention=\"24h\"",
+        "explicit_none": "显式 cache=none -> prompt_cache_options={mode:\"explicit\"}",
+        "explicit_long": "cache=long 且支持长保留 -> prompt_cache_options={ttl:\"30m\"}"
+      }
+    }
+  },
+  "not_wired_families": [
+    {"file": "families/openai.ts", "reason": "长上下文阶梯定价、OPENAI_STANDARD_COSTS、tool_search/additional_tools 模型集合、决策 API 定价：属计费与尚未实现的动态工具加载，当前 loop/翻译器无消费点。"},
+    {"file": "families/deepseek.ts", "reason": "已接线：requiresReasoningContentOnAssistantMessages（provider=deepseek 或 baseURL 含 deepseek.com）经 family_overrides::requires_reasoning_content 落到 OpenAiCompat.reasoning_replay_field=reasoning_content，空串兜底仅对能力表 reasoning=true 的模型开启。未接线：V4 分档 effort 词表（high/max，flash 的 low）与 thinkingFormat=deepseek 的请求侧特殊参数，仍由 ThinkingCapability/默认不发 reasoning_effort 承接。"},
+    {"file": "families/google.ts", "reason": "Gemini 主版本/思考形态判定已实现为 google::uses_google_thinking_level（Level vs Budget 纯规则，含测试）；但 factory 的 Google 分支尚未按模型 id 自动设置 GoogleCompat.thinking，当前仍需显式 compat，故端到端自动选择未生效。"},
+    {"file": "families/kimi.ts", "reason": "已接线：Kimi K3（锚定 id 正则）的 reasoning_content 历史回传，同 deepseek 开关。未接线：K3 supportsReasoningEffort 与 K2 thinkingFormat=deepseek 的请求侧差异、max_tokens 字段/strict mode/store 等 compat，当前由装配层默认值承接。"}
+  ]
+}

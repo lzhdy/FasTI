@@ -1,0 +1,31 @@
+{
+  "schema": "fasthi.modelsdev_aliases.v1",
+  "source": "pi packages/ai/catalog/providers/*.ts 中 modelsDevModels(ctx, \"<源 id>\") 与各 token-plan 工厂调用；仅收录已在 https://models.dev/experimental/v2.0/api.json 核实存在的源。",
+  "note": "键是 FasTI/pi 通讯录 provider id，值是 models.dev v2 的 provider key。订阅/聚合 plan 与主站可能共用同一上游目录，差异在鉴权与 baseUrl（由 data/pi-providers.json 与外层凭证表达），不在能力数据。",
+  "aliases": {
+    "ant-ling": "bailing",
+    "fireworks": "fireworks-ai",
+    "together": "togetherai",
+    "kimi-coding": "kimi-code-plan-global",
+    "zai-coding-cn": "zhipuai-coding-plan",
+    "qwen-token-plan": "alibaba-token-plan",
+    "qwen-token-plan-individual": "alibaba-token-plan",
+    "qwen-token-plan-cn": "alibaba-token-plan-cn",
+    "qwen-token-plan-individual-cn": "alibaba-token-plan-cn",
+    "vercel-ai-gateway": "vercel"
+  },
+  "inline_only": {
+    "openai-codex": {
+      "reason": "pi catalog/providers/openai-codex.ts 用内联模型目录 + ChatGPT OAuth 专用鉴权与 openai-codex-responses 协议，models.dev 无同名/等价公开源；不臆造能力数值。",
+      "source_ref": "catalog/providers/openai-codex.ts:47-56"
+    },
+    "google-ai-ultra": {
+      "reason": "pi catalog/providers/google-ai-ultra.ts 用内联模型目录 + google-interactions 协议；models.dev 无 ultra 订阅源。",
+      "source_ref": "catalog/providers/google-ai-ultra.ts:42-51"
+    },
+    "typesafe": {
+      "reason": "models.dev 的 typesafe 条目模型 type 非 chat（4 个模型均被 type==chat 过滤），pi 另含内联 jev 模型；当前无 chat 能力可抽取。",
+      "source_ref": "catalog/providers/typesafe.ts"
+    }
+  }
+}
