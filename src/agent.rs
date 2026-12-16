@@ -293,8 +293,8 @@ impl Agent {
         }
     }
 
-    /// 追加一条账本事实并把同一事件实时广播给 loop 出口。
-    fn record(&mut self, event: Event) {
+    /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
+    fn record(&mut self, event: Event) -> u64 {
         let seq = self.ledger.append(event);
         if let Some(record) = self.ledger.records().last() {
             self.loop_sink.on_loop_event(&LoopEvent::Recorded {
@@ -302,6 +302,7 @@ impl Agent {
                 event: record.event.clone(),
             });
         }
+        seq
     }
 
     /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
@@ -357,15 +358,15 @@ impl Agent {
         }
     }
 
-    /// 把一条已认领的用户输入入账：无图走纯文本事件，有图走多模态事件。
-    fn record_user_input(&mut self, input: UserInput) {
+    /// 把一条已认领的用户输入入账，返回该用户条目在账本中的序号。
+    fn record_user_input(&mut self, input: UserInput) -> u64 {
         if input.images.is_empty() {
-            self.record(Event::User(input.text));
+            self.record(Event::User(input.text))
         } else {
             self.record(Event::UserParts {
                 text: input.text,
                 images: input.images,
-            });
+            })
         }
     }
 
@@ -394,6 +395,8 @@ impl Agent {
         let mut first_user = Some(first_user);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
         let mut bare_continue_used = false;
+        // 本 turn 首条用户入账序号，跨多个 step 保持，结算时回填 Submission.entry_seq。
+        let mut first_entry_seq: Option<u64> = None;
 
         loop {
             // 认领：先取空插队消息，第一步再带上本 turn 的输入。
@@ -426,7 +429,14 @@ impl Agent {
                 self.record(Event::Inbox(InboxEvent::StepOpened));
             }
             let exit = self
-                .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
+                .run_step(
+                    turn,
+                    step,
+                    turn_text,
+                    step_texts,
+                    &mut bare_continue_used,
+                    &mut first_entry_seq,
+                )
                 .await;
             self.record(Event::StepEnded { turn, step });
 
@@ -438,8 +448,7 @@ impl Agent {
                         self.record(Event::Inbox(InboxEvent::Settled {
                             id,
                             outcome: Self::settle_outcome(&outcome),
-                            // entry_seq 回填（关联本 turn 首条 User 入账序号）留下一刀。
-                            entry_seq: None,
+                            entry_seq: first_entry_seq,
                         }));
                     }
                     return outcome;
@@ -473,6 +482,7 @@ impl Agent {
         turn_text: Option<UserInput>,
         step_texts: Vec<UserInput>,
         bare_continue_used: &mut bool,
+        first_entry_seq: &mut Option<u64>,
     ) -> StepExit {
         // 认领的消息只在入账后进入事实源；模型重试发生在调用内部，不会重入这里重复写。
         // 每个 turn 的第一步先落一次运行时上下文（时间 / 目录 / 环境），再落用户消息。
@@ -483,7 +493,8 @@ impl Agent {
                     text: context,
                 });
             }
-            self.record_user_input(input);
+            // 仅首步携带 turn 输入；把该 User 条目序号回传给结算事件做 entry_seq。
+            *first_entry_seq = Some(self.record_user_input(input));
         }
         for input in step_texts {
             self.record_user_input(input);

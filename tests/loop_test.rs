@@ -1808,7 +1808,18 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
         sub.status,
         FlowStatus::Settled(SettleOutcome::Answered)
     ));
-    assert_eq!(sub.entry_seq, None, "entry_seq 回填留下一刀");
+    let entry_seq = sub.entry_seq.expect("首条 User 入账序号应回填到结算");
+    let entry_event = &agent
+        .ledger
+        .records()
+        .iter()
+        .find(|r| r.seq == entry_seq)
+        .unwrap()
+        .event;
+    assert!(
+        matches!(entry_event, Event::User(text) if text == "你好"),
+        "entry_seq 应指向本 turn 的 User 入账事件，实际 {entry_event:?}"
+    );
 }
 
 #[tokio::test]
@@ -1828,5 +1839,6 @@ async fn blocked_turn_returns_claim_and_stays_queued_in_flow() {
     assert_eq!(flow.submissions.len(), 1);
     let sub = flow.submissions.values().next().unwrap();
     assert!(matches!(sub.status, FlowStatus::Queued));
+    assert_eq!(sub.entry_seq, None, "未开步入账不应有 entry_seq");
     assert_eq!(flow.turn, vec![sub.id]);
 }
