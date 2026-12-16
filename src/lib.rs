@@ -17,6 +17,7 @@ pub mod ledger;
 pub mod llm;
 pub mod ports;
 pub mod recovery;
+pub mod tools;
 pub mod types;
 
 pub use agent::{Agent, RunOutcome};
@@ -32,6 +33,7 @@ pub use ports::{
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
+pub use tools::ReadFile;
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
     ModelError, ModelEvent, ModelRequest, Msg, ReasoningBlock, Stop, ThinkingLevel, ToolCall,

@@ -1,0 +1,192 @@
+//! 端到端冒烟（不联网、不要密钥）：
+//! 脚本 HTTP 传输按请求次数回放两段 OpenAI 兼容 SSE——
+//! 第一次模型要求调用 `read_file`，内核真的执行工具并把结果回灌，
+//! 第二次模型基于文件内容给出最终答复；全程落 JSONL 账本并可重放。
+//!
+//! 这验证的是“协议解码 → agent 工具批次 → 上下文投影 → 线上请求体 → 账本”
+//! 整条装配，而不只是单个翻译函数。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures_util::stream;
+
+use fasthi_loop::llm::{
+    build_static, HttpTransport, Protocol, ProviderInfo, StaticBuild, WireRequest, WireResponse,
+};
+use fasthi_loop::*;
+
+const MARKER: &str = "FASTI_E2E_MARKER_7f3a";
+
+/// 按调用次序返回预制 SSE；同时记录每次请求体，供断言工具结果确实回灌。
+struct ScriptTransport {
+    call: AtomicUsize,
+    bodies: Rc<RefCell<Vec<String>>>,
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl HttpTransport for ScriptTransport {
+    async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError> {
+        let index = self.call.fetch_add(1, Ordering::SeqCst);
+        self.bodies.borrow_mut().push(request.body);
+        let bytes = if index == 0 {
+            self.first.clone()
+        } else {
+            self.second.clone()
+        };
+        Ok(WireResponse {
+            status: 200,
+            retry_after_ms: None,
+            body: Box::pin(stream::iter(vec![Ok(bytes)])),
+        })
+    }
+}
+
+fn sse(frames: &[serde_json::Value]) -> Vec<u8> {
+    let mut raw = String::new();
+    for frame in frames {
+        raw.push_str("data: ");
+        raw.push_str(&frame.to_string());
+        raw.push_str("\n\n");
+    }
+    raw.push_str("data: [DONE]\n\n");
+    raw.into_bytes()
+}
+
+fn tool_call_sse(path: &str) -> Vec<u8> {
+    let arguments = serde_json::json!({ "path": path }).to_string();
+    sse(&[
+        serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": arguments }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        serde_json::json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+        }),
+    ])
+}
+
+fn final_text_sse(text: &str) -> Vec<u8> {
+    sse(&[
+        serde_json::json!({
+            "choices": [{
+                "delta": { "role": "assistant", "content": text },
+                "finish_reason": null
+            }]
+        }),
+        serde_json::json!({
+            "choices": [{ "delta": {}, "finish_reason": "stop" }]
+        }),
+    ])
+}
+
+#[tokio::test]
+async fn http_model_runs_real_read_file_tool_and_replays_journal() {
+    let dir = std::env::temp_dir();
+    let unique = format!(
+        "fasti_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let file_path = dir.join(format!("{unique}.txt"));
+    let journal_path = dir.join(format!("{unique}.jsonl"));
+    std::fs::write(&file_path, format!("{MARKER} 第一行\n第二行\n")).unwrap();
+
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let transport = ScriptTransport {
+        call: AtomicUsize::new(0),
+        bodies: bodies.clone(),
+        first: tool_call_sse(file_path.to_str().unwrap()),
+        second: final_text_sse("LINES=2"),
+    };
+
+    // 手工构造一个 OpenAI 兼容 provider 目录条目（不读 pi-providers.json）。
+    let provider = ProviderInfo {
+        id: "mock-openai".to_string(),
+        name: None,
+        base_url: Some("http://mock.local/v1".to_string()),
+        env: Vec::new(),
+        api: Some("openAICompletions".to_string()),
+        apis: Vec::new(),
+        auth_kind: "env_api_key".to_string(),
+        source: "e2e-test".to_string(),
+    };
+    let model = build_static(
+        StaticBuild::new(&provider, "mock-model")
+            .api_key("test-key")
+            .protocol(Protocol::OpenAiCompletions),
+        transport,
+    )
+    .expect("装配 OpenAI 兼容模型");
+
+    let mut agent = Agent::new(model)
+        .tool(Box::new(ReadFile))
+        .journal(&journal_path, "e2e-run")
+        .expect("打开账本");
+
+    let outcome = agent.run("读一下这个文件有几行").await;
+    assert!(
+        matches!(outcome, RunOutcome::Completed),
+        "预期正常完成，实际 {outcome:?}"
+    );
+
+    // 第二次请求体必须把 read_file 的工具结果按 tool 消息回灌给模型。
+    let sent = bodies.borrow();
+    assert_eq!(sent.len(), 2, "应发生两次模型请求（工具前 + 工具后）");
+    assert!(
+        sent[1].contains(MARKER),
+        "第二轮请求体应包含文件内容作为工具结果：{}",
+        sent[1]
+    );
+    assert!(
+        sent[1].contains("\"role\":\"tool\""),
+        "工具结果应为 tool 角色消息"
+    );
+    drop(sent);
+
+    // 账本可重放，且工具开始 / 结果 / 最终答复成对落账。
+    let ledger = Ledger::open(&journal_path, "verify").expect("重开账本");
+    let mut started = false;
+    let mut result_ok = false;
+    let mut final_answer = false;
+    for record in ledger.records() {
+        match &record.event {
+            Event::ToolStarted { call_id } if call_id == "call_1" => started = true,
+            Event::ToolResult {
+                call_id,
+                is_error,
+                content,
+            } if call_id == "call_1" => {
+                assert!(!is_error, "读文件不应是错误结果：{content}");
+                assert!(content.contains(MARKER));
+                result_ok = true;
+            }
+            Event::Assistant {
+                text: Some(text), ..
+            } if text.contains("LINES=2") => final_answer = true,
+            _ => {}
+        }
+    }
+    assert!(started, "缺少 ToolStarted");
+    assert!(result_ok, "缺少配对的成功 ToolResult");
+    assert!(final_answer, "缺少模型最终答复");
+
+    let _ = std::fs::remove_file(&file_path);
+    let _ = std::fs::remove_file(&journal_path);
+}
