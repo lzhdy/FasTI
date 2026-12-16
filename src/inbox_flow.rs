@@ -28,6 +28,9 @@ pub enum InboxEvent {
     StepOpened,
     /// 把尚未开步的最近认领批次整批按原序退回各队列队首。
     ReturnClaimed,
+    /// 首条用户条目已写入对话账本，立即关联其序号（不必等到结算）。
+    /// 对齐 pi：输入入账拿到 `entry.id` 后，placed 提交即挂上该关联。
+    EntryLinked { id: u64, entry_seq: u64 },
     /// 认领提交结算，并可关联入账的用户条目序号。
     Settled {
         id: u64,
@@ -112,6 +115,7 @@ impl InboxFlow {
             InboxEvent::Claimed { ids } => self.claim(ids),
             InboxEvent::StepOpened => self.open_step(),
             InboxEvent::ReturnClaimed => self.return_claimed(),
+            InboxEvent::EntryLinked { id, entry_seq } => self.link_entry(*id, *entry_seq),
             InboxEvent::Settled {
                 id,
                 outcome,
@@ -217,6 +221,38 @@ impl InboxFlow {
         Ok(())
     }
 
+    /// 首条用户条目入账后立即关联账本序号。只允许在开步后调用：
+    /// 未开步认领的不变量是“User 尚未入账”，提前关联会破坏该恢复假设。
+    fn link_entry(&mut self, id: u64, entry_seq: u64) -> Result<(), FlowError> {
+        let sub = self
+            .submissions
+            .get_mut(&id)
+            .ok_or(FlowError::UnknownId(id))?;
+        match &sub.status {
+            FlowStatus::Claimed { opened: true } => {}
+            FlowStatus::Claimed { opened: false } => {
+                return Err(FlowError::Invalid(id, "开步前不能关联用户入账".into()))
+            }
+            other => {
+                return Err(FlowError::Invalid(
+                    id,
+                    format!("当前状态 {other:?}，不能关联入账"),
+                ))
+            }
+        }
+        if let Some(existing) = sub.entry_seq {
+            if existing != entry_seq {
+                return Err(FlowError::Invalid(
+                    id,
+                    format!("入账序号冲突：已关联 {existing}，又收到 {entry_seq}"),
+                ));
+            }
+        } else {
+            sub.entry_seq = Some(entry_seq);
+        }
+        Ok(())
+    }
+
     fn settle(
         &mut self,
         id: u64,
@@ -238,8 +274,20 @@ impl InboxFlow {
         }
         // 未开步就结算（理论上少见）时，把它移出 pending，避免残留批次。
         self.pending.retain(|x| *x != id);
+        // 关联可能在入账时已由 EntryLinked 提前写入；结算只补一致的序号，
+        // 显式 None 不得覆盖，两个都有却不一致则 fail-closed。
+        if let Some(seq) = entry_seq {
+            if let Some(existing) = sub.entry_seq {
+                if existing != seq {
+                    return Err(FlowError::Invalid(
+                        id,
+                        format!("结算序号 {seq} 与已关联入账 {existing} 不一致"),
+                    ));
+                }
+            }
+            sub.entry_seq = Some(seq);
+        }
         sub.status = FlowStatus::Settled(outcome);
-        sub.entry_seq = entry_seq;
         Ok(())
     }
 
@@ -255,9 +303,9 @@ impl InboxFlow {
     ///   用户条目尚未入账，可安全按原序退回队首重排（不产生重复模型调用）。
     /// - [`UnsettledKind::ClaimAfterStep`]：已 `StepOpened` 但未 `Settled`，
     ///   可能已发出模型请求 / 执行工具（含未知副作用），**不得自动退回重放**；
-    ///   应随中断轮闭合与工具调用恢复处理。是否已写 User 条目不能仅凭本投影判定
-    ///   （`entry_seq` 当前随 `Settled` 落账），需结合对话事件 / RunState，故此处
-    ///   只给保守的“不自动重放”结论，不声称可安全重复入账。
+    ///   应随中断轮闭合与工具调用恢复处理。若 `entry_seq` 已由 `EntryLinked`
+    ///   写入，可确认 User 已入账；仍为 `None` 时，可能崩在 User 与关联事件
+    ///   两次追加之间，需结合对话投影 / RunState 判定，不能据此断言未入账。
     pub fn unsettled(&self) -> Vec<(u64, UnsettledKind)> {
         let mut out = Vec::new();
         for (id, sub) in &self.submissions {
@@ -462,5 +510,73 @@ mod tests {
 
         // 同批 id4 已结算被排除；id3 已开步未结算，保守归类为不可自动重放。
         assert_eq!(flow.unsettled(), vec![(3, UnsettledKind::ClaimAfterStep)]);
+    }
+
+    #[test]
+    fn entry_links_right_after_open_and_survives_settle_without_seq() {
+        let mut flow = fold([input(1, "t1", "hi", QueueMode::FollowUp)]).unwrap();
+
+        // 未认领 / 未开步都不允许关联：那时 User 尚未入账。
+        assert!(flow
+            .apply(&InboxEvent::EntryLinked {
+                id: 1,
+                entry_seq: 5
+            })
+            .is_err());
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        assert!(flow
+            .apply(&InboxEvent::EntryLinked {
+                id: 1,
+                entry_seq: 5
+            })
+            .is_err());
+
+        flow.apply(&InboxEvent::StepOpened).unwrap();
+        flow.apply(&InboxEvent::EntryLinked {
+            id: 1,
+            entry_seq: 5,
+        })
+        .unwrap();
+        assert_eq!(flow.submissions[&1].entry_seq, Some(5));
+
+        // 相同序号重放幂等；不同序号冲突 fail-closed。
+        flow.apply(&InboxEvent::EntryLinked {
+            id: 1,
+            entry_seq: 5,
+        })
+        .unwrap();
+        assert!(flow
+            .apply(&InboxEvent::EntryLinked {
+                id: 1,
+                entry_seq: 6
+            })
+            .is_err());
+
+        // 结算事件不带序号时保留提前写入的关联，不被 None 覆盖。
+        flow.apply(&InboxEvent::Settled {
+            id: 1,
+            outcome: SettleOutcome::Done,
+            entry_seq: None,
+        })
+        .unwrap();
+        assert_eq!(flow.submissions[&1].entry_seq, Some(5));
+
+        // 结算带不同序号同样拒绝。
+        let mut flow2 = fold([input(2, "t2", "yo", QueueMode::FollowUp)]).unwrap();
+        flow2.apply(&InboxEvent::Claimed { ids: vec![2] }).unwrap();
+        flow2.apply(&InboxEvent::StepOpened).unwrap();
+        flow2
+            .apply(&InboxEvent::EntryLinked {
+                id: 2,
+                entry_seq: 7,
+            })
+            .unwrap();
+        assert!(flow2
+            .apply(&InboxEvent::Settled {
+                id: 2,
+                outcome: SettleOutcome::Done,
+                entry_seq: Some(8),
+            })
+            .is_err());
     }
 }

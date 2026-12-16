@@ -1820,6 +1820,37 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
         matches!(entry_event, Event::User(text) if text == "你好"),
         "entry_seq 应指向本 turn 的 User 入账事件，实际 {entry_event:?}"
     );
+
+    // 关联应在 User 入账后立即落账、早于结算，而不是只在 Settled 才出现。
+    use fasthi_loop::inbox_flow::InboxEvent;
+    let links: Vec<(u64, u64)> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Inbox(InboxEvent::EntryLinked { id, entry_seq }) if *id == sub.id => {
+                Some((r.seq, *entry_seq))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "首条 User 入账后应恰好写一条 EntryLinked");
+    let (link_seq, linked_entry_seq) = links[0];
+    assert_eq!(linked_entry_seq, entry_seq);
+    assert!(link_seq > entry_seq, "关联事件应在 User 入账之后");
+    let settled_seq = agent
+        .ledger
+        .records()
+        .iter()
+        .rfind(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(InboxEvent::Settled { id, .. }) if *id == sub.id
+            )
+        })
+        .map(|r| r.seq)
+        .expect("应有 Settled 事件");
+    assert!(link_seq < settled_seq, "关联应早于结算以缩小崩溃窗口");
 }
 
 #[tokio::test]

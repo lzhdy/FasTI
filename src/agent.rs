@@ -332,8 +332,8 @@ impl Agent {
     /// 再进内存 follow-up 队列。提交 id 取该事件的账本序号，重开后续号不冲突。
     ///
     /// 004 换接的写侧第一步：当前执行仍由内存队列驱动，这里的事件用于审计 /
-    /// 重放投影，尚未承担出队原子性与崩溃 resume；首条 User 入账序号在
-    /// `run_turn` 结算时经 `Settled.entry_seq` 回填。
+    /// 重放投影，尚未承担出队原子性与崩溃 resume；首条 User 入账后立即写
+    /// `EntryLinked` 关联序号，`Settled.entry_seq` 再留同一结算快照。
     fn submit_turn(&mut self, text: impl Into<String>) {
         let id = self.ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
@@ -494,8 +494,14 @@ impl Agent {
                     text: context,
                 });
             }
-            // 仅首步携带 turn 输入；把该 User 条目序号回传给结算事件做 entry_seq。
-            *first_entry_seq = Some(self.record_user_input(input));
+            // 仅首步携带 turn 输入；入账后立即把序号关联到提交（对齐 pi placed
+            // 即挂 entry），再经出参供结算事件留同一快照，缩短崩溃关联丢失窗口。
+            let flow_id = input.flow_id;
+            let entry_seq = self.record_user_input(input);
+            *first_entry_seq = Some(entry_seq);
+            if let Some(id) = flow_id {
+                self.record(Event::Inbox(InboxEvent::EntryLinked { id, entry_seq }));
+            }
         }
         for input in step_texts {
             self.record_user_input(input);

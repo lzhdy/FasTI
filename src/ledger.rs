@@ -517,4 +517,47 @@ mod tests {
 
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn entry_link_before_settle_survives_reopen_for_crash_classification() {
+        use crate::inbox_flow::{InboxEvent, UnsettledKind};
+        use crate::store::{NewSubmission, QueueMode};
+
+        let path = temp_journal("link-crash");
+        let user_seq;
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            let id = ledger.next_seq();
+            let mut draft = NewSubmission::user_text("t1", "结算前崩溃");
+            draft.mode = QueueMode::FollowUp;
+
+            ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+            ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            user_seq = ledger.append(Event::User("结算前崩溃".to_string()));
+            ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+                id,
+                entry_seq: user_seq,
+            }));
+            // 故意不写 Settled：模拟 User 与关联已 fsync、结算前进程崩溃。
+        }
+
+        let reopened = Ledger::open(&path, "recovery").unwrap();
+        let flow = reopened.inbox_flow().unwrap();
+        let unsettled = flow.unsettled();
+        assert_eq!(unsettled.len(), 1);
+        let (id, kind) = unsettled[0];
+        assert_eq!(kind, UnsettledKind::ClaimAfterStep);
+        assert_eq!(flow.submissions[&id].entry_seq, Some(user_seq));
+
+        let user_event = &reopened
+            .records()
+            .iter()
+            .find(|r| r.seq == user_seq)
+            .unwrap()
+            .event;
+        assert!(matches!(user_event, Event::User(text) if text == "结算前崩溃"));
+
+        let _ = fs::remove_file(&path);
+    }
 }
