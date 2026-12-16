@@ -1,0 +1,384 @@
+//! 事件溯源的收件箱 / 提交状态机（问题 004，对齐 DSH `agent/inbox` 投影）。
+//!
+//! 与 [`crate::store`] 的关系：`store` 是“关系表 + 短事务”的候选后端实验；本模块
+//! 走 DSH 路线——认领 / 退回 / 结算都是不可变事件，当前队列与提交状态由
+//! [`fold`] 从事件序列重放得到，未来这些事件作为控制事实追加进 [`crate::ledger::Ledger`]，
+//! 与用户消息、工具调用共用同一只追加日志，避免 JSONL 与 SQLite 两套事实源双写。
+//!
+//! 认领分两段（对应 DSH `claim.pending` 与 `step/start`）：
+//! 1. [`InboxEvent::Claimed`] 把一个步边界批次移出队列，进入“尚未开步”的 pending；
+//!    此时取消 / 准入拒绝可用 [`InboxEvent::ReturnClaimed`] 整批按原序退回队首。
+//! 2. [`InboxEvent::StepOpened`]（对应 `StepStarted`）后批次固化为已开步，不再退回；
+//!    此后中断走崩溃恢复 / 工具闭合，而不是把消息塞回队列。
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::store::{NewSubmission, QueueMode, SettleOutcome};
+
+/// 收件箱生命周期事件；顺序即事实，重放结果必须确定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InboxEvent {
+    /// 一条提交被接受并进对应队列；相同 `request_id` 的重放不重复入队。
+    Submitted { id: u64, draft: NewSubmission },
+    /// 一个步边界批次被认领（step 全部，第一步可再带一个 turn 队首）。
+    Claimed { ids: Vec<u64> },
+    /// 认领批次已真正开步（`StepStarted`），pending 清空且不可再退回。
+    StepOpened,
+    /// 把尚未开步的最近认领批次整批按原序退回各队列队首。
+    ReturnClaimed,
+    /// 认领提交结算，并可关联入账的用户条目序号。
+    Settled {
+        id: u64,
+        outcome: SettleOutcome,
+        entry_seq: Option<u64>,
+    },
+}
+
+/// 提交在投影中的状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowStatus {
+    Queued,
+    /// 已认领；`opened=false` 是可退回的 pending，`true` 表示已开步。
+    Claimed {
+        opened: bool,
+    },
+    Settled(SettleOutcome),
+}
+
+/// 一条提交的投影记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowSubmission {
+    pub id: u64,
+    pub request_id: String,
+    pub draft: NewSubmission,
+    pub status: FlowStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_seq: Option<u64>,
+}
+
+/// 折叠得到的收件箱当前态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxFlow {
+    pub step: Vec<u64>,
+    pub turn: Vec<u64>,
+    pub submissions: HashMap<u64, FlowSubmission>,
+    /// 最近一个尚未 [`InboxEvent::StepOpened`] 的认领批次，保持认领顺序。
+    pending: Vec<u64>,
+}
+
+/// 非法状态流转（未知 id、重复结算、开步后退回等）。重放遇到即 fail-closed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowError {
+    UnknownId(u64),
+    Invalid(u64, String),
+    Batch(String),
+}
+
+impl std::fmt::Display for FlowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FlowError::UnknownId(id) => write!(f, "提交 {id} 不存在"),
+            FlowError::Invalid(id, msg) => write!(f, "提交 {id} 状态非法：{msg}"),
+            FlowError::Batch(msg) => write!(f, "认领批次非法：{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+impl InboxFlow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按当前队列计算一个步边界会认领的 id：全部 step，`take_turn` 时再带一个 turn 队首。
+    /// 不修改状态；调用方据此生成 [`InboxEvent::Claimed`]。
+    pub fn boundary_ids(&self, take_turn: bool) -> Vec<u64> {
+        let mut ids = self.step.clone();
+        if take_turn {
+            if let Some(head) = self.turn.first() {
+                ids.push(*head);
+            }
+        }
+        ids
+    }
+
+    /// 应用一个事件，原地更新投影。
+    pub fn apply(&mut self, event: &InboxEvent) -> Result<(), FlowError> {
+        match event {
+            InboxEvent::Submitted { id, draft } => self.submit(*id, draft.clone()),
+            InboxEvent::Claimed { ids } => self.claim(ids),
+            InboxEvent::StepOpened => self.open_step(),
+            InboxEvent::ReturnClaimed => self.return_claimed(),
+            InboxEvent::Settled {
+                id,
+                outcome,
+                entry_seq,
+            } => self.settle(*id, outcome.clone(), *entry_seq),
+        }
+    }
+
+    fn submit(&mut self, id: u64, draft: NewSubmission) -> Result<(), FlowError> {
+        // 幂等：相同 request_id 的重放 / 重试保留首次提交，不重复入队。
+        if self
+            .submissions
+            .values()
+            .any(|s| s.request_id == draft.request_id)
+        {
+            return Ok(());
+        }
+        let queue = match draft.mode {
+            QueueMode::Steer => &mut self.step,
+            QueueMode::FollowUp => &mut self.turn,
+        };
+        queue.push(id);
+        self.submissions.insert(
+            id,
+            FlowSubmission {
+                id,
+                request_id: draft.request_id.clone(),
+                draft,
+                status: FlowStatus::Queued,
+                entry_seq: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn claim(&mut self, ids: &[u64]) -> Result<(), FlowError> {
+        if ids.is_empty() {
+            return Err(FlowError::Batch("不能认领空批次".into()));
+        }
+        if !self.pending.is_empty() {
+            return Err(FlowError::Batch(
+                "上一批次尚未开步 / 退回 / 结算，不能再次认领".into(),
+            ));
+        }
+        for id in ids {
+            let sub = self
+                .submissions
+                .get_mut(id)
+                .ok_or(FlowError::UnknownId(*id))?;
+            if sub.status != FlowStatus::Queued {
+                return Err(FlowError::Invalid(*id, "只有 Queued 提交能被认领".into()));
+            }
+            let queue = match sub.draft.mode {
+                QueueMode::Steer => &mut self.step,
+                QueueMode::FollowUp => &mut self.turn,
+            };
+            let pos = queue
+                .iter()
+                .position(|x| x == id)
+                .ok_or_else(|| FlowError::Invalid(*id, "队列与提交状态不一致".into()))?;
+            queue.remove(pos);
+            sub.status = FlowStatus::Claimed { opened: false };
+        }
+        self.pending = ids.to_vec();
+        Ok(())
+    }
+
+    fn open_step(&mut self) -> Result<(), FlowError> {
+        for id in self.pending.drain(..) {
+            let sub = self
+                .submissions
+                .get_mut(&id)
+                .ok_or(FlowError::UnknownId(id))?;
+            sub.status = FlowStatus::Claimed { opened: true };
+        }
+        Ok(())
+    }
+
+    fn return_claimed(&mut self) -> Result<(), FlowError> {
+        if self.pending.is_empty() {
+            return Err(FlowError::Batch("没有可退回的未开步批次".into()));
+        }
+        // 按队列分组并整体前插，保持批次内原顺序（step 与 turn 分属两条队列）。
+        let mut steps = Vec::new();
+        let mut turns = Vec::new();
+        for id in self.pending.drain(..) {
+            let sub = self
+                .submissions
+                .get_mut(&id)
+                .ok_or(FlowError::UnknownId(id))?;
+            sub.status = FlowStatus::Queued;
+            match sub.draft.mode {
+                QueueMode::Steer => steps.push(id),
+                QueueMode::FollowUp => turns.push(id),
+            }
+        }
+        if !steps.is_empty() {
+            self.step.splice(0..0, steps);
+        }
+        if !turns.is_empty() {
+            self.turn.splice(0..0, turns);
+        }
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        id: u64,
+        outcome: SettleOutcome,
+        entry_seq: Option<u64>,
+    ) -> Result<(), FlowError> {
+        let sub = self
+            .submissions
+            .get_mut(&id)
+            .ok_or(FlowError::UnknownId(id))?;
+        match &sub.status {
+            FlowStatus::Claimed { .. } => {}
+            other => {
+                return Err(FlowError::Invalid(
+                    id,
+                    format!("当前状态 {other:?}，不能结算"),
+                ))
+            }
+        }
+        // 未开步就结算（理论上少见）时，把它移出 pending，避免残留批次。
+        self.pending.retain(|x| *x != id);
+        sub.status = FlowStatus::Settled(outcome);
+        sub.entry_seq = entry_seq;
+        Ok(())
+    }
+}
+
+/// 从完整事件序列确定性重放。
+pub fn fold(events: impl IntoIterator<Item = InboxEvent>) -> Result<InboxFlow, FlowError> {
+    let mut flow = InboxFlow::new();
+    for event in events {
+        flow.apply(&event)?;
+    }
+    Ok(flow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::NewSubmission;
+
+    fn input(id: u64, request_id: &str, text: &str, mode: QueueMode) -> InboxEvent {
+        let mut draft = NewSubmission::user_text(request_id, text);
+        draft.mode = mode;
+        InboxEvent::Submitted { id, draft }
+    }
+
+    #[test]
+    fn submit_queues_by_mode_and_dedupes_request_id() {
+        let flow = fold([
+            input(1, "r1", "后续", QueueMode::FollowUp),
+            input(2, "r2", "插队", QueueMode::Steer),
+            input(3, "r1", "重复幂等", QueueMode::Steer),
+        ])
+        .unwrap();
+
+        assert_eq!(flow.turn, vec![1]);
+        assert_eq!(flow.step, vec![2]);
+        assert_eq!(flow.submissions.len(), 2);
+        assert_eq!(flow.submissions[&1].draft.input.text, "后续");
+    }
+
+    #[test]
+    fn boundary_claims_all_steps_then_one_turn() {
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "s1", "插", QueueMode::Steer),
+            input(3, "s2", "插2", QueueMode::Steer),
+        ])
+        .unwrap();
+
+        assert_eq!(flow.boundary_ids(true), vec![2, 3, 1]);
+        flow.apply(&InboxEvent::Claimed { ids: vec![2, 3, 1] })
+            .unwrap();
+        assert!(flow.step.is_empty() && flow.turn.is_empty());
+        assert_eq!(flow.pending, vec![2, 3, 1]);
+        assert!(matches!(
+            flow.submissions[&1].status,
+            FlowStatus::Claimed { opened: false }
+        ));
+    }
+
+    #[test]
+    fn return_before_open_restores_order_and_allows_reclaim() {
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "t2", "二", QueueMode::FollowUp),
+        ])
+        .unwrap();
+
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        flow.apply(&InboxEvent::ReturnClaimed).unwrap();
+
+        assert_eq!(flow.turn, vec![1, 2]);
+        assert!(flow.pending.is_empty());
+        assert_eq!(flow.submissions[&1].status, FlowStatus::Queued);
+
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        assert_eq!(flow.pending, vec![1]);
+    }
+
+    #[test]
+    fn opened_batch_cannot_return_and_settles_with_entry_seq() {
+        let mut flow = fold([input(1, "t1", "hi", QueueMode::FollowUp)]).unwrap();
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        flow.apply(&InboxEvent::StepOpened).unwrap();
+
+        // 已开步：pending 已清空，整批退回无对象可退（DSH 走中断恢复，不回队列）。
+        assert!(matches!(
+            flow.apply(&InboxEvent::ReturnClaimed),
+            Err(FlowError::Batch(_))
+        ));
+        assert!(matches!(
+            flow.submissions[&1].status,
+            FlowStatus::Claimed { opened: true }
+        ));
+
+        flow.apply(&InboxEvent::Settled {
+            id: 1,
+            outcome: SettleOutcome::Answered,
+            entry_seq: Some(7),
+        })
+        .unwrap();
+        assert_eq!(
+            flow.submissions[&1].status,
+            FlowStatus::Settled(SettleOutcome::Answered)
+        );
+        assert_eq!(flow.submissions[&1].entry_seq, Some(7));
+
+        // 重复结算被拒。
+        assert!(flow
+            .apply(&InboxEvent::Settled {
+                id: 1,
+                outcome: SettleOutcome::Done,
+                entry_seq: None
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn fold_is_deterministic_from_event_log() {
+        let events = vec![
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "s1", "插", QueueMode::Steer),
+            InboxEvent::Claimed { ids: vec![2] },
+            InboxEvent::ReturnClaimed,
+            InboxEvent::Claimed { ids: vec![2] },
+            InboxEvent::StepOpened,
+            InboxEvent::Settled {
+                id: 2,
+                outcome: SettleOutcome::Done,
+                entry_seq: None,
+            },
+        ];
+        let a = fold(events.clone()).unwrap();
+        let b = fold(events).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.step, Vec::<u64>::new());
+        assert_eq!(a.turn, vec![1]);
+        assert!(matches!(
+            a.submissions[&2].status,
+            FlowStatus::Settled(SettleOutcome::Done)
+        ));
+    }
+}

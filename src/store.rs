@@ -213,7 +213,7 @@ impl Default for Snapshot {
 }
 
 /// 新建提交的入参（幂等键、内容、队列与来源定向）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewSubmission {
     pub request_id: String,
     pub input: UserInput,

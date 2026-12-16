@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod inbox;
+pub mod inbox_flow;
 pub mod ledger;
 pub mod llm;
 pub mod ports;
