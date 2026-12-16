@@ -242,6 +242,45 @@ impl InboxFlow {
         sub.entry_seq = entry_seq;
         Ok(())
     }
+
+    /// 重开 / 崩溃恢复时一条**尚未结算**提交的处置类别（只读派生，不改投影）。
+    ///
+    /// 对齐 DSH 把“未开步认领”与“`step/start` 后中断”分开的做法
+    /// （`packages/core/agent-loop/src/inbox.ts`，HEAD `d87fa15`：
+    /// `step/start` 清空 `claim.pending`，`turn/end` 仅 interrupted 时留存，
+    /// resume 由 `restoreInterrupted()` 退回）：
+    /// - [`UnsettledKind::Queued`]：仍在队列（含从未认领与步前 `ReturnClaimed` 退回），
+    ///   无需补偿，重新认领即可。
+    /// - [`UnsettledKind::ClaimBeforeStep`]：已 `Claimed` 但无 `StepOpened`，
+    ///   用户条目尚未入账，可安全按原序退回队首重排（不产生重复模型调用）。
+    /// - [`UnsettledKind::ClaimAfterStep`]：已 `StepOpened` 但未 `Settled`，
+    ///   可能已发出模型请求 / 执行工具（含未知副作用），**不得自动退回重放**；
+    ///   应随中断轮闭合与工具调用恢复处理。是否已写 User 条目不能仅凭本投影判定
+    ///   （`entry_seq` 当前随 `Settled` 落账），需结合对话事件 / RunState，故此处
+    ///   只给保守的“不自动重放”结论，不声称可安全重复入账。
+    pub fn unsettled(&self) -> Vec<(u64, UnsettledKind)> {
+        let mut out = Vec::new();
+        for (id, sub) in &self.submissions {
+            let kind = match &sub.status {
+                FlowStatus::Settled(_) => continue,
+                FlowStatus::Queued => UnsettledKind::Queued,
+                FlowStatus::Claimed { opened: false } => UnsettledKind::ClaimBeforeStep,
+                FlowStatus::Claimed { opened: true } => UnsettledKind::ClaimAfterStep,
+            };
+            out.push((*id, kind));
+        }
+        // HashMap 遍历无序；按 id 升序保证重放 / 恢复决策确定。
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+}
+
+/// 未结算提交在崩溃恢复时的安全分类，见 [`InboxFlow::unsettled`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnsettledKind {
+    Queued,
+    ClaimBeforeStep,
+    ClaimAfterStep,
 }
 
 /// 从完整事件序列确定性重放。
@@ -380,5 +419,48 @@ mod tests {
             a.submissions[&2].status,
             FlowStatus::Settled(SettleOutcome::Done)
         ));
+    }
+
+    #[test]
+    fn unsettled_distinguishes_queued_from_unopened_claim() {
+        // id1 / id3 仍在队列（含步前退回，投影同为 Queued）；id2 认领后未开步，
+        // 对应崩溃发生在用户条目入账前，可安全退回重排。
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "t2", "二", QueueMode::FollowUp),
+            input(3, "t3", "三", QueueMode::FollowUp),
+        ])
+        .unwrap();
+        flow.apply(&InboxEvent::Claimed { ids: vec![3] }).unwrap();
+        flow.apply(&InboxEvent::ReturnClaimed).unwrap();
+        flow.apply(&InboxEvent::Claimed { ids: vec![2] }).unwrap();
+
+        assert_eq!(
+            flow.unsettled(),
+            vec![
+                (1, UnsettledKind::Queued),
+                (2, UnsettledKind::ClaimBeforeStep),
+                (3, UnsettledKind::Queued),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsettled_marks_opened_claim_non_replayable_and_excludes_settled() {
+        let flow = fold([
+            input(3, "s3", "插", QueueMode::Steer),
+            input(4, "t4", "四", QueueMode::FollowUp),
+            InboxEvent::Claimed { ids: vec![3, 4] },
+            InboxEvent::StepOpened,
+            InboxEvent::Settled {
+                id: 4,
+                outcome: SettleOutcome::Answered,
+                entry_seq: Some(9),
+            },
+        ])
+        .unwrap();
+
+        // 同批 id4 已结算被排除；id3 已开步未结算，保守归类为不可自动重放。
+        assert_eq!(flow.unsettled(), vec![(3, UnsettledKind::ClaimAfterStep)]);
     }
 }
