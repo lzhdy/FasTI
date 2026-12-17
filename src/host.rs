@@ -1357,13 +1357,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .filter(|rid| !rid.is_empty() && !rid.contains('/'));
         if let Some(rid) = stream_path {
             if method != "GET" {
-                return respond_json(
-                    &mut sock,
-                    405,
-                    "Method Not Allowed",
-                    &error_json("该路径仅支持 GET"),
-                )
-                .await;
+                return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
             }
             let rid = match decode_path_segment(rid) {
                 Ok(rid) => rid,
@@ -1391,13 +1385,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .filter(|rid| !rid.is_empty() && !rid.contains('/'));
         if let Some(rid) = events_path {
             if method != "GET" {
-                return respond_json(
-                    &mut sock,
-                    405,
-                    "Method Not Allowed",
-                    &error_json("该路径仅支持 GET"),
-                )
-                .await;
+                return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
             }
             let rid = match decode_path_segment(rid) {
                 Ok(rid) => rid,
@@ -1414,13 +1402,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             return get_submission_events(&mut sock, &handle, &rid, raw_query).await;
         }
         if method != "GET" {
-            return respond_json(
-                &mut sock,
-                405,
-                "Method Not Allowed",
-                &error_json("该路径仅支持 GET"),
-            )
-            .await;
+            return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
         }
         if rest.is_empty() || rest.contains('/') {
             return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
@@ -1442,13 +1424,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     if path == "/v1/withdraw" {
         if method != "POST" {
-            return respond_json(
-                &mut sock,
-                405,
-                "Method Not Allowed",
-                &error_json("该路径仅支持 POST"),
-            )
-            .await;
+            return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
         }
         let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..body_end]) {
             Ok(parsed) => parsed,
@@ -1498,13 +1474,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     if path == "/v1/cancel" {
         if method != "POST" {
-            return respond_json(
-                &mut sock,
-                405,
-                "Method Not Allowed",
-                &error_json("该路径仅支持 POST"),
-            )
-            .await;
+            return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
         }
         // 取消无请求参数；忽略可能存在的 body，不因此拒绝停止请求。
         handle.cancel_current();
@@ -1521,13 +1491,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         return respond_json(&mut sock, 404, "Not Found", &error_json("未知路径")).await;
     }
     if method != "POST" {
-        return respond_json(
-            &mut sock,
-            405,
-            "Method Not Allowed",
-            &error_json("该路径仅支持 POST"),
-        )
-        .await;
+        return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
     }
 
     let body = &buf[body_start..body_end];
@@ -2340,11 +2304,45 @@ async fn respond_json<W>(sock: &mut W, status: u16, reason: &str, body: &str) ->
 where
     W: AsyncWrite + Unpin,
 {
+    respond_json_with_allow(sock, status, reason, body, None).await
+}
+
+async fn respond_method_not_allowed<W>(
+    sock: &mut W,
+    allow: &str,
+    message: &str,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    respond_json_with_allow(
+        sock,
+        405,
+        "Method Not Allowed",
+        &error_json(message),
+        Some(allow),
+    )
+    .await
+}
+
+async fn respond_json_with_allow<W>(
+    sock: &mut W,
+    status: u16,
+    reason: &str,
+    body: &str,
+    allow: Option<&str>,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let allow = allow
+        .map(|methods| format!("allow: {methods}\r\n"))
+        .unwrap_or_default();
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          content-type: application/json; charset=utf-8\r\n\
          content-length: {len}\r\n\
-         connection: close\r\n\r\n{body}",
+         {allow}connection: close\r\n\r\n{body}",
         len = body.len()
     );
     write_http_frame(sock, &response).await?;

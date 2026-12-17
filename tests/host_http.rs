@@ -1126,6 +1126,11 @@ async fn cancel_aborts_running_turn_and_next_submission_runs_after_reset() {
             let mut buf = String::new();
             sock.read_to_string(&mut buf).await.unwrap();
             assert!(buf.starts_with("HTTP/1.1 405"), "{buf}");
+            let headers = buf.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+            assert!(
+                headers.lines().any(|line| line.trim() == "allow: post"),
+                "405 必须通过 Allow 声明该资源支持的方法：{buf}"
+            );
         })
         .await;
 }
