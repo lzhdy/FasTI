@@ -7,11 +7,13 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::LocalSet;
 
 use fasthi_loop::host::Host;
@@ -51,16 +53,66 @@ impl Model for CountModel {
     }
 }
 
+async fn spawn_agent(agent: Agent) -> u16 {
+    let host = Host::new(agent);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::task::spawn_local(host.serve(listener));
+    port
+}
+
 async fn spawn_host() -> (u16, Rc<Cell<usize>>) {
     let calls = Rc::new(Cell::new(0));
     let agent = Agent::new(Box::new(CountModel {
         calls: calls.clone(),
     }));
-    let host = Host::new(agent);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::task::spawn_local(host.serve(listener));
+    let port = spawn_agent(agent).await;
     (port, calls)
+}
+
+/// 第一次模型调用阻塞在 release 上，用于确定性地制造“第一轮仍在运行”的窗口；
+/// 后续调用立即返回，避免撤回失败时测试永久挂起（而是产生额外调用计数断言失败）。
+struct BlockFirstModel {
+    calls: Rc<Cell<usize>>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Model for BlockFirstModel {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        let fut = async move {
+            if n == 1 {
+                entered.notify_one();
+                release.notified().await;
+            }
+            vec![
+                ModelEvent::Start,
+                ModelEvent::TextStart { index: 0 },
+                ModelEvent::TextDelta {
+                    index: 0,
+                    delta: "done".to_string(),
+                },
+                ModelEvent::TextEnd {
+                    index: 0,
+                    content: "done".to_string(),
+                },
+                ModelEvent::Done {
+                    reason: DoneReason::Stop,
+                    usage: None,
+                    replay: vec![],
+                },
+            ]
+        };
+        Ok(stream::once(fut).flat_map(stream::iter).boxed_local())
+    }
 }
 
 async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
@@ -234,6 +286,50 @@ async fn get_submission_reports_progress_and_unknown_is_404() {
             let again = wait_status(port, "g1", "answered").await;
             assert!(again.contains("\"status\":\"answered\""), "{again}");
             assert_eq!(calls.get(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn withdraw_while_first_turn_running_settles_queued_followup_without_model_call() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockFirstModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            }));
+            let port = spawn_agent(agent).await;
+
+            // r1 进入第一次模型调用并阻塞，制造第一轮运行窗口。
+            let (status, _) =
+                post_json(port, "/v1/turns", r#"{"text":"第一轮","request_id":"r1"}"#).await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第一次模型调用应进入阻塞");
+
+            // r2 在 r1 运行期间提交（follow-up），随后立即请求撤回。
+            let (status, _) =
+                post_json(port, "/v1/turns", r#"{"text":"第二轮","request_id":"r2"}"#).await;
+            assert_eq!(status, 202);
+            let (status, body) = post_json(port, "/v1/withdraw", r#"{"request_id":"r2"}"#).await;
+            assert_eq!(status, 202, "body={body}");
+
+            // 释放 r1；drain 安全点先落账 r2、再消费撤回，r2 不得触发第二次模型调用。
+            release.notify_one();
+            let r1 = wait_status(port, "r1", "answered").await;
+            assert!(r1.contains("\"status\":\"answered\""), "{r1}");
+            let r2 = wait_status(port, "r2", "unanswered").await;
+            assert!(r2.contains("aborted"), "撤回原因应落账：{r2}");
+            assert_eq!(calls.get(), 1, "被撤回的排队 follow-up 不应调用模型");
+
+            // 既无 request_id 也未 all=true：参数错误，且不影响已结束状态。
+            let (status, _) = post_json(port, "/v1/withdraw", r#"{}"#).await;
+            assert_eq!(status, 400);
         })
         .await;
 }

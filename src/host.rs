@@ -35,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
-use crate::agent::{Agent, SteerHandle, Turn};
+use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
@@ -49,6 +49,7 @@ const MAX_BODY: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct HostHandle {
     bus: SteerHandle,
+    withdrawals: WithdrawHandle,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
     state: StateTable,
@@ -83,6 +84,21 @@ impl HostHandle {
         request_id
     }
 
+    /// 请求在内核下一个 turn 安全点撤回一条仍在排队的提交，并唤醒空闲驱动。
+    ///
+    /// 仅投递易失意图（复用 [`WithdrawHandle`]）：HTTP 202 不代表已写 `Withdrawn`，
+    /// 消费时已非 Queued（已认领 / 已结算 / 未知 id）均不产生事件；可用 GET 轮询终态。
+    pub fn request_withdraw(&self, request_id: &str) {
+        self.withdrawals.request_queued(request_id);
+        self.wake.notify_one();
+    }
+
+    /// 请求在下一个安全点一次性撤回全部仍在排队的提交，并唤醒驱动。
+    pub fn request_withdraw_all(&self) {
+        self.withdrawals.request_all_queued();
+        self.wake.notify_one();
+    }
+
     /// 显式唤醒一次驱动（撤回 / 取消后或未来外部事件需要补一次排空时使用）。
     pub fn kick(&self) {
         self.wake.notify_one();
@@ -113,6 +129,7 @@ impl Host {
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let handle = HostHandle {
             bus: agent.steer_handle(),
+            withdrawals: agent.withdraw_handle(),
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
             state: state.clone(),
@@ -189,6 +206,15 @@ struct SubmitBody {
 enum AudienceWire {
     Flag(String),
     Persona { persona: String },
+}
+
+/// `POST /v1/withdraw` 请求体：单条 `request_id` 或 `{"all":true}` 批量清空排队。
+#[derive(Debug, Deserialize)]
+struct WithdrawBody {
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    all: Option<bool>,
 }
 
 fn map_source(value: &str) -> Result<InputSource, String> {
@@ -300,6 +326,62 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
         }
         return get_submission(&mut sock, &handle, rid).await;
+    }
+
+    if path == "/v1/withdraw" {
+        if method != "POST" {
+            return respond_json(
+                &mut sock,
+                405,
+                "Method Not Allowed",
+                &error_json("该路径仅支持 POST"),
+            )
+            .await;
+        }
+        let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..]) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return respond_json(
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&format!("JSON 解析失败：{e}")),
+                )
+                .await;
+            }
+        };
+        // all=true 是批量超集；否则要求非空 request_id。
+        if parsed.all.unwrap_or(false) {
+            handle.request_withdraw_all();
+            return respond_json(
+                &mut sock,
+                202,
+                "Accepted",
+                &serde_json::json!({ "status": "withdraw_requested", "all": true }).to_string(),
+            )
+            .await;
+        }
+        let Some(rid) = parsed
+            .request_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return respond_json(
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json("需要 request_id，或显式 {\"all\":true}"),
+            )
+            .await;
+        };
+        handle.request_withdraw(&rid);
+        return respond_json(
+            &mut sock,
+            202,
+            "Accepted",
+            &serde_json::json!({ "status": "withdraw_requested", "request_id": rid }).to_string(),
+        )
+        .await;
     }
 
     if path != "/v1/turns" {

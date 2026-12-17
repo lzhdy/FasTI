@@ -493,11 +493,12 @@ impl Agent {
     async fn drain_turns(&mut self) -> RunOutcome {
         let mut outcome = RunOutcome::Completed;
         loop {
-            // 单写者安全点：先消费运行中跨线程投递的排队撤回（仅落账 Queued 撤回，
-            // 不触碰正在执行的 turn），再查取消与认领，使撤回 / 停止在 turn 边界可见。
-            self.apply_withdraw_requests();
-            // turn 边界同样落账运行中 steer：空闲时由本次 boundary 认领，取消时保留 Queued。
+            // 单写者安全点顺序：先把跨线程 Turn 意图落账，再消费排队撤回。运行中（尤其
+            // 单步 turn 期间）提交的 follow-up / steer 要到本安全点才成为 Queued；若先撤回，
+            // 按 request_id 会因尚未落账而落空并清空撤回意图，随后 flush 仍把它认领执行。
+            // flush 只提交不认领，撤回仍只作用于 Queued，不触碰正在执行的 turn。
             self.flush_steer_requests();
+            self.apply_withdraw_requests();
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
@@ -544,12 +545,11 @@ impl Agent {
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
             if !matches!(outcome, RunOutcome::Completed) {
-                // 本 turn 异常退出后不会再回到循环顶部的撤回安全点；退出前由单写者
-                // 再消费一次已投递撤回，避免显式撤回被滞留到不确定的下次驱动。
-                // 仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
-                self.apply_withdraw_requests();
-                // 退出前把在途 steer 意图持久化为 Queued，避免滞留易失句柄到不确定的下次驱动。
+                // 本 turn 异常退出后不会再回到循环顶部的安全点；退出前先把在途 Turn 意图
+                // 落账为 Queued，再消费撤回，使同窗口“提交后撤回”不会因落账晚于撤回而落空。
+                // 撤回仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
                 self.flush_steer_requests();
+                self.apply_withdraw_requests();
                 break;
             }
         }
