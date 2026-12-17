@@ -18,6 +18,60 @@ use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, Tu
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
 const JOURNAL_VERSION: u32 = 1;
 
+#[cfg(not(test))]
+type JournalFile = File;
+
+#[cfg(test)]
+#[derive(Debug)]
+struct JournalFile {
+    inner: File,
+    fail_next_partial_batch: bool,
+    reject_all_writes: bool,
+}
+
+#[cfg(test)]
+impl JournalFile {
+    fn new(inner: File) -> Self {
+        Self {
+            inner,
+            fail_next_partial_batch: false,
+            reject_all_writes: false,
+        }
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.inner.sync_all()
+    }
+}
+
+#[cfg(test)]
+impl Write for JournalFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.reject_all_writes {
+            return Err(std::io::Error::other("注入：拒绝残留缓冲继续写入"));
+        }
+        if self.fail_next_partial_batch {
+            self.fail_next_partial_batch = false;
+            if let Some(first_newline) = buf.iter().position(|byte| *byte == b'\n') {
+                // 第一条记录完整落盘，第二条只写一个前缀；随后拒绝 BufWriter
+                // 丢弃时的重试，模拟进程已崩溃、不会再刷剩余缓冲。
+                let prefix_end = first_newline + 1 + 8;
+                if prefix_end < buf.len() {
+                    self.inner.write_all(&buf[..prefix_end])?;
+                    self.inner.flush()?;
+                    self.reject_all_writes = true;
+                    return Err(std::io::Error::other("注入：第二批记录写到一半失败"));
+                }
+            }
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     /// 用户消息（claim 到任务后才入账，重试不重复写）。
@@ -157,7 +211,7 @@ pub struct Ledger {
     /// 当前未闭轮的起点；遇到 TurnEnded 或下一个 TurnStarted 时切换 / 清空。
     active_turn_start: Option<usize>,
     /// 追加文件句柄；`None` 是纯内存账本（单元测试用）。
-    sink: Option<BufWriter<std::fs::File>>,
+    sink: Option<BufWriter<JournalFile>>,
     /// 首次写入失败后置位；此后拒绝所有追加，避免调用方把不确定的落盘状态当成成功。
     poisoned: Option<String>,
     /// 仅保留错误类别供宿主输出无路径的运维告警；详细原因不直接对外暴露。
@@ -267,6 +321,8 @@ impl Ledger {
         }
 
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(test)]
+        let file = JournalFile::new(file);
 
         let mut ledger = Self {
             records,
@@ -859,6 +915,65 @@ mod tests {
         assert_eq!(reopened.records()[0].seq, 0);
         assert_eq!(reopened.records()[1].seq, 1);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failed_batch_with_complete_first_line_and_torn_second_recovers_only_complete_prefix() {
+        let path = temp_journal("partial-batch");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("已提交".into()));
+            ledger
+                .sink
+                .as_mut()
+                .unwrap()
+                .get_mut()
+                .fail_next_partial_batch = true;
+
+            let error = ledger
+                .try_append_batch(vec![
+                    Event::User("第一批可能已落盘".into()),
+                    Event::User("第二批只剩前缀".into()),
+                ])
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(ledger.records().len(), 1);
+            assert_eq!(
+                ledger.poison_kind(),
+                Some(std::io::ErrorKind::Other),
+                "失败批次不得发布到内存读模型"
+            );
+            assert!(ledger.try_append(Event::User("拒绝".into())).is_err());
+            assert_eq!(ledger.records().len(), 1);
+        }
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 2);
+        assert!(!bytes.ends_with(b"\n"), "第二条应是无换行的撕裂尾行");
+
+        let mut recovered = Ledger::open(&path, "recovery").unwrap();
+        assert_eq!(recovered.records().len(), 2);
+        assert_eq!(recovered.records()[0].seq, 0);
+        assert_eq!(recovered.records()[1].seq, 1);
+        assert!(matches!(
+            &recovered.records()[1].event,
+            Event::User(text) if text == "第一批可能已落盘"
+        ));
+        assert_eq!(recovered.next_seq(), 2);
+        assert_eq!(recovered.append(Event::User("重启后继续".into())), 2);
+        drop(recovered);
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert!(!text.contains("第二批只剩前缀"));
+        for line in text.lines() {
+            serde_json::from_str::<JournalLine<Event>>(line).unwrap();
+        }
+
+        let _ = fs::remove_file(&path);
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
     }
 
     #[test]
