@@ -471,10 +471,17 @@ impl AnthropicStreamTranslator {
                     .and_then(Value::as_str)
                     .unwrap_or("Anthropic 流返回错误")
                     .to_string();
-                let code = event
-                    .pointer("/error/type")
-                    .and_then(Value::as_str)
-                    .map(error_code)
+                let error = event.get("error");
+                let code = error
+                    .and_then(|error| {
+                        super::driver::classify_provider_stream_error(error, &message)
+                    })
+                    .or_else(|| {
+                        error
+                            .and_then(|error| error.get("type"))
+                            .and_then(Value::as_str)
+                            .map(error_code)
+                    })
                     .unwrap_or(ErrorCode::Server);
                 out.push(ModelEvent::Error {
                     term: ErrorTerm::Error,
@@ -811,15 +818,29 @@ mod tests {
     }
 
     #[test]
-    fn error_event_maps_auth_and_is_terminal() {
-        let mut t = AnthropicStreamTranslator::new();
-        let events = t.accept(&json!({"type":"error","error":{
-            "type":"authentication_error","message":"bad key"}}));
-        match &events[0] {
-            ModelEvent::Error { error, .. } => assert_eq!(error.code, ErrorCode::Auth),
-            other => panic!("期望 Error，实际 {other:?}"),
+    fn error_event_maps_auth_and_context_overflow_and_is_terminal() {
+        for (error_type, message, expected) in [
+            ("authentication_error", "bad key", ErrorCode::Auth),
+            (
+                "invalid_request_error",
+                "prompt is too long: 213462 tokens > 200000 maximum",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                "rate_limit_error",
+                "ThrottlingException: Too many tokens, please wait before trying again.",
+                ErrorCode::RateLimit,
+            ),
+        ] {
+            let mut t = AnthropicStreamTranslator::new();
+            let events = t.accept(&json!({"type":"error","error":{
+                "type": error_type, "message": message}}));
+            match &events[0] {
+                ModelEvent::Error { error, .. } => assert_eq!(error.code, expected),
+                other => panic!("期望 Error，实际 {other:?}"),
+            }
+            assert!(t.finish().is_empty());
         }
-        assert!(t.finish().is_empty());
     }
 
     #[test]

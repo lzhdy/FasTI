@@ -313,7 +313,8 @@ impl OpenAiStreamTranslator {
                 .and_then(Value::as_str)
                 .unwrap_or("模型流返回错误")
                 .to_string();
-            events.push(Self::error_event(ErrorCode::Server, message));
+            let code = super::driver::classify_openai_stream_error(error, &message);
+            events.push(Self::error_event(code, message));
             self.error_sent = true;
             self.terminal = true;
             self.blocks_closed = true;
@@ -981,6 +982,29 @@ mod tests {
         match err {
             ModelEvent::Error { error, .. } => assert_eq!(error.code, ErrorCode::Server),
             other => panic!("期望 Error，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_error_classifies_context_overflow_and_quota() {
+        for (code, message, expected) in [
+            (
+                "context_length_exceeded",
+                "maximum context length exceeded",
+                ErrorCode::ContextTooLong,
+            ),
+            ("server_error", "QUOTA EXCEEDED", ErrorCode::Quota),
+        ] {
+            let mut t = OpenAiStreamTranslator::new();
+            let events = t.accept(&json!({
+                "error": {"code": code, "message": message}
+            }));
+            let Some(ModelEvent::Error { error, .. }) = events.first() else {
+                panic!("流内 error 应产生错误事件");
+            };
+            assert_eq!(error.code, expected, "错误正文：{message}");
+            assert!(!error.code.retryable());
+            assert!(t.finish().is_empty());
         }
     }
 

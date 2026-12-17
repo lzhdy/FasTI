@@ -124,13 +124,94 @@ const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
     b"quota exceeded",
     b"billing",
 ];
+// 上下文 / 请求体积溢出的保守英文子集，出处见 pi `utils/overflow.ts:40-71`。
+// 不移植依赖数字捕获和复杂边界的完整正则；通用 “too many tokens” 必须先过
+// 限流排除，避免把“请稍后重试”的 429 当成需要压缩的永久超长。
+const CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
+    b"context_length_exceeded",
+    b"context length exceeded",
+    b"context window exceeded",
+    b"context window exceeds limit",
+    b"exceeds the context window",
+    b"maximum context length",
+    b"maximum allowed input length",
+    b"prompt is too long",
+    b"prompt too long",
+    b"request_too_large",
+    b"too many tokens",
+    b"token limit exceeded",
+    b"exceeded model token limit",
+    b"exceeds the available context size",
+    b"greater than the context length",
+    b"reduce the length of the messages",
+];
+const NON_CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
+    b"rate limit",
+    b"rate_limit",
+    b"ratelimit",
+    b"too many requests",
+    b"throttling",
+    b"service unavailable",
+];
 
-/// 非 2xx 错误体与 Responses 流内错误共用同一组保守英文标记。
-pub(super) fn contains_quota_error_marker(text: &[u8]) -> bool {
-    QUOTA_ERROR_MARKERS.iter().any(|marker| {
+fn contains_any_marker(text: &[u8], markers: &[&[u8]]) -> bool {
+    markers.iter().any(|marker| {
         text.windows(marker.len())
             .any(|window| window.eq_ignore_ascii_case(marker))
     })
+}
+
+/// 非 2xx 错误体与 OpenAI 风格流内错误共用额度 / 预算 / 账单标记。
+pub(super) fn contains_quota_error_marker(text: &[u8]) -> bool {
+    contains_any_marker(text, QUOTA_ERROR_MARKERS)
+}
+
+fn classify_error_parts(parts: &[&[u8]]) -> Option<ErrorCode> {
+    if parts.iter().any(|text| contains_quota_error_marker(text)) {
+        return Some(ErrorCode::Quota);
+    }
+    if parts
+        .iter()
+        .any(|text| contains_any_marker(text, NON_CONTEXT_OVERFLOW_MARKERS))
+    {
+        return None;
+    }
+    if parts
+        .iter()
+        .any(|text| contains_any_marker(text, CONTEXT_OVERFLOW_MARKERS))
+    {
+        return Some(ErrorCode::ContextTooLong);
+    }
+    None
+}
+
+/// 错误体只用于细分状态码；没有把握时返回 `None`，由 HTTP status 兜底。
+pub(super) fn classify_provider_error_text(text: &[u8]) -> Option<ErrorCode> {
+    classify_error_parts(&[text])
+}
+
+/// 错误对象的 code/type 与最终消息一起参与分类。
+/// 未识别时返回 `None`，由各协议保留自己的结构化错误码映射。
+pub(super) fn classify_provider_stream_error(
+    error: &serde_json::Value,
+    message: &str,
+) -> Option<ErrorCode> {
+    let code = error.get("code").and_then(serde_json::Value::as_str);
+    let kind = error.get("type").and_then(serde_json::Value::as_str);
+    let mut parts = Vec::with_capacity(3);
+    if let Some(code) = code {
+        parts.push(code.as_bytes());
+    }
+    if let Some(kind) = kind {
+        parts.push(kind.as_bytes());
+    }
+    parts.push(message.as_bytes());
+    classify_error_parts(&parts)
+}
+
+/// OpenAI 风格流内没有 HTTP status，未识别错误按 Server 处理。
+pub(super) fn classify_openai_stream_error(error: &serde_json::Value, message: &str) -> ErrorCode {
+    classify_provider_stream_error(error, message).unwrap_or(ErrorCode::Server)
 }
 
 /// 非 2xx 也读取一小段错误体，避免 HTTP 429 + 配额 / 账单耗尽被状态码
@@ -159,8 +240,8 @@ async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelT
 
     if cancel.is_cancelled() {
         ErrorCode::Aborted
-    } else if contains_quota_error_marker(&bytes) {
-        ErrorCode::Quota
+    } else if let Some(code) = classify_provider_error_text(&bytes) {
+        code
     } else {
         ErrorCode::from_http(status)
     }
@@ -316,6 +397,38 @@ mod tests {
             let code = classify_http_error(429, body, &CancelToken::default()).await;
             assert_eq!(code, ErrorCode::Quota, "错误正文：{message}");
             assert!(!code.retryable(), "配额 / 账单耗尽不应自动退避重试");
+        }
+    }
+
+    #[tokio::test]
+    async fn context_overflow_markers_override_status_except_throttling() {
+        let cases = [
+            (
+                400,
+                r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#,
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Your input exceeds the context window of this model",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"request_too_large","message":"Request exceeds the maximum size"}}"#,
+                ErrorCode::ContextTooLong,
+            ),
+            (413, "", ErrorCode::ContextTooLong),
+            (
+                429,
+                "ThrottlingException: Too many tokens, please wait before trying again.",
+                ErrorCode::RateLimit,
+            ),
+        ];
+        for (status, payload, expected) in cases {
+            let body: ByteStream = Box::pin(stream::iter(vec![Ok(payload.as_bytes().to_vec())]));
+            let code = classify_http_error(status, body, &CancelToken::default()).await;
+            assert_eq!(code, expected, "HTTP {status}，错误正文：{payload}");
         }
     }
 }

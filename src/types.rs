@@ -381,6 +381,7 @@ impl ErrorCode {
             401 => Self::Auth,
             402 | 403 => Self::Quota,
             408 | 504 => Self::Timeout,
+            413 => Self::ContextTooLong,
             429 => Self::RateLimit,
             529 => Self::Overloaded,
             400 | 422 => Self::InvalidRequest,

@@ -920,17 +920,10 @@ fn output_index(event: &Value) -> u32 {
         .unwrap_or(0) as u32
 }
 
-/// 流内 failed / error 与非 2xx 共用 pi 的通用额度、预算和账单标记。
-/// 同时检查结构化 code 与最终错误消息；其余 provider 错误仍保守按 Server。
+/// 流内 failed / error 与非 2xx 共用额度、预算、账单和上下文超长标记。
+/// 同时检查结构化 code/type 与最终错误消息；其余 provider 错误仍保守按 Server。
 fn provider_stream_error_code(error: &Value, message: &str) -> ErrorCode {
-    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
-    if super::driver::contains_quota_error_marker(code.as_bytes())
-        || super::driver::contains_quota_error_marker(message.as_bytes())
-    {
-        ErrorCode::Quota
-    } else {
-        ErrorCode::Server
-    }
+    super::driver::classify_openai_stream_error(error, message)
 }
 
 fn call_id_of(item: &Value) -> String {
@@ -1647,12 +1640,22 @@ mod tests {
     }
 
     #[test]
-    fn quota_markers_in_failed_response_code_or_message_are_non_retryable() {
-        for (code, message) in [
-            ("insufficient_quota", "quota exhausted"),
-            ("server_error", "QUOTA EXCEEDED"),
-            ("server_error", "out of budget"),
-            ("server_error", "billing hard limit"),
+    fn provider_limit_markers_in_failed_response_keep_specific_error_code() {
+        for (code, message, expected) in [
+            ("insufficient_quota", "quota exhausted", ErrorCode::Quota),
+            ("server_error", "QUOTA EXCEEDED", ErrorCode::Quota),
+            ("server_error", "out of budget", ErrorCode::Quota),
+            ("server_error", "billing hard limit", ErrorCode::Quota),
+            (
+                "context_length_exceeded",
+                "input is too long",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                "server_error",
+                "Your input exceeds the context window of this model",
+                ErrorCode::ContextTooLong,
+            ),
         ] {
             let mut t = ResponsesTranslator::new();
             let events = t.accept(&json!({
@@ -1665,7 +1668,7 @@ mod tests {
             let Some(ModelEvent::Error { error, .. }) = events.first() else {
                 panic!("failed 响应应产生错误事件");
             };
-            assert_eq!(error.code, ErrorCode::Quota, "错误正文：{message}");
+            assert_eq!(error.code, expected, "错误正文：{message}");
             assert!(!error.code.retryable());
             assert!(error.message.contains(message));
             assert!(t.finish().is_empty());
