@@ -1808,13 +1808,17 @@ async fn stream_submission_events(
             return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
         }
     };
-    let response_head = "HTTP/1.1 200 OK\r\n\
-                content-type: text/event-stream; charset=utf-8\r\n\
-                cache-control: no-store\r\n\
-                connection: close\r\n\
-                x-accel-buffering: no\r\n\r\n";
+    let response_head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         date: {date}\r\n\
+         content-type: text/event-stream; charset=utf-8\r\n\
+         cache-control: no-store\r\n\
+         connection: close\r\n\
+         x-accel-buffering: no\r\n\r\n",
+        date = httpdate::fmt_http_date(SystemTime::now())
+    );
     if head {
-        write_http_frame(sock, response_head).await?;
+        write_http_frame(sock, &response_head).await?;
         let _ = sock.shutdown().await;
         return Ok(());
     }
@@ -1826,7 +1830,7 @@ async fn stream_submission_events(
     let mut current_turn = None;
     let mut last_status = None;
 
-    write_http_frame(sock, response_head).await?;
+    write_http_frame(sock, &response_head).await?;
     write_http_frame(sock, "retry: 1000\n\n").await?;
 
     // 首拍延后，避免连接刚建立就发送无意义注释；错过的心跳不补发一串。
@@ -2482,9 +2486,11 @@ where
         .unwrap_or_default();
     let headers = format!(
         "HTTP/1.1 {status} {reason}\r\n\
+         date: {date}\r\n\
          content-type: application/json; charset=utf-8\r\n\
          content-length: {len}\r\n\
          {allow}connection: close\r\n\r\n",
+        date = httpdate::fmt_http_date(SystemTime::now()),
         len = body.len()
     );
     if head {
