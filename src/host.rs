@@ -35,7 +35,9 @@
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
-//!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。
+//!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
+//!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
+//!   JSON 只解析长度头划定的精确区间。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -731,6 +733,27 @@ fn map_audience(value: AudienceWire) -> Result<Audience, String> {
     })
 }
 
+/// 解析一个 Content-Length 字段；允许标准为兼容代理而重复的相同十进制值，
+/// 但拒绝正负号、空项、溢出以及同一字段内不一致的逗号列表。
+fn parse_content_length(value: &str) -> Option<usize> {
+    let mut expected = None;
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let length = part.parse::<usize>().ok()?;
+        if let Some(previous) = expected {
+            if previous != length {
+                return None;
+            }
+        } else {
+            expected = Some(length);
+        }
+    }
+    expected
+}
+
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
@@ -780,17 +803,47 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .map(|(_, query)| query)
         .unwrap_or("");
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut invalid_content_length = false;
+    let mut unsupported_transfer_encoding = false;
     let mut last_event_id = None;
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+                match parse_content_length(value) {
+                    Some(length) if content_length.is_some_and(|previous| previous != length) => {
+                        invalid_content_length = true;
+                    }
+                    Some(length) => content_length = Some(length),
+                    None => invalid_content_length = true,
+                }
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                // 当前只支持长度帧；不能忽略 TE 后按 Content-Length 或空体解析。
+                unsupported_transfer_encoding = true;
             } else if key.eq_ignore_ascii_case("last-event-id") {
                 last_event_id = Some(value.trim().to_string());
             }
         }
     }
+    if unsupported_transfer_encoding {
+        return respond_json(
+            &mut sock,
+            501,
+            "Not Implemented",
+            &error_json("不支持 Transfer-Encoding，请使用 Content-Length"),
+        )
+        .await;
+    }
+    if invalid_content_length {
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("Content-Length 非法或前后不一致"),
+        )
+        .await;
+    }
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY {
         return respond_json(
             &mut sock,
@@ -801,8 +854,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .await;
     }
 
-    let total = body_start + content_length;
-    while buf.len() < total {
+    let body_end = body_start + content_length;
+    while buf.len() < body_end {
         let n = match timeout_at(request_deadline, sock.read(&mut chunk)).await {
             Ok(read) => read?,
             Err(_) => {
@@ -920,7 +973,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..]) {
+        let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..body_end]) {
             Ok(parsed) => parsed,
             Err(e) => {
                 return respond_json(
@@ -1000,7 +1053,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .await;
     }
 
-    let body = &buf[body_start..];
+    let body = &buf[body_start..body_end];
     let parsed: SubmitBody = match serde_json::from_slice(body) {
         Ok(parsed) => parsed,
         Err(e) => {

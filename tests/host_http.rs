@@ -304,6 +304,25 @@ async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
     (status, body)
 }
 
+async fn raw_post_with_headers(port: u16, headers: &str, body: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "POST /v1/withdraw HTTP/1.1\r\n\
+         host: local\r\n\
+         content-type: application/json\r\n\
+         {headers}\
+         connection: close\r\n\r\n\
+         {body}"
+    );
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+        .await
+        .expect("HTTP 响应应结束")
+        .expect("读取 HTTP 响应失败");
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 async fn wait_calls(calls: &Rc<Cell<usize>>, expected: usize) {
     for _ in 0..100 {
         if calls.get() >= expected {
@@ -351,6 +370,67 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             wait_calls(&calls, 2).await;
 
             assert_eq!(calls.get(), 2, "重复 request_id 不得触发额外模型调用");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn request_framing_is_validated_before_body_json() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let body = r#"{"all":true}"#;
+            let len = body.len();
+
+            let invalid =
+                raw_post_with_headers(port, "content-length: not-a-number\r\n", body).await;
+            assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
+            assert!(invalid.contains("Content-Length"), "{invalid}");
+
+            let overflow = raw_post_with_headers(
+                port,
+                "content-length: 999999999999999999999999999999999999\r\n",
+                body,
+            )
+            .await;
+            assert!(overflow.starts_with("HTTP/1.1 400"), "{overflow}");
+            assert!(overflow.contains("Content-Length"), "{overflow}");
+
+            let conflicting = raw_post_with_headers(
+                port,
+                &format!("content-length: 0\r\ncontent-length: {len}\r\n"),
+                body,
+            )
+            .await;
+            assert!(conflicting.starts_with("HTTP/1.1 400"), "{conflicting}");
+            assert!(conflicting.contains("Content-Length"), "{conflicting}");
+
+            let zero_length = raw_post_with_headers(port, "content-length: 0\r\n", body).await;
+            assert!(zero_length.starts_with("HTTP/1.1 400"), "{zero_length}");
+            assert!(zero_length.contains("JSON"), "{zero_length}");
+
+            let transfer_encoding = raw_post_with_headers(
+                port,
+                &format!("transfer-encoding: chunked\r\ncontent-length: {len}\r\n"),
+                body,
+            )
+            .await;
+            assert!(
+                transfer_encoding.starts_with("HTTP/1.1 501"),
+                "{transfer_encoding}"
+            );
+            assert!(
+                transfer_encoding.contains("Transfer-Encoding"),
+                "{transfer_encoding}"
+            );
+
+            let identical = raw_post_with_headers(
+                port,
+                &format!("content-length: {len}\r\ncontent-length: {len}, {len}\r\n"),
+                body,
+            )
+            .await;
+            assert!(identical.starts_with("HTTP/1.1 202"), "{identical}");
         })
         .await;
 }
