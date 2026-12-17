@@ -116,9 +116,16 @@ fn error_event(error: ModelError) -> ModelEvent {
 
 const ERROR_BODY_LIMIT: usize = 16 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(15);
-const QUOTA_ERROR_MARKER: &[u8] = b"insufficient_quota";
+// 对齐 pi `utils/retry.ts:7-24` 的通用配额 / 预算 / 账单不可重试模式；
+// 这里只取与具体厂商套餐、活动文案无关的四项，不声称覆盖其全部正则。
+const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
+    b"insufficient_quota",
+    b"out of budget",
+    b"quota exceeded",
+    b"billing",
+];
 
-/// 非 2xx 也读取一小段错误体，避免 HTTP 429 + insufficient_quota 被状态码
+/// 非 2xx 也读取一小段错误体，避免 HTTP 429 + 配额 / 账单耗尽被状态码
 /// 误判成可重试限流。最多 16 KiB / 15 秒；截断、流错误或超时都退回状态码分类，
 /// 不让错误处理本身无限等待或吃内存。错误正文不进入模型消息 / 账本。
 async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelToken) -> ErrorCode {
@@ -144,10 +151,11 @@ async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelT
 
     if cancel.is_cancelled() {
         ErrorCode::Aborted
-    } else if bytes
-        .windows(QUOTA_ERROR_MARKER.len())
-        .any(|window| window.eq_ignore_ascii_case(QUOTA_ERROR_MARKER))
-    {
+    } else if QUOTA_ERROR_MARKERS.iter().any(|marker| {
+        bytes
+            .windows(marker.len())
+            .any(|window| window.eq_ignore_ascii_case(marker))
+    }) {
         ErrorCode::Quota
     } else {
         ErrorCode::from_http(status)
@@ -294,5 +302,16 @@ mod tests {
         let body: ByteStream = Box::pin(stream::pending());
         let code = classify_http_error(429, body, &CancelToken::default()).await;
         assert_eq!(code, ErrorCode::RateLimit);
+    }
+
+    #[tokio::test]
+    async fn quota_and_billing_markers_override_retryable_http_status() {
+        for message in ["quota exceeded", "out of budget", "billing hard limit"] {
+            let payload = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
+            let body: ByteStream = Box::pin(stream::iter(vec![Ok(payload.into_bytes())]));
+            let code = classify_http_error(429, body, &CancelToken::default()).await;
+            assert_eq!(code, ErrorCode::Quota, "错误正文：{message}");
+            assert!(!code.retryable(), "配额 / 账单耗尽不应自动退避重试");
+        }
     }
 }
