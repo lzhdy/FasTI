@@ -15,7 +15,7 @@
 //! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
 //! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
 //! 的账本事实落账后增量追加 events；每个 turn 结束后再按完整历史发布最终
-//! answered/done 与 result，驱动收尾按当前投影对账，已闭轮且未变化的快照不重复重建。
+//! answered/done 与 result，驱动收尾只对账本轮脏提交，已闭轮且未变化的快照不重复重建。
 //! GET 仍是轮询只读快照，
 //! 模型逐字增量、工具进度推送与 SSE / WebSocket 仍未接。
 //!
@@ -36,7 +36,7 @@
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
 //!   无 key 的固定脚本模型示例见 `examples/host_http.rs`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,6 +56,8 @@ use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
 /// request_id → 所属 turn 的结构化事件读模型；同一 turn 的提交共享事件日志。
 type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
+/// 本次驱动后仍需对账的提交 id；启动首屏不使用该集合。
+type DirtyTable = Arc<Mutex<HashSet<u64>>>;
 type SharedEvents = Arc<Mutex<Vec<serde_json::Value>>>;
 
 /// 一个提交的 events 快照。元数据按 request_id 保存，事件 Vec 由同一 turn 的
@@ -125,6 +127,7 @@ impl ReplaySnapshot {
 struct HostStatusSink {
     state: StateTable,
     replays: ReplayTable,
+    dirty: DirtyTable,
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
@@ -136,6 +139,10 @@ impl LoopSink for HostStatusSink {
     fn on_inbox_changed(&mut self, flow: &InboxFlow, changed_ids: &[u64]) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        self.dirty
+            .lock()
+            .expect("宿主脏 id 锁中毒")
+            .extend(changed_ids.iter().copied());
         for id in changed_ids {
             let Some(sub) = flow.submissions.get(id) else {
                 continue;
@@ -224,6 +231,10 @@ impl LoopSink for HostStatusSink {
     fn on_turn_ended(&mut self, flow: &InboxFlow, claimed_ids: &[u64], history: &TurnHistory) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        self.dirty
+            .lock()
+            .expect("宿主脏 id 锁中毒")
+            .extend(claimed_ids.iter().copied());
         let turn_events = ReplaySnapshot::events_from_history(history);
         for id in claimed_ids {
             let Some(sub) = flow.submissions.get(id) else {
@@ -338,6 +349,7 @@ pub struct Host {
     wake: Arc<Notify>,
     state: StateTable,
     replays: ReplayTable,
+    dirty: DirtyTable,
     handle: HostHandle,
 }
 
@@ -347,9 +359,11 @@ impl Host {
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
+        let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
+            dirty: dirty.clone(),
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -374,6 +388,7 @@ impl Host {
             wake,
             state,
             replays,
+            dirty,
             handle,
         }
     }
@@ -393,6 +408,7 @@ impl Host {
             wake,
             state,
             replays,
+            dirty,
             handle,
         } = self;
 
@@ -406,9 +422,9 @@ impl Host {
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
-                // run_pending 的恢复与运行期 record 已维护该投影；只有启动首屏
-                // 才需要从账本重新 fold。
-                publish_flow(&state, &replays, agent.inbox_projection(), &agent);
+                // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
+                // 崩溃补结算所需的历史也只针对这些 rid 按需构建。
+                publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
             }
         });
 
@@ -869,15 +885,46 @@ fn accepted_json(request_id: &str) -> String {
     .to_string()
 }
 
-/// 驱动结束后把当前收件箱投影发布到状态表。正常轮次已由 `on_turn_ended`
-/// 发布最终状态 / 历史，因此已闭轮且提交元数据未变的 rid 直接跳过；只有启动、
-/// 崩溃补结算等缺少完整快照的提交才按需建立“User 序号→turn 历史”索引。
+/// 启动首屏：把账本恢复出的全部提交发布到状态表。
 fn publish_flow(state: &StateTable, replays: &ReplayTable, flow: &InboxFlow, agent: &Agent) {
+    publish_selected_flow(state, replays, flow, agent, None);
+}
+
+/// 一次驱动结束后只对账本次变化的提交。集合先整体取出，发布期间不持有脏 id 锁；
+/// 正常轮次已由 `on_turn_ended` 发布最终状态 / 历史，完整且未变的快照仍会跳过。
+fn publish_dirty_flow(
+    state: &StateTable,
+    replays: &ReplayTable,
+    dirty: &DirtyTable,
+    flow: &InboxFlow,
+    agent: &Agent,
+) {
+    let changed = std::mem::take(&mut *dirty.lock().expect("宿主脏 id 锁中毒"));
+    if changed.is_empty() {
+        return;
+    }
+    publish_selected_flow(state, replays, flow, agent, Some(&changed));
+}
+
+fn publish_selected_flow(
+    state: &StateTable,
+    replays: &ReplayTable,
+    flow: &InboxFlow,
+    agent: &Agent,
+    only_ids: Option<&HashSet<u64>>,
+) {
+    let selected: Vec<&FlowSubmission> = match only_ids {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| flow.submissions.get(id))
+            .collect(),
+        None => flow.submissions.values().collect(),
+    };
     let mut table = state.lock().expect("宿主状态锁中毒");
     let mut replay_table = replays.lock().expect("宿主重放锁中毒");
     let mut histories: Option<HashMap<u64, Arc<TurnHistory>>> = None;
     let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
-    for sub in flow.submissions.values() {
+    for sub in selected {
         let request_id = &sub.request_id;
         if table.contains_key(request_id)
             && replay_table
@@ -1150,6 +1197,18 @@ mod tests {
     use crate::inbox_flow::InboxEvent;
     use crate::store::NewSubmission;
 
+    struct UnusedModel;
+
+    impl crate::ports::Model for UnusedModel {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a crate::types::ModelRequest,
+            _cancel: &'a crate::ports::CancelToken,
+        ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
+            unreachable!("只读发布测试不应调用模型")
+        }
+    }
+
     fn submitted_pair() -> InboxFlow {
         let mut flow = InboxFlow::default();
         for id in 1..=2 {
@@ -1174,6 +1233,7 @@ mod tests {
         let flow = submitted_pair();
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let untouched = "{\"untouched\":true}".to_string();
+        let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         state
             .lock()
             .expect("状态锁中毒")
@@ -1181,6 +1241,7 @@ mod tests {
         let mut sink = HostStatusSink {
             state: state.clone(),
             replays: Arc::new(Mutex::new(HashMap::new())),
+            dirty: dirty.clone(),
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -1188,6 +1249,7 @@ mod tests {
 
         sink.on_inbox_changed(&flow, &[2]);
 
+        assert_eq!(*dirty.lock().expect("脏 id 锁中毒"), HashSet::from([2]));
         let table = state.lock().expect("状态锁中毒");
         assert_eq!(table.get("rid-1"), Some(&untouched));
         let published: serde_json::Value =
@@ -1195,6 +1257,34 @@ mod tests {
                 .expect("合法状态 JSON");
         assert_eq!(published["request_id"], "rid-2");
         assert_eq!(published["status"], "queued");
+    }
+
+    #[test]
+    fn dirty_drain_only_publishes_selected_submissions() {
+        let flow = submitted_pair();
+        let agent = Agent::new(Box::new(UnusedModel));
+        let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
+        let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
+        let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::from([2])));
+        let untouched = "{\"untouched\":true}".to_string();
+        state
+            .lock()
+            .expect("状态锁中毒")
+            .insert("rid-1".to_string(), untouched.clone());
+
+        publish_dirty_flow(&state, &replays, &dirty, &flow, &agent);
+
+        assert!(dirty.lock().expect("脏 id 锁中毒").is_empty());
+        let mut table = state.lock().expect("状态锁中毒");
+        assert_eq!(table.get("rid-1"), Some(&untouched));
+        assert!(table.contains_key("rid-2"));
+        table.insert("rid-2".to_string(), "{\"after\":true}".to_string());
+        drop(table);
+
+        publish_dirty_flow(&state, &replays, &dirty, &flow, &agent);
+        let table = state.lock().expect("状态锁中毒");
+        assert_eq!(table.get("rid-1"), Some(&untouched));
+        assert_eq!(table.get("rid-2"), Some(&"{\"after\":true}".to_string()));
     }
 
     #[test]
