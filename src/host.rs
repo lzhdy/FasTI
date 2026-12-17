@@ -922,39 +922,44 @@ fn publish_selected_flow(
     };
     let mut table = state.lock().expect("宿主状态锁中毒");
     let mut replay_table = replays.lock().expect("宿主重放锁中毒");
-    let mut histories: Option<HashMap<u64, Arc<TurnHistory>>> = None;
-    let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
-    for sub in selected {
-        let request_id = &sub.request_id;
-        if table.contains_key(request_id)
-            && replay_table
-                .get(request_id)
-                .is_some_and(|snapshot| snapshot.complete && snapshot.sub == *sub)
-        {
-            continue;
-        }
-        // 运行期 queued / claimed / unanswered 已由 on_inbox_changed 发布。
-        // 没有 entry_seq 就没有 turn 历史需要补，收尾不必再生成一遍相同 JSON；
-        // answered/done 与有历史的恢复提交仍走下面的最终发布 / 补事件路径。
-        if only_ids.is_some()
-            && sub.entry_seq.is_none()
-            && table.contains_key(request_id)
-            && matches!(
-                sub.status,
-                FlowStatus::Queued
-                    | FlowStatus::Claimed { .. }
-                    | FlowStatus::Settled(SettleOutcome::Unanswered { .. })
-            )
-        {
-            continue;
-        }
-        let history = match sub.entry_seq {
-            Some(seq) => {
-                let all = histories.get_or_insert_with(|| agent.ledger.turn_history_by_user_seq());
-                all.get(&seq).map(|history| &**history)
+    let pending: Vec<&FlowSubmission> = selected
+        .into_iter()
+        .filter(|sub| {
+            if table.contains_key(&sub.request_id)
+                && replay_table
+                    .get(&sub.request_id)
+                    .is_some_and(|snapshot| snapshot.complete && snapshot.sub == **sub)
+            {
+                return false;
             }
-            None => None,
-        };
+            // 运行期 queued / claimed / unanswered 已由 on_inbox_changed 发布。
+            // 没有 entry_seq 就没有 turn 历史需要补，收尾不必再生成一遍相同 JSON；
+            // answered/done 与有历史的恢复提交仍走下面的最终发布 / 补事件路径。
+            if only_ids.is_some()
+                && sub.entry_seq.is_none()
+                && table.contains_key(&sub.request_id)
+                && matches!(
+                    sub.status,
+                    FlowStatus::Queued
+                        | FlowStatus::Claimed { .. }
+                        | FlowStatus::Settled(SettleOutcome::Unanswered { .. })
+                )
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let wanted: HashSet<u64> = pending.iter().filter_map(|sub| sub.entry_seq).collect();
+    // 即使启动首屏需要全部 rid，也只物化它们实际命中的 turn；正常脏收尾通常只有
+    // 当前恢复 / 结束轮，不再复制账本里所有旧 turn 的 records。
+    let histories = agent.ledger.turn_histories_for_user_seqs(&wanted);
+    let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
+    for sub in pending {
+        let history = sub
+            .entry_seq
+            .and_then(|seq| histories.get(&seq))
+            .map(|history| &**history);
         let events = history.map(|history| {
             projected_turns
                 .entry(history.turn)

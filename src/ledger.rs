@@ -303,15 +303,31 @@ impl Ledger {
         out
     }
 
-    /// 建立“用户入账序号 → 所属 turn 历史”的只读映射，供外层重放工具链路。
+    /// 建立指定“用户入账序号 → 所属 turn 历史”的只读映射，供宿主按需重放。
     ///
     /// 与 [`Self::reply_text_by_user_seq`] 使用同一边界扫描；未闭合的末轮也包含。
+    /// 只复制 `wanted` 命中的 turn 记录，避免一次脏提交触发全部历史轮次的深拷贝。
     /// 返回原始记录而不是 HTTP JSON，避免把传输格式塞进内核账本。
-    pub fn turn_history_by_user_seq(&self) -> HashMap<u64, Arc<TurnHistory>> {
+    pub fn turn_histories_for_user_seqs(
+        &self,
+        wanted: &HashSet<u64>,
+    ) -> HashMap<u64, Arc<TurnHistory>> {
         let mut out = HashMap::new();
+        if wanted.is_empty() {
+            return out;
+        }
         for range in self.turn_ranges() {
+            let matched: Vec<u64> = range
+                .user_seqs
+                .iter()
+                .copied()
+                .filter(|seq| wanted.contains(seq))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
             let history = Arc::new(range.history(&self.records));
-            for seq in range.user_seqs {
+            for seq in matched {
                 out.insert(seq, history.clone());
             }
         }
@@ -790,5 +806,56 @@ mod tests {
             "同 turn 多条输入必须共享同一最终回复，不按条伪造"
         );
         assert_eq!(map.get(&u3).map(String::as_str), Some("最终回复二"));
+    }
+
+    #[test]
+    fn selected_turn_histories_only_materialize_wanted_user_entries() {
+        let mut ledger = Ledger::default();
+
+        ledger.append(Event::TurnStarted { turn: 1 });
+        let old_user = ledger.append(Event::User("旧轮用户".to_string()));
+        ledger.append(Event::Assistant {
+            text: Some("旧轮回复".to_string()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+
+        ledger.append(Event::TurnStarted { turn: 2 });
+        let u1 = ledger.append(Event::User("同轮第一条".to_string()));
+        let u2 = ledger.append(Event::User("同轮第二条".to_string()));
+        ledger.append(Event::Assistant {
+            text: Some("当前轮回复".to_string()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::TurnEnded {
+            turn: 2,
+            reason: TurnEnd::Completed,
+        });
+
+        let wanted = HashSet::from([u1, u2]);
+        let histories = ledger.turn_histories_for_user_seqs(&wanted);
+        assert_eq!(histories.len(), 2);
+        assert!(!histories.contains_key(&old_user));
+        let first = histories.get(&u1).expect("第一条用户历史");
+        let second = histories.get(&u2).expect("第二条用户历史");
+        assert!(Arc::ptr_eq(first, second), "同 turn 多输入必须共享历史");
+        assert_eq!(first.turn, 2);
+        assert_eq!(first.text.as_deref(), Some("当前轮回复"));
+        assert!(first.records.iter().any(|record| {
+            matches!(&record.event, Event::User(text) if text == "同轮第一条")
+        }));
+        assert!(!first.records.iter().any(|record| {
+            matches!(&record.event, Event::User(text) if text == "旧轮用户")
+        }));
+        assert!(ledger
+            .turn_histories_for_user_seqs(&HashSet::new())
+            .is_empty());
     }
 }
