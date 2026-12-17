@@ -91,6 +91,8 @@ pub struct Agent {
     cancel: CancelToken,
     /// 运行中跨线程排队撤回意图；只存请求，落账在 turn 安全点由单写者完成。
     withdrawals: WithdrawHandle,
+    /// 运行中跨线程 steer 意图；只存输入，落账 / 认领在步安全点由单写者完成。
+    steers: SteerHandle,
     /// 随每次请求下发的厂商无关调用选项（思考强度 / 缓存 / 工具选择）。
     call_options: CallOptions,
     /// 随每次请求下发的系统提示；由外层装配，内核不把它写进对话账本。
@@ -219,6 +221,47 @@ impl WithdrawHandle {
     }
 }
 
+/// 待在步 / turn 安全点由单写者提交的运行中插话意图（007-S1 最小进程内通道）。
+#[derive(Default)]
+struct PendingSteers {
+    turns: Vec<Turn>,
+}
+
+/// 运行期可跨线程投递的 steer（插话）意图句柄，与 [`WithdrawHandle`] 同为易失命令接缝。
+///
+/// [`Agent::enqueue`] 需独占 `&mut Agent`；当 drain / run 正持有该引用执行模型时，外层
+/// 宿主（未来 HTTP / 前端输入回调）可 clone 本句柄，把 [`Turn::steer`] 输入先写入进程内
+/// 队列，由 Agent 在步边界（工具后续步）或 turn 边界单写者落 `Submitted{mode:Steer}` 并
+/// 认领。对齐 pi 在 `postTools` / `final` 边界按 steering 模式选取输入
+/// （`packages/durable/src/harness/inbox.ts:89-135`，HEAD `cd55b23`）与 DSH 每个步边界
+/// 取全部 next-step（`packages/core/agent-loop/src/inbox.ts:199-208`，HEAD `d87fa15`）。
+///
+/// 边界（诚实）：
+/// - 意图只存进程内存、**不持久化**：消费前崩溃则该插话从未提交（不同于已落账提交的撤回
+///   命令）；持久命令表 / 跨重启投递属 005 调度命令层。
+/// - 不中止正在生成的回复：停止当前生成仍走 [`CancelToken`]；不做通用命令枚举或调用方
+///   oneshot 应答通道（问题清单明确不提前造 RPC 扩展点）。
+#[derive(Clone, Default)]
+pub struct SteerHandle {
+    pending: Arc<Mutex<PendingSteers>>,
+}
+
+impl SteerHandle {
+    /// 投递一条希望在下一个步 / turn 边界并入的插话；相同 `request_id` 由内核幂等去重。
+    pub fn send(&self, turn: impl Into<Turn>) {
+        self.pending
+            .lock()
+            .expect("steer 意图锁中毒")
+            .turns
+            .push(turn.into());
+    }
+
+    /// 单写者安全点取出并清空全部待提交插话。
+    fn take_pending(&self) -> Vec<Turn> {
+        std::mem::take(&mut self.pending.lock().expect("steer 意图锁中毒").turns)
+    }
+}
+
 impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
         Self {
@@ -240,6 +283,7 @@ impl Agent {
             execution_mode: ToolExecutionMode::default(),
             cancel: CancelToken::default(),
             withdrawals: WithdrawHandle::default(),
+            steers: SteerHandle::default(),
             call_options: CallOptions::default(),
             system_prompt: None,
             runtime_context: None,
@@ -336,6 +380,13 @@ impl Agent {
     /// 也可在运行中经 [`Agent::withdraw_handle`] 取克隆投递撤回请求。
     pub fn withdraw_bus(mut self, handle: WithdrawHandle) -> Self {
         self.withdrawals = handle;
+        self
+    }
+
+    /// 注入共享的运行中插话（steer）命令句柄：宿主可在装配 Agent 前先持有同一句柄，
+    /// 也可在运行中经 [`Agent::steer_handle`] 取克隆投递插话。
+    pub fn steer_bus(mut self, handle: SteerHandle) -> Self {
+        self.steers = handle;
         self
     }
 
@@ -445,6 +496,8 @@ impl Agent {
             // 单写者安全点：先消费运行中跨线程投递的排队撤回（仅落账 Queued 撤回，
             // 不触碰正在执行的 turn），再查取消与认领，使撤回 / 停止在 turn 边界可见。
             self.apply_withdraw_requests();
+            // turn 边界同样落账运行中 steer：空闲时由本次 boundary 认领，取消时保留 Queued。
+            self.flush_steer_requests();
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
@@ -495,6 +548,8 @@ impl Agent {
                 // 再消费一次已投递撤回，避免显式撤回被滞留到不确定的下次驱动。
                 // 仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
                 self.apply_withdraw_requests();
+                // 退出前把在途 steer 意图持久化为 Queued，避免滞留易失句柄到不确定的下次驱动。
+                self.flush_steer_requests();
                 break;
             }
         }
@@ -509,6 +564,11 @@ impl Agent {
     /// 取得运行中可跨线程请求撤回排队消息的命令句柄；撤回在 turn 安全点落账。
     pub fn withdraw_handle(&self) -> WithdrawHandle {
         self.withdrawals.clone()
+    }
+
+    /// 取得运行中可跨线程投递插话的句柄；插话在下一个步 / turn 安全点落账认领。
+    pub fn steer_handle(&self) -> SteerHandle {
+        self.steers.clone()
     }
 
     /// 构造一个带当前取消来源的中止结果。
@@ -652,6 +712,52 @@ impl Agent {
         for request_id in pending.request_ids {
             self.withdraw_queued_now(&request_id);
         }
+    }
+
+    /// 把跨线程 steer 意图落为持久 `Submitted{mode:Steer}`，只提交、不认领。
+    ///
+    /// 认领由 turn 边界的 `boundary_ids`（drain）或步内 [`Self::claim_step_steers`] 按
+    /// 状态机统一完成。相同 `request_id` 命中既有提交时 [`Self::submit_turn`] 复用旧 id，
+    /// 因此重复投递 / 重试不会产生第二条提交。
+    fn flush_steer_requests(&mut self) {
+        for turn in self.steers.take_pending() {
+            self.submit_turn(
+                turn.text,
+                turn.source,
+                turn.audience,
+                turn.request_id,
+                turn.mode,
+            );
+        }
+    }
+
+    /// 步边界消费运行中 steer：先落账，再在上一批已开步 / 退回（认领 pending 为空）时
+    /// 把当前全部 step 队首认领到本步，返回待入账输入与其提交 id。
+    ///
+    /// 认领后**不立即** `StepOpened`：调用方在准入通过、`StepStarted` 后统一开步，使步前
+    /// 取消 / 准入拒绝仍可用一个 `ReturnClaimed` 把本批整批退回。第一步的认领批次由 drain
+    /// 完成、此处 pending 非空，因此只落账不认领，期间到达的 steer 顺延到下一个步边界，
+    /// 不与首批抢认领（inbox 状态机要求上一批先开步或退回才能再次 claim）。
+    fn claim_step_steers(&mut self) -> (Vec<UserInput>, Vec<u64>) {
+        self.flush_steer_requests();
+        if self.flow.has_unopened_claim() {
+            return (Vec::new(), Vec::new());
+        }
+        let ids = self.flow.boundary_ids(false);
+        if ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }));
+        let inputs = ids
+            .iter()
+            .filter_map(|id| {
+                self.flow
+                    .submissions
+                    .get(id)
+                    .map(|sub| sub.draft.input.clone())
+            })
+            .collect();
+        (inputs, ids)
     }
 
     /// 一次性撤回所有仍在队列（Queued）的提交，返回撤回条数（0 表示无待处理）。
@@ -837,21 +943,27 @@ impl Agent {
         turn: u64,
         first_user: UserInput,
         external_steps: Vec<UserInput>,
-        claimed_ids: Vec<u64>,
+        mut claimed_ids: Vec<u64>,
     ) -> RunOutcome {
         let mut step = 0u64;
-        // 认领批次只在第一步开步时固化一次；id 随消息在退回 / 重认领间保持。
-        let flow_id = first_user.flow_id;
         let mut first_user = Some(first_user);
-        // 同批认领的外部 steer 只在第一步入账；后续工具步的内部派生消息走内存队列。
+        // drain 同批认领的外部 steer 只在第一步入账；后续工具步改由步边界句柄认领。
         let mut external_steps = Some(external_steps);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
         let mut bare_continue_used = false;
 
         loop {
-            // 第一步取主输入与同批外部 steer；每个步边界再取内存派生插队消息。
+            // 第一步取主输入与 drain 同批 steer；后续步此处为空。
             let turn_text = first_user.take();
-            let external = external_steps.take().unwrap_or_default();
+            let mut persisted = external_steps.take().unwrap_or_default();
+
+            // 运行中跨线程 steer 在步边界落账并认领（第一步 drain 批次尚未开步时顺延）。
+            // 认领后仍处于“未开步可退回窗口”，准入拒绝 / 取消由 ReturnClaimed 整批退回。
+            let (live_inputs, live_ids) = self.claim_step_steers();
+            persisted.extend(live_inputs);
+            claimed_ids.extend(live_ids);
+
+            // 内存派生插队消息（无提交 id）只在进程内传递，不走进件箱状态机。
             let internal_steps = self.inbox.drain_steps();
 
             // 认领后、开步前是“可退回窗口”：取消或准入拒绝都不写 User、不开 Step。
@@ -863,7 +975,7 @@ impl Agent {
             let admission_inputs: Vec<String> = turn_text
                 .iter()
                 .map(|input| input.text.clone())
-                .chain(external.iter().map(|input| input.text.clone()))
+                .chain(persisted.iter().map(|input| input.text.clone()))
                 .chain(internal_steps.iter().map(|input| input.text.clone()))
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
@@ -875,14 +987,15 @@ impl Agent {
                 return self.return_claimed(internal_steps, outcome);
             }
 
-            // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。
+            // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。第一步打开 drain
+            // 认领批次，后续有运行中 steer 新批次时同样在此打开；无未开批次则不写空事件。
             step += 1;
             self.record(Event::StepStarted { turn, step });
-            if step == 1 && flow_id.is_some() {
+            if self.flow.has_unopened_claim() {
                 self.record(Event::Inbox(InboxEvent::StepOpened));
             }
             // 外部 steer 在前、内部派生在后，统一作为本步 step 输入入账。
-            let mut step_texts = external;
+            let mut step_texts = persisted;
             step_texts.extend(internal_steps);
             let exit = self
                 .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)

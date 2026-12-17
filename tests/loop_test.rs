@@ -3448,3 +3448,199 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// 首次模型调用期间经运行中 steer 句柄投递插话，其余请求委托给脚本模型。
+#[derive(Clone)]
+struct SteerOnFirstCall {
+    handle: SteerHandle,
+    inner: ScriptedModel,
+    text: String,
+    rid: String,
+    /// 首次调用时用同一 request_id 再投一条，验证跨线程重复投递幂等。
+    duplicate_same_id: bool,
+    fired: Cell<bool>,
+}
+
+impl SteerOnFirstCall {
+    fn new(
+        handle: SteerHandle,
+        text: &str,
+        rid: &str,
+        steps: Vec<Result<AssistantReply, ModelError>>,
+    ) -> Self {
+        Self {
+            handle,
+            inner: ScriptedModel::new(steps),
+            text: text.to_string(),
+            rid: rid.to_string(),
+            duplicate_same_id: false,
+            fired: Cell::new(false),
+        }
+    }
+
+    fn duplicate(mut self) -> Self {
+        self.duplicate_same_id = true;
+        self
+    }
+
+    fn calls(&self) -> usize {
+        self.inner.calls()
+    }
+}
+
+impl Model for SteerOnFirstCall {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        if !self.fired.get() {
+            self.fired.set(true);
+            self.handle.send(
+                Turn::new(self.text.clone())
+                    .steer()
+                    .request_id(self.rid.clone()),
+            );
+            if self.duplicate_same_id {
+                // 同 rid 但不同文本：以首次提交为准，第二条不得入账。
+                self.handle.send(
+                    Turn::new("重复提交不应保留")
+                        .steer()
+                        .request_id(self.rid.clone()),
+                );
+            }
+        }
+        self.inner.stream(request, cancel)
+    }
+}
+
+#[tokio::test]
+async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-live-tool");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "运行中补充",
+        "live1",
+        vec![
+            Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#)),
+            Ok(final_reply("收尾")),
+        ],
+    );
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .sleeper(Box::new(NoSleep))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-live-tool")
+        .unwrap();
+
+    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(
+        model.calls(),
+        2,
+        "工具后续步发起第二次请求，插话在其之前并入"
+    );
+
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string(), "运行中补充".to_string()],
+        "插话在第二步入账一次"
+    );
+
+    // 第二次请求（工具结果之后）的投影必须包含运行中插话。
+    let has_steer = {
+        let seen = model.inner.seen.borrow();
+        seen[1].messages.iter().any(|m| match m {
+            Msg::User(text) => text.contains("运行中补充"),
+            Msg::UserParts { text, .. } => text.contains("运行中补充"),
+            _ => false,
+        })
+    };
+    assert!(has_steer, "第二步模型请求应包含运行中插话");
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    let live_id = flow.id_for_request("live1").unwrap();
+    for (rid, id) in [("main", main_id), ("live1", live_id)] {
+        let sub = flow.submissions.get(&id).expect(rid);
+        assert!(
+            matches!(&sub.status, FlowStatus::Settled(SettleOutcome::Answered)),
+            "{rid} 应随同一轮结束结算，实际 {:?}",
+            sub.status
+        );
+        assert!(sub.entry_seq.is_some(), "{rid} 应关联 User 条目");
+    }
+    assert_ne!(
+        flow.submissions[&main_id].entry_seq,
+        flow.submissions[&live_id].entry_seq
+    );
+
+    // 重开后已结算输入不重放、不重复调用模型。
+    let replay = ScriptedModel::new(vec![]);
+    let mut reopened = Agent::new(Box::new(replay.clone()))
+        .journal(path.clone(), "steer-live-tool")
+        .unwrap();
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(replay.calls(), 0);
+    assert_eq!(ledger_user_texts(&reopened).len(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    // 插话在主 turn 唯一一次（最终）模型调用期间到达：当前轮已到 End，不强行把
+    // Completed 改成续步；意图在 turn 结束后的 drain 安全点落账，并由同一次
+    // run_pending 的下一轮（空闲 steer 开轮）认领执行，不静默丢失。
+    let path = temp_journal("steer-final-boundary");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "末轮插话",
+        "live1",
+        vec![Ok(final_reply("主回答")), Ok(final_reply("插话回答"))],
+    )
+    .duplicate();
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-final-boundary")
+        .unwrap();
+
+    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "末轮插话由紧随的下一 drain 批次处理");
+
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string(), "末轮插话".to_string()],
+        "重复 request_id 只保留首次提交文本"
+    );
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    let live_id = flow.id_for_request("live1").unwrap();
+    for (rid, id) in [("main", main_id), ("live1", live_id)] {
+        assert!(
+            matches!(
+                flow.submissions[&id].status,
+                FlowStatus::Settled(SettleOutcome::Answered)
+            ),
+            "{rid} 应为 Answered，实际 {:?}",
+            flow.submissions[&id].status
+        );
+    }
+    let live_count = flow
+        .submissions
+        .values()
+        .filter(|s| s.request_id == "live1")
+        .count();
+    assert_eq!(live_count, 1, "相同 request_id 不得产生第二条提交");
+
+    let _ = std::fs::remove_file(&path);
+}
