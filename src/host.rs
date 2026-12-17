@@ -40,7 +40,8 @@
 //!   JSON 只解析长度头划定的精确区间；HTTP/1.1 的 `Expect: 100-continue` 在等待
 //!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。HTTP/1.1 必须恰好
 //!   一个 Host；Host 值按 URI authority 语法校验。请求行 / 版本、字段名和字段值
-//!   控制字节按 HTTP 语法严格校验。
+//!   控制字节按 HTTP 语法严格校验；origin-form 与 http/https absolute-form 的
+//!   path/query 会校验并归一化到既有路由，CONNECT 与 `OPTIONS *` 显式返回 501。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -920,6 +921,162 @@ fn is_valid_host_authority(value: &str) -> bool {
     valid_host && port.is_none_or(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+#[derive(Debug)]
+struct ResourceTarget<'a> {
+    path: &'a str,
+    query: &'a str,
+}
+
+#[derive(Debug)]
+enum ParsedTarget<'a> {
+    Resource(ResourceTarget<'a>),
+    Authority,
+    Asterisk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetError {
+    Invalid,
+    UnsupportedScheme,
+}
+
+/// RFC 3986 的 pchar；`/` 同时用于 path 分段，query 还允许 `/` 与 `?`。
+fn is_valid_uri_component(value: &str, query: bool) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(encoded) = bytes.get(i + 1..i + 3) else {
+                return false;
+            };
+            if !encoded.iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let allowed = bytes[i].is_ascii_alphanumeric()
+            || matches!(
+                bytes[i],
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            )
+            || (query && bytes[i] == b'?');
+        if !allowed {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_origin_form(target: &str) -> Option<ResourceTarget<'_>> {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target, ""),
+    };
+    if !path.starts_with('/')
+        || !is_valid_uri_component(path, false)
+        || !is_valid_uri_component(query, true)
+    {
+        return None;
+    }
+    Some(ResourceTarget { path, query })
+}
+
+fn parse_absolute_form(target: &str) -> Result<ResourceTarget<'_>, TargetError> {
+    let (scheme, rest) = target.split_once("://").ok_or(TargetError::Invalid)?;
+    let valid_scheme = scheme
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme || rest.is_empty() {
+        return Err(TargetError::Invalid);
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(TargetError::UnsupportedScheme);
+    }
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    if !is_valid_host_authority(&rest[..authority_end]) {
+        return Err(TargetError::Invalid);
+    }
+    let suffix = &rest[authority_end..];
+    if suffix.is_empty() {
+        // RFC 9110 §4.1：非 OPTIONS 请求的空 path 等价于 "/"。
+        return Ok(ResourceTarget {
+            path: "/",
+            query: "",
+        });
+    }
+    if let Some(query) = suffix.strip_prefix('?') {
+        if !is_valid_uri_component(query, true) {
+            return Err(TargetError::Invalid);
+        }
+        return Ok(ResourceTarget { path: "/", query });
+    }
+    parse_origin_form(suffix).ok_or(TargetError::Invalid)
+}
+
+fn is_authority_form(target: &str) -> bool {
+    if !is_valid_host_authority(target) {
+        return false;
+    }
+    if let Some(rest) = target.strip_prefix('[') {
+        return rest
+            .split_once(']')
+            .is_some_and(|(_, suffix)| suffix.starts_with(':'));
+    }
+    target
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| !host.contains(':'))
+}
+
+fn parse_request_target<'a>(
+    method: &str,
+    target: &'a str,
+) -> Result<ParsedTarget<'a>, TargetError> {
+    // 方法专用形式不能被其他方法复用（RFC 9110 §4.1）。
+    if target == "*" {
+        return if method == "OPTIONS" {
+            Ok(ParsedTarget::Asterisk)
+        } else {
+            Err(TargetError::Invalid)
+        };
+    }
+    if method == "CONNECT" {
+        return if is_authority_form(target) {
+            Ok(ParsedTarget::Authority)
+        } else {
+            Err(TargetError::Invalid)
+        };
+    }
+    if target.starts_with('/') {
+        return parse_origin_form(target)
+            .map(ParsedTarget::Resource)
+            .ok_or(TargetError::Invalid);
+    }
+    parse_absolute_form(target).map(ParsedTarget::Resource)
+}
+
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
@@ -995,11 +1152,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     // RFC 9110 §6.2：同一主版本的更高次版本按已实现的最高次版本处理。
     let http_11 = minor >= 1;
-    let path = raw_path.split('?').next().unwrap_or("");
-    let raw_query = raw_path
-        .split_once('?')
-        .map(|(_, query)| query)
-        .unwrap_or("");
+    let request_target = parse_request_target(method, raw_path);
 
     let mut content_length: Option<usize> = None;
     let mut invalid_content_length = false;
@@ -1085,6 +1238,45 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         )
         .await;
     }
+    let (path, raw_query) = match request_target {
+        Ok(ParsedTarget::Resource(target)) => (target.path, target.query),
+        Ok(ParsedTarget::Authority) => {
+            return respond_json(
+                &mut sock,
+                501,
+                "Not Implemented",
+                &error_json("不支持 CONNECT 隧道"),
+            )
+            .await;
+        }
+        Ok(ParsedTarget::Asterisk) => {
+            return respond_json(
+                &mut sock,
+                501,
+                "Not Implemented",
+                &error_json("尚未实现服务器范围的 OPTIONS *"),
+            )
+            .await;
+        }
+        Err(TargetError::UnsupportedScheme) => {
+            return respond_json(
+                &mut sock,
+                501,
+                "Not Implemented",
+                &error_json("absolute-form 仅支持 http/https URI"),
+            )
+            .await;
+        }
+        Err(TargetError::Invalid) => {
+            return respond_json(
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json("请求目标不符合其 origin/absolute/authority/asterisk 形式"),
+            )
+            .await;
+        }
+    };
     if unsupported_transfer_encoding {
         return respond_json(
             &mut sock,

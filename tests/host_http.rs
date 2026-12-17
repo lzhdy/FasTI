@@ -275,6 +275,17 @@ async fn raw_http_get(port: u16, target: &str, extra_headers: &str) -> String {
     String::from_utf8(raw).expect("HTTP 响应应为 UTF-8")
 }
 
+async fn raw_http_request(port: u16, request: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+        .await
+        .expect("HTTP 响应应结束")
+        .expect("读取 HTTP 响应失败");
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
 async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!(
@@ -622,6 +633,89 @@ async fn host_authority_value_syntax_is_validated() {
                 );
             }
             assert_eq!(calls.get(), 0, "Host 语法校验不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn request_target_forms_are_validated_and_absolute_form_is_normalized() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let cases = [
+                (
+                    "GET v1/submissions/relative HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                    None,
+                ),
+                (
+                    "GET /v1/%ZZ HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                    None,
+                ),
+                (
+                    "GET /v1/submissions/raw[bracket] HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                    None,
+                ),
+                (
+                    "GET /v1/submissions/fragment#bad HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                    None,
+                ),
+                (
+                    "GET * HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                    None,
+                ),
+                (
+                    "CONNECT example.com:443 HTTP/1.1\r\nhost: example.com\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 501",
+                    None,
+                ),
+                (
+                    "OPTIONS * HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 501",
+                    None,
+                ),
+                (
+                    "GET ftp://example.com/v1/submissions/rid HTTP/1.1\r\nhost: example.com\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 501",
+                    None,
+                ),
+                (
+                    "GET /v1/submissions/valid%20id?x=1 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 404",
+                    Some("未知 request_id"),
+                ),
+                (
+                    "GET http://example.com/v1/submissions/absolute-rid?x=1 HTTP/1.1\r\nhost: different.example\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 404",
+                    Some("未知 request_id"),
+                ),
+                (
+                    "GET HTTP://EXAMPLE.COM HTTP/1.1\r\nhost: different.example\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 404",
+                    Some("未知路径"),
+                ),
+                (
+                    "GET http://example.com?x=1 HTTP/1.1\r\nhost: different.example\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 404",
+                    Some("未知路径"),
+                ),
+            ];
+
+            for (request, expected, body_fragment) in cases {
+                let response = raw_http_request(port, request).await;
+                assert!(
+                    response.starts_with(expected),
+                    "期望 {expected}，实际 {response}"
+                );
+                if let Some(fragment) = body_fragment {
+                    assert!(response.contains(fragment), "响应应进入对应路由：{response}");
+                }
+            }
+            assert_eq!(calls.get(), 0, "请求目标校验与只读路由不得调用模型");
         })
         .await;
 }
