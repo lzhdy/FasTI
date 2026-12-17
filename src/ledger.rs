@@ -305,14 +305,9 @@ impl Ledger {
         };
         if !bytes.is_empty() {
             // 换行是一行的提交边界：末尾没有换行说明最后一次写入在换行 / flush
-            // 完成前崩溃。可写打开按 pi JSONL `readLines` 口径截掉这段撕裂尾行；
-            // 只读打开不修改文件，仅忽略本次快照中的未完成尾行。
+            // 完成前崩溃。这里先只计算完整前缀；待全部完整行通过解析与序号校验后，
+            // 可写打开才按 pi JSONL `readLines` 的口径截掉撕裂尾行。只读打开不修改文件。
             let valid_len = complete_prefix_len(&bytes);
-            if !read_only && valid_len < bytes.len() {
-                let trunc = OpenOptions::new().write(true).open(path)?;
-                trunc.set_len(valid_len as u64)?;
-                trunc.sync_all()?;
-            }
             let text = std::str::from_utf8(&bytes[..valid_len]).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -367,6 +362,11 @@ impl Ledger {
                     seq: line.seq,
                     event: line.event,
                 });
+            }
+            if !read_only && valid_len < bytes.len() {
+                let trunc = OpenOptions::new().write(true).open(path)?;
+                trunc.set_len(valid_len as u64)?;
+                trunc.sync_all()?;
             }
         }
 
@@ -1018,6 +1018,50 @@ mod tests {
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
         let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn invalid_complete_lines_are_rejected_before_torn_tail_repair() {
+        for corruption in ["malformed", "version", "sequence"] {
+            let path = temp_journal(&format!("{corruption}-before-repair"));
+            {
+                let mut ledger = Ledger::open(&path, "writer").unwrap();
+                ledger.append(Event::User("一".into()));
+                ledger.append(Event::User("二".into()));
+            }
+
+            let text = fs::read_to_string(&path).unwrap();
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+            if corruption == "malformed" {
+                lines[1] = "{not-json".into();
+            } else {
+                let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+                if corruption == "version" {
+                    second["v"] = serde_json::json!(JOURNAL_VERSION + 1);
+                } else {
+                    second["seq"] = first["seq"].clone();
+                }
+                lines[1] = serde_json::to_string(&second).unwrap();
+            }
+
+            let mut original = format!("{}\n", lines.join("\n")).into_bytes();
+            original.extend_from_slice(br#"{"v":1,"seq":2,"event":{"User":"half"#);
+            fs::write(&path, &original).unwrap();
+
+            let error = Ledger::open(&path, "recovery").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "{corruption} 完整行非法时不得先截断撕裂尾行"
+            );
+
+            let _ = fs::remove_file(&path);
+            let mut lock_path = path.into_os_string();
+            lock_path.push(".lock");
+            let _ = fs::remove_file(lock_path);
+        }
     }
 
     #[test]
