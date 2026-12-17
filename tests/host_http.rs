@@ -235,7 +235,8 @@ impl Tool for LongTool {
         "echo"
     }
 
-    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        ctx.progress("halfway");
         std::thread::sleep(Duration::from_millis(1500));
         self.finished.store(true, Ordering::SeqCst);
         Ok(ToolOutput::ok(format!("echo:{arguments}")))
@@ -1136,12 +1137,26 @@ async fn sse_writes_tool_started_while_long_tool_is_still_running() {
                 "工具尚未结束时，宿主应已调度并写出 tool_started：{}",
                 String::from_utf8_lossy(&raw)
             );
+            read_sse_until(&mut sock, &mut raw, b"event: tool_progress").await;
+            read_sse_until(&mut sock, &mut raw, b"\"text\":\"halfway\"").await;
+            assert!(
+                !finished.load(Ordering::SeqCst),
+                "长工具的中途进度必须在 finished 前到达：{}",
+                String::from_utf8_lossy(&raw)
+            );
+            assert!(String::from_utf8_lossy(&raw).contains("\"call_id\":\"call-1\""));
 
             tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
                 .await
                 .expect("SSE 应在工具与后续模型完成后关闭")
                 .expect("读取 SSE 结束失败");
             assert!(finished.load(Ordering::SeqCst));
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.contains("\"type\":\"tool_result\""), "{text}");
+            let (status, history) =
+                get_json(port, "/v1/submissions/sse-tool-live/events?after_seq=0").await;
+            assert_eq!(status, 200, "{history}");
+            assert!(!history.contains("tool_progress"), "进度不得写入账本");
         })
         .await;
 }
