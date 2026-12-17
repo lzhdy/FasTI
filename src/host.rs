@@ -34,7 +34,8 @@
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
-//! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB。
+//! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
+//!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -48,7 +49,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
@@ -445,6 +446,8 @@ impl LoopSink for HostStatusSink {
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
+/// 同时处理的 TCP 连接上限（含 SSE）；达到上限后直接关闭新连接。
+const MAX_CONNECTIONS: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// 从接受连接后开始读取请求起，接收完整请求头与请求体的总时限；逐字节 trickle 不续期。
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -609,6 +612,15 @@ impl Host {
     /// 必须在 current-thread runtime 的 `tokio::task::LocalSet` 中调用：内部
     /// `spawn_local` 要求 `Agent` 的 `?Send` 模型留在同一工作线程。
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        self.serve_with_semaphore(listener, Arc::new(Semaphore::new(MAX_CONNECTIONS)))
+            .await
+    }
+
+    async fn serve_with_semaphore(
+        self,
+        listener: TcpListener,
+        connections: Arc<Semaphore>,
+    ) -> std::io::Result<()> {
         let Host {
             mut agent,
             wake,
@@ -636,8 +648,14 @@ impl Host {
 
         loop {
             let (stream, _peer) = listener.accept().await?;
+            let Ok(permit) = connections.clone().try_acquire_owned() else {
+                // 对齐 Node maxConnections：超载时关闭新连接，而不是继续创建无界任务。
+                drop(stream);
+                continue;
+            };
             let handle = handle.clone();
             tokio::task::spawn_local(async move {
+                let _permit = permit;
                 // 单连接错误（对端提前断开、超长等）只影响该连接；响应已尽量写出。
                 let _ = handle_connection(stream, handle).await;
             });
@@ -1940,6 +1958,67 @@ mod tests {
                 .expect("JSON 响应写超时必须结束连接任务");
         let error = result.expect_err("不读取数据的对端应触发写超时");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn connection_limit_drops_excess_and_releases_permit_after_disconnect() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let host = Host::new(Agent::new(Box::new(UnusedModel)));
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let connections = Arc::new(Semaphore::new(2));
+                tokio::task::spawn_local(host.serve_with_semaphore(listener, connections.clone()));
+
+                let first = TcpStream::connect(addr).await.unwrap();
+                let _second = TcpStream::connect(addr).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while connections.available_permits() != 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("前两条连接应占满测试配额");
+
+                let mut excess = TcpStream::connect(addr).await.unwrap();
+                let mut byte = [0u8; 1];
+                let read = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut byte))
+                    .await
+                    .expect("第三条连接应被立即关闭，而不是进入请求读取");
+                match read {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    other => panic!("超限连接应关闭，实际为 {other:?}"),
+                }
+
+                drop(first);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while connections.available_permits() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("断开后应释放连接配额");
+
+                let mut fourth = TcpStream::connect(addr).await.unwrap();
+                fourth
+                    .write_all(
+                        b"GET /v1/submissions/missing HTTP/1.1\r\n\
+                          Host: local\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), fourth.read_to_end(&mut response))
+                    .await
+                    .expect("释放配额后的新连接应正常响应")
+                    .unwrap();
+                let response = String::from_utf8_lossy(&response);
+                assert!(response.starts_with("HTTP/1.1 404"), "实际响应：{response}");
+            })
+            .await;
     }
 
     #[test]
