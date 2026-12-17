@@ -39,7 +39,8 @@
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
 //!   JSON 只解析长度头划定的精确区间；HTTP/1.1 的 `Expect: 100-continue` 在等待
 //!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。HTTP/1.1 必须恰好
-//!   一个 Host；请求行 / 版本、字段名和字段值控制字节按 HTTP 语法严格校验。
+//!   一个 Host；Host 值按 URI authority 语法校验。请求行 / 版本、字段名和字段值
+//!   控制字节按 HTTP 语法严格校验。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -803,6 +804,122 @@ fn parse_http_version(value: &str) -> Option<(u8, u8)> {
     Some((digits[0] - b'0', digits[2] - b'0'))
 }
 
+fn is_reg_name(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'%' {
+            let Some(encoded) = bytes.get(i + 1..i + 3) else {
+                return false;
+            };
+            if !encoded.iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if !allowed {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_ipv_future(literal: &str) -> bool {
+    let Some(version) = literal.strip_prefix(['v', 'V']) else {
+        return false;
+    };
+    let Some((version, tail)) = version.split_once('.') else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !tail.is_empty()
+        && tail.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                )
+        })
+}
+
+/// RFC 3986 §3.2.2 的 uri-host，外加可选的 `:port`。HTTP 的 authority 不允许
+/// userinfo；本服务也不把 Host 当作 DNS 名称解析或转发地址。
+fn is_valid_host_authority(value: &str) -> bool {
+    let value = value.trim_matches([' ', '\t']);
+    let (valid_host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let literal = &rest[..end];
+        let suffix = &rest[end + 1..];
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            let Some(port) = suffix.strip_prefix(':') else {
+                return false;
+            };
+            Some(port)
+        };
+        let valid_literal = literal.parse::<std::net::Ipv6Addr>().is_ok() || is_ipv_future(literal);
+        (valid_literal, port)
+    } else {
+        if value.contains('[') || value.contains(']') {
+            return false;
+        }
+        let (host, port) = match value.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return false;
+                }
+                (host, Some(port))
+            }
+            None => (value, None),
+        };
+        (is_reg_name(host), port)
+    };
+
+    valid_host && port.is_none_or(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
@@ -888,6 +1005,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let mut invalid_content_length = false;
     let mut unsupported_transfer_encoding = false;
     let mut host_count = 0usize;
+    let mut invalid_host_authority = false;
     let mut invalid_header_syntax = false;
     let mut expect_continue = false;
     let mut unsupported_expectation = false;
@@ -914,6 +1032,9 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         if key.eq_ignore_ascii_case("host") {
             host_count += 1;
+            if !is_valid_host_authority(value) {
+                invalid_host_authority = true;
+            }
         } else if key.eq_ignore_ascii_case("content-length") {
             match parse_content_length(value) {
                 Some(length) if content_length.is_some_and(|previous| previous != length) => {
@@ -943,6 +1064,15 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             400,
             "Bad Request",
             &error_json("请求头字段名、字段值或折叠行语法非法"),
+        )
+        .await;
+    }
+    if invalid_host_authority {
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("Host 字段值必须是有效的 URI authority"),
         )
         .await;
     }

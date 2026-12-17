@@ -563,6 +563,70 @@ async fn http11_requires_exactly_one_host_but_http10_may_omit_it() {
 }
 
 #[tokio::test]
+async fn host_authority_value_syntax_is_validated() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let invalid_hosts = [
+                "",
+                "example.com:http",
+                "user@example.com",
+                "example.com/path",
+                "exa mple.com",
+                "[::1",
+                "::1",
+                "example.com:8080:9090",
+            ];
+
+            for host in invalid_hosts {
+                let request = format!(
+                    "GET /v1/submissions/invalid-host HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
+                );
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回 400 并关闭")
+                    .expect("读取非法 Host 响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(
+                    response.starts_with("HTTP/1.1 400"),
+                    "Host {host:?} 应返回 400，实际 {response}"
+                );
+            }
+
+            let valid_hosts = [
+                "example.com",
+                "LOCAL",
+                "127.0.0.1:8080",
+                "[::1]:8080",
+                "[v1.fe80]",
+                " example.com:8080\t",
+            ];
+            for host in valid_hosts {
+                let request = format!(
+                    "GET /v1/submissions/valid-host HTTP/1.1\r\nhost:{host}\r\nconnection: close\r\n\r\n"
+                );
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回最终响应并关闭")
+                    .expect("读取合法 Host 响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(
+                    response.starts_with("HTTP/1.1 404"),
+                    "Host {host:?} 应通过语法校验并进入路由，实际 {response}"
+                );
+            }
+            assert_eq!(calls.get(), 0, "Host 语法校验不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn malformed_header_field_lines_are_rejected() {
     LocalSet::new()
         .run_until(async {
