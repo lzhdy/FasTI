@@ -3275,6 +3275,60 @@ async fn reopen_rebuilds_queued_turns_before_new_submission() {
 }
 
 #[tokio::test]
+async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+
+    let path = temp_journal("invalid-inbox-before-recovery");
+    {
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        // 不存在的提交 id 会让 inbox fold 返回 UnknownId(999)。
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![999] }));
+        // 同时留下未闭合步 / 轮；旧恢复顺序会先追加 StepEnded、TurnEnded，再 fold 并 panic。
+        ledger.append(Event::TurnStarted { turn: 7 });
+        ledger.append(Event::StepStarted { turn: 7, step: 1 });
+    }
+
+    let model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .journal(&path, "recovery")
+        .unwrap();
+    let before = agent.ledger.records().len();
+
+    let outcome = agent.run_pending().await;
+    assert!(
+        matches!(
+            outcome,
+            RunOutcome::Failed {
+                code: ErrorCode::Server,
+                ..
+            }
+        ),
+        "非法收件箱应显式失败，实际为 {outcome:?}"
+    );
+    assert_eq!(model.calls(), 0);
+    assert_eq!(
+        agent.ledger.records().len(),
+        before,
+        "投影校验失败前不得写入 StepEnded / TurnEnded 等冷恢复事件"
+    );
+    assert!(
+        !agent.ledger.records().iter().any(|record| matches!(
+            record.event,
+            Event::StepEnded { .. } | Event::TurnEnded { .. }
+        )),
+        "不得先修补打开轮"
+    );
+
+    let error = agent
+        .enqueue(Turn::new("不应入队"))
+        .expect_err("非法投影也必须阻止管理命令继续提交");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(agent.ledger.records().len(), before);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
     use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
     use fasthi_loop::store::{NewSubmission, SettleOutcome};

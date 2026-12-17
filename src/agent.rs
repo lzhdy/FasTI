@@ -473,7 +473,10 @@ impl Agent {
     fn run_result(result: std::io::Result<RunOutcome>) -> RunOutcome {
         result.unwrap_or_else(|error| RunOutcome::Failed {
             code: ErrorCode::Server,
-            message: format!("账本持久化失败（{:?}），已停止继续写入", error.kind()),
+            message: format!(
+                "账本持久化失败或恢复校验未通过（{:?}），已停止继续写入",
+                error.kind()
+            ),
         })
     }
 
@@ -893,11 +896,7 @@ impl Agent {
         }
         self.inbox_restored = true;
 
-        // 启动以账本事件重建投影；之后运行期事件由 record 追加成功后增量 apply。
-        self.flow = self
-            .ledger
-            .inbox_flow()
-            .expect("收件箱控制事件重放失败，账本状态不一致");
+        // 投影已由 recover_open_calls 在任何恢复写入前 fold 并校验；此处只做一次性补偿。
 
         // 未开步认领先落退回事实（record 同步更新投影），这些 id 回到 turn 队首。
         if self.flow.has_unopened_claim() {
@@ -1631,6 +1630,18 @@ impl Agent {
     /// 给打开轮中未结束的步补 `StepEnded`，并给没有结束事件的打开轮补
     /// `Interrupted`。幂等。
     pub fn recover_open_calls(&mut self) -> std::io::Result<()> {
+        // 首次冷恢复写事件前先验证并重建收件箱投影。否则非法控制事件可能在补出
+        // StepEnded / TurnEnded 之后才暴露，旧实现还会在 restore_inbox_once 中 panic。
+        // 这里只 fold，不做退回 / 结算；补偿顺序仍是工具与打开轮先闭合。
+        if !self.inbox_restored {
+            self.flow = self.ledger.inbox_flow().map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("收件箱控制事件重放失败，账本状态不一致：{error}"),
+                )
+            })?;
+        }
+
         let mut order = Vec::new();
         let mut started = HashSet::new();
         let mut answered = HashSet::new();
