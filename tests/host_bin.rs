@@ -12,6 +12,10 @@ fn host_command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fasti-host"))
 }
 
+fn tool_crash_command() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_fasti-tool-crash-fixture"))
+}
+
 fn run_with_env(envs: &[(&str, &str)]) -> Output {
     let mut command = host_command();
     command.env_clear();
@@ -119,6 +123,14 @@ impl MockModel {
     }
 
     fn start_with_first_gate(first_gate: Option<Arc<FirstRequestGate>>) -> Self {
+        Self::start_inner(first_gate, false)
+    }
+
+    fn start_tool_first() -> Self {
+        Self::start_inner(None, true)
+    }
+
+    fn start_inner(first_gate: Option<Arc<FirstRequestGate>>, tool_first: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟模型端口");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -145,7 +157,11 @@ impl MockModel {
                             gate.mark_entered_and_wait_for_release();
                         }
                     }
-                    let _ = write_model_response(&mut stream);
+                    let _ = if is_first && tool_first {
+                        write_tool_call_response(&mut stream)
+                    } else {
+                        write_model_response(&mut stream)
+                    };
                 }
             }
         });
@@ -221,6 +237,19 @@ fn write_model_response(stream: &mut TcpStream) -> std::io::Result<()> {
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n"
     );
+    write_sse_response(stream, payload)
+}
+
+fn write_tool_call_response(stream: &mut TcpStream) -> std::io::Result<()> {
+    let payload = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"crash_gate\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    write_sse_response(stream, payload)
+}
+
+fn write_sse_response(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         payload.len(),
@@ -236,8 +265,33 @@ struct HostProcess {
 
 impl HostProcess {
     fn start(journal: &std::path::Path, model_port: u16) -> (Self, u16) {
+        Self::start_with(host_command(), journal, model_port, &[])
+    }
+
+    fn start_tool_fixture(
+        journal: &std::path::Path,
+        model_port: u16,
+        marker: &std::path::Path,
+    ) -> (Self, u16) {
+        Self::start_with(
+            tool_crash_command(),
+            journal,
+            model_port,
+            &[(
+                "FASTI_TOOL_MARKER",
+                marker.to_str().expect("临时路径应为 UTF-8"),
+            )],
+        )
+    }
+
+    fn start_with(
+        mut command: Command,
+        journal: &std::path::Path,
+        model_port: u16,
+        extra_env: &[(&str, &str)],
+    ) -> (Self, u16) {
         let port = free_port();
-        let child = host_command()
+        let child = command
             .env_clear()
             .env("FASTI_API_KEY", "offline-not-a-real-key")
             .env("FASTI_MODEL", "offline-test-model")
@@ -247,6 +301,7 @@ impl HostProcess {
             )
             .env("FASTI_ADDR", format!("127.0.0.1:{port}"))
             .env("FASTI_JOURNAL", journal)
+            .envs(extra_env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -583,6 +638,119 @@ fn killed_running_turn_is_settled_interrupted_without_model_replay() {
     );
     let (_, old_status) = request_json(second_port, "GET", "/v1/submissions/killed-turn", None);
     assert_eq!(old_status["status"], "unanswered", "{old_status}");
+
+    restarted.stop();
+    drop(host);
+    drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn killed_in_flight_tool_is_closed_unknown_and_not_replayed() {
+    let unique = format!(
+        "fasti_host_killed_tool_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let marker = dir.join("tool-started");
+    let model = MockModel::start_tool_first();
+
+    let (mut host, first_port) = HostProcess::start_tool_fixture(&journal, model.port, &marker);
+    let body = serde_json::json!({
+        "text": "kill-during-tool",
+        "request_id": "killed-tool"
+    });
+    let (status, accepted) = request_json(first_port, "POST", "/v1/turns", Some(&body));
+    assert_eq!(status, 202, "{accepted}");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "真实工具应已启动并写入标记");
+    assert_eq!(model.request_count(), 1);
+
+    // ToolStarted 必须已经 fsync；随后在工具结果产生前强杀进程。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let persisted = loop {
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        if text.contains("ToolStarted") && text.contains("call_1") {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(persisted, "kill 前账本应已有 ToolStarted");
+    host.stop();
+
+    let (mut restarted, second_port) =
+        HostProcess::start_tool_fixture(&journal, model.port, &marker);
+    let interrupted = wait_for_status(second_port, "killed-tool", "unanswered");
+    assert_eq!(interrupted["detail"], "interrupted", "{interrupted}");
+    assert!(interrupted["result"].is_null(), "{interrupted}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let (status, events) = request_json(
+            second_port,
+            "GET",
+            "/v1/submissions/killed-tool/events?limit=1000",
+            None,
+        );
+        assert_eq!(status, 200, "{events}");
+        let items = events["events"].as_array().unwrap();
+        let user_count = items.iter().filter(|event| event["type"] == "user").count();
+        let result_count = items
+            .iter()
+            .filter(|event| event["type"] == "tool_result" && event["call_id"] == "call_1")
+            .count();
+        let has_turn_end = items.iter().any(|event| event["type"] == "turn_ended");
+        if user_count == 1 && result_count == 1 && has_turn_end {
+            break events;
+        }
+        if Instant::now() >= deadline {
+            panic!("恢复的工具历史不完整：{events}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    let items = events["events"].as_array().unwrap();
+    let started: Vec<_> = items
+        .iter()
+        .filter(|event| event["type"] == "tool_started" && event["call_id"] == "call_1")
+        .collect();
+    let results: Vec<_> = items
+        .iter()
+        .filter(|event| event["type"] == "tool_result" && event["call_id"] == "call_1")
+        .collect();
+    assert_eq!(started.len(), 1, "{events}");
+    assert_eq!(results.len(), 1, "只能补一条恢复结果：{events}");
+    assert_eq!(results[0]["is_error"], true, "{events}");
+    let content = results[0]["content"].as_str().unwrap();
+    assert!(
+        content.contains("TOOL_OUTCOME_UNKNOWN"),
+        "已启动但结果丢失必须标为 UNKNOWN，而不是 NOT_STARTED：{content}"
+    );
+    assert_eq!(model.request_count(), 1, "恢复不得自动重放旧模型 / 工具");
+
+    let new_body = serde_json::json!({
+        "text": "after-tool-crash",
+        "request_id": "after-tool-crash"
+    });
+    let (status, accepted) = request_json(second_port, "POST", "/v1/turns", Some(&new_body));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(second_port, "after-tool-crash");
+    assert_eq!(answered["result"], "restart-ok");
+    assert_eq!(model.request_count(), 2, "只应执行新提交，不应重放旧工具轮");
 
     restarted.stop();
     drop(host);

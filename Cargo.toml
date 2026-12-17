@@ -26,3 +26,8 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util"] }
+
+[[bin]]
+name = "fasti-tool-crash-fixture"
+path = "tests/fixtures/tool_crash_host.rs"
+test = false
