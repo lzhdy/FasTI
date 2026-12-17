@@ -435,6 +435,20 @@ impl ResponsesTranslator {
                 });
             }
 
+            "response.reasoning_summary_part.done" => {
+                let index = output_index(event);
+                let slot = self.slot(index);
+                if slot.kind != Some(SlotKind::Thinking) {
+                    return events;
+                }
+                Self::start_if_needed(slot, index, &mut events);
+                slot.text.push_str("\n\n");
+                events.push(ModelEvent::ThinkingDelta {
+                    index,
+                    delta: "\n\n".to_string(),
+                });
+            }
+
             "response.function_call_arguments.delta" => {
                 let index = output_index(event);
                 let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
@@ -1022,6 +1036,40 @@ mod tests {
         );
         assert_eq!(replay[1].payload["id"], json!("rs_existing"));
         assert_eq!(replay[1].payload["encrypted_content"], json!("from-done"));
+    }
+
+    #[test]
+    fn reasoning_summary_part_done_preserves_paragraph_separator() {
+        let mut t = ResponsesTranslator::new();
+        let mut events = Vec::new();
+        events.extend(t.accept(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_1"}
+        })));
+        events.extend(t.accept(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "delta": "第一段"
+        })));
+        events.extend(t.accept(&json!({
+            "type": "response.reasoning_summary_part.done",
+            "output_index": 0
+        })));
+        events.extend(t.accept(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": 0,
+            "delta": "第二段"
+        })));
+
+        let streamed = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(streamed, "第一段\n\n第二段");
     }
 
     #[test]
