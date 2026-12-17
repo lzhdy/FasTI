@@ -82,7 +82,7 @@ impl Model for BlockFirstModel {
     fn stream<'a>(
         &'a self,
         _request: &'a ModelRequest,
-        _cancel: &'a CancelToken,
+        cancel: &'a CancelToken,
     ) -> Result<ModelStream<'a>, ModelError> {
         let n = self.calls.get() + 1;
         self.calls.set(n);
@@ -93,23 +93,31 @@ impl Model for BlockFirstModel {
                 entered.notify_one();
                 release.notified().await;
             }
-            vec![
-                ModelEvent::Start,
-                ModelEvent::TextStart { index: 0 },
-                ModelEvent::TextDelta {
-                    index: 0,
-                    delta: "done".to_string(),
-                },
-                ModelEvent::TextEnd {
-                    index: 0,
-                    content: "done".to_string(),
-                },
-                ModelEvent::Done {
-                    reason: DoneReason::Stop,
-                    usage: None,
-                    replay: vec![],
-                },
-            ]
+            // 释放后按取消令牌决定终态，模拟真实适配器在网络等待结束时响应中止。
+            if cancel.is_cancelled() {
+                vec![ModelEvent::Error {
+                    term: ErrorTerm::Aborted,
+                    error: ModelError::new(ErrorCode::Aborted, "用户停止"),
+                }]
+            } else {
+                vec![
+                    ModelEvent::Start,
+                    ModelEvent::TextStart { index: 0 },
+                    ModelEvent::TextDelta {
+                        index: 0,
+                        delta: "done".to_string(),
+                    },
+                    ModelEvent::TextEnd {
+                        index: 0,
+                        content: "done".to_string(),
+                    },
+                    ModelEvent::Done {
+                        reason: DoneReason::Stop,
+                        usage: None,
+                        replay: vec![],
+                    },
+                ]
+            }
         };
         Ok(stream::once(fut).flat_map(stream::iter).boxed_local())
     }
@@ -330,6 +338,57 @@ async fn withdraw_while_first_turn_running_settles_queued_followup_without_model
             // 既无 request_id 也未 all=true：参数错误，且不影响已结束状态。
             let (status, _) = post_json(port, "/v1/withdraw", r#"{}"#).await;
             assert_eq!(status, 400);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn cancel_aborts_running_turn_and_next_submission_runs_after_reset() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockFirstModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            }));
+            let port = spawn_agent(agent).await;
+
+            let (status, _) =
+                post_json(port, "/v1/turns", r#"{"text":"长回复","request_id":"k1"}"#).await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第一次模型调用应进入阻塞");
+
+            // 取消只置协作式信号；测试释放阻塞模型后，它按取消终态结束。
+            let (status, body) = post_json(port, "/v1/cancel", "{}").await;
+            assert_eq!(status, 202, "body={body}");
+            assert!(body.contains("cancel_requested"), "{body}");
+            release.notify_one();
+
+            let k1 = wait_status(port, "k1", "unanswered").await;
+            assert!(k1.contains("aborted"), "已开步 turn 应按中止结算：{k1}");
+            assert_eq!(calls.get(), 1);
+
+            // 运行层取消在下一次驱动自动复位：停止后新输入必须能正常执行，不被粘滞拦截。
+            let (status, _) =
+                post_json(port, "/v1/turns", r#"{"text":"下一轮","request_id":"k2"}"#).await;
+            assert_eq!(status, 202);
+            let k2 = wait_status(port, "k2", "answered").await;
+            assert!(k2.contains("\"status\":\"answered\""), "{k2}");
+            assert_eq!(calls.get(), 2, "复位后应再次调用模型");
+
+            // 错误方法不允许。
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            sock.write_all(b"GET /v1/cancel HTTP/1.1\r\nhost: local\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = String::new();
+            sock.read_to_string(&mut buf).await.unwrap();
+            assert!(buf.starts_with("HTTP/1.1 405"), "{buf}");
         })
         .await;
 }

@@ -16,9 +16,12 @@
 //! 结束后用 `Ledger::inbox_flow()` 投影按 `request_id` 权威覆盖。GET 是轮询最终一致：
 //! 模型仍在生成的长 turn 中途状态要等本轮结束才刷新，实时进度属未来 SSE / LoopSink。
 //!
-//! 诚实边界（本刀**未做**）：
-//! - 有 `POST /v1/turns` 与 `GET /v1/submissions/:request_id`；没有结果文本重放、
-//!   撤回 / 停止 / steer 专用路由、SSE 流、鉴权、TLS、多租户与房间 / actor 分流。
+//! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
+//! `POST /v1/withdraw`（撤回排队）、`POST /v1/cancel`（中止当前运行）。
+//!
+//! 诚实边界（**未做**）：
+//! - 没有结果文本重放、steer 专用路由（复用提交端点 `mode:"steer"`）、SSE 流、鉴权、
+//!   TLS、多租户与房间 / actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
@@ -37,6 +40,7 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission};
+use crate::ports::CancelToken;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -50,6 +54,7 @@ const MAX_BODY: usize = 1024 * 1024;
 pub struct HostHandle {
     bus: SteerHandle,
     withdrawals: WithdrawHandle,
+    cancel: CancelToken,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
     state: StateTable,
@@ -99,6 +104,17 @@ impl HostHandle {
         self.wake.notify_one();
     }
 
+    /// 请求协作式中止当前正在执行的 turn（用户停止）。
+    ///
+    /// 直接置位内核“本次运行”取消令牌：模型流 / 步边界 / 退避等待在下个检查点结束当前
+    /// turn，已开步提交按 `unanswered(aborted)` 结算，**不删除仍 Queued 的后续提交**。
+    /// 该易失运行层在下次 `run_pending` 的 `begin_run` 自动复位，因此停止后可继续提交；
+    /// 不持久化中止标记、不强杀正在执行的同步工具（见 `CancelToken` 文档）。
+    /// 驱动空闲时调用只置位，下次驱动开始即复位，无运行可中止。
+    pub fn cancel_current(&self) {
+        self.cancel.cancel();
+    }
+
     /// 显式唤醒一次驱动（撤回 / 取消后或未来外部事件需要补一次排空时使用）。
     pub fn kick(&self) {
         self.wake.notify_one();
@@ -130,6 +146,7 @@ impl Host {
         let handle = HostHandle {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),
+            cancel: agent.cancellation(),
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
             state: state.clone(),
@@ -380,6 +397,27 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             202,
             "Accepted",
             &serde_json::json!({ "status": "withdraw_requested", "request_id": rid }).to_string(),
+        )
+        .await;
+    }
+
+    if path == "/v1/cancel" {
+        if method != "POST" {
+            return respond_json(
+                &mut sock,
+                405,
+                "Method Not Allowed",
+                &error_json("该路径仅支持 POST"),
+            )
+            .await;
+        }
+        // 取消无请求参数；忽略可能存在的 body，不因此拒绝停止请求。
+        handle.cancel_current();
+        return respond_json(
+            &mut sock,
+            202,
+            "Accepted",
+            &serde_json::json!({ "status": "cancel_requested" }).to_string(),
         )
         .await;
     }
