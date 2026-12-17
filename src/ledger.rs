@@ -282,18 +282,20 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// 兼容测试 / 内存调用的追加入口；文件写入失败时 panic。生产 Agent 路径使用
-    /// [`Self::try_append`] / [`Self::try_append_batch`] 处理致命存储错误。
+    /// 库内单元测试的追加入口；文件写入失败时让测试 panic。正式库只暴露
+    /// [`Self::try_append`] / [`Self::try_append_batch`]，避免调用方忽略存储致命错误。
+    #[cfg(test)]
     pub fn append(&mut self, event: Event) -> u64 {
         self.append_batch(vec![event])
             .pop()
             .expect("单事件批次必返回其序号")
     }
 
-    /// 同 [`Self::append`]，文件写入失败时 panic；新代码应优先使用 fallible 版本。
+    /// 同 [`Self::append`]，仅供库内单元测试；正式库使用 fallible 版本。
+    #[cfg(test)]
     pub fn append_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
         self.try_append_batch(events)
-            .expect("账本追加 / flush / fsync 失败")
+            .expect("测试账本追加 / flush / fsync 失败")
     }
 
     pub fn try_append(&mut self, event: Event) -> std::io::Result<u64> {

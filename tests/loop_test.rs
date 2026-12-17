@@ -8,6 +8,16 @@ use futures_util::stream::{self, StreamExt};
 
 use fasthi_loop::*;
 
+trait LedgerAppendExt {
+    fn append(&mut self, event: Event) -> u64;
+}
+
+impl LedgerAppendExt for Ledger {
+    fn append(&mut self, event: Event) -> u64 {
+        self.try_append(event).expect("测试账本写入必须成功")
+    }
+}
+
 /// 测试辅助：把一条完整回复还原成一次性事件流（start/增量/end/done）。
 fn reply_events(reply: AssistantReply, usage: Option<Usage>) -> Vec<ModelEvent> {
     let mut events = vec![ModelEvent::Start];

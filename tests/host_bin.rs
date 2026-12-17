@@ -581,9 +581,11 @@ fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
         "must-survive-restart",
     );
     draft.input.flow_id = Some(0);
-    ledger.append(fasthi_loop::Event::Inbox(
-        fasthi_loop::inbox_flow::InboxEvent::Submitted { id: 0, draft },
-    ));
+    ledger
+        .try_append(fasthi_loop::Event::Inbox(
+            fasthi_loop::inbox_flow::InboxEvent::Submitted { id: 0, draft },
+        ))
+        .unwrap();
     drop(ledger);
 
     let model = MockModel::start();
