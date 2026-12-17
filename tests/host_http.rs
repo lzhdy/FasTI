@@ -1136,6 +1136,105 @@ async fn cancel_aborts_running_turn_and_next_submission_runs_after_reset() {
 }
 
 #[tokio::test]
+async fn head_requests_return_get_metadata_without_content() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"HEAD 元数据","request_id":"head-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202);
+            wait_status(port, "head-1", "answered").await;
+            assert_eq!(calls.get(), 1);
+
+            let get = raw_http_get(port, "/v1/submissions/head-1", "").await;
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/submissions/head-1 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (get_headers, get_body) = get.split_once("\r\n\r\n").unwrap();
+            let (head_headers, head_body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(head_body, "", "HEAD 不得返回 JSON 内容：{head}");
+            let header_value = |headers: &str, name: &str| {
+                headers
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case(name).then(|| value.trim())
+                    })
+                    .unwrap_or("")
+                    .to_string()
+            };
+            assert_eq!(
+                header_value(head_headers, "content-length"),
+                get_body.len().to_string(),
+                "HEAD 的 Content-Length 必须等于 GET 内容长度：{head}"
+            );
+            assert_eq!(
+                header_value(head_headers, "content-type"),
+                header_value(get_headers, "content-type")
+            );
+
+            let events = raw_http_request(
+                port,
+                "HEAD /v1/submissions/head-1/events?limit=2 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(events.starts_with("HTTP/1.1 200"), "{events}");
+            assert!(events.ends_with("\r\n\r\n"), "events HEAD 不得带内容：{events}");
+
+            let stream = raw_http_request(
+                port,
+                "HEAD /v1/submissions/head-1/stream HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(stream.starts_with("HTTP/1.1 200"), "{stream}");
+            let stream_headers = stream.split("\r\n\r\n").next().unwrap();
+            assert!(
+                stream_headers
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("content-type: text/event-stream; charset=utf-8")),
+                "SSE HEAD 应保留 GET 的内容类型：{stream}"
+            );
+            assert!(stream.ends_with("\r\n\r\n"), "SSE HEAD 不得发送 retry/event 内容：{stream}");
+
+            for (target, expected_status) in [
+                ("/v1/submissions/missing", "404"),
+                ("/v1/submissions/head-1/events?limit=0", "400"),
+                ("/v1/cancel", "405"),
+            ] {
+                let raw = raw_http_request(
+                    port,
+                    &format!(
+                        "HEAD {target} HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert!(raw.starts_with(&format!("HTTP/1.1 {expected_status}")), "{raw}");
+                assert!(raw.ends_with("\r\n\r\n"), "HEAD 错误响应同样不得带内容：{raw}");
+            }
+
+            let wrong_method = raw_http_request(
+                port,
+                "POST /v1/submissions/head-1 HTTP/1.1\r\nhost: local\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(wrong_method.starts_with("HTTP/1.1 405"), "{wrong_method}");
+            let headers = wrong_method.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+            assert!(
+                headers.lines().any(|line| line.trim() == "allow: get, head"),
+                "GET 资源的 Allow 应同时声明 HEAD：{wrong_method}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn submission_events_replay_tool_chain_with_call_id() {
     LocalSet::new()
         .run_until(async {

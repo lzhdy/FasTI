@@ -19,10 +19,10 @@
 //! GET 仍是轮询只读快照；单 rid SSE 另推送 ledger/status/done、模型文本 / 思考 /
 //! 工具调用流与工具执行进度。
 //!
-//! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
-//! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
+//! 路由：`POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
+//! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
-//! `GET /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
+//! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
 //! `Last-Event-ID` 作为排他账本游标）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行）。
 //!
@@ -42,6 +42,8 @@
 //!   一个 Host，HTTP/1.0 可省略但不得重复；Host 值按 URI authority 语法校验。请求行 / 版本、字段名和字段值
 //!   控制字节按 HTTP 语法严格校验；origin-form 与 http/https absolute-form 的
 //!   path/query 会校验并归一化到既有路由，CONNECT 与 `OPTIONS *` 显式返回 501。
+//!   GET 资源同时支持 HEAD：JSON 保留对应 GET 的 content-length 但不写内容，SSE 只写响应头；
+//!   POST-only 路由的 HEAD 仍在产生副作用前返回 405 且不带内容。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -1089,6 +1091,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         if buf.len() > MAX_BODY {
             return respond_json(
+                buf.starts_with(b"HEAD "),
                 &mut sock,
                 413,
                 "Payload Too Large",
@@ -1100,6 +1103,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             Ok(read) => read?,
             Err(_) => {
                 return respond_json(
+                    buf.starts_with(b"HEAD "),
                     &mut sock,
                     408,
                     "Request Timeout",
@@ -1121,10 +1125,12 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
+    let head_request = method == "HEAD";
     if parts.next().is_some() || !is_http_token(method) || raw_path.is_empty() || version.is_empty()
     {
         // RFC 9112 §3：允许按空白分词，但不能静默忽略第四段，也不能接受空方法 / 目标 / 版本。
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1134,6 +1140,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     let Some((major, minor)) = parse_http_version(version) else {
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1143,6 +1150,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     };
     if major != 1 {
         return respond_json(
+            head_request,
             &mut sock,
             505,
             "HTTP Version Not Supported",
@@ -1213,6 +1221,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     if invalid_header_syntax {
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1222,6 +1231,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     if invalid_host_authority {
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1231,6 +1241,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     if host_count > 1 || (http_11 && host_count == 0) {
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1242,6 +1253,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         Ok(ParsedTarget::Resource(target)) => (target.path, target.query),
         Ok(ParsedTarget::Authority) => {
             return respond_json(
+                head_request,
                 &mut sock,
                 501,
                 "Not Implemented",
@@ -1251,6 +1263,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         Ok(ParsedTarget::Asterisk) => {
             return respond_json(
+                head_request,
                 &mut sock,
                 501,
                 "Not Implemented",
@@ -1260,6 +1273,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         Err(TargetError::UnsupportedScheme) => {
             return respond_json(
+                head_request,
                 &mut sock,
                 501,
                 "Not Implemented",
@@ -1269,6 +1283,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         Err(TargetError::Invalid) => {
             return respond_json(
+                head_request,
                 &mut sock,
                 400,
                 "Bad Request",
@@ -1279,6 +1294,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     };
     if unsupported_transfer_encoding {
         return respond_json(
+            head_request,
             &mut sock,
             501,
             "Not Implemented",
@@ -1288,6 +1304,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     if invalid_content_length {
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1297,6 +1314,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
     if unsupported_expectation {
         return respond_json(
+            head_request,
             &mut sock,
             417,
             "Expectation Failed",
@@ -1307,6 +1325,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY {
         return respond_json(
+            head_request,
             &mut sock,
             413,
             "Payload Too Large",
@@ -1326,6 +1345,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             Ok(read) => read?,
             Err(_) => {
                 return respond_json(
+                    buf.starts_with(b"HEAD "),
                     &mut sock,
                     408,
                     "Request Timeout",
@@ -1343,6 +1363,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         // 对端在声明长度收满前关闭连接。不能把短缓冲区按 body_end 切片，
         // 也不能把截断 JSON 当成完整请求处理。
         return respond_json(
+            head_request,
             &mut sock,
             400,
             "Bad Request",
@@ -1356,13 +1377,20 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .strip_suffix("/stream")
             .filter(|rid| !rid.is_empty() && !rid.contains('/'));
         if let Some(rid) = stream_path {
-            if method != "GET" {
-                return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
+            if method != "GET" && method != "HEAD" {
+                return respond_method_not_allowed(
+                    head_request,
+                    &mut sock,
+                    "GET, HEAD",
+                    "该路径仅支持 GET、HEAD",
+                )
+                .await;
             }
             let rid = match decode_path_segment(rid) {
                 Ok(rid) => rid,
                 Err(()) => {
                     return respond_json(
+                        head_request,
                         &mut sock,
                         400,
                         "Bad Request",
@@ -1377,6 +1405,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 &rid,
                 raw_query,
                 last_event_id.as_deref(),
+                head_request,
             )
             .await;
         }
@@ -1384,13 +1413,20 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .strip_suffix("/events")
             .filter(|rid| !rid.is_empty() && !rid.contains('/'));
         if let Some(rid) = events_path {
-            if method != "GET" {
-                return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
+            if method != "GET" && method != "HEAD" {
+                return respond_method_not_allowed(
+                    head_request,
+                    &mut sock,
+                    "GET, HEAD",
+                    "该路径仅支持 GET、HEAD",
+                )
+                .await;
             }
             let rid = match decode_path_segment(rid) {
                 Ok(rid) => rid,
                 Err(()) => {
                     return respond_json(
+                        head_request,
                         &mut sock,
                         400,
                         "Bad Request",
@@ -1399,18 +1435,32 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                     .await;
                 }
             };
-            return get_submission_events(&mut sock, &handle, &rid, raw_query).await;
+            return get_submission_events(&mut sock, &handle, &rid, raw_query, head_request).await;
         }
-        if method != "GET" {
-            return respond_method_not_allowed(&mut sock, "GET", "该路径仅支持 GET").await;
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
         }
         if rest.is_empty() || rest.contains('/') {
-            return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
+            return respond_json(
+                head_request,
+                &mut sock,
+                404,
+                "Not Found",
+                &error_json("未知子资源"),
+            )
+            .await;
         }
         let rid = match decode_path_segment(rest) {
             Ok(rid) => rid,
             Err(()) => {
                 return respond_json(
+                    head_request,
                     &mut sock,
                     400,
                     "Bad Request",
@@ -1419,17 +1469,24 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 .await;
             }
         };
-        return get_submission(&mut sock, &handle, &rid).await;
+        return get_submission(&mut sock, &handle, &rid, head_request).await;
     }
 
     if path == "/v1/withdraw" {
         if method != "POST" {
-            return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "POST",
+                "该路径仅支持 POST",
+            )
+            .await;
         }
         let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..body_end]) {
             Ok(parsed) => parsed,
             Err(e) => {
                 return respond_json(
+                    head_request,
                     &mut sock,
                     400,
                     "Bad Request",
@@ -1442,6 +1499,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         if parsed.all.unwrap_or(false) {
             handle.request_withdraw_all();
             return respond_json(
+                head_request,
                 &mut sock,
                 202,
                 "Accepted",
@@ -1455,6 +1513,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .filter(|s| !s.is_empty())
         else {
             return respond_json(
+                head_request,
                 &mut sock,
                 400,
                 "Bad Request",
@@ -1464,6 +1523,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         };
         handle.request_withdraw(&rid);
         return respond_json(
+            head_request,
             &mut sock,
             202,
             "Accepted",
@@ -1474,11 +1534,18 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     if path == "/v1/cancel" {
         if method != "POST" {
-            return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "POST",
+                "该路径仅支持 POST",
+            )
+            .await;
         }
         // 取消无请求参数；忽略可能存在的 body，不因此拒绝停止请求。
         handle.cancel_current();
         return respond_json(
+            head_request,
             &mut sock,
             202,
             "Accepted",
@@ -1488,10 +1555,18 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     if path != "/v1/turns" {
-        return respond_json(&mut sock, 404, "Not Found", &error_json("未知路径")).await;
+        return respond_json(
+            head_request,
+            &mut sock,
+            404,
+            "Not Found",
+            &error_json("未知路径"),
+        )
+        .await;
     }
     if method != "POST" {
-        return respond_method_not_allowed(&mut sock, "POST", "该路径仅支持 POST").await;
+        return respond_method_not_allowed(head_request, &mut sock, "POST", "该路径仅支持 POST")
+            .await;
     }
 
     let body = &buf[body_start..body_end];
@@ -1499,6 +1574,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         Ok(parsed) => parsed,
         Err(e) => {
             return respond_json(
+                head_request,
                 &mut sock,
                 400,
                 "Bad Request",
@@ -1509,7 +1585,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     };
 
     if parsed.text.trim().is_empty() {
-        return respond_json(&mut sock, 400, "Bad Request", &error_json("text 不能为空")).await;
+        return respond_json(
+            head_request,
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("text 不能为空"),
+        )
+        .await;
     }
 
     let mut turn = Turn::new(parsed.text);
@@ -1517,7 +1600,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         match map_source(&source) {
             Ok(source) => turn = turn.source(source),
             Err(msg) => {
-                return respond_json(&mut sock, 400, "Bad Request", &error_json(&msg)).await
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&msg),
+                )
+                .await
             }
         }
     }
@@ -1525,7 +1615,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         match map_audience(audience) {
             Ok(audience) => turn = turn.audience(audience),
             Err(msg) => {
-                return respond_json(&mut sock, 400, "Bad Request", &error_json(&msg)).await
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&msg),
+                )
+                .await
             }
         }
     }
@@ -1534,7 +1631,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             Ok(QueueMode::Steer) => turn = turn.steer(),
             Ok(QueueMode::FollowUp) => {}
             Err(msg) => {
-                return respond_json(&mut sock, 400, "Bad Request", &error_json(&msg)).await
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&msg),
+                )
+                .await
             }
         }
     }
@@ -1546,13 +1650,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     let request_id = handle.submit(turn);
     let payload = serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
-    respond_json(&mut sock, 202, "Accepted", &payload).await
+    respond_json(head_request, &mut sock, 202, "Accepted", &payload).await
 }
 
 async fn get_submission(
     sock: &mut TcpStream,
     handle: &HostHandle,
     request_id: &str,
+    head: bool,
 ) -> std::io::Result<()> {
     // 锁只覆盖 HashMap 查找与 clone，不跨 await；连接任务不接触 Agent。
     let json = handle
@@ -1562,8 +1667,8 @@ async fn get_submission(
         .get(request_id)
         .cloned();
     match json {
-        Some(body) => respond_json(sock, 200, "OK", &body).await,
-        None => respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await,
+        Some(body) => respond_json(head, sock, 200, "OK", &body).await,
+        None => respond_json(head, sock, 404, "Not Found", &error_json("未知 request_id")).await,
     }
 }
 
@@ -1648,6 +1753,7 @@ async fn get_submission_events(
     handle: &HostHandle,
     request_id: &str,
     raw_query: &str,
+    head: bool,
 ) -> std::io::Result<()> {
     let known = handle
         .state
@@ -1655,12 +1761,12 @@ async fn get_submission_events(
         .expect("宿主状态锁中毒")
         .contains_key(request_id);
     if !known {
-        return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
+        return respond_json(head, sock, 404, "Not Found", &error_json("未知 request_id")).await;
     }
     let query = match EventsQuery::parse(raw_query, None) {
         Ok(query) => query,
         Err(message) => {
-            return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
+            return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
         }
     };
     // 已接收但尚未落账 / 尚未关联 entry_seq 时没有 turn 历史，返回空列表而不是 404：
@@ -1673,7 +1779,7 @@ async fn get_submission_events(
             None => empty_replay_page_json(request_id, query),
         }
     };
-    respond_json(sock, 200, "OK", &body).await
+    respond_json(head, sock, 200, "OK", &body).await
 }
 
 /// SSE 流只推送该 rid 所属 turn 的可见账本事件与状态变化。连接建立时先补发
@@ -1686,6 +1792,7 @@ async fn stream_submission_events(
     request_id: &str,
     raw_query: &str,
     last_event_id: Option<&str>,
+    head: bool,
 ) -> std::io::Result<()> {
     let known = handle
         .state
@@ -1693,14 +1800,24 @@ async fn stream_submission_events(
         .expect("宿主状态锁中毒")
         .contains_key(request_id);
     if !known {
-        return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
+        return respond_json(head, sock, 404, "Not Found", &error_json("未知 request_id")).await;
     }
     let query = match EventsQuery::parse(raw_query, last_event_id) {
         Ok(query) => query,
         Err(message) => {
-            return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
+            return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
         }
     };
+    let response_head = "HTTP/1.1 200 OK\r\n\
+                content-type: text/event-stream; charset=utf-8\r\n\
+                cache-control: no-store\r\n\
+                connection: close\r\n\
+                x-accel-buffering: no\r\n\r\n";
+    if head {
+        write_http_frame(sock, response_head).await?;
+        let _ = sock.shutdown().await;
+        return Ok(());
+    }
     let mut changes = handle.changes.subscribe();
     let mut deltas = handle.deltas.subscribe();
     let mut tool_progress = handle.tool_progress.subscribe();
@@ -1709,12 +1826,7 @@ async fn stream_submission_events(
     let mut current_turn = None;
     let mut last_status = None;
 
-    let head = "HTTP/1.1 200 OK\r\n\
-                content-type: text/event-stream; charset=utf-8\r\n\
-                cache-control: no-store\r\n\
-                connection: close\r\n\
-                x-accel-buffering: no\r\n\r\n";
-    write_http_frame(sock, head).await?;
+    write_http_frame(sock, response_head).await?;
     write_http_frame(sock, "retry: 1000\n\n").await?;
 
     // 首拍延后，避免连接刚建立就发送无意义注释；错过的心跳不补发一串。
@@ -2321,14 +2433,21 @@ fn error_json(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
-async fn respond_json<W>(sock: &mut W, status: u16, reason: &str, body: &str) -> std::io::Result<()>
+async fn respond_json<W>(
+    head: bool,
+    sock: &mut W,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    respond_json_with_allow(sock, status, reason, body, None).await
+    respond_json_with_allow_mode(sock, status, reason, body, None, head).await
 }
 
 async fn respond_method_not_allowed<W>(
+    head: bool,
     sock: &mut W,
     allow: &str,
     message: &str,
@@ -2336,22 +2455,24 @@ async fn respond_method_not_allowed<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    respond_json_with_allow(
+    respond_json_with_allow_mode(
         sock,
         405,
         "Method Not Allowed",
         &error_json(message),
         Some(allow),
+        head,
     )
     .await
 }
 
-async fn respond_json_with_allow<W>(
+async fn respond_json_with_allow_mode<W>(
     sock: &mut W,
     status: u16,
     reason: &str,
     body: &str,
     allow: Option<&str>,
+    head: bool,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -2359,14 +2480,18 @@ where
     let allow = allow
         .map(|methods| format!("allow: {methods}\r\n"))
         .unwrap_or_default();
-    let response = format!(
+    let headers = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          content-type: application/json; charset=utf-8\r\n\
          content-length: {len}\r\n\
-         {allow}connection: close\r\n\r\n{body}",
+         {allow}connection: close\r\n\r\n",
         len = body.len()
     );
-    write_http_frame(sock, &response).await?;
+    if head {
+        write_http_frame(sock, &headers).await?;
+    } else {
+        write_http_frame(sock, &format!("{headers}{body}")).await?;
+    }
     let _ = sock.shutdown().await;
     Ok(())
 }
@@ -2504,10 +2629,12 @@ mod tests {
         let body = format!(r#"{{"error":"{}"}}"#, "x".repeat(4096));
         let outer = HTTP_WRITE_TIMEOUT + Duration::from_secs(1);
 
-        let result =
-            tokio::time::timeout(outer, respond_json(&mut writer, 400, "Bad Request", &body))
-                .await
-                .expect("JSON 响应写超时必须结束连接任务");
+        let result = tokio::time::timeout(
+            outer,
+            respond_json(false, &mut writer, 400, "Bad Request", &body),
+        )
+        .await
+        .expect("JSON 响应写超时必须结束连接任务");
         let error = result.expect_err("不读取数据的对端应触发写超时");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
