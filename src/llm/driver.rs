@@ -124,9 +124,10 @@ const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
     b"quota exceeded",
     b"billing",
 ];
-// 上下文 / 请求体积溢出的保守英文子集，出处见 pi `utils/overflow.ts:40-71`。
-// 不移植依赖数字捕获和复杂边界的完整正则；通用 “too many tokens” 必须先过
-// 限流排除，避免把“请稍后重试”的 429 当成需要压缩的永久超长。
+// 上下文 / 请求体积溢出的高置信英文模式，出处见 pi `utils/overflow.ts:40-71`。
+// 不移植完整正则引擎；需要数字边界的 provider 文案用同段关键词共现表达。
+// 通用 “too many tokens” 必须先过限流排除，避免把“请稍后重试”的 429
+// 当成需要压缩的永久超长。
 const CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"context_length_exceeded",
     b"context length exceeded",
@@ -135,15 +136,31 @@ const CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"exceeds the context window",
     b"maximum context length",
     b"maximum allowed input length",
+    b"maximum prompt length is",
     b"prompt is too long",
     b"prompt too long",
+    b"prompt exceeds max length",
     b"request_too_large",
+    b"decoded body exceeds",
+    b"input is too long for requested model",
+    b"range of input length should be",
+    b"model_context_window_exceeded",
     b"too many tokens",
     b"token limit exceeded",
     b"exceeded model token limit",
     b"exceeds the available context size",
     b"greater than the context length",
     b"reduce the length of the messages",
+];
+const CONTEXT_OVERFLOW_SEQUENCES: &[&[&[u8]]] = &[
+    // Google Gemini
+    &[b"input token count", b"exceeds the maximum"],
+    // GitHub Copilot
+    &[b"prompt token count", b"exceeds the limit of"],
+    // Together AI；不在 apostrophe 写法上做穷举。
+    &[b"is longer than the model", b"context length"],
+    // DS4
+    &[b"prompt has", b"configured context size is"],
 ];
 const NON_CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"rate limit",
@@ -154,11 +171,20 @@ const NON_CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"service unavailable",
 ];
 
+fn contains_marker(text: &[u8], marker: &[u8]) -> bool {
+    text.windows(marker.len())
+        .any(|window| window.eq_ignore_ascii_case(marker))
+}
+
 fn contains_any_marker(text: &[u8], markers: &[&[u8]]) -> bool {
-    markers.iter().any(|marker| {
-        text.windows(marker.len())
-            .any(|window| window.eq_ignore_ascii_case(marker))
-    })
+    markers.iter().any(|marker| contains_marker(text, marker))
+}
+
+fn contains_context_overflow_marker(text: &[u8]) -> bool {
+    contains_any_marker(text, CONTEXT_OVERFLOW_MARKERS)
+        || CONTEXT_OVERFLOW_SEQUENCES
+            .iter()
+            .any(|markers| markers.iter().all(|marker| contains_marker(text, marker)))
 }
 
 /// 非 2xx 错误体与 OpenAI 风格流内错误共用额度 / 预算 / 账单标记。
@@ -178,7 +204,7 @@ fn classify_error_parts(parts: &[&[u8]]) -> Option<ErrorCode> {
     }
     if parts
         .iter()
-        .any(|text| contains_any_marker(text, CONTEXT_OVERFLOW_MARKERS))
+        .any(|text| contains_context_overflow_marker(text))
     {
         return Some(ErrorCode::ContextTooLong);
     }
@@ -414,6 +440,56 @@ mod tests {
             (
                 400,
                 "Your input exceeds the context window of this model",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "prompt token count of 9000 exceeds the limit of 8000",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "The input (265330 tokens) is longer than the model's context length (262144 tokens).",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Prompt has 200000 tokens, but the configured context size is 131072 tokens",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Range of input length should be [1, 131072]",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Input is too long for requested model",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Upstream request failed: decoded body exceeds 50331648 bytes",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "Prompt exceeds max length",
+                ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                "model_context_window_exceeded",
                 ErrorCode::ContextTooLong,
             ),
             (
