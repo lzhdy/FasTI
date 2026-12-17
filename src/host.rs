@@ -53,55 +53,56 @@ use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
-/// request_id → 所属 turn 的结构化事件读模型；运行中只追加新可见事件。
+/// request_id → 所属 turn 的结构化事件读模型；同一 turn 的提交共享事件日志。
 type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
+type SharedEvents = Arc<Mutex<Vec<serde_json::Value>>>;
 
-/// 一个提交的 events 快照。同一 turn 的多个提交各自保留元数据与事件 Vec；
-/// 新提交在 EntryLinked 时从当前 turn 的已可见事件一次性补齐此前事实。
+/// 一个提交的 events 快照。元数据按 request_id 保存，事件 Vec 由同一 turn 的
+/// 主输入与 steer 共享，避免每个 rid 各复制一份用户 / 助手 / 工具事实。
 struct ReplaySnapshot {
     sub: FlowSubmission,
     turn: u64,
-    events: Vec<serde_json::Value>,
+    events: SharedEvents,
 }
 
 impl ReplaySnapshot {
-    fn from_history(sub: &FlowSubmission, history: &TurnHistory) -> Self {
+    fn events_from_history(history: &TurnHistory) -> SharedEvents {
         let events = history
             .records
             .iter()
             .filter_map(|record| replay_event(record.seq, &record.event))
             .collect();
-        Self {
-            sub: sub.clone(),
-            turn: history.turn,
-            events,
-        }
+        Arc::new(Mutex::new(events))
     }
 
-    fn from_live(sub: &FlowSubmission, turn: u64, events: &[serde_json::Value]) -> Self {
+    fn from_live(sub: &FlowSubmission, turn: u64, events: SharedEvents) -> Self {
         Self {
             sub: sub.clone(),
             turn,
-            events: events.to_vec(),
+            events,
         }
     }
 
     fn page_json(&self, query: EventsQuery) -> String {
         // 可见事件保留账本序号且严格递增；partition_point 跳过游标前缀，
         // 不再为每次 GET 解析并过滤整轮 JSON。
-        let start = self.events.partition_point(|event| {
-            event["seq"]
-                .as_u64()
-                .is_some_and(|seq| seq <= query.after_seq)
-        });
-        let remaining = self.events.len() - start;
-        let take = remaining.min(query.limit);
-        let visible = self.events[start..start + take].to_vec();
-        let has_more = remaining > take;
-        let next_after_seq = visible
-            .last()
-            .and_then(|event| event["seq"].as_u64())
-            .unwrap_or(query.after_seq);
+        let (visible, next_after_seq, has_more) = {
+            let events = self.events.lock().expect("宿主事件锁中毒");
+            let start = events.partition_point(|event| {
+                event["seq"]
+                    .as_u64()
+                    .is_some_and(|seq| seq <= query.after_seq)
+            });
+            let remaining = events.len() - start;
+            let take = remaining.min(query.limit);
+            let visible = events[start..start + take].to_vec();
+            let has_more = remaining > take;
+            let next_after_seq = visible
+                .last()
+                .and_then(|event| event["seq"].as_u64())
+                .unwrap_or(query.after_seq);
+            (visible, next_after_seq, has_more)
+        };
         replay_page_json(
             &self.sub.request_id,
             Some(self.turn),
@@ -122,8 +123,8 @@ struct HostStatusSink {
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
-    /// 当前 turn 已投影的可见事件；不再为每个 rid 保存 / 复制全部原始 Record。
-    live_events: Vec<serde_json::Value>,
+    /// 当前 turn 所有活动 rid 共享的可见事件日志。
+    live_events: Option<SharedEvents>,
 }
 
 impl LoopSink for HostStatusSink {
@@ -158,14 +159,16 @@ impl LoopSink for HostStatusSink {
         };
         if let Event::TurnStarted { turn } = event {
             self.live_turn = Some(*turn);
-            self.live_events.clear();
+            self.live_events = Some(Arc::new(Mutex::new(Vec::new())));
         }
         let Some(turn) = self.live_turn else {
             return;
         };
         let visible = replay_event(*seq, event);
         if let Some(event) = &visible {
-            self.live_events.push(event.clone());
+            if let Some(events) = &self.live_events {
+                events.lock().expect("宿主事件锁中毒").push(event.clone());
+            }
         }
         // TurnEnded 的完整历史与最终状态由紧接着的 on_turn_ended 发布，
         // 避免同一同步安全点重复构造。
@@ -175,30 +178,28 @@ impl LoopSink for HostStatusSink {
         if !self.active.values().any(|sub| sub.entry_seq.is_some()) {
             return;
         }
+        let Some(live_events) = self.live_events.clone() else {
+            return;
+        };
 
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
         for sub in self.active.values() {
             if sub.entry_seq.is_none() {
                 continue;
             }
-            let needs_backfill = !replay_table
-                .get(&sub.request_id)
-                .is_some_and(|snapshot| snapshot.turn == turn);
-            if needs_backfill {
-                // User 与 EntryLinked 同批落账：关联事件到达时，User 已在
-                // live_events 中，因此新关联的 rid 必须一次性补齐此前事实。
-                replay_table.insert(
-                    sub.request_id.clone(),
-                    ReplaySnapshot::from_live(sub, turn, &self.live_events),
-                );
-            } else if let Some(event) = &visible {
-                let snapshot = replay_table
-                    .get_mut(&sub.request_id)
-                    .expect("刚检查过的 events 快照不存在");
-                let already_published =
-                    snapshot.events.last().and_then(|last| last["seq"].as_u64()) == Some(*seq);
-                if !already_published {
-                    snapshot.events.push(event.clone());
+            match replay_table.get_mut(&sub.request_id) {
+                Some(snapshot) if snapshot.turn == turn => {
+                    // 同一 turn 的主输入与 steer 共用一份追加日志；不能按 rid
+                    // 分别 push，否则第二个 rid 会重复追加同一条事件。
+                    snapshot.events = live_events.clone();
+                }
+                _ => {
+                    // User 与 EntryLinked 同批落账：关联事件到达时，User 已在
+                    // 共享 live_events 中，因此新关联的 rid 能看到此前事实。
+                    replay_table.insert(
+                        sub.request_id.clone(),
+                        ReplaySnapshot::from_live(sub, turn, live_events.clone()),
+                    );
                 }
             }
         }
@@ -207,6 +208,7 @@ impl LoopSink for HostStatusSink {
     fn on_turn_ended(&mut self, flow: &InboxFlow, claimed_ids: &[u64], history: &TurnHistory) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        let turn_events = ReplaySnapshot::events_from_history(history);
         for id in claimed_ids {
             let Some(sub) = flow.submissions.get(id) else {
                 continue;
@@ -215,11 +217,17 @@ impl LoopSink for HostStatusSink {
             // 错挂给尚未入账的提交；已开步提交在 TurnEnded 前均已结算。
             let history = (sub.entry_seq.is_some() && matches!(sub.status, FlowStatus::Settled(_)))
                 .then_some(history);
-            publish_submission(&mut table, &mut replay_table, sub, history);
+            publish_submission(
+                &mut table,
+                &mut replay_table,
+                sub,
+                history,
+                history.map(|_| turn_events.clone()),
+            );
         }
         self.active.clear();
         self.live_turn = None;
-        self.live_events.clear();
+        self.live_events = None;
     }
 }
 
@@ -328,7 +336,7 @@ impl Host {
             replays: replays.clone(),
             active: HashMap::new(),
             live_turn: None,
-            live_events: Vec::new(),
+            live_events: None,
         }));
         let handle = HostHandle {
             bus: agent.steer_handle(),
@@ -850,14 +858,19 @@ fn publish_flow(state: &StateTable, replays: &ReplayTable, agent: &Agent) {
     let histories = agent.ledger.turn_history_by_user_seq();
     let mut table = state.lock().expect("宿主状态锁中毒");
     let mut replay_table = replays.lock().expect("宿主重放锁中毒");
+    let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
     for sub in flow.submissions.values() {
-        let history = sub.entry_seq.and_then(|seq| histories.get(&seq));
-        publish_submission(
-            &mut table,
-            &mut replay_table,
-            sub,
-            history.map(|history| &**history),
-        );
+        let history = sub
+            .entry_seq
+            .and_then(|seq| histories.get(&seq))
+            .map(|history| &**history);
+        let events = history.map(|history| {
+            projected_turns
+                .entry(history.turn)
+                .or_insert_with(|| ReplaySnapshot::events_from_history(history))
+                .clone()
+        });
+        publish_submission(&mut table, &mut replay_table, sub, history, events);
     }
 }
 
@@ -867,6 +880,7 @@ fn publish_submission(
     replay_table: &mut HashMap<String, ReplaySnapshot>,
     sub: &FlowSubmission,
     history: Option<&TurnHistory>,
+    events: Option<SharedEvents>,
 ) {
     // 仅成功终态返回共享回复；排队 / 运行中 / 撤回 / 中止 / 失败均为 null，
     // 不把中止残文或未完成输出当作该请求的最终结果。
@@ -882,9 +896,14 @@ fn publish_submission(
     // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
     // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
     if let Some(history) = history {
+        let events = events.unwrap_or_else(|| ReplaySnapshot::events_from_history(history));
         replay_table.insert(
             sub.request_id.clone(),
-            ReplaySnapshot::from_history(sub, history),
+            ReplaySnapshot {
+                sub: sub.clone(),
+                turn: history.turn,
+                events,
+            },
         );
     }
 }

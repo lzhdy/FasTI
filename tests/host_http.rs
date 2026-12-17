@@ -127,6 +127,8 @@ impl Model for BlockNthModel {
 
 struct ToolThenTextModel {
     calls: Rc<Cell<usize>>,
+    /// 可选：第一次工具调用先阻塞，用于在同轮 steer 入账前制造确定窗口。
+    first_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// 可选：第二次文本模型调用先阻塞，用于观察第一步工具完成后的运行中历史。
     second_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
@@ -160,6 +162,15 @@ impl Model for ToolThenTextModel {
                     replay: vec![],
                 },
             ];
+            if let Some((entered, release)) = self.first_gate.clone() {
+                return Ok(stream::once(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    events
+                })
+                .flat_map(stream::iter)
+                .boxed_local());
+            }
             return Ok(stream::iter(events).boxed_local());
         }
         let text = "tool done";
@@ -553,6 +564,7 @@ async fn submission_events_replay_tool_chain_with_call_id() {
             let calls = Rc::new(Cell::new(0));
             let agent = Agent::new(Box::new(ToolThenTextModel {
                 calls: calls.clone(),
+                first_gate: None,
                 second_gate: None,
             }))
             .tool(Box::new(EchoTool));
@@ -597,6 +609,82 @@ async fn submission_events_replay_tool_chain_with_call_id() {
 }
 
 #[tokio::test]
+async fn same_turn_steer_shares_event_log_with_main_submission() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(ToolThenTextModel {
+                calls: calls.clone(),
+                first_gate: Some((entered.clone(), release.clone())),
+                second_gate: None,
+            }))
+            .tool(Box::new(EchoTool));
+            let port = spawn_agent(agent).await;
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"主输入","request_id":"shared-main","source":"user_text","audience":"all"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第一次工具模型调用应进入阻塞");
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"同轮插话","request_id":"shared-steer","mode":"steer","source":"voice","audience":{"persona":"p1"}}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            release.notify_one();
+
+            let main = wait_status(port, "shared-main", "answered").await;
+            let steer = wait_status(port, "shared-steer", "answered").await;
+            let main: serde_json::Value = serde_json::from_str(&main).unwrap();
+            let steer: serde_json::Value = serde_json::from_str(&steer).unwrap();
+            assert_eq!(main["mode"], "follow_up");
+            assert_eq!(main["source"], "user_text");
+            assert_eq!(main["result"], "tool done");
+            assert_eq!(steer["mode"], "steer");
+            assert_eq!(steer["source"], "voice");
+            assert_eq!(steer["audience"]["persona"], "p1");
+            assert_eq!(steer["result"], "tool done");
+            assert_ne!(main["entry_seq"], steer["entry_seq"]);
+            assert_eq!(calls.get(), 2);
+
+            let mut pages = Vec::new();
+            for rid in ["shared-main", "shared-steer"] {
+                let encoded = encode_path_segment(rid);
+                let (status, body) = get_json(
+                    port,
+                    &format!("/v1/submissions/{encoded}/events?limit=1000"),
+                )
+                .await;
+                assert_eq!(status, 200, "body={body}");
+                let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(page["request_id"], rid);
+                pages.push(page);
+            }
+            assert_eq!(pages[0]["turn"], pages[1]["turn"], "steer 应与主输入同轮");
+            assert_eq!(pages[0]["events"], pages[1]["events"]);
+            let user_texts: Vec<_> = pages[0]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["type"] == "user")
+                .map(|event| event["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(user_texts, ["主输入", "同轮插话"]);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn running_turn_events_include_completed_tool_before_next_model_call() {
     LocalSet::new()
         .run_until(async {
@@ -605,6 +693,7 @@ async fn running_turn_events_include_completed_tool_before_next_model_call() {
             let release = Arc::new(Notify::new());
             let agent = Agent::new(Box::new(ToolThenTextModel {
                 calls: calls.clone(),
+                first_gate: None,
                 second_gate: Some((entered.clone(), release.clone())),
             }))
             .tool(Box::new(EchoTool));
@@ -692,6 +781,7 @@ async fn submission_events_page_by_ledger_seq() {
             let calls = Rc::new(Cell::new(0));
             let agent = Agent::new(Box::new(ToolThenTextModel {
                 calls: calls.clone(),
+                first_gate: None,
                 second_gate: None,
             }))
             .tool(Box::new(EchoTool));
