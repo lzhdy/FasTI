@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -75,20 +75,56 @@ fn invalid_journal_exits_2_before_serving() {
     assert!(!text.contains("panicked"), "{text}");
 }
 
+#[derive(Default)]
+struct FirstRequestGate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl FirstRequestGate {
+    fn wait_until_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn mark_entered_and_wait_for_release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.changed.notify_all();
+    }
+}
+
 struct MockModel {
     port: u16,
     requests: Arc<Mutex<Vec<String>>>,
+    first_gate: Option<Arc<FirstRequestGate>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MockModel {
     fn start() -> Self {
+        Self::start_with_first_gate(None)
+    }
+
+    fn start_with_first_gate(first_gate: Option<Arc<FirstRequestGate>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟模型端口");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
+        let gate = first_gate.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = thread::spawn(move || {
@@ -101,17 +137,31 @@ impl MockModel {
                     }
                     Err(_) => break,
                 };
-                if let Some(body) = read_model_request(stream) {
+                if let Some((body, mut stream)) = read_model_request(stream) {
+                    let is_first = recorded.lock().unwrap().is_empty();
                     recorded.lock().unwrap().push(body);
+                    if is_first {
+                        if let Some(gate) = &gate {
+                            gate.mark_entered_and_wait_for_release();
+                        }
+                    }
+                    let _ = write_model_response(&mut stream);
                 }
             }
         });
         Self {
             port,
             requests,
+            first_gate,
             stop,
             thread: Some(thread),
         }
+    }
+
+    fn start_blocking_first() -> (Self, Arc<FirstRequestGate>) {
+        let gate = Arc::new(FirstRequestGate::default());
+        let model = Self::start_with_first_gate(Some(gate.clone()));
+        (model, gate)
     }
 
     fn request_count(&self) -> usize {
@@ -121,6 +171,9 @@ impl MockModel {
 
 impl Drop for MockModel {
     fn drop(&mut self) {
+        if let Some(gate) = &self.first_gate {
+            gate.release();
+        }
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -128,7 +181,7 @@ impl Drop for MockModel {
     }
 }
 
-fn read_model_request(stream: TcpStream) -> Option<String> {
+fn read_model_request(stream: TcpStream) -> Option<(String, TcpStream)> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut reader = BufReader::new(stream.try_clone().ok()?);
@@ -158,6 +211,11 @@ fn read_model_request(stream: TcpStream) -> Option<String> {
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).ok()?;
 
+    let stream = reader.into_inner();
+    Some((String::from_utf8(body).ok()?, stream))
+}
+
+fn write_model_response(stream: &mut TcpStream) -> std::io::Result<()> {
     let payload = concat!(
         "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"restart-ok\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -168,9 +226,8 @@ fn read_model_request(stream: TcpStream) -> Option<String> {
         payload.len(),
         payload
     );
-    let mut stream = reader.into_inner();
-    stream.write_all(response.as_bytes()).ok()?;
-    String::from_utf8(body).ok()
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
 }
 
 struct HostProcess {
@@ -437,6 +494,99 @@ fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
 
     host.stop();
     drop(host);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn killed_running_turn_is_settled_interrupted_without_model_replay() {
+    let unique = format!(
+        "fasti_host_killed_turn_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let (model, gate) = MockModel::start_blocking_first();
+
+    let first_body = serde_json::json!({
+        "text": "kill-during-model",
+        "request_id": "killed-turn"
+    });
+    let (mut host, first_port) = HostProcess::start(&journal, model.port);
+    let (status, accepted) = request_json(first_port, "POST", "/v1/turns", Some(&first_body));
+    assert_eq!(status, 202, "{accepted}");
+    gate.wait_until_entered();
+    assert_eq!(model.request_count(), 1, "首次模型请求应已发出");
+    let running = wait_for_status(first_port, "killed-turn", "running");
+    assert!(running["entry_seq"].as_u64().is_some(), "{running}");
+
+    // 已开步且模型请求在途时强杀进程；不是正常 cancel / TurnEnded 后退出。
+    host.stop();
+    gate.release();
+
+    let (mut restarted, second_port) = HostProcess::start(&journal, model.port);
+    let interrupted = wait_for_status(second_port, "killed-turn", "unanswered");
+    assert_eq!(interrupted["detail"], "interrupted", "{interrupted}");
+    assert!(interrupted["result"].is_null(), "{interrupted}");
+
+    // 恢复补的 TurnEnded / Settled 与历史发布可能分属同一驱动的不同安全点，
+    // 因此轮询到完整事件，而不是假设状态和 events 同一次锁发布。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let events = loop {
+        let (status, events) = request_json(
+            second_port,
+            "GET",
+            "/v1/submissions/killed-turn/events",
+            None,
+        );
+        assert_eq!(status, 200, "{events}");
+        let items = events["events"].as_array().unwrap();
+        let user_count = items.iter().filter(|event| event["type"] == "user").count();
+        let has_turn_end = items.iter().any(|event| event["type"] == "turn_ended");
+        if user_count == 1 && has_turn_end {
+            break events;
+        }
+        if Instant::now() >= deadline {
+            panic!("恢复事件不完整：{events}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "user")
+            .count(),
+        1,
+        "恢复不得重复写入 User：{events}"
+    );
+
+    // 旧提交不重放；新提交仍能正常驱动，且只产生第二次模型请求。
+    let new_body = serde_json::json!({
+        "text": "after-crash",
+        "request_id": "after-crash"
+    });
+    let (status, accepted) = request_json(second_port, "POST", "/v1/turns", Some(&new_body));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(second_port, "after-crash");
+    assert_eq!(answered["result"], "restart-ok");
+    assert_eq!(
+        model.request_count(),
+        2,
+        "被强杀的已开步请求不得在重启后自动重放"
+    );
+    let (_, old_status) = request_json(second_port, "GET", "/v1/submissions/killed-turn", None);
+    assert_eq!(old_status["status"], "unanswered", "{old_status}");
+
+    restarted.stop();
+    drop(host);
+    drop(restarted);
     drop(model);
     let _ = std::fs::remove_dir_all(dir);
 }
