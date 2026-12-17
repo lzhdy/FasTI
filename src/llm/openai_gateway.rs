@@ -88,6 +88,10 @@ mod tests {
             retry_after_ms: Option<u64>,
             chunks: Vec<Vec<u8>>,
         },
+        ForbiddenResponse {
+            status: u16,
+            chunks: Vec<Vec<u8>>,
+        },
         Connect(ModelError),
         PendingConnect,
         PendingResponse,
@@ -112,11 +116,13 @@ mod tests {
                 Script::PendingResponse => Ok(WireResponse {
                     status: 200,
                     retry_after_ms: None,
+                    retry_forbidden: false,
                     body: Box::pin(stream::pending()),
                 }),
                 Script::PendingErrorBody => Ok(WireResponse {
                     status: 429,
                     retry_after_ms: None,
+                    retry_forbidden: false,
                     body: Box::pin(stream::pending()),
                 }),
                 Script::Response {
@@ -126,6 +132,13 @@ mod tests {
                 } => Ok(WireResponse {
                     status,
                     retry_after_ms,
+                    retry_forbidden: false,
+                    body: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
+                }),
+                Script::ForbiddenResponse { status, chunks } => Ok(WireResponse {
+                    status,
+                    retry_after_ms: None,
+                    retry_forbidden: true,
                     body: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
                 }),
             }
@@ -307,6 +320,31 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Quota);
         assert!(!error.code.retryable());
         assert_eq!(error.retry_after_ms, Some(30_000));
+    }
+
+    #[tokio::test]
+    async fn x_should_retry_false_overrides_retryable_status() {
+        let (model, _, _) = model_with(
+            vec![Script::ForbiddenResponse {
+                status: 500,
+                chunks: vec![],
+            }],
+            Some("k"),
+        );
+        let events = collect(&model).await;
+        let Some(ModelEvent::Error { error, .. }) = events.first() else {
+            panic!("期望 HTTP 500 错误事件");
+        };
+        assert_eq!(error.code, ErrorCode::Server);
+        assert!(error.code.retryable());
+        assert!(error.retry_forbidden);
+        assert!(!error.should_retry());
+
+        let mut retry = crate::recovery::BoundedRetry::default();
+        assert_eq!(
+            crate::recovery::RecoveryPolicy::recover(&mut retry, error, 0),
+            crate::recovery::RecoveryAction::GiveUp
+        );
     }
 
     #[tokio::test]

@@ -398,6 +398,8 @@ pub struct ModelError {
     pub message: String,
     /// 服务端通过 Retry-After 给出的等待毫秒数。
     pub retry_after_ms: Option<u64>,
+    /// 服务端通过 `x-should-retry: false` 明确禁止自动重试。
+    pub retry_forbidden: bool,
 }
 
 impl ModelError {
@@ -406,12 +408,23 @@ impl ModelError {
             code,
             message: message.into(),
             retry_after_ms: None,
+            retry_forbidden: false,
         }
     }
 
     pub fn with_retry_after(mut self, ms: u64) -> Self {
         self.retry_after_ms = Some(ms);
         self
+    }
+
+    pub fn forbid_retry(mut self) -> Self {
+        self.retry_forbidden = true;
+        self
+    }
+
+    /// 单次错误上的服务端明确禁令优先于状态码推导。
+    pub fn should_retry(&self) -> bool {
+        !self.retry_forbidden && self.code.retryable()
     }
 }
 

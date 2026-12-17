@@ -427,6 +427,7 @@ mod tests {
             Ok(WireResponse {
                 status: self.status,
                 retry_after_ms: None,
+                retry_forbidden: false,
                 body: Box::pin(futures_util::stream::iter(vec![Ok(body)])),
             })
         }

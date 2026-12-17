@@ -83,7 +83,7 @@ impl Default for BoundedRetry {
 impl RecoveryPolicy for BoundedRetry {
     fn recover(&mut self, error: &ModelError, retries_done: u32) -> RecoveryAction {
         if error.code == ErrorCode::Aborted
-            || !error.code.retryable()
+            || !error.should_retry()
             || retries_done >= self.cfg.max_retries
         {
             return RecoveryAction::GiveUp;

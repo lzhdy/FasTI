@@ -316,6 +316,7 @@ mod tests {
             Ok(WireResponse {
                 status: 200,
                 retry_after_ms: None,
+                retry_forbidden: false,
                 body: Box::pin(stream::iter(vec![Ok(self.body.clone())])),
             })
         }

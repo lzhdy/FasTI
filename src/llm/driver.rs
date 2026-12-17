@@ -301,6 +301,9 @@ async fn step<'a, D: FrameDecoder, T: HttpTransport>(
                                 if let Some(wait_ms) = response.retry_after_ms {
                                     error = error.with_retry_after(wait_ms);
                                 }
+                                if response.retry_forbidden {
+                                    error = error.forbid_retry();
+                                }
                                 m.out.push_back(error_event(error));
                             }
                             m.phase = Phase::Ended;

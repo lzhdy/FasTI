@@ -71,6 +71,8 @@ pub struct WireResponse {
     pub status: u16,
     /// 从 `Retry-After-MS` 或 `Retry-After` 解析出的等待毫秒。
     pub retry_after_ms: Option<u64>,
+    /// `x-should-retry: false` 的明确禁重试标记。
+    pub retry_forbidden: bool,
     pub body: ByteStream,
 }
 
@@ -122,6 +124,11 @@ pub fn server_retry_delay_ms(
     retry_after_value.and_then(retry_after_ms)
 }
 
+/// 只采纳明确的 `false`；缺失、true 和无法识别的值保持状态码分类。
+pub fn retry_forbidden(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
+}
+
 /// 给每个请求补一组固定头的传输装饰。
 ///
 /// 用于会话/网关上下文这类**装配期或每会话确定、但不属于协议翻译**的头，例如 OpenCode 的
@@ -171,6 +178,10 @@ mod tests {
             Some(2_000)
         );
         assert_eq!(server_retry_delay_ms(Some("NaN"), Some("2")), Some(2_000));
+        assert!(retry_forbidden(Some(" false ")));
+        assert!(!retry_forbidden(Some("true")));
+        assert!(!retry_forbidden(Some("0")));
+        assert!(!retry_forbidden(None));
     }
 
     #[test]
@@ -212,6 +223,7 @@ mod tests {
                 Ok(WireResponse {
                     status: 200,
                     retry_after_ms: None,
+                    retry_forbidden: false,
                     body: Box::pin(futures_util::stream::empty()),
                 })
             }
