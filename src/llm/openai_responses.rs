@@ -821,10 +821,11 @@ impl crate::llm::driver::FrameDecoder for ResponsesTranslator {
             }];
         }
 
-        let had_content = self
-            .slots
-            .values()
-            .any(|s| !s.text.is_empty() || !s.arguments.is_empty() || !s.name.is_empty());
+        let had_content = self.slots.values().any(|s| {
+            // Text / reasoning / arguments are taken into their End events on done;
+            // `ended` still proves an output item arrived before the stream broke.
+            s.ended || !s.text.is_empty() || !s.arguments.is_empty() || !s.name.is_empty()
+        });
         let (code, message) = if had_content {
             (ErrorCode::Server, "Responses 流在终态事件前中断")
         } else {
@@ -1321,6 +1322,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn missing_terminal_after_completed_text_item_is_not_empty_response() {
+        let mut t = ResponsesTranslator::new();
+        t.accept(
+            &json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"message","content":[{"type":"output_text","text":"完整文本"}]}}),
+        );
+        let events = t.finish();
+        assert!(matches!(
+            events.first(),
+            Some(ModelEvent::Error {
+                error: ModelError {
+                    code: ErrorCode::Server,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(!events.iter().any(|e| matches!(e, ModelEvent::Done { .. })));
     }
 
     #[test]
