@@ -784,6 +784,63 @@ async fn cancellation_mid_tool_batch_closes_remaining_calls_without_running_them
     assert!(!started.contains(&"c2".to_string()));
 }
 
+#[tokio::test]
+async fn opened_then_cancelled_turn_is_settled_and_not_replayed_after_reset() {
+    // 模型发起一个工具调用，工具执行中触发用户取消：属于“开步后”中止。
+    let model = ScriptedModel::new(vec![Ok(AssistantReply {
+        text: None,
+        calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "cancel_on_run".into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        }],
+        stop: Stop::ToolCalls,
+        reasoning: vec![],
+    })]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    let token = agent.cancellation();
+    agent = agent.tool(Box::new(CancelOnRun::new(token)));
+
+    let first = agent.run("做一半停掉").await;
+    assert!(matches!(
+        first,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            ..
+        }
+    ));
+    assert_eq!(model.calls(), 1);
+    // 开步后中止已结算，消息不在 Queued 队列，也不退回重放。
+    assert!(queued_turn_texts(&agent).is_empty());
+
+    // 取消位在下次驱动复位，但没有 Queued 可跑：run_pending 不再调用模型、不重复 User。
+    let second = agent.run_pending().await;
+    assert_eq!(second, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1);
+
+    let settled_aborted = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Settled {
+                    outcome: fasthi_loop::store::SettleOutcome::Unanswered { .. },
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(settled_aborted, 1);
+    let user_count = events(&agent)
+        .iter()
+        .filter(|e| matches!(e, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 1);
+}
+
 /// before 钩子一律拦截：工具不得真正启动。
 struct BlockHook;
 
