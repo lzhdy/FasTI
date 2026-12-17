@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use crate::types::{ErrorCode, ModelError};
 
 use super::transport::{
-    retry_forbidden, server_retry_delay_ms, HttpTransport, WireRequest, WireResponse,
+    retry_override, server_retry_delay_ms, HttpTransport, WireRequest, WireResponse,
 };
 
 /// reqwest 客户端传输。连接池 / TLS 后端由内部 [`reqwest::Client`] 持有，可跨请求复用。
@@ -69,8 +69,8 @@ impl HttpTransport for ReqwestTransport {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok()),
         );
-        let forbidden =
-            retry_forbidden(headers.get("x-should-retry").and_then(|v| v.to_str().ok()));
+        let retry_decision =
+            retry_override(headers.get("x-should-retry").and_then(|v| v.to_str().ok()));
 
         let body = response
             .bytes_stream()
@@ -79,7 +79,7 @@ impl HttpTransport for ReqwestTransport {
         Ok(WireResponse {
             status,
             retry_after_ms,
-            retry_forbidden: forbidden,
+            retry_override: retry_decision,
             body: Box::pin(body),
         })
     }
@@ -124,7 +124,7 @@ mod tests {
         let response = transport.send(request).await.unwrap();
         assert_eq!(response.status, 429);
         assert_eq!(response.retry_after_ms, Some(250));
-        assert!(response.retry_forbidden);
+        assert_eq!(response.retry_override, Some(false));
 
         let chunks: Vec<Result<Vec<u8>, ModelError>> = response.body.collect().await;
         let mut all = Vec::new();

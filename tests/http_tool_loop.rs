@@ -40,7 +40,7 @@ impl HttpTransport for ScriptTransport {
         Ok(WireResponse {
             status: 200,
             retry_after_ms: None,
-            retry_forbidden: false,
+            retry_override: None,
             body: Box::pin(stream::iter(vec![Ok(bytes)])),
         })
     }
@@ -230,7 +230,7 @@ impl HttpTransport for OverflowTransport {
         Ok(WireResponse {
             status,
             retry_after_ms: None,
-            retry_forbidden: false,
+            retry_override: None,
             body: Box::pin(stream::iter(vec![Ok(bytes)])),
         })
     }

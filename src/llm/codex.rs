@@ -303,7 +303,7 @@ mod tests {
             Ok(WireResponse {
                 status: 200,
                 retry_after_ms: None,
-                retry_forbidden: false,
+                retry_override: None,
                 body: Box::pin(stream::iter(vec![])),
             })
         }

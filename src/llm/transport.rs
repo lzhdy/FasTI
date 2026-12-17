@@ -71,8 +71,8 @@ pub struct WireResponse {
     pub status: u16,
     /// 从 `Retry-After-MS` 或 `Retry-After` 解析出的等待毫秒。
     pub retry_after_ms: Option<u64>,
-    /// `x-should-retry: false` 的明确禁重试标记。
-    pub retry_forbidden: bool,
+    /// `x-should-retry` 的明确决定；None 表示缺失或无法识别。
+    pub retry_override: Option<bool>,
     pub body: ByteStream,
 }
 
@@ -124,9 +124,13 @@ pub fn server_retry_delay_ms(
     retry_after_value.and_then(retry_after_ms)
 }
 
-/// 只采纳明确的 `false`；缺失、true 和无法识别的值保持状态码分类。
-pub fn retry_forbidden(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
+/// 只采纳明确的 `true` / `false`；缺失或无法识别时保持错误类别判定。
+pub fn retry_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        value if value.eq_ignore_ascii_case("true") => Some(true),
+        value if value.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
 }
 
 /// 给每个请求补一组固定头的传输装饰。
@@ -178,10 +182,10 @@ mod tests {
             Some(2_000)
         );
         assert_eq!(server_retry_delay_ms(Some("NaN"), Some("2")), Some(2_000));
-        assert!(retry_forbidden(Some(" false ")));
-        assert!(!retry_forbidden(Some("true")));
-        assert!(!retry_forbidden(Some("0")));
-        assert!(!retry_forbidden(None));
+        assert_eq!(retry_override(Some(" false ")), Some(false));
+        assert_eq!(retry_override(Some("TRUE")), Some(true));
+        assert_eq!(retry_override(Some("0")), None);
+        assert_eq!(retry_override(None), None);
     }
 
     #[test]
@@ -223,7 +227,7 @@ mod tests {
                 Ok(WireResponse {
                     status: 200,
                     retry_after_ms: None,
-                    retry_forbidden: false,
+                    retry_override: None,
                     body: Box::pin(futures_util::stream::empty()),
                 })
             }

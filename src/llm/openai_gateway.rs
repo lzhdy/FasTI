@@ -88,8 +88,9 @@ mod tests {
             retry_after_ms: Option<u64>,
             chunks: Vec<Vec<u8>>,
         },
-        ForbiddenResponse {
+        OverrideResponse {
             status: u16,
+            retry: bool,
             chunks: Vec<Vec<u8>>,
         },
         Connect(ModelError),
@@ -116,13 +117,13 @@ mod tests {
                 Script::PendingResponse => Ok(WireResponse {
                     status: 200,
                     retry_after_ms: None,
-                    retry_forbidden: false,
+                    retry_override: None,
                     body: Box::pin(stream::pending()),
                 }),
                 Script::PendingErrorBody => Ok(WireResponse {
                     status: 429,
                     retry_after_ms: None,
-                    retry_forbidden: false,
+                    retry_override: None,
                     body: Box::pin(stream::pending()),
                 }),
                 Script::Response {
@@ -132,13 +133,17 @@ mod tests {
                 } => Ok(WireResponse {
                     status,
                     retry_after_ms,
-                    retry_forbidden: false,
+                    retry_override: None,
                     body: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
                 }),
-                Script::ForbiddenResponse { status, chunks } => Ok(WireResponse {
+                Script::OverrideResponse {
+                    status,
+                    retry,
+                    chunks,
+                } => Ok(WireResponse {
                     status,
                     retry_after_ms: None,
-                    retry_forbidden: true,
+                    retry_override: Some(retry),
                     body: Box::pin(stream::iter(chunks.into_iter().map(Ok))),
                 }),
             }
@@ -325,8 +330,9 @@ mod tests {
     #[tokio::test]
     async fn x_should_retry_false_overrides_retryable_status() {
         let (model, _, _) = model_with(
-            vec![Script::ForbiddenResponse {
+            vec![Script::OverrideResponse {
                 status: 500,
+                retry: false,
                 chunks: vec![],
             }],
             Some("k"),
@@ -337,7 +343,7 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCode::Server);
         assert!(error.code.retryable());
-        assert!(error.retry_forbidden);
+        assert_eq!(error.retry_override, Some(false));
         assert!(!error.should_retry());
 
         let mut retry = crate::recovery::BoundedRetry::default();
@@ -345,6 +351,36 @@ mod tests {
             crate::recovery::RecoveryPolicy::recover(&mut retry, error, 0),
             crate::recovery::RecoveryAction::GiveUp
         );
+    }
+
+    #[tokio::test]
+    async fn x_should_retry_true_overrides_non_retryable_status() {
+        let (model, _, _) = model_with(
+            vec![Script::OverrideResponse {
+                status: 400,
+                retry: true,
+                chunks: vec![],
+            }],
+            Some("k"),
+        );
+        let events = collect(&model).await;
+        let Some(ModelEvent::Error { error, .. }) = events.first() else {
+            panic!("期望 HTTP 400 错误事件");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(!error.code.retryable());
+        assert_eq!(error.retry_override, Some(true));
+        assert!(error.should_retry());
+
+        let mut retry = crate::recovery::BoundedRetry::default();
+        assert!(matches!(
+            crate::recovery::RecoveryPolicy::recover(&mut retry, error, 0),
+            crate::recovery::RecoveryAction::Retry { attempt: 1, .. }
+        ));
+
+        let aborted =
+            ModelError::new(ErrorCode::Aborted, "用户取消").with_retry_override(Some(true));
+        assert!(!aborted.should_retry());
     }
 
     #[tokio::test]

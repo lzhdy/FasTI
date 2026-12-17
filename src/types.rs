@@ -398,8 +398,9 @@ pub struct ModelError {
     pub message: String,
     /// 服务端通过 Retry-After 给出的等待毫秒数。
     pub retry_after_ms: Option<u64>,
-    /// 服务端通过 `x-should-retry: false` 明确禁止自动重试。
-    pub retry_forbidden: bool,
+    /// `x-should-retry` 的明确决定：true 强制重试，false 禁止重试；
+    /// None 时按错误类别判断。Aborted 永远不能被强制重试。
+    pub retry_override: Option<bool>,
 }
 
 impl ModelError {
@@ -408,7 +409,7 @@ impl ModelError {
             code,
             message: message.into(),
             retry_after_ms: None,
-            retry_forbidden: false,
+            retry_override: None,
         }
     }
 
@@ -417,14 +418,15 @@ impl ModelError {
         self
     }
 
-    pub fn forbid_retry(mut self) -> Self {
-        self.retry_forbidden = true;
+    pub fn with_retry_override(mut self, retry: Option<bool>) -> Self {
+        self.retry_override = retry;
         self
     }
 
-    /// 单次错误上的服务端明确禁令优先于状态码推导。
+    /// 服务端明确决定优先于状态码 / 错误正文推导；取消始终不可重试。
     pub fn should_retry(&self) -> bool {
-        !self.retry_forbidden && self.code.retryable()
+        self.code != ErrorCode::Aborted
+            && self.retry_override.unwrap_or_else(|| self.code.retryable())
     }
 }
 
