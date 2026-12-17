@@ -171,6 +171,34 @@ async fn consume_once(
                     delta: delta.clone(),
                 });
             }
+            ModelEvent::ToolCallStart { index, id, name } => {
+                loop_sink.on_loop_event(&LoopEvent::ModelToolCallStart {
+                    turn,
+                    step,
+                    index: *index,
+                    call_id: id.clone(),
+                    name: name.clone(),
+                });
+            }
+            ModelEvent::ToolCallDelta {
+                index,
+                arguments_delta,
+            } => {
+                loop_sink.on_loop_event(&LoopEvent::ModelToolCallArgumentsDelta {
+                    turn,
+                    step,
+                    index: *index,
+                    arguments_delta: arguments_delta.clone(),
+                });
+            }
+            ModelEvent::ToolCallEnd { index, call } => {
+                loop_sink.on_loop_event(&LoopEvent::ModelToolCallEnd {
+                    turn,
+                    step,
+                    index: *index,
+                    call: call.clone(),
+                });
+            }
             _ => {}
         }
         sink.on_event(&event);

@@ -16,8 +16,8 @@
 //! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
 //! 的账本事实落账后增量追加 events；每个 turn 结束后再按完整历史发布最终
 //! answered/done 与 result，驱动收尾只对账本轮脏提交，已闭轮且未变化的快照不重复重建。
-//! GET 仍是轮询只读快照；单 rid SSE 另推送 ledger/status/done、模型文本 / 思考增量
-//! 与工具中途进度。
+//! GET 仍是轮询只读快照；单 rid SSE 另推送 ledger/status/done、模型文本 / 思考 /
+//! 工具调用流与工具执行进度。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -94,6 +94,30 @@ struct LiveToolProgress {
     text: String,
 }
 
+#[derive(Clone)]
+enum LiveToolCallKind {
+    Start {
+        call_id: Option<String>,
+        name: Option<String>,
+    },
+    ArgumentsDelta {
+        arguments_delta: String,
+    },
+    End {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+#[derive(Clone)]
+struct LiveToolCall {
+    turn: u64,
+    step: u64,
+    index: u32,
+    kind: LiveToolCallKind,
+}
+
 /// 一个提交的 events 快照。元数据按 request_id 保存，事件 Vec 由同一 turn 的
 /// 主输入与 steer 共享，避免每个 rid 各复制一份用户 / 助手 / 工具事实。
 struct ReplaySnapshot {
@@ -168,6 +192,7 @@ struct HostStatusSink {
     deltas: broadcast::Sender<LiveModelDelta>,
     /// 工具主动上报的中途进度；同样不落账本、不按 seq 重放。
     tool_progress: broadcast::Sender<LiveToolProgress>,
+    tool_calls: broadcast::Sender<LiveToolCall>,
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
@@ -277,6 +302,58 @@ impl LoopSink for HostStatusSink {
                 });
                 return;
             }
+            LoopEvent::ModelToolCallStart {
+                turn,
+                step,
+                index,
+                call_id,
+                name,
+            } => {
+                let _ = self.tool_calls.send(LiveToolCall {
+                    turn: *turn,
+                    step: *step,
+                    index: *index,
+                    kind: LiveToolCallKind::Start {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                    },
+                });
+                return;
+            }
+            LoopEvent::ModelToolCallArgumentsDelta {
+                turn,
+                step,
+                index,
+                arguments_delta,
+            } => {
+                let _ = self.tool_calls.send(LiveToolCall {
+                    turn: *turn,
+                    step: *step,
+                    index: *index,
+                    kind: LiveToolCallKind::ArgumentsDelta {
+                        arguments_delta: arguments_delta.clone(),
+                    },
+                });
+                return;
+            }
+            LoopEvent::ModelToolCallEnd {
+                turn,
+                step,
+                index,
+                call,
+            } => {
+                let _ = self.tool_calls.send(LiveToolCall {
+                    turn: *turn,
+                    step: *step,
+                    index: *index,
+                    kind: LiveToolCallKind::End {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    },
+                });
+                return;
+            }
             _ => {}
         }
         let LoopEvent::Recorded { seq, event } = event else {
@@ -379,6 +456,7 @@ pub struct HostHandle {
     changes: watch::Sender<u64>,
     deltas: broadcast::Sender<LiveModelDelta>,
     tool_progress: broadcast::Sender<LiveToolProgress>,
+    tool_calls: broadcast::Sender<LiveToolCall>,
 }
 
 impl HostHandle {
@@ -471,6 +549,7 @@ impl Host {
         let (changes, _) = watch::channel(0);
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
+        let (tool_calls, _) = broadcast::channel(256);
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
@@ -478,6 +557,7 @@ impl Host {
             changes: changes.clone(),
             deltas: deltas.clone(),
             tool_progress: tool_progress.clone(),
+            tool_calls: tool_calls.clone(),
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -493,6 +573,7 @@ impl Host {
             changes,
             deltas,
             tool_progress,
+            tool_calls,
         };
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
         // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
@@ -1041,6 +1122,7 @@ async fn stream_submission_events(
     let mut changes = handle.changes.subscribe();
     let mut deltas = handle.deltas.subscribe();
     let mut tool_progress = handle.tool_progress.subscribe();
+    let mut tool_calls = handle.tool_calls.subscribe();
     let mut cursor = query.after_seq;
     let mut current_turn = None;
     let mut last_status = None;
@@ -1086,6 +1168,20 @@ async fn stream_submission_events(
                 Ok(_) => {}
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     write_resync(sock, "tool_progress_lagged").await?;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+
+        loop {
+            match tool_calls.try_recv() {
+                Ok(call) if current_turn == Some(call.turn) => {
+                    write_tool_call(sock, &call).await?;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    write_resync(sock, "tool_call_lagged").await?;
                 }
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Closed) => break,
@@ -1143,26 +1239,27 @@ async fn stream_submission_events(
 
         let mut discarded = [0u8; 256];
         let mut disconnected = false;
-        let (delta, progress) = tokio::select! {
+        let (delta, progress, call) = tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                (None, None)
+                (None, None, None)
             }
-            delta = deltas.recv() => (Some(delta), None),
-            progress = tool_progress.recv() => (None, Some(progress)),
+            delta = deltas.recv() => (Some(delta), None, None),
+            progress = tool_progress.recv() => (None, Some(progress), None),
+            call = tool_calls.recv() => (None, None, Some(call)),
             _ = heartbeat.tick() => {
                 sock.write_all(b": keep-alive\n\n").await?;
                 sock.flush().await?;
-                (None, None)
+                (None, None, None)
             }
             read = sock.read(&mut discarded) => {
                 match read {
                     Ok(0) | Err(_) => disconnected = true,
                     Ok(_) => {}
                 }
-                (None, None)
+                (None, None, None)
             }
         };
         if disconnected {
@@ -1188,6 +1285,18 @@ async fn stream_submission_events(
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     write_resync(sock, "tool_progress_lagged").await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        if let Some(call) = call {
+            match call {
+                Ok(call) if current_turn == Some(call.turn) => {
+                    write_tool_call(sock, &call).await?;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    write_resync(sock, "tool_call_lagged").await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -1222,6 +1331,48 @@ async fn write_tool_progress(
         "text": progress.text,
     });
     let frame = format!("event: tool_progress\ndata: {data}\n\n");
+    sock.write_all(frame.as_bytes()).await?;
+    sock.flush().await
+}
+
+async fn write_tool_call(sock: &mut TcpStream, call: &LiveToolCall) -> std::io::Result<()> {
+    let (event_name, data) = match &call.kind {
+        LiveToolCallKind::Start { call_id, name } => (
+            "tool_call_start",
+            serde_json::json!({
+                "turn": call.turn,
+                "step": call.step,
+                "index": call.index,
+                "call_id": call_id,
+                "name": name,
+            }),
+        ),
+        LiveToolCallKind::ArgumentsDelta { arguments_delta } => (
+            "tool_call_arguments_delta",
+            serde_json::json!({
+                "turn": call.turn,
+                "step": call.step,
+                "index": call.index,
+                "arguments_delta": arguments_delta,
+            }),
+        ),
+        LiveToolCallKind::End {
+            call_id,
+            name,
+            arguments,
+        } => (
+            "tool_call_end",
+            serde_json::json!({
+                "turn": call.turn,
+                "step": call.step,
+                "index": call.index,
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            }),
+        ),
+    };
+    let frame = format!("event: {event_name}\ndata: {data}\n\n");
     sock.write_all(frame.as_bytes()).await?;
     sock.flush().await
 }
@@ -1637,6 +1788,7 @@ mod tests {
         let (changes, _) = watch::channel(0);
         let (deltas, _) = broadcast::channel(16);
         let (tool_progress, _) = broadcast::channel(16);
+        let (tool_calls, _) = broadcast::channel(16);
         state
             .lock()
             .expect("状态锁中毒")
@@ -1648,6 +1800,7 @@ mod tests {
             changes,
             deltas,
             tool_progress,
+            tool_calls,
             active: HashMap::new(),
             live_turn: None,
             live_events: None,

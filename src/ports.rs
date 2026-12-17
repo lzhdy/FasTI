@@ -235,7 +235,8 @@ impl StreamSink for NoSink {}
 /// 与 [`StreamSink`] 的分工：模型原始流块仍先送 [`StreamSink`]；需要让宿主读模型
 /// 统一外发的文本 / 思考增量会额外转成对应的 [`LoopEvent`]。轮次、步、消息入账、
 /// 工具开始 / 进度 / 结束、重试等编排事实走这里。其中落账事实携带与 JSONL 账本一致的
-/// 完整 [`Event`]，前台可直接渲染，不必再回读文件；文本 / 思考 / 工具进度不落账本。
+/// 完整 [`Event`]，前台可直接渲染，不必再回读文件；文本 / 思考 / 模型工具调用流与
+/// 工具执行进度不落账本。
 /// 回调是同步的：慢的外发（网络推送）应由实现内部转异步队列，避免拖慢循环。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
@@ -258,6 +259,28 @@ pub enum LoopEvent {
         step: u64,
         index: u32,
         delta: String,
+    },
+    /// 模型开始生成一个工具调用（不落账本；id / name 可能随后补齐）。
+    ModelToolCallStart {
+        turn: u64,
+        step: u64,
+        index: u32,
+        call_id: Option<String>,
+        name: Option<String>,
+    },
+    /// 工具调用参数 JSON 原文增量（不落账本，需按 index 顺序拼接）。
+    ModelToolCallArgumentsDelta {
+        turn: u64,
+        step: u64,
+        index: u32,
+        arguments_delta: String,
+    },
+    /// 工具调用的权威完整形态（不落账本，最终 Assistant 事件负责持久对齐）。
+    ModelToolCallEnd {
+        turn: u64,
+        step: u64,
+        index: u32,
+        call: crate::types::ToolCall,
     },
     /// 工具执行中的增量进度（不落账本，仅实时外发）。
     ToolProgress {

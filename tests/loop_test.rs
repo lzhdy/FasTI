@@ -2432,6 +2432,9 @@ fn event_tag(event: &LoopEvent) -> String {
         LoopEvent::RunEnded { .. } => "run_end".to_string(),
         LoopEvent::ModelTextDelta { .. } => "model_delta".to_string(),
         LoopEvent::ModelThinkingDelta { .. } => "thinking_delta".to_string(),
+        LoopEvent::ModelToolCallStart { .. } => "tool_call_start".to_string(),
+        LoopEvent::ModelToolCallArgumentsDelta { .. } => "tool_call_arguments_delta".to_string(),
+        LoopEvent::ModelToolCallEnd { .. } => "tool_call_end".to_string(),
         LoopEvent::ToolProgress { call_id, text, .. } => {
             format!("progress:{call_id}:{text}")
         }
@@ -2451,7 +2454,11 @@ impl LoopSink for LoopCollect {
     fn on_loop_event(&mut self, event: &LoopEvent) {
         if matches!(
             event,
-            LoopEvent::ModelTextDelta { .. } | LoopEvent::ModelThinkingDelta { .. }
+            LoopEvent::ModelTextDelta { .. }
+                | LoopEvent::ModelThinkingDelta { .. }
+                | LoopEvent::ModelToolCallStart { .. }
+                | LoopEvent::ModelToolCallArgumentsDelta { .. }
+                | LoopEvent::ModelToolCallEnd { .. }
         ) {
             return;
         }

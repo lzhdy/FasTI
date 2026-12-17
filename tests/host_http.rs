@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -165,6 +166,10 @@ impl Model for ToolThenTextModel {
                     id: Some(call.id.clone()),
                     name: Some(call.name.clone()),
                 },
+                ModelEvent::ToolCallDelta {
+                    index: 0,
+                    arguments_delta: "{\"text\":".to_string(),
+                },
                 ModelEvent::ToolCallEnd { index: 0, call },
                 ModelEvent::Done {
                     reason: DoneReason::ToolUse,
@@ -241,6 +246,16 @@ impl Tool for LongTool {
         self.finished.store(true, Ordering::SeqCst);
         Ok(ToolOutput::ok(format!("echo:{arguments}")))
     }
+}
+
+fn sse_json_events(raw: &str) -> Vec<(String, Value)> {
+    raw.split("\n\n")
+        .filter_map(|frame| {
+            let event = frame.strip_prefix("event: ")?.lines().next()?;
+            let data = frame.lines().find_map(|line| line.strip_prefix("data: "))?;
+            Some((event.to_string(), serde_json::from_str(data).ok()?))
+        })
+        .collect()
 }
 
 async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
@@ -1162,10 +1177,48 @@ async fn sse_writes_tool_started_while_long_tool_is_still_running() {
             assert!(finished.load(Ordering::SeqCst));
             let text = String::from_utf8_lossy(&raw);
             assert!(text.contains("\"type\":\"tool_result\""), "{text}");
+
+            let events = sse_json_events(&text);
+            let start = events
+                .iter()
+                .find_map(|(name, data)| (name == "tool_call_start").then_some(data))
+                .unwrap_or_else(|| panic!("缺少 tool_call_start：{text}"));
+            assert_eq!(start["call_id"], "call-1");
+            assert_eq!(start["name"], "echo");
+            assert_eq!(start["step"], 1);
+            assert_eq!(start["index"], 0);
+
+            let argument_deltas: Vec<_> = events
+                .iter()
+                .filter_map(|(name, data)| (name == "tool_call_arguments_delta").then_some(data))
+                .collect();
+            assert_eq!(argument_deltas.len(), 1, "{text}");
+            assert_eq!(argument_deltas[0]["arguments_delta"], r#"{"text":"#);
+
+            let end = events
+                .iter()
+                .find_map(|(name, data)| (name == "tool_call_end").then_some(data))
+                .unwrap_or_else(|| panic!("缺少 tool_call_end：{text}"));
+            assert_eq!(end["call_id"], "call-1");
+            assert_eq!(end["name"], "echo");
+            assert_eq!(end["arguments"], r#"{"text":"hi"}"#);
+
             let (status, history) =
                 get_json(port, "/v1/submissions/sse-tool-live/events?after_seq=0").await;
             assert_eq!(status, 200, "{history}");
             assert!(!history.contains("tool_progress"), "进度不得写入账本");
+            assert!(
+                !history.contains("tool_call_start"),
+                "调用开始不得写入事件历史"
+            );
+            assert!(
+                !history.contains("tool_call_arguments_delta"),
+                "参数增量不得写入事件历史"
+            );
+            assert!(
+                !history.contains("tool_call_end"),
+                "调用结束不得写入事件历史"
+            );
         })
         .await;
 }
