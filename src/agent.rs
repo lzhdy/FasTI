@@ -512,7 +512,7 @@ impl Agent {
             let Some(primary) = turn_head.or(step_head) else {
                 break;
             };
-            let ids = self.flow.boundary_ids(turn_head.is_some());
+            let mut ids = self.flow.boundary_ids(turn_head.is_some());
             let primary_input = self
                 .flow
                 .submissions
@@ -538,7 +538,7 @@ impl Agent {
             self.record(Event::TurnStarted { turn });
 
             outcome = self
-                .run_turn(turn, primary_input, extra_inputs, ids.clone())
+                .run_turn(turn, primary_input, extra_inputs, &mut ids)
                 .await;
 
             self.record(Event::TurnEnded {
@@ -985,7 +985,7 @@ impl Agent {
         turn: u64,
         first_user: UserInput,
         external_steps: Vec<UserInput>,
-        mut claimed_ids: Vec<u64>,
+        claimed_ids: &mut Vec<u64>,
     ) -> RunOutcome {
         let mut step = 0u64;
         let mut first_user = Some(first_user);
@@ -1012,7 +1012,7 @@ impl Agent {
             // 持久批次（主输入 + steer）由 ReturnClaimed 按模式退回，内存派生单独退回。
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
+                return self.close_claims_before_step(internal_steps, claimed_ids, outcome);
             }
             let admission_inputs: Vec<String> = turn_text
                 .iter()
@@ -1022,11 +1022,11 @@ impl Agent {
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
                 let outcome = RunOutcome::Blocked { reason };
-                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
+                return self.close_claims_before_step(internal_steps, claimed_ids, outcome);
             }
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
+                return self.close_claims_before_step(internal_steps, claimed_ids, outcome);
             }
 
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。第一步打开 drain
@@ -1050,7 +1050,7 @@ impl Agent {
                     // close_claims_before_step 提前返回（未开批次退回 Queued、更早开步
                     // 批次结算），不会到这里。此处把仍 Claimed 的已开步提交用同一轮结果
                     // 逐条结算，entry_seq 取 EntryLinked 写进投影的关联（pi place≠settle）。
-                    self.settle_opened_claims(&claimed_ids, &outcome);
+                    self.settle_opened_claims(claimed_ids, &outcome);
                     return outcome;
                 }
                 StepExit::Continue(info) => {

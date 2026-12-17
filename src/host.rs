@@ -13,9 +13,10 @@
 //!
 //! 读状态（GET）：连接任务不能跨模型 await 访问被驱动独占的 `Agent`，因此宿主维护一张
 //! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
-//! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered；每个 turn
-//! 结束后按本轮认领 id 发布 answered/done、最终 result 与事件历史，驱动收尾再做
-//! 一次全量兜底发布。GET 仍是轮询只读快照，工具 / 助手文本的实时增量属未来 SSE / 事件订阅。
+//! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
+//! 的账本事实落账后刷新已入账提交的 events；每个 turn 结束后再按完整历史发布最终
+//! answered/done 与 result，驱动收尾做一次全量兜底。GET 仍是轮询只读快照，
+//! 模型逐字增量、工具进度推送与 SSE / WebSocket 仍未接。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -24,9 +25,9 @@
 //!
 //! 诚实边界（**未做**）：
 //! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
-//!   步骤 / 工具事实，但不含思考块、多模态与实时增量，且在所属 turn 结束后才发布。
-//!   无 SSE 流、TLS、鉴权、多租户与房间 / actor 分流；cancel / withdraw 均为进程内
-//!   易失意图，不跨重启。
+//!   步骤 / 工具事实，但不含思考块、多模态与模型逐字增量；运行中只刷新已落账事实，
+//!   尚未发生的助手文本 / 工具结果不会预造。无 SSE 流、TLS、鉴权、多租户与房间 /
+//!   actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
@@ -46,26 +47,40 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
-use crate::ledger::{Event, TurnHistory};
-use crate::ports::{CancelToken, LoopSink};
+use crate::ledger::{Event, Record, TurnHistory};
+use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
-/// request_id → 所属 turn 的完整 events 响应 JSON；turn 结束或驱动收尾时发布。
+/// request_id → 所属 turn 的 events 响应 JSON；运行中随已落账事实、turn 结束或驱动收尾刷新。
 type ReplayTable = Arc<Mutex<HashMap<String, String>>>;
 
-/// 账本收件箱状态变化后的即时发布口。排队 / 运行状态由投影直接刷新；
-/// turn 结束后再按本轮认领 id 发布 answered/done 的 result 与 events。
+/// 账本事件驱动的即时发布口。活动提交与当前 turn 记录只存在于宿主内存，
+/// 用于在 TurnEnded 前刷新已落账的用户 / 助手 / 工具事实。
 struct HostStatusSink {
     state: StateTable,
     replays: ReplayTable,
+    /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
+    active: HashMap<u64, FlowSubmission>,
+    live_turn: Option<u64>,
+    live_records: Vec<Record>,
 }
 
 impl LoopSink for HostStatusSink {
     fn on_inbox_changed(&mut self, flow: &InboxFlow) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         for sub in flow.submissions.values() {
+            if matches!(sub.status, FlowStatus::Claimed { .. }) {
+                self.active.insert(sub.id, sub.clone());
+            } else if matches!(sub.status, FlowStatus::Queued) {
+                // 步前退回的提交尚未入账，不能继续留在当前轮实时发布集合。
+                self.active.remove(&sub.id);
+            } else if matches!(sub.status, FlowStatus::Settled(_))
+                && self.active.contains_key(&sub.id)
+            {
+                self.active.insert(sub.id, sub.clone());
+            }
             let publish = matches!(
                 &sub.status,
                 FlowStatus::Queued
@@ -74,6 +89,40 @@ impl LoopSink for HostStatusSink {
             );
             if publish {
                 table.insert(sub.request_id.clone(), submission_json(sub, None));
+            }
+        }
+    }
+
+    fn on_loop_event(&mut self, event: &LoopEvent) {
+        let LoopEvent::Recorded { seq, event } = event else {
+            return;
+        };
+        if let Event::TurnStarted { turn } = event {
+            self.live_turn = Some(*turn);
+            self.live_records.clear();
+        }
+        let Some(turn) = self.live_turn else {
+            return;
+        };
+        self.live_records.push(Record {
+            seq: *seq,
+            event: event.clone(),
+        });
+        // TurnEnded 的完整历史与最终状态由紧接着的 on_turn_ended 发布，
+        // 避免同一同步安全点重复构造。
+        if matches!(event, Event::TurnEnded { .. }) || self.active.is_empty() {
+            return;
+        }
+        if !self.active.values().any(|sub| sub.entry_seq.is_some()) {
+            return;
+        }
+
+        let history = TurnHistory::from_records(turn, self.live_records.clone());
+        let mut table = self.state.lock().expect("宿主状态锁中毒");
+        let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        for sub in self.active.values() {
+            if sub.entry_seq.is_some() {
+                publish_submission(&mut table, &mut replay_table, sub, Some(&history));
             }
         }
     }
@@ -91,6 +140,9 @@ impl LoopSink for HostStatusSink {
                 .then_some(history);
             publish_submission(&mut table, &mut replay_table, sub, history);
         }
+        self.active.clear();
+        self.live_turn = None;
+        self.live_records.clear();
     }
 }
 
@@ -197,6 +249,9 @@ impl Host {
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
+            active: HashMap::new(),
+            live_turn: None,
+            live_records: Vec::new(),
         }));
         let handle = HostHandle {
             bus: agent.steer_handle(),

@@ -95,6 +95,27 @@ pub struct TurnHistory {
     pub records: Vec<Record>,
 }
 
+impl TurnHistory {
+    /// 从已知 turn 的原始记录构造可发布历史；文本取最后一条非空助手消息。
+    pub(crate) fn from_records(turn: u64, records: Vec<Record>) -> Self {
+        let text = final_assistant_text(&records);
+        Self {
+            turn,
+            text,
+            records,
+        }
+    }
+}
+
+fn final_assistant_text(records: &[Record]) -> Option<String> {
+    records.iter().rev().find_map(|record| match &record.event {
+        Event::Assistant {
+            text: Some(text), ..
+        } if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    })
+}
+
 /// turn 在账本数组中的半开区间与区间内用户事件序号。
 struct TurnRange {
     turn: u64,
@@ -105,23 +126,11 @@ struct TurnRange {
 
 impl TurnRange {
     fn final_text(&self, records: &[Record]) -> Option<String> {
-        records[self.start..self.end]
-            .iter()
-            .rev()
-            .find_map(|record| match &record.event {
-                Event::Assistant {
-                    text: Some(text), ..
-                } if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            })
+        final_assistant_text(&records[self.start..self.end])
     }
 
     fn history(&self, records: &[Record]) -> TurnHistory {
-        TurnHistory {
-            turn: self.turn,
-            text: self.final_text(records),
-            records: records[self.start..self.end].to_vec(),
-        }
+        TurnHistory::from_records(self.turn, records[self.start..self.end].to_vec())
     }
 }
 

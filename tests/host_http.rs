@@ -127,6 +127,8 @@ impl Model for BlockNthModel {
 
 struct ToolThenTextModel {
     calls: Rc<Cell<usize>>,
+    /// 可选：第二次文本模型调用先阻塞，用于观察第一步工具完成后的运行中历史。
+    second_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl Model for ToolThenTextModel {
@@ -178,6 +180,15 @@ impl Model for ToolThenTextModel {
                 replay: vec![],
             },
         ];
+        if let Some((entered, release)) = self.second_gate.clone() {
+            return Ok(stream::once(async move {
+                entered.notify_one();
+                release.notified().await;
+                events
+            })
+            .flat_map(stream::iter)
+            .boxed_local());
+        }
         Ok(stream::iter(events).boxed_local())
     }
 }
@@ -481,6 +492,7 @@ async fn submission_events_replay_tool_chain_with_call_id() {
             let calls = Rc::new(Cell::new(0));
             let agent = Agent::new(Box::new(ToolThenTextModel {
                 calls: calls.clone(),
+                second_gate: None,
             }))
             .tool(Box::new(EchoTool));
             let port = spawn_agent(agent).await;
@@ -524,12 +536,68 @@ async fn submission_events_replay_tool_chain_with_call_id() {
 }
 
 #[tokio::test]
+async fn running_turn_events_include_completed_tool_before_next_model_call() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(ToolThenTextModel {
+                calls: calls.clone(),
+                second_gate: Some((entered.clone(), release.clone())),
+            }))
+            .tool(Box::new(EchoTool));
+            let port = spawn_agent(agent).await;
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"调用工具","request_id":"live-trace"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第二次模型调用应进入阻塞");
+
+            let (status, running) = get_json(port, "/v1/submissions/live-trace").await;
+            assert_eq!(status, 200, "body={running}");
+            assert!(running.contains("\"status\":\"running\""), "{running}");
+
+            // 第一步的 assistant/tool 事实均已 fsync；第二次模型调用尚未返回，
+            // 因此 turn 未结束，也必须能从 GET events 看到已完成的工具链路。
+            let (status, body) = get_json(port, "/v1/submissions/live-trace/events").await;
+            assert_eq!(status, 200, "body={body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let types: Vec<&str> = json["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect();
+            assert!(types.contains(&"user"), "{types:?}");
+            assert!(types.contains(&"assistant"), "{types:?}");
+            assert!(types.contains(&"tool_started"), "{types:?}");
+            assert!(types.contains(&"tool_result"), "{types:?}");
+            assert!(!types.contains(&"turn_ended"), "{types:?}");
+
+            release.notify_one();
+            wait_status(port, "live-trace", "answered").await;
+            let (_, body) = get_json(port, "/v1/submissions/live-trace/events").await;
+            assert!(body.contains("\"type\":\"turn_ended\""), "{body}");
+            assert_eq!(calls.get(), 2);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn submission_events_page_by_ledger_seq() {
     LocalSet::new()
         .run_until(async {
             let calls = Rc::new(Cell::new(0));
             let agent = Agent::new(Box::new(ToolThenTextModel {
                 calls: calls.clone(),
+                second_gate: None,
             }))
             .tool(Box::new(EchoTool));
             let port = spawn_agent(agent).await;
