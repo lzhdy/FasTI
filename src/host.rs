@@ -35,8 +35,8 @@
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB。
-//!   SSE 单帧写出与 flush 有 15 秒超时，超时只断开该慢客户端；普通 JSON 响应以及请求
-//!   头 / 请求体读取尚无独立超时。
+//!   SSE 单帧写出与 flush 有 15 秒超时，超时只断开该慢客户端；请求头与请求体共享
+//!   开始读取后 15 秒总时限，超时返回 408。普通 JSON 响应写出尚无独立超时。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
 //!   无 key 的固定脚本模型示例见 `examples/host_http.rs`。
 
@@ -49,7 +49,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Notify};
-use tokio::time::{timeout, MissedTickBehavior};
+use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
@@ -446,6 +446,8 @@ impl LoopSink for HostStatusSink {
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// 从接受连接后开始读取请求起，接收完整请求头与请求体的总时限；逐字节 trickle 不续期。
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// 单个 SSE 帧写净的最长阻塞时间；超时丢弃连接，避免慢客户端永久占住连接任务。
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -712,6 +714,7 @@ fn map_audience(value: AudienceWire) -> Result<Audience, String> {
 }
 
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
+    let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -729,7 +732,18 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        let n = sock.read(&mut chunk).await?;
+        let n = match timeout_at(request_deadline, sock.read(&mut chunk)).await {
+            Ok(read) => read?,
+            Err(_) => {
+                return respond_json(
+                    &mut sock,
+                    408,
+                    "Request Timeout",
+                    &error_json("请求头接收超时"),
+                )
+                .await;
+            }
+        };
         if n == 0 {
             return Ok(());
         }
@@ -771,7 +785,18 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     let total = body_start + content_length;
     while buf.len() < total {
-        let n = sock.read(&mut chunk).await?;
+        let n = match timeout_at(request_deadline, sock.read(&mut chunk)).await {
+            Ok(read) => read?,
+            Err(_) => {
+                return respond_json(
+                    &mut sock,
+                    408,
+                    "Request Timeout",
+                    &error_json("请求体接收超时"),
+                )
+                .await;
+            }
+        };
         if n == 0 {
             break;
         }

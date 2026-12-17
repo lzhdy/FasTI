@@ -1353,3 +1353,54 @@ async fn sse_uses_last_event_id_header_when_after_seq_is_absent() {
         })
         .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_requests_time_out_even_when_slowly_trickling_bytes() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let started = tokio::time::Instant::now();
+
+            let mut header_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            header_sock
+                .write_all(b"GET /v1/submissions/slow-header/stream HTTP/1.1\r\n")
+                .await
+                .unwrap();
+
+            let mut body_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            body_sock
+                .write_all(
+                    b"POST /v1/turns HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+                )
+                .await
+                .unwrap();
+
+            // 在总期限内继续发字节；若每次 read 都重置超时，两个请求都会被续期。
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            header_sock.write_all(b"x: y\r\n").await.unwrap();
+            body_sock.write_all(b" ").await.unwrap();
+
+            let mut buf = [0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(30), header_sock.read(&mut buf))
+                .await
+                .expect("不完整请求头不应无限等待")
+                .expect("读取 408 响应失败");
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            assert!(response.contains("请求头接收超时"), "{response}");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "逐字节 trickle 不应把请求总超时续期"
+            );
+
+            let n = tokio::time::timeout(Duration::from_secs(5), body_sock.read(&mut buf))
+                .await
+                .expect("不完整请求体应在同一总期限内超时")
+                .expect("读取请求体 408 响应失败");
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            assert!(response.contains("请求体接收超时"), "{response}");
+            assert_eq!(calls.get(), 0, "不完整请求不得进入模型驱动");
+        })
+        .await;
+}
