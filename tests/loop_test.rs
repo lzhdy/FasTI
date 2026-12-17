@@ -2066,3 +2066,97 @@ async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    let path = temp_journal("opened-crash");
+    let old_id: u64;
+    let old_user_seq: u64;
+
+    // 崩溃在 StepOpened、User 与 EntryLinked 落账之后，但 Settled / TurnEnded 之前。
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        let id = agent.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), "开步后崩溃");
+        draft.input.flow_id = Some(id);
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        agent.ledger.append(Event::TurnStarted { turn: 1 });
+        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        let user_seq = agent.ledger.append(Event::User("开步后崩溃".to_string()));
+        agent.ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+            id,
+            entry_seq: user_seq,
+        }));
+        old_id = id;
+        old_user_seq = user_seq;
+    }
+
+    let settlements_for = |agent: &Agent, id: u64| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::Inbox(InboxEvent::Settled {
+                    id: settled_id,
+                    outcome,
+                    entry_seq,
+                }) if *settled_id == id => Some((outcome.clone(), *entry_seq)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let user_texts = |agent: &Agent| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::User(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![Ok(final_reply("答新"))])))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "recovery-1")
+        .unwrap();
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
+
+    // 已开步旧提交补恰好一条 interrupted 结算，保留入账关联；旧 User 不重复入账。
+    let first = settlements_for(&agent, old_id);
+    assert_eq!(first.len(), 1, "启动应补一条中断结算: {first:?}");
+    assert!(
+        matches!(&first[0].0, SettleOutcome::Unanswered { reason } if reason == "interrupted"),
+        "实际结算: {:?}",
+        first[0].0
+    );
+    assert_eq!(first[0].1, Some(old_user_seq));
+    assert_eq!(user_texts(&agent), vec!["开步后崩溃", "新任务"]);
+    drop(agent);
+
+    // 再次重开：已结算提交不得重复补结算，旧消息仍不退回重放。
+    let mut agent2 = Agent::new(Box::new(ScriptedModel::new(vec![Ok(final_reply(
+        "答再开",
+    ))])))
+    .sleeper(Box::new(NoSleep))
+    .journal(&path, "recovery-2")
+    .unwrap();
+    assert_eq!(agent2.run("再开").await, RunOutcome::Completed);
+    assert_eq!(settlements_for(&agent2, old_id).len(), 1);
+    assert_eq!(user_texts(&agent2), vec!["开步后崩溃", "新任务", "再开"]);
+
+    let _ = std::fs::remove_file(&path);
+}

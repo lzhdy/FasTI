@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use crate::inbox::{Inbox, UserInput};
-use crate::inbox_flow::InboxEvent;
+use crate::inbox_flow::{InboxEvent, UnsettledKind};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
     Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, HookUpdate,
@@ -355,8 +355,12 @@ impl Agent {
     /// - 仍为 Queued 的提交（含上一步退回者）按 step / turn 原序重建进内存队列，
     ///   并按 `flow_id` 与残留内存消息去重，避免同进程二次 `run` 重复灌队；
     /// - **已开步**未结算（`ClaimAfterStep`）可能已发出模型请求 / 执行工具，
-    ///   不自动退回重放；悬空工具与打开轮由 [`Self::recover_open_calls`] 闭合，
-    ///   提交补结算与主动中止 / 崩溃区分仍待 RunState，本方法不假装完成。
+    ///   不退回队列、不重放；悬空工具与打开轮已由 [`Self::recover_open_calls`]
+    ///   先补成 `Interrupted`，这里把遗留提交幂等补结算为
+    ///   `unanswered/interrupted`，`entry_seq` 沿用已落账关联（可能为 `None`，
+    ///   对应崩在 User 与 EntryLinked 两次追加之间的已知窗口）。运行期干净中止
+    ///   已在轮末写 `Settled(aborted)`，不会留到这里；持久中止标记与崩溃续跑
+    ///   （resume / 重启上限）仍待 RunState，本方法不冒充 resume。
     ///
     /// 每个 Agent 实例至多执行一次：真实重启内存队列为空，重建即恢复；同进程
     /// 失败 break 后内存仍残留未 pop 消息，靠一次性标志 + `flow_id` 去重双保险。
@@ -371,12 +375,39 @@ impl Agent {
             .inbox_flow()
             .expect("收件箱控制事件重放失败，账本状态不一致");
 
-        // 未开步认领先落退回事实；重新 fold 后这些 id 回到 Queued，再统一重建。
+        // 未开步认领先落退回事实；重新 fold 后这些 id 回到 Queued。
         if flow.has_unopened_claim() {
             self.record(Event::Inbox(InboxEvent::ReturnClaimed));
             flow = self.ledger.inbox_flow().expect("退回认领后收件箱重放失败");
         }
 
+        // 已开步却未结算：其打开轮已被 recover_open_calls 强制闭合为 Interrupted，
+        // 提交不退回重放，只补保守终态。fold 后已结算者不再属于 ClaimAfterStep，
+        // 因此重复重开不会追加第二条结算（对齐 pi 已 placed 不回 inbox、由轮结束
+        // 结算的口径；我们在无 resume 阶段以“轮已强制结束”为补结算前提）。
+        let opened: Vec<(u64, Option<u64>)> = flow
+            .unsettled()
+            .into_iter()
+            .filter(|(_, kind)| *kind == UnsettledKind::ClaimAfterStep)
+            .map(|(id, _)| {
+                let entry_seq = flow.submissions.get(&id).and_then(|sub| sub.entry_seq);
+                (id, entry_seq)
+            })
+            .collect();
+        if !opened.is_empty() {
+            for (id, entry_seq) in opened {
+                self.record(Event::Inbox(InboxEvent::Settled {
+                    id,
+                    outcome: SettleOutcome::Unanswered {
+                        reason: "interrupted".to_string(),
+                    },
+                    entry_seq,
+                }));
+            }
+            flow = self.ledger.inbox_flow().expect("补结算后收件箱重放失败");
+        }
+
+        // Queued（含上一步退回者）按 step / turn 原序重建进内存队列。
         let (steps, turns) = flow.queued_inputs();
         for input in steps {
             if input
