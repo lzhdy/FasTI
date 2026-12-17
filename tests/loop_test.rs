@@ -216,6 +216,49 @@ async fn user_entry_and_submission_link_share_one_consecutive_batch() {
 }
 
 #[tokio::test]
+async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
+    use fasthi_loop::store::{Audience, InputSource};
+
+    let path = temp_journal("source-audience");
+    let model = ScriptedModel::new(vec![Ok(final_reply("在的"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "src-1")
+        .unwrap();
+
+    assert_eq!(
+        agent
+            .run_with(
+                "语音叫桌宠",
+                InputSource::Voice,
+                Audience::Persona("pet-1".into())
+            )
+            .await,
+        RunOutcome::Completed
+    );
+    assert_eq!(model.calls(), 1, "带来源 / 定向不应改变正常执行次数");
+
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    let sub = flow
+        .submissions
+        .values()
+        .find(|s| s.draft.input.text == "语音叫桌宠")
+        .expect("应有该提交");
+    assert_eq!(sub.draft.source, InputSource::Voice);
+    assert_eq!(sub.draft.audience, Audience::Persona("pet-1".into()));
+    drop(agent);
+
+    // 重开 JSONL：来源 / 定向随 Submitted 事件重放保留。
+    let reopened_ledger = Ledger::open(&path, "src-2").unwrap();
+    let reopened = reopened_ledger.inbox_flow().expect("重放收件箱");
+    let again = reopened.submissions.values().next().expect("一条提交");
+    assert_eq!(again.draft.source, InputSource::Voice);
+    assert_eq!(again.draft.audience, Audience::Persona("pet-1".into()));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#)),

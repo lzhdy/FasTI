@@ -19,7 +19,7 @@ use crate::ports::{
     ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
-use crate::store::{NewSubmission, SettleOutcome};
+use crate::store::{Audience, InputSource, NewSubmission, SettleOutcome};
 use crate::types::{
     CallOptions, CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd,
 };
@@ -240,13 +240,27 @@ impl Agent {
         Ok(self)
     }
 
-    /// 放入一条新的用户任务并把队列跑完。失败 / 中止时停下，未处理的后续任务留在队列。
+    /// 放入一条默认文本来源、未定向的用户任务并把队列跑完。
+    /// 失败 / 中止时停下，未处理的后续任务留在队列。
     pub async fn run(&mut self, text: impl Into<String>) -> RunOutcome {
+        self.run_with(text, InputSource::UserText, Audience::Default)
+            .await
+    }
+
+    /// 放入一条带来源（文本 / 语音 / 定时 / 主动 / 系统）与定向（默认 / 指定角色 /
+    /// 广播）的用户任务（问题 007 接缝）。来源与定向随 `Submitted` 落账并可重放，
+    /// 供外层房间编排 / 前端适配读取；当前单 Agent 循环不按它们分流，也不据此改投影。
+    pub async fn run_with(
+        &mut self,
+        text: impl Into<String>,
+        source: InputSource,
+        audience: Audience,
+    ) -> RunOutcome {
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
 
         self.recover_open_calls();
         self.restore_inbox_once();
-        self.submit_turn(text);
+        self.submit_turn(text, source, audience);
 
         let mut outcome = RunOutcome::Completed;
         loop {
@@ -356,9 +370,11 @@ impl Agent {
     /// 收件箱投影即队列，`run` 循环下一次认领时从 turn 队首取出。提交 id 取该
     /// 事件的账本序号，重开后续号不冲突；首条 User 入账后立即写 `EntryLinked`
     /// 关联序号，`Settled.entry_seq` 再留同一结算快照。
-    fn submit_turn(&mut self, text: impl Into<String>) {
+    fn submit_turn(&mut self, text: impl Into<String>, source: InputSource, audience: Audience) {
         let id = self.ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+        draft.source = source;
+        draft.audience = audience;
         draft.input.flow_id = Some(id);
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
     }

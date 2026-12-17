@@ -36,6 +36,7 @@ pub use ports::{
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
+pub use store::{Audience, InputSource};
 pub use tools::ReadFile;
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
