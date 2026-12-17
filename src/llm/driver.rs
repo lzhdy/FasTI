@@ -119,11 +119,18 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 // 对齐 pi `utils/retry.ts:7-24` 的通用配额 / 预算 / 账单不可重试模式；
 // 这里只取与具体厂商套餐、活动文案无关的四项，不声称覆盖其全部正则。
 const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
+    b"GoUsageLimitError",
+    b"FreeUsageLimitError",
+    b"Monthly usage limit reached",
+    b"available balance",
     b"insufficient_quota",
     b"out of budget",
     b"quota exceeded",
     b"billing",
+    b"subscription_sharing_usage_limit_exceeded",
+    b"subscription_sharing_workplace_individual_usage_limit_exceeded",
 ];
+const ZAI_USAGE_LIMIT_CODE: u64 = 1308;
 // 上下文 / 请求体积溢出的高置信英文模式，出处见 pi `utils/overflow.ts:40-71`。
 // 不移植完整正则引擎；需要数字边界的 provider 文案用同段关键词共现表达。
 // 通用 “too many tokens” 必须先过限流排除，避免把“请稍后重试”的 429
@@ -189,7 +196,44 @@ fn contains_context_overflow_marker(text: &[u8]) -> bool {
 
 /// 非 2xx 错误体与 OpenAI 风格流内错误共用额度 / 预算 / 账单标记。
 pub(super) fn contains_quota_error_marker(text: &[u8]) -> bool {
-    contains_any_marker(text, QUOTA_ERROR_MARKERS)
+    contains_any_marker(text, QUOTA_ERROR_MARKERS) || contains_zai_usage_limit_code(text)
+}
+
+/// 对齐 pi 对 z.ai `"code":1308` / `"code":"1308"` 的识别；允许 JSON 空白，
+/// 且 1308 后仍为数字时不能命中（例如 13080）。
+fn contains_zai_usage_limit_code(text: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"code\"";
+    const CODE: &[u8] = b"1308";
+    if text.len() < KEY.len() + 1 + CODE.len() {
+        return false;
+    }
+    for pos in 0..=text.len() - KEY.len() {
+        if !text[pos..].starts_with(KEY) {
+            continue;
+        }
+        let mut i = pos + KEY.len();
+        while matches!(text.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        if text.get(i) != Some(&b':') {
+            continue;
+        }
+        i += 1;
+        while matches!(text.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        if text.get(i) == Some(&b'"') {
+            i += 1;
+        }
+        if text.get(i..i + CODE.len()) == Some(CODE)
+            && text
+                .get(i + CODE.len())
+                .is_none_or(|byte| !byte.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_error_parts(parts: &[&[u8]]) -> Option<ErrorCode> {
@@ -223,6 +267,11 @@ pub(super) fn classify_provider_stream_error(
     message: &str,
 ) -> Option<ErrorCode> {
     let code = error.get("code").and_then(serde_json::Value::as_str);
+    if code == Some("1308")
+        || error.get("code").and_then(serde_json::Value::as_u64) == Some(ZAI_USAGE_LIMIT_CODE)
+    {
+        return Some(ErrorCode::Quota);
+    }
     let kind = error.get("type").and_then(serde_json::Value::as_str);
     let mut parts = Vec::with_capacity(3);
     if let Some(code) = code {
@@ -420,13 +469,55 @@ mod tests {
 
     #[tokio::test]
     async fn quota_and_billing_markers_override_retryable_http_status() {
-        for message in ["quota exceeded", "out of budget", "billing hard limit"] {
+        for message in [
+            "quota exceeded",
+            "out of budget",
+            "billing hard limit",
+            "GoUsageLimitError",
+            "FreeUsageLimitError",
+            "Monthly usage limit reached",
+            "available balance",
+            "subscription_sharing_usage_limit_exceeded",
+            "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        ] {
             let payload = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
             let body: ByteStream = Box::pin(stream::iter(vec![Ok(payload.into_bytes())]));
             let code = classify_http_error(429, body, &CancelToken::default()).await;
             assert_eq!(code, ErrorCode::Quota, "错误正文：{message}");
             assert!(!code.retryable(), "配额 / 账单耗尽不应自动退避重试");
         }
+
+        for payload in [
+            r#"429: {"error":{"code":1308,"message":"usage limit"}}"#,
+            r#"{"error":{"code" : "1308"}}"#,
+        ] {
+            let body: ByteStream = Box::pin(stream::iter(vec![Ok(payload.as_bytes().to_vec())]));
+            assert_eq!(
+                classify_http_error(429, body, &CancelToken::default()).await,
+                ErrorCode::Quota,
+                "错误正文：{payload}"
+            );
+        }
+
+        let stream_error = serde_json::json!({"code": 1308, "message": "usage limit"});
+        assert_eq!(
+            classify_openai_stream_error(&stream_error, ""),
+            ErrorCode::Quota
+        );
+        let stream_error = serde_json::json!({"code": "1308"});
+        assert_eq!(
+            classify_openai_stream_error(&stream_error, ""),
+            ErrorCode::Quota
+        );
+
+        let body: ByteStream = Box::pin(stream::iter(vec![Ok(
+            br#"{"error":{"code":13080}}"#.to_vec()
+        )]));
+        assert_eq!(
+            classify_http_error(429, body, &CancelToken::default()).await,
+            ErrorCode::RateLimit,
+            "1308 后仍有数字时不能误命中"
+        );
     }
 
     #[tokio::test]
