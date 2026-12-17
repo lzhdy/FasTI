@@ -157,6 +157,13 @@ impl From<&str> for Turn {
     }
 }
 
+/// 待在 turn 安全点由单写者消费的撤回意图：指定键集合与“清空全部排队”标志。
+#[derive(Default)]
+struct PendingWithdrawals {
+    request_ids: HashSet<String>,
+    all: bool,
+}
+
 /// 运行期可跨线程投递的“排队撤回”意图句柄（005 最小进程内命令接缝）。
 ///
 /// [`Agent::withdraw_queued`] 需独占 `&mut Agent` 才能追加账本；当
@@ -174,7 +181,7 @@ impl From<&str> for Turn {
 ///   `abortConversation`（`scheduler.ts:710-724`）。
 #[derive(Clone, Default)]
 pub struct WithdrawHandle {
-    pending: Arc<Mutex<HashSet<String>>>,
+    pending: Arc<Mutex<PendingWithdrawals>>,
 }
 
 impl WithdrawHandle {
@@ -182,11 +189,22 @@ impl WithdrawHandle {
     /// 重复请求幂等；未知键或消费时已非 Queued 均无效果、不写事件。
     pub fn request_queued(&self, request_id: impl Into<String>) {
         let mut pending = self.pending.lock().expect("撤回意图锁中毒");
-        pending.insert(request_id.into());
+        pending.request_ids.insert(request_id.into());
     }
 
-    /// 单写者安全点取出并清空全部待处理 request_id（顺序不影响结果，按集合去重）。
-    fn take_pending(&self) -> HashSet<String> {
+    /// 请求在下一个 turn 安全点一次性撤回全部仍在排队（Queued）的提交。
+    ///
+    /// 对齐 DSH `Inbox.clear()`（`packages/core/agent-loop/src/inbox.ts:189-193`，
+    /// HEAD `d87fa15`）与 pi `abortConversation` 单事务清空排队输入的部分
+    /// （`packages/durable/src/harness/scheduler.ts:710-724`，HEAD `cd55b23`）。
+    /// 只清未认领队列，**不中止正在执行的当前 turn**（那仍走 [`CancelToken`]）；
+    /// 与同时投递的单条请求相比，全清是超集，消费时按一批 `Withdrawn` 落账。
+    pub fn request_all_queued(&self) {
+        self.pending.lock().expect("撤回意图锁中毒").all = true;
+    }
+
+    /// 单写者安全点取出并清空全部待处理意图。
+    fn take_pending(&self) -> PendingWithdrawals {
         std::mem::take(&mut *self.pending.lock().expect("撤回意图锁中毒"))
     }
 }
@@ -570,7 +588,13 @@ impl Agent {
     /// 在 drain 的 turn 边界消费运行中积累的跨线程撤回意图。启动恢复已在
     /// `begin_run` 完成；未命中 / 非 Queued 的请求不写事件，重复请求已在句柄去重。
     fn apply_withdraw_requests(&mut self) {
-        for request_id in self.withdrawals.take_pending() {
+        let pending = self.withdrawals.take_pending();
+        // 全清是逐条的超集：置位时直接一批撤回所有 Queued，忽略附带的单条键。
+        if pending.all {
+            self.withdraw_all_queued_now();
+            return;
+        }
+        for request_id in pending.request_ids {
             self.withdraw_queued_now(&request_id);
         }
     }
@@ -587,7 +611,9 @@ impl Agent {
     /// 为终态，返回 0 且不追加事件。当前 step 队列尚无外部提交入口（见问题 007），
     /// 收集覆盖 turn/step 两类 Queued，顺序按 id 升序以保证重放确定。
     /// 这是显式批量撤回命令，不改变“取消当前 drain 时未开步消息默认保留队列”的语义；
-    /// 不含运行中任务 abort、跨线程命令通道或 HTTP 入口（属 005 调度 / 命令层）。
+    /// 本同步入口需独占 `&mut self`，运行中由 drain 持有时，外层改用
+    /// [`WithdrawHandle::request_all_queued`] 投递、在 turn 安全点经同一内核落账。
+    /// 不含运行中任务 abort、持久命令表或 HTTP 入口（属 005 调度 / 命令层）。
     pub fn withdraw_all_queued(&mut self) -> usize {
         self.recover_once();
         self.withdraw_all_queued_now()

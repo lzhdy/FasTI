@@ -1424,19 +1424,28 @@ async fn parent_cancel_is_not_reset_by_later_drives() {
     assert_eq!(queued_turn_texts(&agent), vec!["第一次".to_string()]);
 }
 
-/// 第一次被模型调用时，经撤回命令句柄请求撤回指定提交；之后每步正常回复。
+/// 第一次被模型调用时，经撤回命令句柄投递一个撤回动作；之后每步正常回复。
 #[derive(Clone)]
 struct WithdrawOnFirstCall {
     handle: WithdrawHandle,
-    target: String,
+    /// `Some(rid)` 只撤回该键；`None` 请求清空全部排队。
+    target: Option<String>,
     calls: Rc<Cell<usize>>,
 }
 
 impl WithdrawOnFirstCall {
-    fn new(handle: WithdrawHandle, target: &str) -> Self {
+    fn one(handle: WithdrawHandle, request_id: &str) -> Self {
         Self {
             handle,
-            target: target.to_string(),
+            target: Some(request_id.to_string()),
+            calls: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn all(handle: WithdrawHandle) -> Self {
+        Self {
+            handle,
+            target: None,
             calls: Rc::new(Cell::new(0)),
         }
     }
@@ -1457,25 +1466,27 @@ impl Model for WithdrawOnFirstCall {
         if n == 0 {
             // 此刻 drain 正持有 &mut Agent 执行当前 turn：只能投递跨线程意图，
             // 真正的 Withdrawn 由下一个 turn 边界的单写者安全点落账。
-            self.handle.request_queued(self.target.clone());
+            match &self.target {
+                Some(request_id) => self.handle.request_queued(request_id.clone()),
+                None => self.handle.request_all_queued(),
+            }
         }
         Ok(stream::iter(reply_events(final_reply("完成"))).boxed_local())
     }
 }
 
-#[tokio::test]
-async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
-    let path = temp_journal("withdraw-during-run");
-
-    // 用粘滞的父级取消连续提交三条：都在步前停下并保持 Queued、不调用模型。
+/// 用粘滞 Parent 取消连续提交 m1/m2/m3：三条都在步前退回 Queued、模型 0 调用并落盘，
+/// 供重开后验证运行中撤回。调用方负责删除 `path`。
+async fn seed_three_queued(path: &std::path::Path) {
     let parent = CancelToken::default();
     parent.cancel_by(CancelSource::Parent);
     let blocked = ScriptedModel::new(vec![]);
-    let mut agent = Agent::new(Box::new(blocked.clone()))
+    let agent = Agent::new(Box::new(blocked.clone()))
         .cancel_token(parent)
         .sleeper(Box::new(NoSleep))
-        .journal(&path, "wdr-block")
+        .journal(path, "wdr-block")
         .unwrap();
+    let mut agent = agent;
     for (rid, text) in [("m1", "第一条"), ("m2", "第二条"), ("m3", "第三条")] {
         let outcome = agent.run(Turn::new(text).request_id(rid)).await;
         assert!(matches!(
@@ -1495,11 +1506,16 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
         ]
     );
     assert_eq!(blocked.calls(), 0);
-    drop(agent);
+}
+
+#[tokio::test]
+async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
+    let path = temp_journal("withdraw-during-run");
+    seed_three_queued(&path).await;
 
     // 重开正常驱动：第一条执行期间请求撤回第二条；turn 边界落 Withdrawn，第三条续跑。
     let handle = WithdrawHandle::default();
-    let model = WithdrawOnFirstCall::new(handle.clone(), "m2");
+    let model = WithdrawOnFirstCall::one(handle.clone(), "m2");
     let mut agent = Agent::new(Box::new(model.clone()))
         .sleeper(Box::new(NoSleep))
         .withdraw_bus(handle)
@@ -1542,6 +1558,77 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
             fasthi_loop::store::SettleOutcome::Unanswered { reason }
         )) if reason == "aborted"
     ));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
+    let path = temp_journal("withdraw-all-during-run");
+    seed_three_queued(&path).await;
+
+    // 第一条执行期间请求清空全部排队：当前 turn 不被中止，m2/m3 在 turn 边界一批撤回。
+    let handle = WithdrawHandle::default();
+    let model = WithdrawOnFirstCall::all(handle.clone());
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .withdraw_bus(handle)
+        .journal(&path, "wdr-all-run")
+        .unwrap();
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1, "当前第一条跑完，其余两条认领前被批量撤回");
+    assert!(queued_turn_texts(&agent).is_empty());
+
+    let user_texts: Vec<String> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::User(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["第一条".to_string()],
+        "m2/m3 撤回前未入账 User"
+    );
+
+    let withdrawn: Vec<u64> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn.len(), 2, "m2/m3 各一条 Withdrawn");
+
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    for rid in ["m2", "m3"] {
+        let id = flow.id_for_request(rid).expect("提交仍在投影");
+        assert!(
+            matches!(
+                flow.submissions.get(&id).map(|s| &s.status),
+                Some(fasthi_loop::inbox_flow::FlowStatus::Settled(
+                    fasthi_loop::store::SettleOutcome::Unanswered { reason }
+                )) if reason == "aborted"
+            ),
+            "{rid} 应为撤回终态"
+        );
+    }
+    let m1 = flow.id_for_request("m1").expect("m1 仍在投影");
+    assert!(
+        matches!(
+            flow.submissions.get(&m1).map(|s| &s.status),
+            Some(fasthi_loop::inbox_flow::FlowStatus::Settled(
+                fasthi_loop::store::SettleOutcome::Answered
+            ))
+        ),
+        "当前 turn 正常答复，不被批量撤回牵连"
+    );
 
     let _ = std::fs::remove_file(&path);
 }
