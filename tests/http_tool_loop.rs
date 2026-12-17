@@ -6,7 +6,7 @@
 //! 这验证的是“协议解码 → agent 工具批次 → 上下文投影 → 线上请求体 → 账本”
 //! 整条装配，而不只是单个翻译函数。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -94,6 +94,39 @@ fn final_text_sse(text: &str) -> Vec<u8> {
     ])
 }
 
+fn static_model(transport: impl HttpTransport + 'static) -> Box<dyn Model> {
+    // 手工构造一个 OpenAI 兼容 provider 目录条目（不读 pi-providers.json）。
+    let provider = ProviderInfo {
+        id: "mock-openai".to_string(),
+        name: None,
+        base_url: Some("http://mock.local/v1".to_string()),
+        env: Vec::new(),
+        api: Some("openAICompletions".to_string()),
+        apis: Vec::new(),
+        auth_kind: "env_api_key".to_string(),
+        source: "e2e-test".to_string(),
+    };
+    build_static(
+        StaticBuild::new(&provider, "mock-model")
+            .api_key("test-key")
+            .protocol(Protocol::OpenAiCompletions),
+        transport,
+    )
+    .expect("装配 OpenAI 兼容模型")
+}
+
+fn unique_journal(label: &str) -> std::path::PathBuf {
+    let unique = format!(
+        "fasti_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    std::env::temp_dir().join(format!("{unique}.jsonl"))
+}
+
 #[tokio::test]
 async fn http_model_runs_real_read_file_tool_and_replays_journal() {
     let dir = std::env::temp_dir();
@@ -106,7 +139,7 @@ async fn http_model_runs_real_read_file_tool_and_replays_journal() {
             .as_nanos()
     );
     let file_path = dir.join(format!("{unique}.txt"));
-    let journal_path = dir.join(format!("{unique}.jsonl"));
+    let journal_path = unique_journal("e2e");
     std::fs::write(&file_path, format!("{MARKER} 第一行\n第二行\n")).unwrap();
 
     let bodies = Rc::new(RefCell::new(Vec::new()));
@@ -117,24 +150,7 @@ async fn http_model_runs_real_read_file_tool_and_replays_journal() {
         second: final_text_sse("LINES=2"),
     };
 
-    // 手工构造一个 OpenAI 兼容 provider 目录条目（不读 pi-providers.json）。
-    let provider = ProviderInfo {
-        id: "mock-openai".to_string(),
-        name: None,
-        base_url: Some("http://mock.local/v1".to_string()),
-        env: Vec::new(),
-        api: Some("openAICompletions".to_string()),
-        apis: Vec::new(),
-        auth_kind: "env_api_key".to_string(),
-        source: "e2e-test".to_string(),
-    };
-    let model = build_static(
-        StaticBuild::new(&provider, "mock-model")
-            .api_key("test-key")
-            .protocol(Protocol::OpenAiCompletions),
-        transport,
-    )
-    .expect("装配 OpenAI 兼容模型");
+    let model = static_model(transport);
 
     let mut agent = Agent::new(model)
         .tool(Box::new(ReadFile))
@@ -190,4 +206,109 @@ async fn http_model_runs_real_read_file_tool_and_replays_journal() {
 
     let _ = std::fs::remove_file(&file_path);
     let _ = std::fs::remove_file(&journal_path);
+}
+
+/// 第一次返回 HTTP 400 状态与 JSON 错误体，第二次返回正常最终答复。
+struct OverflowTransport {
+    calls: AtomicUsize,
+    bodies: Rc<RefCell<Vec<String>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl HttpTransport for OverflowTransport {
+    async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.bodies.borrow_mut().push(request.body);
+        let (status, bytes) = if index == 0 {
+            (
+                400,
+                br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length exceeded"}}"#.to_vec(),
+            )
+        } else {
+            (200, final_text_sse("压缩后回答"))
+        };
+        Ok(WireResponse {
+            status,
+            retry_after_ms: None,
+            retry_forbidden: false,
+            body: Box::pin(stream::iter(vec![Ok(bytes)])),
+        })
+    }
+}
+
+struct SummaryCompactor {
+    calls: Rc<Cell<u32>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl Compactor for SummaryCompactor {
+    async fn maybe_compact(
+        &self,
+        _ledger: &Ledger,
+        _cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
+        None
+    }
+
+    async fn compact_on_overflow(
+        &self,
+        ledger: &Ledger,
+        _cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
+        self.calls.set(self.calls.get() + 1);
+        let up_to_seq = ledger
+            .records()
+            .last()
+            .map(|record| record.seq)
+            .unwrap_or(0);
+        Some((up_to_seq, "旧对话摘要".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn http_context_overflow_compacts_and_retries_once() {
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let transport = OverflowTransport {
+        calls: AtomicUsize::new(0),
+        bodies: bodies.clone(),
+    };
+    let compactions = Rc::new(Cell::new(0));
+    let journal_path = unique_journal("overflow");
+
+    let mut agent = Agent::new(static_model(transport))
+        .compactor(Box::new(SummaryCompactor {
+            calls: compactions.clone(),
+        }))
+        .journal(&journal_path, "overflow-e2e")
+        .expect("打开账本");
+
+    let outcome = agent.run("很长的任务").await;
+    assert_eq!(outcome, RunOutcome::Completed, "实际结果：{outcome:?}");
+    assert_eq!(compactions.get(), 1, "超长后只压缩一次");
+
+    let sent = bodies.borrow();
+    assert_eq!(sent.len(), 2, "HTTP 400 后应压缩并重发一次");
+    assert!(sent[0].contains("很长的任务"), "首次请求应携带原用户输入");
+    assert!(
+        sent[1].contains("旧对话摘要"),
+        "重试请求应使用压缩摘要：{}",
+        sent[1]
+    );
+    assert!(
+        !sent[1].contains("很长的任务"),
+        "压缩检查点之后不应再次投影原用户输入：{}",
+        sent[1]
+    );
+    drop(sent);
+
+    let ledger = Ledger::open(&journal_path, "verify").expect("重开账本");
+    assert!(
+        ledger
+            .records()
+            .iter()
+            .any(|record| matches!(&record.event, Event::Compaction { summary, .. } if summary == "旧对话摘要")),
+        "压缩事件必须落账"
+    );
+
+    let _ = std::fs::remove_file(journal_path);
 }
