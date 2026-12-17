@@ -9,9 +9,9 @@
 //! - usage 的 input 要减去缓存读 / 缓存写，缓存写在 `input_tokens_details.cache_write_tokens`；
 //! - 结束状态看 `response.status`，`incomplete_details.reason == max_output_tokens` 才是长度截断。
 //!
-//! 暂不重放 pi 的 reasoning 加密签名 / custom grammar 工具 / configuration_update：
-//! 内核 [`crate::types::Msg`] 没有思考签名字段，这些条目无法无损回放，按显式不支持处理，
-//! 不伪造签名。标准文本 / 思考文本 / function call / function_call_output 全量支持。
+//! 已支持 reasoning 加密签名的持久化与后续轮回放（含终态 output 按 id 补抓）；
+//! custom grammar 工具 / configuration_update 尚未移植，按显式不支持处理，不伪造字段。
+//! 标准文本 / 思考文本 / function call / function_call_output 支持。
 
 use std::collections::HashMap;
 
@@ -328,7 +328,8 @@ pub struct ResponsesTranslator {
     /// 已结束的工具块数量（用于 toolUse 完整性校验）。
     tool_ended: u32,
     tool_seen: u32,
-    /// `response.output_item.done` 中带加密内容的 reasoning item，Done 时交聚合器。
+    /// `response.output_item.done` 中的 reasoning item；暂时缺少加密内容的条目也保留，
+    /// 供终态 `response.output` 按 id 补抓，Done 时只交出已有非空加密内容的块。
     reasoning_replay: Vec<crate::types::ReasoningBlock>,
 }
 
@@ -460,6 +461,7 @@ impl ResponsesTranslator {
 
             "response.completed" | "response.incomplete" => {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
+                self.backfill_reasoning_signatures(&response);
                 if let Some(usage) = parse_usage(&response) {
                     self.usage = Some(usage);
                 }
@@ -536,6 +538,40 @@ impl ResponsesTranslator {
         events
     }
 
+    /// Azure 可能只在终态 response.output 中返回 encrypted_content。仅补本轮回放队列
+    /// 里已有的同 id 条目，且不覆盖 output_item.done 已给出的签名；不凭终态新增块。
+    fn backfill_reasoning_signatures(&mut self, response: &Value) {
+        let Some(output) = response.get("output").and_then(Value::as_array) else {
+            return;
+        };
+        for item in output {
+            if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+                continue;
+            }
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let Some(enc) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|enc| !enc.is_empty())
+            else {
+                continue;
+            };
+            for block in &mut self.reasoning_replay {
+                if block.payload.get("id").and_then(Value::as_str) == Some(id)
+                    && block.payload.get("encrypted_content").is_none()
+                {
+                    block.payload["encrypted_content"] = json!(enc);
+                }
+            }
+        }
+    }
+
     fn finish_item(&mut self, index: u32, item: &Value, events: &mut Vec<ModelEvent>) {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
         let slot = self.slot(index);
@@ -570,30 +606,24 @@ impl ResponsesTranslator {
             }
             "reasoning" => {
                 let text = reasoning_text(item);
-                // 加密 reasoning item 原样留存，供 store:false 多轮回放（pi 把整个
-                // reasoning item 作为 thinkingSignature 持久化）。Azure 可能在
-                // response.completed 才补 encrypted_content，那条终态补抓路径尚未接。
-                let mut encrypted_block: Option<crate::types::ReasoningBlock> = None;
+                // 先保留 id / summary；加密内容可能要等 response.completed 才补齐。
+                let mut payload = json!({});
                 if let Some(enc) = item
                     .get("encrypted_content")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    let mut payload = json!({ "encrypted_content": enc });
-                    if let Some(id) = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        payload["id"] = json!(id);
-                    }
-                    if let Some(summary) = item.get("summary").filter(|v| v.is_array()) {
-                        payload["summary"] = summary.clone();
-                    }
-                    encrypted_block = Some(crate::types::ReasoningBlock {
-                        kind: OPENAI_REASONING_KIND.to_string(),
-                        payload,
-                    });
+                    payload["encrypted_content"] = json!(enc);
+                }
+                if let Some(id) = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    payload["id"] = json!(id);
+                }
+                if let Some(summary) = item.get("summary").filter(|v| v.is_array()) {
+                    payload["summary"] = summary.clone();
                 }
                 slot.kind.get_or_insert(SlotKind::Thinking);
                 if !text.is_empty() {
@@ -608,9 +638,10 @@ impl ResponsesTranslator {
                     });
                 }
                 // slot 的可变借用到此结束，再写入翻译器级回放队列。
-                if let Some(block) = encrypted_block {
-                    self.reasoning_replay.push(block);
-                }
+                self.reasoning_replay.push(crate::types::ReasoningBlock {
+                    kind: OPENAI_REASONING_KIND.to_string(),
+                    payload,
+                });
             }
             "function_call" => {
                 slot.kind.get_or_insert(SlotKind::Tool);
@@ -741,10 +772,20 @@ impl crate::llm::driver::FrameDecoder for ResponsesTranslator {
             return Vec::new();
         }
         if let Some(reason) = self.finish_reason.take() {
+            let replay = std::mem::take(&mut self.reasoning_replay)
+                .into_iter()
+                .filter(|block| {
+                    block
+                        .payload
+                        .get("encrypted_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|enc| !enc.is_empty())
+                })
+                .collect();
             return vec![ModelEvent::Done {
                 reason,
                 usage: self.usage.take(),
-                replay: std::mem::take(&mut self.reasoning_replay),
+                replay,
             }];
         }
 
@@ -893,6 +934,77 @@ mod tests {
         assert_eq!(replay[0].payload["encrypted_content"], json!("enc"));
         assert_eq!(replay[0].payload["id"], json!("rs_1"));
         assert_eq!(replay[0].payload["summary"][0]["text"], json!("想一想"));
+    }
+
+    #[test]
+    fn completed_response_backfills_only_missing_reasoning_signature() {
+        let mut t = ResponsesTranslator::new();
+        let mut all = Vec::new();
+        for (index, item) in [
+            json!({"type": "reasoning", "id": "rs_missing", "summary": []}),
+            json!({
+                "type": "reasoning",
+                "id": "rs_existing",
+                "encrypted_content": "from-done",
+                "summary": []
+            }),
+            json!({
+                "type": "reasoning",
+                "id": "rs_without_signature",
+                "summary": []
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            all.extend(t.accept(&json!({
+                "type": "response.output_item.done",
+                "output_index": index,
+                "item": item
+            })));
+        }
+        all.extend(t.accept(&json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {},
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_missing",
+                        "encrypted_content": "from-completed"
+                    },
+                    {
+                        "type": "reasoning",
+                        "id": "rs_existing",
+                        "encrypted_content": "must-not-overwrite"
+                    },
+                    {
+                        "type": "reasoning",
+                        "id": "rs_not_streamed",
+                        "encrypted_content": "must-not-create-block"
+                    }
+                ]
+            }
+        })));
+        all.extend(t.finish());
+
+        let done = all
+            .iter()
+            .find(|e| matches!(e, ModelEvent::Done { .. }))
+            .expect("应收到 Done");
+        let replay = match done {
+            ModelEvent::Done { replay, .. } => replay,
+            _ => unreachable!(),
+        };
+        assert_eq!(replay.len(), 2, "终态 output 不应凭空新增未流经 done 的块");
+        assert_eq!(replay[0].payload["id"], json!("rs_missing"));
+        assert_eq!(
+            replay[0].payload["encrypted_content"],
+            json!("from-completed")
+        );
+        assert_eq!(replay[1].payload["id"], json!("rs_existing"));
+        assert_eq!(replay[1].payload["encrypted_content"], json!("from-done"));
     }
 
     #[test]
