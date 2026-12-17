@@ -619,6 +619,114 @@ fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn real_file_size_write_failure_poisons_host_without_losing_last_read_model() {
+    use std::os::unix::process::CommandExt;
+
+    let unique = format!(
+        "fasti_host_efbig_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+
+    let mut ledger = fasthi_loop::Ledger::open(&journal, "test-seed").unwrap();
+    let mut draft =
+        fasthi_loop::store::NewSubmission::user_text("efbig-queued", "must-remain-queryable");
+    draft.input.flow_id = Some(0);
+    ledger
+        .try_append(fasthi_loop::Event::Inbox(
+            fasthi_loop::inbox_flow::InboxEvent::Submitted { id: 0, draft },
+        ))
+        .unwrap();
+    drop(ledger);
+
+    let mut command = host_command();
+    // 子进程的文件大小上限为 0：既有 journal 可读，任何追加都会触发真实写失败。
+    // 忽略 SIGXFSZ 后 write(2) 返回 EFBIG，而不是让测试进程被信号直接终止。
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let model = MockModel::start();
+    let (mut host, port) = HostProcess::start_with(command, &journal, model.port, &[]);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let readiness = loop {
+        if let Some(status) = host.child.try_wait().unwrap() {
+            panic!("真实写失败不应让宿主进程提前退出：{status}");
+        }
+        if let Some((status, body)) = request_raw(port, "GET", "/v1/ready", None) {
+            if status == 503 {
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(json["status"], "not_ready");
+                assert_eq!(json["storage"], "poisoned");
+                break json;
+            }
+            assert_eq!(status, 200, "故障前 readiness 应可查询：{body}");
+        }
+        if Instant::now() >= deadline {
+            panic!("等待真实 EFBIG 后 readiness=503 超时");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(readiness["storage"], "poisoned");
+
+    let (status, restored) = request_json(port, "GET", "/v1/submissions/efbig-queued", None);
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["status"], "queued", "{restored}");
+
+    let new_turn = serde_json::json!({"text": "must-not-register", "request_id": "efbig-new"});
+    let (status, rejected) = request_json(port, "POST", "/v1/turns", Some(&new_turn));
+    assert_eq!(status, 503, "{rejected}");
+    let (status, withdrawn) = request_json(
+        port,
+        "POST",
+        "/v1/withdraw",
+        Some(&serde_json::json!({"request_id": "efbig-queued"})),
+    );
+    assert_eq!(status, 503, "{withdrawn}");
+    assert!(host.child.try_wait().unwrap().is_none());
+
+    host.stop();
+    let journal_text = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(
+        journal_text.lines().count(),
+        1,
+        "EFBIG 发生在任何新行完整落盘之前：{journal_text}"
+    );
+
+    // 解除限制并启动新进程：完整的 Submitted 前缀仍可正常认领、执行和结算。
+    let (mut restarted, restart_port) = HostProcess::start(&journal, model.port);
+    let answered = wait_answered(restart_port, "efbig-queued");
+    assert_eq!(answered["result"], "restart-ok", "{answered}");
+    wait_model_requests(&model, 1);
+
+    restarted.stop();
+    drop(host);
+    drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn killed_running_turn_is_settled_interrupted_without_model_replay() {
     let unique = format!(

@@ -29,6 +29,9 @@ fs2 = "0.4.3"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util", "test-util"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+
 [[bin]]
 name = "fasti-tool-crash-fixture"
 path = "tests/fixtures/tool_crash_host.rs"

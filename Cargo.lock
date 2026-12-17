@@ -788,6 +788,7 @@ dependencies = [
  "futures-util",
  "google-cloud-auth",
  "httpdate",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",
