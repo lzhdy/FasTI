@@ -1364,6 +1364,139 @@ async fn run_pending_on_empty_queue_writes_nothing_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
+    let path = temp_journal("withdraw-queued");
+
+    // 认领前取消：提交保持 Queued、模型 0 调用；随后显式撤回这条排队输入。
+    let aborted_model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let token = CancelToken::default();
+    token.cancel_by(CancelSource::Parent);
+    let mut first = Agent::new(Box::new(aborted_model))
+        .cancel_token(token)
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wd-1")
+        .unwrap();
+    assert_eq!(
+        first.run(Turn::new("撤回我").request_id("wd-req-1")).await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            partial: String::new(),
+        }
+    );
+    assert_eq!(queued_turn_texts(&first), vec!["撤回我".to_string()]);
+
+    assert!(first.withdraw_queued("wd-req-1"));
+    assert!(
+        !first.withdraw_queued("wd-req-1"),
+        "已撤回的提交不能重复追加撤回事件"
+    );
+    assert!(queued_turn_texts(&first).is_empty());
+
+    let withdrawn_count = first
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { .. })
+            )
+        })
+        .count();
+    assert_eq!(withdrawn_count, 1);
+
+    let flow = first.ledger.inbox_flow().unwrap();
+    let id = flow
+        .submissions
+        .values()
+        .find(|s| s.request_id == "wd-req-1")
+        .map(|s| s.id)
+        .expect("提交存在");
+    assert!(matches!(
+        &flow.submissions[&id].status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(
+            fasthi_loop::store::SettleOutcome::Unanswered { reason }
+        ) if reason == "aborted"
+    ));
+    drop(first);
+
+    // 重开后调度驱动不得重新执行已撤回的提交（取消标记本身不持久，靠撤回终态挡住）。
+    let model = ScriptedModel::new(vec![Ok(final_reply("也不该被调用"))]);
+    let mut reopened = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wd-2")
+        .unwrap();
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 0);
+    assert!(queued_turn_texts(&reopened).is_empty());
+
+    let submitted = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Submitted { .. })
+            )
+        })
+        .count();
+    let user_count = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    let claimed = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Claimed { .. })
+            )
+        })
+        .count();
+    assert_eq!(submitted, 1, "撤回不新增提交");
+    assert_eq!(claimed, 0, "撤回发生在认领前，不应写 Claimed");
+    assert_eq!(user_count, 0, "撤回的消息从未入账为 User");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn withdraw_queued_rejects_started_or_unknown_without_event() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("在的"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+
+    assert_eq!(
+        agent
+            .run(Turn::new("已回答").request_id("done-req-1"))
+            .await,
+        RunOutcome::Completed
+    );
+    assert!(!agent.withdraw_queued("done-req-1"), "已结算轮次不可撤回");
+    assert!(
+        !agent.withdraw_queued("missing-req"),
+        "未知 request_id 返回 false"
+    );
+
+    let withdrawn_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { .. })
+            )
+        })
+        .count();
+    assert_eq!(withdrawn_count, 0, "非法撤回不得写事件");
+}
+
+#[tokio::test]
 async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();

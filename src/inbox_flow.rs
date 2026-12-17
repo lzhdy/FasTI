@@ -38,6 +38,10 @@ pub enum InboxEvent {
         outcome: SettleOutcome,
         entry_seq: Option<u64>,
     },
+    /// 认领开跑前显式撤回一条仍在队列的提交；不经过认领 / 用户入账，
+    /// 直接以未答复撤回原因终态移出队列（对齐 pi 撤回 queued submission、
+    /// DSH 以 `outcome:"canceled"` 的 splice 移除待处理输入）。
+    Withdrawn { id: u64, reason: String },
 }
 
 /// 提交在投影中的状态。
@@ -122,6 +126,7 @@ impl InboxFlow {
                 outcome,
                 entry_seq,
             } => self.settle(*id, outcome.clone(), *entry_seq),
+            InboxEvent::Withdrawn { id, reason } => self.withdraw(*id, reason),
         }
     }
 
@@ -289,6 +294,35 @@ impl InboxFlow {
             sub.entry_seq = Some(seq);
         }
         sub.status = FlowStatus::Settled(outcome);
+        Ok(())
+    }
+
+    /// 认领开跑前显式撤回一条仍在队列（Queued）的提交：从对应队列移除并置
+    /// 未答复终态。已认领 / 已开步可能已入账或产生副作用，已结算不可重复终态，
+    /// 未知 id 报错；调用方应只对 Queued 提交追加本事件。
+    fn withdraw(&mut self, id: u64, reason: &str) -> Result<(), FlowError> {
+        let sub = self
+            .submissions
+            .get_mut(&id)
+            .ok_or(FlowError::UnknownId(id))?;
+        if !matches!(sub.status, FlowStatus::Queued) {
+            return Err(FlowError::Invalid(
+                id,
+                format!("当前状态 {:?}，不能撤回未认领提交", sub.status),
+            ));
+        }
+        let queue = match sub.draft.mode {
+            QueueMode::Steer => &mut self.step,
+            QueueMode::FollowUp => &mut self.turn,
+        };
+        let pos = queue
+            .iter()
+            .position(|x| *x == id)
+            .ok_or_else(|| FlowError::Invalid(id, "队列与提交状态不一致".into()))?;
+        queue.remove(pos);
+        sub.status = FlowStatus::Settled(SettleOutcome::Unanswered {
+            reason: reason.to_string(),
+        });
         Ok(())
     }
 
@@ -628,5 +662,27 @@ mod tests {
         flow.apply(&InboxEvent::StepOpened).unwrap();
         assert!(!flow.has_unopened_claim());
         assert_eq!(flow.turn, vec![2]);
+    }
+
+    #[test]
+    fn withdraw_only_removes_queued_before_claim() {
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "t2", "二", QueueMode::FollowUp),
+        ])
+        .unwrap();
+
+        flow.withdraw(2, "aborted").unwrap();
+        assert_eq!(flow.turn, vec![1]);
+        assert!(matches!(
+            &flow.submissions[&2].status,
+            FlowStatus::Settled(SettleOutcome::Unanswered { reason }) if reason == "aborted"
+        ));
+
+        // 已撤回（已结算）、已认领与未知 id 都不能再按“未认领撤回”处理。
+        assert!(flow.withdraw(2, "aborted").is_err());
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        assert!(flow.withdraw(1, "aborted").is_err());
+        assert!(flow.withdraw(99, "aborted").is_err());
     }
 }

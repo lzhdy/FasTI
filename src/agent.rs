@@ -463,6 +463,36 @@ impl Agent {
         id
     }
 
+    /// 认领执行前，按外部 `request_id` 显式撤回一条仍在队列的提交（005/007 命令接缝）。
+    ///
+    /// 对齐 pi 对 queued submission 的 abort：结算为 `unanswered/aborted` 并移出收件箱
+    /// （`packages/durable/src/harness/submissions.ts:148-158`，HEAD `cd55b23`），以及
+    /// DSH 持久清空待处理输入的 `cancel()`（`packages/core/agent-loop/src/inbox.ts:188-193`，
+    /// HEAD `d87fa15`）。只撤回尚未认领的 Queued：未知键、已认领 / 已开步或已结算均返回
+    /// `false` 且不追加事件，因此重复撤回不会写第二条记录。
+    ///
+    /// 这是**显式撤回命令**，不改变“取消当前 drain 时未开步消息保留队列”的默认语义
+    /// （那对应 DSH `returnClaims`，`inbox.ts:159-179`）；取消信号本身仍仅存内存、
+    /// 跨重启不保留（见问题清单 005），本方法只把调用方明确要求撤回的这一条落账。
+    /// 当前无 HTTP / 前端 / 调度器自动调用，仅库 API 与测试。
+    pub fn withdraw_queued(&mut self, request_id: &str) -> bool {
+        let Some(id) = self.flow.id_for_request(request_id) else {
+            return false;
+        };
+        let queued = matches!(
+            self.flow.submissions.get(&id).map(|s| &s.status),
+            Some(crate::inbox_flow::FlowStatus::Queued)
+        );
+        if !queued {
+            return false;
+        }
+        self.record(Event::Inbox(InboxEvent::Withdrawn {
+            id,
+            reason: "aborted".to_string(),
+        }));
+        true
+    }
+
     /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
     ///
     /// 对齐 DSH agent 挂载后只调用一次的 `restoreInterrupted()`（启动恢复），
