@@ -540,7 +540,19 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
-            return get_submission_events(&mut sock, &handle, rid, raw_query).await;
+            let rid = match decode_path_segment(rid) {
+                Ok(rid) => rid,
+                Err(()) => {
+                    return respond_json(
+                        &mut sock,
+                        400,
+                        "Bad Request",
+                        &error_json("request_id 路径编码无效"),
+                    )
+                    .await;
+                }
+            };
+            return get_submission_events(&mut sock, &handle, &rid, raw_query).await;
         }
         if method != "GET" {
             return respond_json(
@@ -554,7 +566,19 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         if rest.is_empty() || rest.contains('/') {
             return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
         }
-        return get_submission(&mut sock, &handle, rest).await;
+        let rid = match decode_path_segment(rest) {
+            Ok(rid) => rid,
+            Err(()) => {
+                return respond_json(
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("request_id 路径编码无效"),
+                )
+                .await;
+            }
+        };
+        return get_submission(&mut sock, &handle, &rid).await;
     }
 
     if path == "/v1/withdraw" {
@@ -1011,6 +1035,33 @@ fn audience_json(audience: &Audience) -> serde_json::Value {
 
 fn find_body_start(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+/// 在原始路径段拆分完成后解码 request_id（RFC 3986：先拆组件再解码，避免 `%2F`
+/// 被误当成路由分隔符）。本项目只把结果用于 HashMap 键，不拼文件路径；非法转义
+/// 或解码后不是 UTF-8 时返回 400，而不是静默查另一个键。
+fn decode_path_segment(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            decoded.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let high = *bytes.get(i + 1).ok_or(())?;
+        let low = *bytes.get(i + 2).ok_or(())?;
+        let hex = |byte| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        decoded.push((hex(high).ok_or(())? << 4) | hex(low).ok_or(())?);
+        i += 3;
+    }
+    String::from_utf8(decoded).map_err(|_| ())
 }
 
 fn error_json(message: &str) -> String {

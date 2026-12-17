@@ -323,10 +323,23 @@ async fn get_json(port: u16, path: &str) -> (u16, String) {
     (status, body)
 }
 
+fn encode_path_segment(raw: &str) -> String {
+    let mut encoded = String::new();
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 async fn wait_status(port: u16, request_id: &str, expected: &str) -> String {
     let needle = format!("\"status\":\"{expected}\"");
+    let encoded_id = encode_path_segment(request_id);
     for _ in 0..100 {
-        let (status, body) = get_json(port, &format!("/v1/submissions/{request_id}")).await;
+        let (status, body) = get_json(port, &format!("/v1/submissions/{encoded_id}")).await;
         assert_eq!(status, 200, "查询 {request_id} 应返回 200：{body}");
         if body.contains(&needle) {
             return body;
@@ -380,6 +393,54 @@ async fn get_submission_reports_progress_and_unknown_is_404() {
             let again = wait_status(port, "g1", "answered").await;
             assert!(again.contains("\"status\":\"answered\""), "{again}");
             assert_eq!(calls.get(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn request_id_path_segment_is_percent_decoded() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let rid = "rid/a b?中文%+";
+            let body = serde_json::json!({
+                "text": "特殊请求标识",
+                "request_id": rid,
+            })
+            .to_string();
+            let (status, accepted) = post_json(port, "/v1/turns", &body).await;
+            assert_eq!(status, 202, "body={accepted}");
+
+            let status_body = wait_status(port, rid, "answered").await;
+            let status_json: serde_json::Value = serde_json::from_str(&status_body).unwrap();
+            assert_eq!(status_json["request_id"], rid);
+
+            let encoded = encode_path_segment(rid);
+            let (status, events_body) = get_json(
+                port,
+                &format!("/v1/submissions/{encoded}/events?limit=1000"),
+            )
+            .await;
+            assert_eq!(status, 200, "body={events_body}");
+            let events: serde_json::Value = serde_json::from_str(&events_body).unwrap();
+            assert_eq!(events["request_id"], rid);
+            assert!(events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["type"] == "user"));
+
+            // 原始路径先分段，再解码：%2F 是 ID 内容，不是路由分隔符。
+            let (status, _) = get_json(port, "/v1/submissions/%2F").await;
+            assert_eq!(status, 404);
+            for path in [
+                "/v1/submissions/%ZZ",
+                "/v1/submissions/%FF",
+                "/v1/submissions/%ZZ/events",
+            ] {
+                let (status, body) = get_json(port, path).await;
+                assert_eq!(status, 400, "非法路径编码应返回 400：{path}，body={body}");
+            }
         })
         .await;
 }
