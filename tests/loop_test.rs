@@ -159,6 +159,16 @@ fn events(agent: &Agent) -> Vec<Event> {
         .collect()
 }
 
+/// 投影中仍在 turn 队列（Queued）的文本，按队列顺序；用于断言步前退回 / 认领前保留。
+fn queued_turn_texts(agent: &Agent) -> Vec<String> {
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    flow.turn
+        .iter()
+        .filter_map(|id| flow.submissions.get(id))
+        .map(|sub| sub.draft.input.text.clone())
+        .collect()
+}
+
 fn count_interrupted(agent: &Agent) -> usize {
     events(agent)
         .iter()
@@ -1050,11 +1060,8 @@ async fn admission_block_returns_turn_without_model_call() {
     let outcome = agent.run("敏感操作").await;
     assert!(matches!(outcome, RunOutcome::Blocked { .. }));
 
-    // 已认领但未入账的 turn 退回队列，不丢消息。
-    assert_eq!(
-        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
-        Some("敏感操作")
-    );
+    // 已认领但未入账的 turn 退回投影队首，不丢消息。
+    assert_eq!(queued_turn_texts(&agent), vec!["敏感操作".to_string()]);
     assert_eq!(model.calls(), 0);
 
     let evs = events(&agent);
@@ -1070,6 +1077,53 @@ async fn admission_block_returns_turn_without_model_call() {
             ..
         }
     )));
+}
+
+/// 前 `deny` 次准入拒绝、之后放行：模拟同进程内首次被拒、条件解除后重跑。
+struct DenyFirst {
+    deny: usize,
+}
+
+impl Admission for DenyFirst {
+    fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
+        if self.deny > 0 {
+            self.deny -= 1;
+            return Err("暂时拒绝".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn blocked_turn_is_reclaimed_from_projection_on_next_run() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("ok1")), Ok(final_reply("ok2"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .admission(Box::new(DenyFirst { deny: 1 }))
+        .sleeper(Box::new(NoSleep));
+
+    let first = agent.run("敏感操作").await;
+    assert!(matches!(first, RunOutcome::Blocked { .. }));
+    assert_eq!(queued_turn_texts(&agent), vec!["敏感操作".to_string()]);
+    assert_eq!(model.calls(), 0);
+
+    // 同一进程再次 run：恢复只在首次执行，退回消息靠增量投影留在队首，
+    // 先于本次新提交被重新认领；被拒期间未入账，因此不重复 User。
+    let second = agent.run("第二条").await;
+    assert!(matches!(second, RunOutcome::Completed));
+    assert_eq!(model.calls(), 2);
+
+    let user_texts: Vec<String> = events(&agent)
+        .iter()
+        .filter_map(|e| match e {
+            Event::User(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["敏感操作".to_string(), "第二条".to_string()]
+    );
+    assert!(queued_turn_texts(&agent).is_empty());
 }
 
 #[tokio::test]
@@ -1090,10 +1144,7 @@ async fn cancel_before_claim_records_source_and_keeps_message() {
             partial: String::new(),
         }
     );
-    assert_eq!(
-        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
-        Some("留在队列")
-    );
+    assert_eq!(queued_turn_texts(&agent), vec!["留在队列".to_string()]);
     assert_eq!(model.calls(), 0);
 }
 
@@ -1117,10 +1168,7 @@ async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
             partial: String::new(),
         }
     );
-    assert_eq!(
-        agent.inbox.pop_turn().map(|i| i.text).as_deref(),
-        Some("入账前取消")
-    );
+    assert_eq!(queued_turn_texts(&agent), vec!["入账前取消".to_string()]);
     assert_eq!(model.calls(), 0);
 
     let evs = events(&agent);

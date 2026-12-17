@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use crate::inbox::{Inbox, UserInput};
-use crate::inbox_flow::{InboxEvent, UnsettledKind};
+use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
     Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, HookUpdate,
@@ -72,7 +72,10 @@ struct ProgressMsg {
 
 pub struct Agent {
     pub ledger: Ledger,
-    pub inbox: Inbox,
+    /// 仅 step 插队消息的内存队列；turn 队列权威在 `flow` 投影。
+    inbox: Inbox,
+    /// 收件箱事件 fold 的增量当前态：启动从账本重建，运行期在事件落账后同步。
+    flow: InboxFlow,
     model: Box<dyn Model>,
     tools: Registry,
     compactor: Box<dyn Compactor>,
@@ -106,6 +109,7 @@ impl Agent {
         Self {
             ledger: Ledger::default(),
             inbox: Inbox::default(),
+            flow: InboxFlow::default(),
             model,
             tools: Registry::new(),
             compactor: Box::new(NoCompaction),
@@ -250,15 +254,18 @@ impl Agent {
                 outcome = self.aborted(String::new());
                 break;
             }
-            let Some(text) = self.inbox.pop_turn() else {
+            // turn 队列以收件箱投影为权威（对齐 DSH nextTurn 读 fold、claim 移除）：
+            // 队首即下一条 Queued 提交；Claimed 落账后它被移出队列并进入待开步批次。
+            let Some(id) = self.flow.turn.first().copied() else {
                 break;
             };
-
-            // 认领事实先于开轮落账（对齐 DSH claim → turn/start）；测试直灌、
-            // 未携带 flow_id 的消息不写收件箱事件，保持既有内存测试路径。
-            if let Some(id) = text.flow_id {
-                self.record(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-            }
+            let text = self
+                .flow
+                .submissions
+                .get(&id)
+                .map(|sub| sub.draft.input.clone())
+                .expect("投影 turn 队首必有对应提交");
+            self.record(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
@@ -300,12 +307,20 @@ impl Agent {
     /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
     fn record(&mut self, event: Event) -> u64 {
         let seq = self.ledger.append(event);
-        if let Some(record) = self.ledger.records().last() {
-            self.loop_sink.on_loop_event(&LoopEvent::Recorded {
-                seq,
-                event: record.event.clone(),
-            });
+        let event = self
+            .ledger
+            .records()
+            .last()
+            .map(|record| record.event.clone())
+            .expect("账本追加后必有末条记录");
+        // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
+        if let Event::Inbox(inbox_event) = &event {
+            self.flow
+                .apply(inbox_event)
+                .expect("收件箱事件违反状态机：内存投影与账本不一致");
         }
+        self.loop_sink
+            .on_loop_event(&LoopEvent::Recorded { seq, event });
         seq
     }
 
@@ -332,28 +347,24 @@ impl Agent {
         }
     }
 
-    /// 接收一条外部 turn：先把完整提交作为 `Submitted` 事实落账（内容先持久），
-    /// 再进内存 follow-up 队列。提交 id 取该事件的账本序号，重开后续号不冲突。
-    ///
-    /// 004 换接的写侧第一步：当前执行仍由内存队列驱动，这里的事件用于审计 /
-    /// 重放投影，尚未承担出队原子性与崩溃 resume；首条 User 入账后立即写
-    /// `EntryLinked` 关联序号，`Settled.entry_seq` 再留同一结算快照。
+    /// 接收一条外部 turn：把完整提交作为 `Submitted` 事实落账（内容先持久），
+    /// 收件箱投影即队列，`run` 循环下一次认领时从 turn 队首取出。提交 id 取该
+    /// 事件的账本序号，重开后续号不冲突；首条 User 入账后立即写 `EntryLinked`
+    /// 关联序号，`Settled.entry_seq` 再留同一结算快照。
     fn submit_turn(&mut self, text: impl Into<String>) {
         let id = self.ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
         draft.input.flow_id = Some(id);
-        let input = draft.input.clone();
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        self.inbox.push_turn_parts(input);
     }
 
-    /// 启动 / 重开时一次性恢复收件箱（004 崩溃恢复），先于本次新输入入队以保 FIFO。
+    /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
     ///
     /// 对齐 DSH agent 挂载后只调用一次的 `restoreInterrupted()`（启动恢复），
-    /// 区别于运行期步前取消 / 准入拒绝时 turn 末的 `return_claimed()`：
+    /// 区别于运行期步前取消 / 准入拒绝时的 `ReturnClaimed` 事件：
+    /// - 先从账本 fold 出 `self.flow`；Queued 提交本就在投影 turn 队列中，
+    ///   `run` 认领时直接读取，无需再灌回内存 turn 队列；
     /// - 已认领但**未开步**（User 尚未入账）的批次，追加 `ReturnClaimed` 幂等退回；
-    /// - 仍为 Queued 的提交（含上一步退回者）按 step / turn 原序重建进内存队列，
-    ///   并按 `flow_id` 与残留内存消息去重，避免同进程二次 `run` 重复灌队；
     /// - **已开步**未结算（`ClaimAfterStep`）可能已发出模型请求 / 执行工具，
     ///   不退回队列、不重放；悬空工具与打开轮已由 [`Self::recover_open_calls`]
     ///   先补成 `Interrupted`，这里把遗留提交幂等补结算为
@@ -362,70 +373,47 @@ impl Agent {
     ///   已在轮末写 `Settled(aborted)`，不会留到这里；持久中止标记与崩溃续跑
     ///   （resume / 重启上限）仍待 RunState，本方法不冒充 resume。
     ///
-    /// 每个 Agent 实例至多执行一次：真实重启内存队列为空，重建即恢复；同进程
-    /// 失败 break 后内存仍残留未 pop 消息，靠一次性标志 + `flow_id` 去重双保险。
+    /// 每个 Agent 实例至多执行一次：运行期投影由 `record` 在事件落账后增量更新，
+    /// 同进程失败 break 后 Queued / 已退回状态已在 `self.flow` 中，不重复补偿。
     fn restore_inbox_once(&mut self) {
         if self.inbox_restored {
             return;
         }
         self.inbox_restored = true;
 
-        let mut flow = self
+        // 启动以账本事件重建投影；之后运行期事件由 record 追加成功后增量 apply。
+        self.flow = self
             .ledger
             .inbox_flow()
             .expect("收件箱控制事件重放失败，账本状态不一致");
 
-        // 未开步认领先落退回事实；重新 fold 后这些 id 回到 Queued。
-        if flow.has_unopened_claim() {
+        // 未开步认领先落退回事实（record 同步更新投影），这些 id 回到 turn 队首。
+        if self.flow.has_unopened_claim() {
             self.record(Event::Inbox(InboxEvent::ReturnClaimed));
-            flow = self.ledger.inbox_flow().expect("退回认领后收件箱重放失败");
         }
 
         // 已开步却未结算：其打开轮已被 recover_open_calls 强制闭合为 Interrupted，
         // 提交不退回重放，只补保守终态。fold 后已结算者不再属于 ClaimAfterStep，
         // 因此重复重开不会追加第二条结算（对齐 pi 已 placed 不回 inbox、由轮结束
         // 结算的口径；我们在无 resume 阶段以“轮已强制结束”为补结算前提）。
-        let opened: Vec<(u64, Option<u64>)> = flow
+        let opened: Vec<(u64, Option<u64>)> = self
+            .flow
             .unsettled()
             .into_iter()
             .filter(|(_, kind)| *kind == UnsettledKind::ClaimAfterStep)
             .map(|(id, _)| {
-                let entry_seq = flow.submissions.get(&id).and_then(|sub| sub.entry_seq);
+                let entry_seq = self.flow.submissions.get(&id).and_then(|sub| sub.entry_seq);
                 (id, entry_seq)
             })
             .collect();
-        if !opened.is_empty() {
-            for (id, entry_seq) in opened {
-                self.record(Event::Inbox(InboxEvent::Settled {
-                    id,
-                    outcome: SettleOutcome::Unanswered {
-                        reason: "interrupted".to_string(),
-                    },
-                    entry_seq,
-                }));
-            }
-            flow = self.ledger.inbox_flow().expect("补结算后收件箱重放失败");
-        }
-
-        // Queued（含上一步退回者）按 step / turn 原序重建进内存队列。
-        let (steps, turns) = flow.queued_inputs();
-        for input in steps {
-            if input
-                .flow_id
-                .is_some_and(|id| self.inbox.contains_flow_id(id))
-            {
-                continue;
-            }
-            self.inbox.push_step_parts(input);
-        }
-        for input in turns {
-            if input
-                .flow_id
-                .is_some_and(|id| self.inbox.contains_flow_id(id))
-            {
-                continue;
-            }
-            self.inbox.push_turn_parts(input);
+        for (id, entry_seq) in opened {
+            self.record(Event::Inbox(InboxEvent::Settled {
+                id,
+                outcome: SettleOutcome::Unanswered {
+                    reason: "interrupted".to_string(),
+                },
+                entry_seq,
+            }));
         }
     }
 
@@ -457,19 +445,14 @@ impl Agent {
         }
     }
 
-    /// 把已认领但未入账的一批输入退回队列，并返回给定的轮结果。
-    fn return_claimed(
-        &mut self,
-        turn_text: Option<UserInput>,
-        step_texts: Vec<UserInput>,
-        outcome: RunOutcome,
-    ) -> RunOutcome {
-        if let Some(input) = turn_text {
-            // 仅持久化接线的 turn 有未开步认领批次可退回；先落退回事实再改内存。
-            if input.flow_id.is_some() {
-                self.record(Event::Inbox(InboxEvent::ReturnClaimed));
-            }
-            self.inbox.return_turn_front(input);
+    /// 步前取消 / 准入拒绝时退回尚未入账的认领批次，并返回给定轮结果。
+    ///
+    /// turn 退回由 `ReturnClaimed` 事件完成：投影把未开步批次幂等插回 turn
+    /// 队首（对齐 DSH `returnClaims`）；用 `has_unopened_claim` 门控，开步后
+    /// 或后续 step 边界 pending 已空时为 no-op。step 是内存派生队列，直接退回。
+    fn return_claimed(&mut self, step_texts: Vec<UserInput>, outcome: RunOutcome) -> RunOutcome {
+        if self.flow.has_unopened_claim() {
+            self.record(Event::Inbox(InboxEvent::ReturnClaimed));
         }
         self.inbox.return_steps_front(step_texts);
         outcome
@@ -493,7 +476,7 @@ impl Agent {
             // 认领后、开步前是“可退回窗口”：取消或准入拒绝都不写 User、不开 Step。
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(turn_text, step_texts, outcome);
+                return self.return_claimed(step_texts, outcome);
             }
             let admission_inputs: Vec<String> = turn_text
                 .iter()
@@ -502,11 +485,11 @@ impl Agent {
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
                 let outcome = RunOutcome::Blocked { reason };
-                return self.return_claimed(turn_text, step_texts, outcome);
+                return self.return_claimed(step_texts, outcome);
             }
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(turn_text, step_texts, outcome);
+                return self.return_claimed(step_texts, outcome);
             }
 
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。
