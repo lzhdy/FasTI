@@ -104,6 +104,15 @@ impl Model for BlockNthModel {
             } else {
                 vec![
                     ModelEvent::Start,
+                    ModelEvent::ThinkingStart { index: 0 },
+                    ModelEvent::ThinkingDelta {
+                        index: 0,
+                        delta: "think".to_string(),
+                    },
+                    ModelEvent::ThinkingEnd {
+                        index: 0,
+                        content: "think".to_string(),
+                    },
                     ModelEvent::TextStart { index: 0 },
                     ModelEvent::TextDelta {
                         index: 0,
@@ -1033,6 +1042,8 @@ async fn sse_streams_live_events_and_closes_after_complete_terminal_snapshot() {
             assert!(text.contains("\"status\":\"answered\""), "{text}");
             assert!(text.contains("event: model_delta"), "{text}");
             assert!(text.contains("\"delta\":\"done\""), "{text}");
+            assert!(text.contains("event: thinking_delta"), "{text}");
+            assert!(text.contains("\"delta\":\"think\""), "{text}");
             assert!(text.contains("\"result\":\"done\""), "{text}");
             assert!(text.contains("event: done"), "{text}");
 
@@ -1040,6 +1051,10 @@ async fn sse_streams_live_events_and_closes_after_complete_terminal_snapshot() {
                 get_json(port, "/v1/submissions/sse-1/events?after_seq=0").await;
             assert_eq!(status, 200, "{history}");
             assert!(!history.contains("model_delta"), "增量不得混入账本历史");
+            assert!(
+                !history.contains("thinking_delta"),
+                "思考增量不得混入账本历史"
+            );
             assert_eq!(history.matches("\"type\":\"assistant\"").count(), 1);
 
             // 已超过最大账本 seq 的重连只补发当前状态与 done，不重复 ledger 事件。

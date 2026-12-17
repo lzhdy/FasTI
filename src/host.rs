@@ -60,12 +60,28 @@ type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
 type DirtyTable = Arc<Mutex<HashSet<u64>>>;
 type SharedEvents = Arc<Mutex<Vec<serde_json::Value>>>;
 
+#[derive(Clone, Copy)]
+enum ModelDeltaKind {
+    Text,
+    Thinking,
+}
+
+impl ModelDeltaKind {
+    fn event_name(self) -> &'static str {
+        match self {
+            Self::Text => "model_delta",
+            Self::Thinking => "thinking_delta",
+        }
+    }
+}
+
 #[derive(Clone)]
-struct LiveTextDelta {
+struct LiveModelDelta {
     turn: u64,
     step: u64,
     index: u32,
     delta: String,
+    kind: ModelDeltaKind,
 }
 
 /// 一个提交的 events 快照。元数据按 request_id 保存，事件 Vec 由同一 turn 的
@@ -138,8 +154,8 @@ struct HostStatusSink {
     dirty: DirtyTable,
     /// 账本 / 读模型变化的合并通知；SSE 连接收到后自行按 rid 取增量。
     changes: watch::Sender<u64>,
-    /// 模型文本块的易失广播；不进入账本，慢客户端丢块后由最终 Assistant 对齐。
-    deltas: broadcast::Sender<LiveTextDelta>,
+    /// 模型文本 / 思考块的易失广播；不进入账本，慢客户端丢块后由最终 Assistant 对齐。
+    deltas: broadcast::Sender<LiveModelDelta>,
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
@@ -151,6 +167,23 @@ impl HostStatusSink {
     fn notify_changes(&self) {
         self.changes
             .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn send_model_delta(
+        &self,
+        turn: u64,
+        step: u64,
+        index: u32,
+        delta: &str,
+        kind: ModelDeltaKind,
+    ) {
+        let _ = self.deltas.send(LiveModelDelta {
+            turn,
+            step,
+            index,
+            delta: delta.to_string(),
+            kind,
+        });
     }
 }
 
@@ -197,20 +230,26 @@ impl LoopSink for HostStatusSink {
     }
 
     fn on_loop_event(&mut self, event: &LoopEvent) {
-        if let LoopEvent::ModelTextDelta {
-            turn,
-            step,
-            index,
-            delta,
-        } = event
-        {
-            let _ = self.deltas.send(LiveTextDelta {
-                turn: *turn,
-                step: *step,
-                index: *index,
-                delta: delta.clone(),
-            });
-            return;
+        match event {
+            LoopEvent::ModelTextDelta {
+                turn,
+                step,
+                index,
+                delta,
+            } => {
+                self.send_model_delta(*turn, *step, *index, delta, ModelDeltaKind::Text);
+                return;
+            }
+            LoopEvent::ModelThinkingDelta {
+                turn,
+                step,
+                index,
+                delta,
+            } => {
+                self.send_model_delta(*turn, *step, *index, delta, ModelDeltaKind::Thinking);
+                return;
+            }
+            _ => {}
         }
         let LoopEvent::Recorded { seq, event } = event else {
             return;
@@ -309,7 +348,7 @@ pub struct HostHandle {
     state: StateTable,
     replays: ReplayTable,
     changes: watch::Sender<u64>,
-    deltas: broadcast::Sender<LiveTextDelta>,
+    deltas: broadcast::Sender<LiveModelDelta>,
 }
 
 impl HostHandle {
@@ -1085,14 +1124,15 @@ async fn stream_submission_events(
     Ok(())
 }
 
-async fn write_model_delta(sock: &mut TcpStream, delta: &LiveTextDelta) -> std::io::Result<()> {
+async fn write_model_delta(sock: &mut TcpStream, delta: &LiveModelDelta) -> std::io::Result<()> {
     let data = serde_json::json!({
         "turn": delta.turn,
         "step": delta.step,
         "index": delta.index,
         "delta": delta.delta,
     });
-    let frame = format!("event: model_delta\ndata: {data}\n\n");
+    let event_name = delta.kind.event_name();
+    let frame = format!("event: {event_name}\ndata: {data}\n\n");
     sock.write_all(frame.as_bytes()).await?;
     sock.flush().await
 }

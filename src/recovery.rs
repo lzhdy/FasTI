@@ -154,13 +154,24 @@ async fn consume_once(
 
         let is_done = matches!(event, ModelEvent::Done { .. });
         output_started = true;
-        if let ModelEvent::TextDelta { index, delta } = &event {
-            loop_sink.on_loop_event(&LoopEvent::ModelTextDelta {
-                turn,
-                step,
-                index: *index,
-                delta: delta.clone(),
-            });
+        match &event {
+            ModelEvent::TextDelta { index, delta } => {
+                loop_sink.on_loop_event(&LoopEvent::ModelTextDelta {
+                    turn,
+                    step,
+                    index: *index,
+                    delta: delta.clone(),
+                });
+            }
+            ModelEvent::ThinkingDelta { index, delta } => {
+                loop_sink.on_loop_event(&LoopEvent::ModelThinkingDelta {
+                    turn,
+                    step,
+                    index: *index,
+                    delta: delta.clone(),
+                });
+            }
+            _ => {}
         }
         sink.on_event(&event);
         assembler.push(event);
