@@ -160,6 +160,8 @@ pub struct Ledger {
     sink: Option<BufWriter<std::fs::File>>,
     /// 首次写入失败后置位；此后拒绝所有追加，避免调用方把不确定的落盘状态当成成功。
     poisoned: Option<String>,
+    /// 仅保留错误类别供宿主输出无路径的运维告警；详细原因不直接对外暴露。
+    poison_kind: Option<std::io::ErrorKind>,
     #[cfg(test)]
     fail_next_append: Option<std::io::Error>,
     /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存账本为 `None`。
@@ -273,6 +275,7 @@ impl Ledger {
             active_turn_start: None,
             sink: Some(BufWriter::new(file)),
             poisoned: None,
+            poison_kind: None,
             #[cfg(test)]
             fail_next_append: None,
             _lock: Some(lock),
@@ -326,6 +329,7 @@ impl Ledger {
         #[cfg(test)]
         if let Some(error) = self.fail_next_append.take() {
             self.poisoned = Some(error.to_string());
+            self.poison_kind = Some(error.kind());
             return Err(error);
         }
 
@@ -361,6 +365,7 @@ impl Ledger {
 
         if let Err(error) = write_result {
             self.poisoned = Some(error.to_string());
+            self.poison_kind = Some(error.kind());
             return Err(error);
         }
 
@@ -374,9 +379,9 @@ impl Ledger {
         Ok(seqs)
     }
 
-    /// 是否已有持久化步骤失败；毒化后本实例不得继续追加，需重开账本。
-    pub(crate) fn is_poisoned(&self) -> bool {
-        self.poisoned.is_some()
+    /// 首次持久化失败的错误类别；毒化后本实例不得继续追加，需重开账本。
+    pub(crate) fn poison_kind(&self) -> Option<std::io::ErrorKind> {
+        self.poison_kind
     }
 
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。

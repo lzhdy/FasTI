@@ -38,7 +38,8 @@
 //! - 驱动观察到账本毒化后，新提交 / steer 与撤回返回 503；已发布状态 / events / SSE
 //!   读模型和 cancel 仍可用。故障位只在一次驱动结束后更新，检查前进入通道的请求仍可能
 //!   得到 202。`GET|HEAD /v1/ready` 把该被动故障位暴露为就绪 / 未就绪，200 不是主动磁盘
-//!   写测试；没有独立 liveness、指标、自动重开或宿主自动退出。
+//!   写测试；没有独立 liveness、指标、自动重开或宿主自动退出。首次毒化会向 stderr
+//!   输出一条仅含错误类别的告警，日志自身写失败被忽略。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
@@ -689,8 +690,18 @@ impl Host {
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
                 // 只有账本毒化才关闭新写入；模型 / 取消导致的 Failed 不触发 503。
-                if agent.storage_failed() {
-                    storage_failed.store(true, Ordering::Release);
+                if let Some(kind) = agent.storage_error_kind() {
+                    // 原子交换同时负责“只告警一次”，避免后续每次驱动重复刷错误。
+                    if !storage_failed.swap(true, Ordering::AcqRel) {
+                        // 不用 eprintln!：stderr 自身写失败不能把只读宿主带崩。
+                        let mut stderr = std::io::stderr().lock();
+                        let _ = std::io::Write::write_fmt(
+                            &mut stderr,
+                            format_args!(
+                                "fasti-host: 账本持久化失败（{kind:?}）；新提交与撤回将返回 503，请检查存储并重启宿主\n"
+                            ),
+                        );
+                    }
                 }
                 // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
                 // 崩溃补结算所需的历史也只针对这些 rid 按需构建。

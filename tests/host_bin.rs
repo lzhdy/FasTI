@@ -349,12 +349,35 @@ impl HostProcess {
     }
 
     fn start_with(
-        mut command: Command,
+        command: Command,
         journal: &std::path::Path,
         model_port: u16,
         extra_env: &[(&str, &str)],
     ) -> (Self, u16) {
+        Self::start_with_inner(command, journal, model_port, extra_env, false)
+    }
+
+    fn start_with_piped_stderr(
+        command: Command,
+        journal: &std::path::Path,
+        model_port: u16,
+    ) -> (Self, u16) {
+        Self::start_with_inner(command, journal, model_port, &[], true)
+    }
+
+    fn start_with_inner(
+        mut command: Command,
+        journal: &std::path::Path,
+        model_port: u16,
+        extra_env: &[(&str, &str)],
+        piped_stderr: bool,
+    ) -> (Self, u16) {
         let port = free_port();
+        let stderr = if piped_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         let child = command
             .env_clear()
             .env("FASTI_API_KEY", "offline-not-a-real-key")
@@ -367,7 +390,7 @@ impl HostProcess {
             .env("FASTI_JOURNAL", journal)
             .envs(extra_env.iter().copied())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("启动 fasti-host 子进程");
         let mut process = Self { child };
@@ -392,6 +415,17 @@ impl HostProcess {
     fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn stop_with_stderr(&mut self) -> String {
+        self.stop();
+        let mut text = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            stderr
+                .read_to_string(&mut text)
+                .expect("应能读完子进程 stderr");
+        }
+        text
     }
 }
 
@@ -667,7 +701,7 @@ fn real_file_size_write_failure_poisons_host_without_losing_last_read_model() {
     }
 
     let model = MockModel::start();
-    let (mut host, port) = HostProcess::start_with(command, &journal, model.port, &[]);
+    let (mut host, port) = HostProcess::start_with_piped_stderr(command, &journal, model.port);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let readiness = loop {
@@ -706,7 +740,34 @@ fn real_file_size_write_failure_poisons_host_without_losing_last_read_model() {
     assert_eq!(status, 503, "{withdrawn}");
     assert!(host.child.try_wait().unwrap().is_none());
 
-    host.stop();
+    let log_text = host.stop_with_stderr();
+    assert!(
+        log_text.contains("账本持久化失败"),
+        "实际 stderr：{log_text}"
+    );
+    assert!(
+        log_text.contains("账本持久化失败（"),
+        "应包含错误类别：{log_text}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        log_text.contains("FileTooLarge"),
+        "Linux EFBIG 应映射为 FileTooLarge：{log_text}"
+    );
+    assert_eq!(
+        log_text.matches("账本持久化失败").count(),
+        1,
+        "首次毒化只应告警一次：{log_text}"
+    );
+    assert!(
+        !log_text.contains(dir.to_string_lossy().as_ref()),
+        "告警不得泄露账本路径：{log_text}"
+    );
+    assert!(
+        !log_text.contains("offline-not-a-real-key"),
+        "告警不得泄露测试密钥：{log_text}"
+    );
+
     let journal_text = std::fs::read_to_string(&journal).unwrap();
     assert_eq!(
         journal_text.lines().count(),

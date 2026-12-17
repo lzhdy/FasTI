@@ -495,9 +495,9 @@ impl Agent {
         )
     }
 
-    /// 账本是否已因写盘 / flush / fsync 失败而停止接受追加。
-    pub(crate) fn storage_failed(&self) -> bool {
-        self.ledger.is_poisoned()
+    /// 账本写盘 / flush / fsync 失败后的错误类别；宿主据此报告存储故障。
+    pub(crate) fn storage_error_kind(&self) -> Option<std::io::ErrorKind> {
+        self.ledger.poison_kind()
     }
 
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
