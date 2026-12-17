@@ -1633,6 +1633,82 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// 首次准入时同时请求清空排队并取消：模拟“停止当前轮 + 撤回全部排队”一起到达。
+struct CancelAndWithdrawAllInAdmission {
+    token: CancelToken,
+    handle: WithdrawHandle,
+    fired: bool,
+}
+
+impl Admission for CancelAndWithdrawAllInAdmission {
+    fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
+        if !self.fired {
+            self.fired = true;
+            // 撤回意图先进易失句柄；取消让本 turn 在开步前中止并退回队首。
+            self.handle.request_all_queued();
+            self.token.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn withdraw_all_flushes_before_drain_exits_when_turn_aborts() {
+    // 当前轮步前中止会让 drain 提前 break；已投递的批量撤回必须在退出安全点落账，
+    // 而不是滞留到下一次 run_pending（区别于“单纯取消保留队列”和“驱动间隙投递”）。
+    let path = temp_journal("withdraw-all-on-abort");
+    seed_three_queued(&path).await;
+
+    let handle = WithdrawHandle::default();
+    let model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .withdraw_bus(handle.clone())
+        .journal(&path, "wdr-abort-flush")
+        .unwrap();
+    let token = agent.cancellation();
+    agent = agent.admission(Box::new(CancelAndWithdrawAllInAdmission {
+        token,
+        handle: handle.clone(),
+        fired: false,
+    }));
+
+    let outcome = agent.run_pending().await;
+    assert!(matches!(
+        outcome,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            ..
+        }
+    ));
+    // 未再驱动第二次：退出 drain 时撤回已消费，步前退回的 m1 与 m2/m3 一并清空。
+    assert!(queued_turn_texts(&agent).is_empty());
+    assert_eq!(model.calls(), 0);
+
+    let withdrawn = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { .. })
+            )
+        })
+        .count();
+    assert_eq!(withdrawn, 3, "m1 步前退回后与 m2/m3 一批撤回");
+
+    let user_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 0, "三条均未开步入账");
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() {
     // 驱动完全停下、消息步前退回 Queued 后，在两次驱动之间（无 drain 持有 &mut）

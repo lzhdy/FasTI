@@ -442,6 +442,10 @@ impl Agent {
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
             if !matches!(outcome, RunOutcome::Completed) {
+                // 本 turn 异常退出后不会再回到循环顶部的撤回安全点；退出前由单写者
+                // 再消费一次已投递撤回，避免显式撤回被滞留到不确定的下次驱动。
+                // 仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
+                self.apply_withdraw_requests();
                 break;
             }
         }
