@@ -98,6 +98,16 @@ impl Inbox {
         }
     }
 
+    /// 两队列中是否已存在携带指定提交 id 的消息。
+    ///
+    /// 启动重建按 `flow_id` 去重：真实重启内存为空，全量灌入即可；同一进程内
+    /// 失败 break 后再次 `run` 时，未消费的 Queued 消息可能仍留在内存，调用方
+    /// 据此跳过重复项，避免二次认领被事件 fold 拒绝。
+    pub fn contains_flow_id(&self, id: u64) -> bool {
+        let hit = |q: &VecDeque<UserInput>| q.iter().any(|m| m.flow_id == Some(id));
+        hit(&self.next_step) || hit(&self.next_turn)
+    }
+
     /// 清空两队列（如会话被废弃）；先清插队，再清 turn。
     pub fn clear(&mut self) {
         self.next_step.clear();

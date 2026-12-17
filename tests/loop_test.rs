@@ -1931,3 +1931,138 @@ async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
         .count();
     assert_eq!(returned, 0, "已开步批次不得写 ReturnClaimed 退回事件");
 }
+
+#[tokio::test]
+async fn reopen_rebuilds_queued_turns_before_new_submission() {
+    use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    let path = temp_journal("rebuild-queued");
+
+    // 模拟崩溃：两条 turn 已 Submitted 落账但从未认领，内存队列随进程消失。
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        for text in ["旧一", "旧二"] {
+            let id = agent.ledger.next_seq();
+            let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+            draft.input.flow_id = Some(id);
+            agent
+                .ledger
+                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        }
+    }
+
+    let model = ScriptedModel::new(vec![
+        Ok(final_reply("答旧一")),
+        Ok(final_reply("答旧二")),
+        Ok(final_reply("答新")),
+        Ok(final_reply("答再一句")),
+    ]);
+    let mut agent = Agent::new(Box::new(model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "recovery")
+        .unwrap();
+
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
+
+    let user_texts = |agent: &Agent| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter_map(|r| match &r.event {
+                Event::User(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(user_texts(&agent), vec!["旧一", "旧二", "新任务"]);
+
+    // 同实例第二次 run：一次性恢复不再全量灌队，已结算旧消息不重复入账。
+    assert_eq!(agent.run("再一句").await, RunOutcome::Completed);
+    assert_eq!(user_texts(&agent), vec!["旧一", "旧二", "新任务", "再一句"]);
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(flow.turn.is_empty() && flow.step.is_empty());
+    assert_eq!(flow.submissions.len(), 4);
+    for sub in flow.submissions.values() {
+        assert!(matches!(
+            &sub.status,
+            FlowStatus::Settled(SettleOutcome::Answered)
+        ));
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
+    use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    let path = temp_journal("rebuild-claim");
+
+    // 崩溃在 Claimed 之后、StepOpened / 首条 User 入账之前。
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        let id = agent.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), "认领后崩溃");
+        draft.input.flow_id = Some(id);
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("答旧")), Ok(final_reply("答新"))]);
+    let mut agent = Agent::new(Box::new(model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "recovery")
+        .unwrap();
+
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
+
+    let user_texts: Vec<String> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::User(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    // 未开步崩溃时 User 尚未入账；退回重跑只入账一次，且先于本次新输入。
+    assert_eq!(user_texts, vec!["认领后崩溃", "新任务"]);
+
+    let return_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(&r.event, Event::Inbox(InboxEvent::ReturnClaimed)))
+        .count();
+    assert_eq!(return_count, 1, "启动恢复应恰好退回一次未开步认领");
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(flow.turn.is_empty() && flow.step.is_empty());
+    let sub = flow
+        .submissions
+        .values()
+        .find(|s| s.draft.input.text == "认领后崩溃")
+        .unwrap();
+    assert!(matches!(
+        &sub.status,
+        FlowStatus::Settled(SettleOutcome::Answered)
+    ));
+    assert!(
+        sub.entry_seq.is_some(),
+        "重跑入账并结算后应保留 entry_seq 关联"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}

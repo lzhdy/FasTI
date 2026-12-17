@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::inbox::UserInput;
 use crate::store::{NewSubmission, QueueMode, SettleOutcome};
 
 /// 收件箱生命周期事件；顺序即事实，重放结果必须确定。
@@ -321,6 +322,32 @@ impl InboxFlow {
         out.sort_by_key(|(id, _)| *id);
         out
     }
+
+    /// 是否存在一个已认领但尚未开步、可幂等退回的批次。
+    ///
+    /// `open_step` 会清空 `pending` 并把状态置为已开步，因此 `pending` 非空
+    /// 即对应 [`UnsettledKind::ClaimBeforeStep`]；启动恢复据此决定是否追加
+    /// [`InboxEvent::ReturnClaimed`]，避免对空批次调用退回（本项目空退回报错，
+    /// 而 DSH `returnClaim` 对空认领是 no-op，调用前先判空以对齐其幂等语义）。
+    pub fn has_unopened_claim(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// 按 step、turn 各自队列顺序，取出仍在队列中的提交输入，供重启后重建内存队列。
+    ///
+    /// 已认领（无论是否开步）与已结算的 id 不在队列列表中；调用方应先把未开步
+    /// 认领退回并重新 fold，才能让这部分消息以 Queued 身份被取出。返回的
+    /// [`UserInput`] 保留提交时写入的 `flow_id`，重建后认领 / 结算事件仍能对上同一 id。
+    pub fn queued_inputs(&self) -> (Vec<UserInput>, Vec<UserInput>) {
+        let pick = |ids: &[u64]| -> Vec<UserInput> {
+            ids.iter()
+                .filter_map(|id| self.submissions.get(id))
+                .filter(|sub| matches!(sub.status, FlowStatus::Queued))
+                .map(|sub| sub.draft.input.clone())
+                .collect()
+        };
+        (pick(&self.step), pick(&self.turn))
+    }
 }
 
 /// 未结算提交在崩溃恢复时的安全分类，见 [`InboxFlow::unsettled`]。
@@ -578,5 +605,43 @@ mod tests {
                 entry_seq: Some(8),
             })
             .is_err());
+    }
+
+    #[test]
+    fn startup_restore_queries_split_queues_and_unopened_claim() {
+        let texts = |inputs: Vec<crate::inbox::UserInput>| {
+            inputs.into_iter().map(|i| i.text).collect::<Vec<_>>()
+        };
+
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "t2", "二", QueueMode::FollowUp),
+            input(3, "s1", "插", QueueMode::Steer),
+        ])
+        .unwrap();
+
+        assert!(!flow.has_unopened_claim());
+        let (steps, turns) = flow.queued_inputs();
+        assert_eq!(texts(steps), vec!["插"]);
+        assert_eq!(texts(turns), vec!["一", "二"]);
+
+        // 认领队首 turn1 但未开步：pending 非空，Queued 列表只剩 turn2。
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        assert!(flow.has_unopened_claim());
+        let (_, turns) = flow.queued_inputs();
+        assert_eq!(texts(turns), vec!["二"]);
+
+        // 退回后按原序回到 Queued。
+        flow.apply(&InboxEvent::ReturnClaimed).unwrap();
+        assert!(!flow.has_unopened_claim());
+        let (_, turns) = flow.queued_inputs();
+        assert_eq!(texts(turns), vec!["一", "二"]);
+
+        // 开步后 pending 清空；已开步消息不进 Queued（不自动重放）。
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
+        flow.apply(&InboxEvent::StepOpened).unwrap();
+        assert!(!flow.has_unopened_claim());
+        let (_, turns) = flow.queued_inputs();
+        assert_eq!(texts(turns), vec!["二"]);
     }
 }

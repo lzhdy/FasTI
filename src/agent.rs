@@ -97,6 +97,8 @@ pub struct Agent {
     announced_tools: Option<BTreeSet<String>>,
     /// 本次进程内已开启的轮序号；跨重启的全局 id / RunState 归持久层（004）。
     turn_no: u64,
+    /// 启动收件箱恢复是否已在本实例执行过（对齐 DSH 挂载时只 restore 一次）。
+    inbox_restored: bool,
 }
 
 impl Agent {
@@ -123,6 +125,7 @@ impl Agent {
             runtime_context: None,
             announced_tools: None,
             turn_no: 0,
+            inbox_restored: false,
         }
     }
 
@@ -238,6 +241,7 @@ impl Agent {
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
 
         self.recover_open_calls();
+        self.restore_inbox_once();
         self.submit_turn(text);
 
         let mut outcome = RunOutcome::Completed;
@@ -341,6 +345,57 @@ impl Agent {
         let input = draft.input.clone();
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
         self.inbox.push_turn_parts(input);
+    }
+
+    /// 启动 / 重开时一次性恢复收件箱（004 崩溃恢复），先于本次新输入入队以保 FIFO。
+    ///
+    /// 对齐 DSH agent 挂载后只调用一次的 `restoreInterrupted()`（启动恢复），
+    /// 区别于运行期步前取消 / 准入拒绝时 turn 末的 `return_claimed()`：
+    /// - 已认领但**未开步**（User 尚未入账）的批次，追加 `ReturnClaimed` 幂等退回；
+    /// - 仍为 Queued 的提交（含上一步退回者）按 step / turn 原序重建进内存队列，
+    ///   并按 `flow_id` 与残留内存消息去重，避免同进程二次 `run` 重复灌队；
+    /// - **已开步**未结算（`ClaimAfterStep`）可能已发出模型请求 / 执行工具，
+    ///   不自动退回重放；悬空工具与打开轮由 [`Self::recover_open_calls`] 闭合，
+    ///   提交补结算与主动中止 / 崩溃区分仍待 RunState，本方法不假装完成。
+    ///
+    /// 每个 Agent 实例至多执行一次：真实重启内存队列为空，重建即恢复；同进程
+    /// 失败 break 后内存仍残留未 pop 消息，靠一次性标志 + `flow_id` 去重双保险。
+    fn restore_inbox_once(&mut self) {
+        if self.inbox_restored {
+            return;
+        }
+        self.inbox_restored = true;
+
+        let mut flow = self
+            .ledger
+            .inbox_flow()
+            .expect("收件箱控制事件重放失败，账本状态不一致");
+
+        // 未开步认领先落退回事实；重新 fold 后这些 id 回到 Queued，再统一重建。
+        if flow.has_unopened_claim() {
+            self.record(Event::Inbox(InboxEvent::ReturnClaimed));
+            flow = self.ledger.inbox_flow().expect("退回认领后收件箱重放失败");
+        }
+
+        let (steps, turns) = flow.queued_inputs();
+        for input in steps {
+            if input
+                .flow_id
+                .is_some_and(|id| self.inbox.contains_flow_id(id))
+            {
+                continue;
+            }
+            self.inbox.push_step_parts(input);
+        }
+        for input in turns {
+            if input
+                .flow_id
+                .is_some_and(|id| self.inbox.contains_flow_id(id))
+            {
+                continue;
+            }
+            self.inbox.push_turn_parts(input);
+        }
     }
 
     /// 运行结果到收件箱结算终态的映射；未产生答复的结束统一记 `unanswered` 短码。
