@@ -44,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
@@ -128,11 +128,20 @@ struct HostStatusSink {
     state: StateTable,
     replays: ReplayTable,
     dirty: DirtyTable,
+    /// 账本 / 读模型变化的合并通知；SSE 连接收到后自行按 rid 取增量。
+    changes: watch::Sender<u64>,
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
     /// 当前 turn 所有活动 rid 共享的可见事件日志。
     live_events: Option<SharedEvents>,
+}
+
+impl HostStatusSink {
+    fn notify_changes(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
 }
 
 impl LoopSink for HostStatusSink {
@@ -174,12 +183,14 @@ impl LoopSink for HostStatusSink {
                 table.insert(sub.request_id.clone(), submission_json(sub, None));
             }
         }
+        self.notify_changes();
     }
 
     fn on_loop_event(&mut self, event: &LoopEvent) {
         let LoopEvent::Recorded { seq, event } = event else {
             return;
         };
+        self.notify_changes();
         if let Event::TurnStarted { turn } = event {
             self.live_turn = Some(*turn);
             self.live_events = Some(Arc::new(Mutex::new(Vec::new())));
@@ -255,6 +266,7 @@ impl LoopSink for HostStatusSink {
         self.active.clear();
         self.live_turn = None;
         self.live_events = None;
+        self.notify_changes();
     }
 }
 
@@ -271,6 +283,7 @@ pub struct HostHandle {
     seq: Arc<AtomicU64>,
     state: StateTable,
     replays: ReplayTable,
+    changes: watch::Sender<u64>,
 }
 
 impl HostHandle {
@@ -360,10 +373,12 @@ impl Host {
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
+        let (changes, _) = watch::channel(0);
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
             dirty: dirty.clone(),
+            changes: changes.clone(),
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -376,6 +391,7 @@ impl Host {
             seq: Arc::new(AtomicU64::new(0)),
             state: state.clone(),
             replays: replays.clone(),
+            changes,
         };
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
         // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
@@ -572,6 +588,33 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     if let Some(rest) = path.strip_prefix("/v1/submissions/") {
+        let stream_path = rest
+            .strip_suffix("/stream")
+            .filter(|rid| !rid.is_empty() && !rid.contains('/'));
+        if let Some(rid) = stream_path {
+            if method != "GET" {
+                return respond_json(
+                    &mut sock,
+                    405,
+                    "Method Not Allowed",
+                    &error_json("该路径仅支持 GET"),
+                )
+                .await;
+            }
+            let rid = match decode_path_segment(rid) {
+                Ok(rid) => rid,
+                Err(()) => {
+                    return respond_json(
+                        &mut sock,
+                        400,
+                        "Bad Request",
+                        &error_json("request_id 路径编码无效"),
+                    )
+                    .await;
+                }
+            };
+            return stream_submission_events(&mut sock, &handle, &rid, raw_query).await;
+        }
         let events_path = rest
             .strip_suffix("/events")
             .filter(|rid| !rid.is_empty() && !rid.contains('/'));
@@ -868,6 +911,126 @@ async fn get_submission_events(
         }
     };
     respond_json(sock, 200, "OK", &body).await
+}
+
+/// SSE 流只推送该 rid 所属 turn 的可见账本事件与状态变化。连接建立时先补发
+/// `after_seq` 之后的现有事件，之后由 watch 合并唤醒；慢客户端不会撑大无界队列。
+/// 有 entry_seq 的终态必须等完整 TurnEnded 快照，避免崩溃恢复补事件时提前关闭；
+/// 无 entry_seq 的撤回 / 步前中止没有所属 turn，可在 unanswered 状态后结束。
+async fn stream_submission_events(
+    sock: &mut TcpStream,
+    handle: &HostHandle,
+    request_id: &str,
+    raw_query: &str,
+) -> std::io::Result<()> {
+    let known = handle
+        .state
+        .lock()
+        .expect("宿主状态锁中毒")
+        .contains_key(request_id);
+    if !known {
+        return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
+    }
+    let query = match EventsQuery::parse(raw_query) {
+        Ok(query) => query,
+        Err(message) => {
+            return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
+        }
+    };
+    let mut changes = handle.changes.subscribe();
+    let mut cursor = query.after_seq;
+    let mut last_status = None;
+
+    let head = "HTTP/1.1 200 OK\r\n\
+                content-type: text/event-stream; charset=utf-8\r\n\
+                cache-control: no-store\r\n\
+                connection: close\r\n\
+                x-accel-buffering: no\r\n\r\n";
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(b"retry: 1000\n\n").await?;
+    sock.flush().await?;
+
+    loop {
+        let (status, events, complete) = {
+            let table = handle.state.lock().expect("宿主状态锁中毒");
+            let replay_table = handle.replays.lock().expect("宿主重放锁中毒");
+            let Some(status) = table.get(request_id).cloned() else {
+                break;
+            };
+            let snapshot = replay_table.get(request_id);
+            let events = snapshot.map(|snapshot| snapshot.events.clone());
+            (
+                status,
+                events,
+                snapshot.is_some_and(|snapshot| snapshot.complete),
+            )
+        };
+
+        let mut batch = Vec::new();
+        if let Some(events) = events {
+            let events = events.lock().expect("宿主事件锁中毒");
+            let start = events
+                .partition_point(|event| event["seq"].as_u64().is_some_and(|seq| seq <= cursor));
+            batch.extend(events[start..].iter().cloned());
+        }
+        if let Some(seq) = batch.last().and_then(|event| event["seq"].as_u64()) {
+            cursor = seq;
+        }
+        for event in &batch {
+            let seq = event["seq"].as_u64().unwrap_or(cursor);
+            let frame = format!("id: {seq}\nevent: ledger\ndata: {event}\n\n");
+            sock.write_all(frame.as_bytes()).await?;
+        }
+
+        if last_status.as_ref() != Some(&status) {
+            let frame = format!("event: status\ndata: {status}\n\n");
+            sock.write_all(frame.as_bytes()).await?;
+            last_status = Some(status.clone());
+        }
+        sock.flush().await?;
+
+        if stream_should_close(&status, complete) {
+            let done = serde_json::json!({ "request_id": request_id }).to_string();
+            let frame = format!("event: done\ndata: {done}\n\n");
+            sock.write_all(frame.as_bytes()).await?;
+            sock.flush().await?;
+            break;
+        }
+
+        let mut discarded = [0u8; 256];
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            read = sock.read(&mut discarded) => {
+                match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    let _ = sock.shutdown().await;
+    Ok(())
+}
+
+fn stream_should_close(status_json: &str, complete: bool) -> bool {
+    let Ok(status) = serde_json::from_str::<serde_json::Value>(status_json) else {
+        return false;
+    };
+    let terminal = matches!(
+        status["status"].as_str(),
+        Some("answered" | "done" | "unanswered")
+    );
+    if !terminal {
+        return false;
+    }
+    let has_entry = status
+        .get("entry_seq")
+        .is_some_and(|entry_seq| !entry_seq.is_null());
+    !has_entry || complete
 }
 
 /// POST 接收后、内核落账前的临时状态；驱动投影发布后即被权威结果覆盖。
@@ -1254,6 +1417,7 @@ mod tests {
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let untouched = "{\"untouched\":true}".to_string();
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
+        let (changes, _) = watch::channel(0);
         state
             .lock()
             .expect("状态锁中毒")
@@ -1262,6 +1426,7 @@ mod tests {
             state: state.clone(),
             replays: Arc::new(Mutex::new(HashMap::new())),
             dirty: dirty.clone(),
+            changes,
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -1315,5 +1480,20 @@ mod tests {
 
         let returned = InboxEvent::ReturnClaimed;
         assert_eq!(claimed_pair().affected_ids(&returned), vec![1, 2]);
+    }
+
+    #[test]
+    fn sse_terminal_close_waits_for_entry_history_completion() {
+        let answered = r#"{"status":"answered","entry_seq":7}"#;
+        assert!(!stream_should_close(answered, false));
+        assert!(stream_should_close(answered, true));
+
+        let withdrawn = r#"{"status":"unanswered","entry_seq":null}"#;
+        assert!(stream_should_close(withdrawn, false));
+        assert!(!stream_should_close(
+            r#"{"status":"running","entry_seq":7}"#,
+            true
+        ));
+        assert!(!stream_should_close("not-json", true));
     }
 }

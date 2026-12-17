@@ -969,3 +969,86 @@ async fn existing_submission_is_visible_and_live_running_while_first_run_blocked
         })
         .await;
 }
+
+async fn read_sse_until(sock: &mut TcpStream, raw: &mut Vec<u8>, needle: &[u8]) {
+    let mut chunk = [0u8; 2048];
+    while !raw.windows(needle.len()).any(|window| window == needle) {
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk))
+            .await
+            .expect("等待 SSE 数据超时")
+            .expect("读取 SSE 失败");
+        assert!(n > 0, "SSE 在等待目标数据前关闭");
+        raw.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[tokio::test]
+async fn sse_streams_live_events_and_closes_after_complete_terminal_snapshot() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockNthModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                block_calls: vec![1],
+            }));
+            let port = spawn_agent(agent).await;
+
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"流式输入","request_id":"sse-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("模型应进入阻塞");
+
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = "GET /v1/submissions/sse-1/stream?after_seq=0 HTTP/1.1\r\n\
+                           host: local\r\nconnection: close\r\n\r\n";
+            sock.write_all(request.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            read_sse_until(&mut sock, &mut raw, b"\"status\":\"running\"").await;
+            let initial = String::from_utf8_lossy(&raw);
+            assert!(initial.starts_with("HTTP/1.1 200 OK"), "{initial}");
+            assert!(
+                initial.contains("content-type: text/event-stream"),
+                "{initial}"
+            );
+
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                .await
+                .expect("SSE 应在完整终态后关闭")
+                .expect("读取 SSE 结束失败");
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.contains("event: ledger"), "{text}");
+            assert!(text.contains("\"type\":\"user\""), "{text}");
+            assert!(text.contains("\"type\":\"turn_ended\""), "{text}");
+            assert!(text.contains("\"status\":\"answered\""), "{text}");
+            assert!(text.contains("\"result\":\"done\""), "{text}");
+            assert!(text.contains("event: done"), "{text}");
+
+            // 已超过最大账本 seq 的重连只补发当前状态与 done，不重复 ledger 事件。
+            let (status, body) = get_json(
+                port,
+                "/v1/submissions/sse-1/stream?after_seq=18446744073709551615",
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("event: status"), "{body}");
+            assert!(body.contains("event: done"), "{body}");
+            assert!(!body.contains("event: ledger"), "{body}");
+
+            let (status, _) = get_json(port, "/v1/submissions/missing/stream").await;
+            assert_eq!(status, 404);
+            let (status, _) = get_json(port, "/v1/submissions/sse-1/stream?after_seq=nope").await;
+            assert_eq!(status, 400);
+        })
+        .await;
+}
