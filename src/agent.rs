@@ -650,7 +650,8 @@ impl Agent {
     /// 接收一条外部 turn：把完整提交作为 `Submitted` 事实落账（内容先持久），
     /// 收件箱投影即队列，`run` 循环下一次认领时从 turn 队首取出。提交 id 取该
     /// 事件的账本序号，重开后续号不冲突；首条 User 入账后立即写 `EntryLinked`
-    /// 关联序号，`Settled.entry_seq` 再留同一结算快照。
+    /// 关联序号，`Settled.entry_seq` 再留同一结算快照。未显式给键时生成的
+    /// `local-{id}` 也会避开已有 request_id，防止与更早的显式键相撞。
     ///
     /// 带外部 `request_id` 且投影中已存在时（含重启重放）对齐 pi `admitSubmission`：
     /// 不再追加 `Submitted`、不分配新 id，直接复用首次提交；其内容 / 来源 / 定向以
@@ -671,7 +672,17 @@ impl Agent {
         }
 
         let id = self.ledger.next_seq();
-        let rid = request_id.unwrap_or_else(|| format!("local-{id}"));
+        let generated = request_id.is_none();
+        let mut rid = request_id.unwrap_or_else(|| format!("local-{id}"));
+        if generated {
+            // 显式键可以恰好形如 local-<未来序号>；自动键必须避开它，否则会被
+            // 下一次提交前的幂等查询误判为已知请求并吞掉新输入。
+            let mut suffix = 2;
+            while self.flow.id_for_request(&rid).is_some() {
+                rid = format!("local-{id}-{suffix}");
+                suffix += 1;
+            }
+        }
         let mut draft = NewSubmission::user_text(rid, text);
         draft.source = source;
         draft.audience = audience;

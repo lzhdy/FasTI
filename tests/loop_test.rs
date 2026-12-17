@@ -328,6 +328,34 @@ async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
+    let path = temp_journal("auto-request-id");
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "auto-rid-1")
+        .unwrap();
+    // 第一条占用第二条即将生成的内部键；第二条未显式给键，不能因此被误判为重试。
+    let trapped = format!("local-{}", agent.ledger.next_seq() + 1);
+
+    let first_id = agent.enqueue(Turn::new("第一条").request_id(trapped));
+    drop(agent);
+
+    // 重开后幂等表从账本恢复，自动键同样必须避开上一进程留下的显式键。
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "auto-rid-2")
+        .unwrap();
+    let second_id = agent.enqueue(Turn::new("第二条"));
+
+    assert_eq!(second_id, first_id + 1, "新输入应分配新的提交序号");
+    assert_eq!(
+        queued_turn_texts(&agent),
+        vec!["第一条".to_string(), "第二条".to_string()],
+        "自动生成的 request_id 撞键时必须换一个未使用值，而不是吞掉新输入"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![
