@@ -319,11 +319,21 @@ pub async fn complete_with_retry(
                 RecoveryAction::GiveUp => return Err(error),
                 RecoveryAction::Retry { attempt, delay_ms } => {
                     retries_done = attempt;
-                    let seq = ledger.append(Event::RetryScheduled {
-                        attempt,
-                        delay_ms,
-                        code: error.code,
-                    });
+                    let seq = ledger
+                        .try_append(Event::RetryScheduled {
+                            attempt,
+                            delay_ms,
+                            code: error.code,
+                        })
+                        .map_err(|storage_error| {
+                            ModelError::new(
+                                ErrorCode::Server,
+                                format!(
+                                    "重试计划未能写入账本（{:?}），停止模型重试",
+                                    storage_error.kind()
+                                ),
+                            )
+                        })?;
                     if let Some(record) = ledger.records().last() {
                         loop_sink.on_loop_event(&LoopEvent::Recorded {
                             seq,

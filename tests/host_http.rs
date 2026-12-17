@@ -1660,7 +1660,9 @@ async fn existing_submission_is_visible_and_live_running_while_first_run_blocked
                 block_calls: vec![1],
             }));
             // 模拟宿主启动前账本里已有一条 Queued；此时尚未进入模型调用。
-            agent.enqueue(Turn::new("已有输入").request_id("existing-1"));
+            agent
+                .enqueue(Turn::new("已有输入").request_id("existing-1"))
+                .unwrap();
             let port = spawn_agent(agent).await;
 
             tokio::time::timeout(Duration::from_secs(2), entered.notified())

@@ -352,14 +352,16 @@ fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
     // 第一条占用第二条即将生成的内部键；第二条未显式给键，不能因此被误判为重试。
     let trapped = format!("local-{}", agent.ledger.next_seq() + 1);
 
-    let first_id = agent.enqueue(Turn::new("第一条").request_id(trapped));
+    let first_id = agent
+        .enqueue(Turn::new("第一条").request_id(trapped))
+        .unwrap();
     drop(agent);
 
     // 重开后幂等表从账本恢复，自动键同样必须避开上一进程留下的显式键。
     let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
         .journal(&path, "auto-rid-2")
         .unwrap();
-    let second_id = agent.enqueue(Turn::new("第二条"));
+    let second_id = agent.enqueue(Turn::new("第二条")).unwrap();
 
     assert_eq!(second_id, first_id + 1, "新输入应分配新的提交序号");
     assert_eq!(
@@ -562,7 +564,7 @@ async fn recovery_closes_dangling_calls_and_is_idempotent() {
         call_id: "started-unknown".into(),
     });
 
-    agent.recover_open_calls();
+    agent.recover_open_calls().unwrap();
 
     let results: Vec<(String, String)> = events(&agent)
         .into_iter()
@@ -581,7 +583,7 @@ async fn recovery_closes_dangling_calls_and_is_idempotent() {
     assert!(results[1].1.contains("TOOL_OUTCOME_UNKNOWN"));
 
     // 再恢复一次不得重复补结果。
-    agent.recover_open_calls();
+    agent.recover_open_calls().unwrap();
     let count = events(&agent)
         .iter()
         .filter(|e| matches!(e, Event::ToolResult { .. }))
@@ -594,11 +596,11 @@ async fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
     let mut agent = Agent::new(Box::new(AlwaysFail));
     agent.ledger.append(Event::TurnStarted { turn: 1 });
 
-    agent.recover_open_calls();
+    agent.recover_open_calls().unwrap();
     assert_eq!(count_interrupted(&agent), 1);
 
     // 已闭合的轮再恢复一次，不得重复补结束事件。
-    agent.recover_open_calls();
+    agent.recover_open_calls().unwrap();
     assert_eq!(count_interrupted(&agent), 1);
 }
 
@@ -741,7 +743,7 @@ async fn aborted_undispatched_calls_are_not_closed_by_recovery() {
         agent.run("继续").await,
         RunOutcome::Aborted { .. }
     ));
-    agent.recover_open_calls();
+    agent.recover_open_calls().unwrap();
 
     assert!(!events(&agent)
         .iter()
@@ -1181,7 +1183,7 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     let mut again = Agent::new(Box::new(ScriptedModel::new(vec![])))
         .journal(&path, "again")
         .unwrap();
-    again.recover_open_calls();
+    again.recover_open_calls().unwrap();
     let c9_after = again
         .ledger
         .records()
@@ -1228,7 +1230,7 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
     let mut reopened = Agent::new(Box::new(ScriptedModel::new(vec![])))
         .journal(&path, "recovery")
         .unwrap();
-    reopened.recover_open_calls();
+    reopened.recover_open_calls().unwrap();
 
     let has_partial = reopened.ledger.project().iter().any(|m| {
         matches!(
@@ -2007,9 +2009,9 @@ async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
     );
     assert_eq!(queued_turn_texts(&first), vec!["撤回我".to_string()]);
 
-    assert!(first.withdraw_queued("wd-req-1"));
+    assert!(first.withdraw_queued("wd-req-1").unwrap());
     assert!(
-        !first.withdraw_queued("wd-req-1"),
+        !first.withdraw_queued("wd-req-1").unwrap(),
         "已撤回的提交不能重复追加撤回事件"
     );
     assert!(queued_turn_texts(&first).is_empty());
@@ -2098,9 +2100,12 @@ async fn withdraw_queued_rejects_started_or_unknown_without_event() {
             .await,
         RunOutcome::Completed
     );
-    assert!(!agent.withdraw_queued("done-req-1"), "已结算轮次不可撤回");
     assert!(
-        !agent.withdraw_queued("missing-req"),
+        !agent.withdraw_queued("done-req-1").unwrap(),
+        "已结算轮次不可撤回"
+    );
+    assert!(
+        !agent.withdraw_queued("missing-req").unwrap(),
         "未知 request_id 返回 false"
     );
 
@@ -2150,7 +2155,7 @@ async fn withdraw_after_reopen_without_drive_restores_and_skips() {
         .journal(&path, "wd-r2")
         .unwrap();
     assert!(
-        reopened.withdraw_queued("wd-rid"),
+        reopened.withdraw_queued("wd-rid").unwrap(),
         "重开后、驱动前应能经惰性恢复撤回残留 Queued"
     );
     assert!(queued_turn_texts(&reopened).is_empty());
@@ -2197,9 +2202,9 @@ async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
     );
 
     // 一次批量撤回两条；重复清空返回 0 且不追加事件。
-    assert_eq!(first.withdraw_all_queued(), 2);
+    assert_eq!(first.withdraw_all_queued().unwrap(), 2);
     assert!(queued_turn_texts(&first).is_empty());
-    assert_eq!(first.withdraw_all_queued(), 0);
+    assert_eq!(first.withdraw_all_queued().unwrap(), 0);
 
     let withdrawn_count = first
         .ledger
@@ -3528,8 +3533,12 @@ async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
         .journal(path.clone(), "steer-batch")
         .unwrap();
 
-    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
-    let steer_id = agent.enqueue(Turn::new("补充插话").steer().request_id("s1"));
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
+    let steer_id = agent
+        .enqueue(Turn::new("补充插话").steer().request_id("s1"))
+        .unwrap();
 
     let outcome = agent.run_pending().await;
     assert!(matches!(outcome, RunOutcome::Completed));
@@ -3596,8 +3605,12 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
         .journal(path.clone(), "steer-return")
         .unwrap();
 
-    agent.enqueue(Turn::new("主任务").request_id("main"));
-    agent.enqueue(Turn::new("待撤插话").steer().request_id("s1"));
+    agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
+    agent
+        .enqueue(Turn::new("待撤插话").steer().request_id("s1"))
+        .unwrap();
 
     let blocked = agent.run_pending().await;
     assert!(matches!(blocked, RunOutcome::Blocked { .. }));
@@ -3620,7 +3633,7 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
     ));
 
     // 步前退回后显式撤回 steer；准入已放行，再次驱动只跑主 turn。
-    assert!(agent.withdraw_queued("s1"));
+    assert!(agent.withdraw_queued("s1").unwrap());
     let outcome = agent.run_pending().await;
     assert!(matches!(outcome, RunOutcome::Completed));
     assert_eq!(model.calls(), 1);
@@ -3732,7 +3745,9 @@ async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn
         .journal(path.clone(), "steer-live-tool")
         .unwrap();
 
-    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(
         model.calls(),
@@ -3809,7 +3824,9 @@ async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes(
         .journal(path.clone(), "steer-final-boundary")
         .unwrap();
 
-    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2, "末轮插话由紧随的下一 drain 批次处理");
 
@@ -3886,7 +3903,9 @@ async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_
         .journal(path.clone(), "steer-midblock")
         .unwrap();
 
-    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
     let outcome = agent.run_pending().await;
     assert!(
         matches!(outcome, RunOutcome::Blocked { .. }),
@@ -3917,7 +3936,10 @@ async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_
         vec!["主任务".to_string()],
         "被拦在开步前的 steer 不得写入 User"
     );
-    assert!(agent.withdraw_queued("s1"), "退回 Queued 的 steer 应可撤回");
+    assert!(
+        agent.withdraw_queued("s1").unwrap(),
+        "退回 Queued 的 steer 应可撤回"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

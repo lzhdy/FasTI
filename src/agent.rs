@@ -438,15 +438,19 @@ impl Agent {
     /// 幂等键。失败 / 中止时停下，未处理的后续任务留在队列。
     pub async fn run(&mut self, turn: impl Into<Turn>) -> RunOutcome {
         let turn = turn.into();
-        self.begin_run();
-        self.submit_turn(
-            turn.text,
-            turn.source,
-            turn.audience,
-            turn.request_id,
-            turn.mode,
-        );
-        let outcome = self.drain_turns().await;
+        let result = async {
+            self.begin_run()?;
+            self.submit_turn(
+                turn.text,
+                turn.source,
+                turn.audience,
+                turn.request_id,
+                turn.mode,
+            )?;
+            self.drain_turns().await
+        }
+        .await;
+        let outcome = Self::run_result(result);
         self.finish_run(outcome)
     }
 
@@ -457,9 +461,20 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
-        self.begin_run();
-        let outcome = self.drain_turns().await;
+        let result = async {
+            self.begin_run()?;
+            self.drain_turns().await
+        }
+        .await;
+        let outcome = Self::run_result(result);
         self.finish_run(outcome)
+    }
+
+    fn run_result(result: std::io::Result<RunOutcome>) -> RunOutcome {
+        result.unwrap_or_else(|error| RunOutcome::Failed {
+            code: ErrorCode::Server,
+            message: format!("账本持久化失败（{:?}），已停止继续写入", error.kind()),
+        })
     }
 
     /// 只把一条输入持久入队、不驱动模型（007 外层宿主在两次驱动之间提交，或未来
@@ -468,9 +483,9 @@ impl Agent {
     /// 提交前先做一次启动恢复，保证重开后幂等查询基于完整 fold、崩溃残留认领已退回 /
     /// 补结算。入队后由 [`Self::run_pending`] 或 [`Self::run`] 认领；当前不做运行中
     /// 跨线程提交（运行中 `&mut Agent` 被循环占用，需另建易失意图句柄，见问题清单 007-S1）。
-    pub fn enqueue(&mut self, turn: impl Into<Turn>) -> u64 {
+    pub fn enqueue(&mut self, turn: impl Into<Turn>) -> std::io::Result<u64> {
         let turn = turn.into();
-        self.recover_once();
+        self.recover_once()?;
         self.submit_turn(
             turn.text,
             turn.source,
@@ -487,20 +502,20 @@ impl Agent {
     }
 
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
-    fn begin_run(&mut self) {
+    fn begin_run(&mut self) -> std::io::Result<()> {
         // 每次驱动对应一个新的易失“本次运行”取消层：上一次用户停止不粘到下一次；
         // builder 注入的父 / 宿主令牌在父链上，reset_local 不会清除它。
         self.cancel.reset_local();
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
-        self.recover_once();
+        self.recover_once()
     }
 
     /// 首次访问持久状态前的幂等恢复：闭合悬空工具 / 轮并重建收件箱投影。
     /// `run` / `run_pending` 经 [`Self::begin_run`] 调用；不驱动队列的管理命令
     /// （如撤回）在查询投影前也调用一次，避免重开后内存为空而静默失败。
-    fn recover_once(&mut self) {
-        self.recover_open_calls();
-        self.restore_inbox_once();
+    fn recover_once(&mut self) -> std::io::Result<()> {
+        self.recover_open_calls()?;
+        self.restore_inbox_once()
     }
 
     /// 广播本次驱动结束并把结果原样返回。
@@ -512,15 +527,15 @@ impl Agent {
     }
 
     /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮非 Completed。
-    async fn drain_turns(&mut self) -> RunOutcome {
+    async fn drain_turns(&mut self) -> std::io::Result<RunOutcome> {
         let mut outcome = RunOutcome::Completed;
         loop {
             // 单写者安全点顺序：先把跨线程 Turn 意图落账，再消费排队撤回。运行中（尤其
             // 单步 turn 期间）提交的 follow-up / steer 要到本安全点才成为 Queued；若先撤回，
             // 按 request_id 会因尚未落账而落空并清空撤回意图，随后 flush 仍把它认领执行。
             // flush 只提交不认领，撤回仍只作用于 Queued，不触碰正在执行的 turn。
-            self.flush_steer_requests();
-            self.apply_withdraw_requests();
+            self.flush_steer_requests()?;
+            self.apply_withdraw_requests()?;
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
@@ -551,22 +566,22 @@ impl Agent {
                         .map(|sub| sub.draft.input.clone())
                 })
                 .collect();
-            self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }));
+            self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }))?;
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
             let turn = self.turn_no;
             let turn_start = self.ledger.records().len();
-            self.record(Event::TurnStarted { turn });
+            self.record(Event::TurnStarted { turn })?;
 
             outcome = self
                 .run_turn(turn, primary_input, extra_inputs, &mut ids)
-                .await;
+                .await?;
 
             self.record(Event::TurnEnded {
                 turn,
                 reason: TurnEnd::from(&outcome),
-            });
+            })?;
             // 结算在 run_turn 的 StepExit::End 已完成，TurnEnded 也已持久化；
             // 立刻允许外层发布本轮结果 / 历史，不被后续 turn 的模型调用阻塞。
             let history = self.ledger.turn_history_from(turn, turn_start);
@@ -577,12 +592,12 @@ impl Agent {
                 // 本 turn 异常退出后不会再回到循环顶部的安全点；退出前先把在途 Turn 意图
                 // 落账为 Queued，再消费撤回，使同窗口“提交后撤回”不会因落账晚于撤回而落空。
                 // 撤回仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
-                self.flush_steer_requests();
-                self.apply_withdraw_requests();
+                self.flush_steer_requests()?;
+                self.apply_withdraw_requests()?;
                 break;
             }
         }
-        outcome
+        Ok(outcome)
     }
 
     /// 取得可跨线程触发的取消句柄；在步边界、重试前和退避等待中生效。
@@ -609,15 +624,16 @@ impl Agent {
     }
 
     /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
-    fn record(&mut self, event: Event) -> u64 {
-        self.record_batch(vec![event])
+    fn record(&mut self, event: Event) -> std::io::Result<u64> {
+        Ok(self
+            .record_batch(vec![event])?
             .pop()
-            .expect("单事件批次必返回其序号")
+            .expect("单事件批次必返回其序号"))
     }
 
     /// 同一持久批次记录多条事实：账本一次 fsync，成功后按序更新收件箱投影并广播。
-    fn record_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
-        let seqs = self.ledger.append_batch(events);
+    fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+        let seqs = self.ledger.try_append_batch(events)?;
         let first = self.ledger.records().len() - seqs.len();
         for (offset, seq) in seqs.iter().copied().enumerate() {
             let event = self.ledger.records()[first + offset].event.clone();
@@ -632,7 +648,7 @@ impl Agent {
             self.loop_sink
                 .on_loop_event(&LoopEvent::Recorded { seq, event });
         }
-        seqs
+        Ok(seqs)
     }
 
     /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
@@ -675,10 +691,10 @@ impl Agent {
         audience: Audience,
         request_id: Option<String>,
         mode: QueueMode,
-    ) -> u64 {
+    ) -> std::io::Result<u64> {
         if let Some(rid) = request_id.as_deref() {
             if let Some(existing) = self.flow.id_for_request(rid) {
-                return existing;
+                return Ok(existing);
             }
         }
 
@@ -699,8 +715,8 @@ impl Agent {
         draft.audience = audience;
         draft.mode = mode;
         draft.input.flow_id = Some(id);
-        self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        id
+        self.record(Event::Inbox(InboxEvent::Submitted { id, draft }))?;
+        Ok(id)
     }
 
     /// 认领执行前，按外部 `request_id` 显式撤回一条仍在队列的提交（005/007 命令接缝）。
@@ -715,45 +731,46 @@ impl Agent {
     /// （那对应 DSH `returnClaims`，`inbox.ts:159-179`）；取消信号本身仍仅存内存、
     /// 跨重启不保留（见问题清单 005），本方法只把调用方明确要求撤回的这一条落账。
     /// 当前无 HTTP / 前端 / 调度器自动调用，仅库 API 与测试。
-    pub fn withdraw_queued(&mut self, request_id: &str) -> bool {
+    pub fn withdraw_queued(&mut self, request_id: &str) -> std::io::Result<bool> {
         // 撤回可能发生在重开后、任何 run 之前（如外层收到取消请求）：先做一次性
         // 启动恢复，从账本重建投影并退回 / 结算崩溃残留认领，再判定是否仍可撤回。
-        self.recover_once();
+        self.recover_once()?;
         self.withdraw_queued_now(request_id)
     }
 
     /// 撤回单条排队提交的实际判定与落账，不重复启动恢复；调用方须已完成
     /// [`Self::recover_once`]（公开命令）或处于已恢复的 drain 安全点。
-    fn withdraw_queued_now(&mut self, request_id: &str) -> bool {
+    fn withdraw_queued_now(&mut self, request_id: &str) -> std::io::Result<bool> {
         let Some(id) = self.flow.id_for_request(request_id) else {
-            return false;
+            return Ok(false);
         };
         let queued = matches!(
             self.flow.submissions.get(&id).map(|s| &s.status),
             Some(crate::inbox_flow::FlowStatus::Queued)
         );
         if !queued {
-            return false;
+            return Ok(false);
         }
         self.record(Event::Inbox(InboxEvent::Withdrawn {
             id,
             reason: "aborted".to_string(),
-        }));
-        true
+        }))?;
+        Ok(true)
     }
 
     /// 在 drain 的 turn 边界消费运行中积累的跨线程撤回意图。启动恢复已在
     /// `begin_run` 完成；未命中 / 非 Queued 的请求不写事件，重复请求已在句柄去重。
-    fn apply_withdraw_requests(&mut self) {
+    fn apply_withdraw_requests(&mut self) -> std::io::Result<()> {
         let pending = self.withdrawals.take_pending();
         // 全清是逐条的超集：置位时直接一批撤回所有 Queued，忽略附带的单条键。
         if pending.all {
-            self.withdraw_all_queued_now();
-            return;
+            self.withdraw_all_queued_now()?;
+            return Ok(());
         }
         for request_id in pending.request_ids {
-            self.withdraw_queued_now(&request_id);
+            self.withdraw_queued_now(&request_id)?;
         }
+        Ok(())
     }
 
     /// 把跨线程 steer 意图落为持久 `Submitted{mode:Steer}`，只提交、不认领。
@@ -761,7 +778,7 @@ impl Agent {
     /// 认领由 turn 边界的 `boundary_ids`（drain）或步内 [`Self::claim_step_steers`] 按
     /// 状态机统一完成。相同 `request_id` 命中既有提交时 [`Self::submit_turn`] 复用旧 id，
     /// 因此重复投递 / 重试不会产生第二条提交。
-    fn flush_steer_requests(&mut self) {
+    fn flush_steer_requests(&mut self) -> std::io::Result<()> {
         for turn in self.steers.take_pending() {
             self.submit_turn(
                 turn.text,
@@ -769,8 +786,9 @@ impl Agent {
                 turn.audience,
                 turn.request_id,
                 turn.mode,
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// 步边界消费运行中 steer：先落账，再在上一批已开步 / 退回（认领 pending 为空）时
@@ -780,16 +798,16 @@ impl Agent {
     /// 取消 / 准入拒绝仍可用一个 `ReturnClaimed` 把本批整批退回。第一步的认领批次由 drain
     /// 完成、此处 pending 非空，因此只落账不认领，期间到达的 steer 顺延到下一个步边界，
     /// 不与首批抢认领（inbox 状态机要求上一批先开步或退回才能再次 claim）。
-    fn claim_step_steers(&mut self) -> (Vec<UserInput>, Vec<u64>) {
-        self.flush_steer_requests();
+    fn claim_step_steers(&mut self) -> std::io::Result<(Vec<UserInput>, Vec<u64>)> {
+        self.flush_steer_requests()?;
         if self.flow.has_unopened_claim() {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let ids = self.flow.boundary_ids(false);
         if ids.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }));
+        self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }))?;
         let inputs = ids
             .iter()
             .filter_map(|id| {
@@ -799,7 +817,7 @@ impl Agent {
                     .map(|sub| sub.draft.input.clone())
             })
             .collect();
-        (inputs, ids)
+        Ok((inputs, ids))
     }
 
     /// 一次性撤回所有仍在队列（Queued）的提交，返回撤回条数（0 表示无待处理）。
@@ -817,13 +835,13 @@ impl Agent {
     /// 本同步入口需独占 `&mut self`，运行中由 drain 持有时，外层改用
     /// [`WithdrawHandle::request_all_queued`] 投递、在 turn 安全点经同一内核落账。
     /// 不含运行中任务 abort、持久命令表或 HTTP 入口（属 005 调度 / 命令层）。
-    pub fn withdraw_all_queued(&mut self) -> usize {
-        self.recover_once();
+    pub fn withdraw_all_queued(&mut self) -> std::io::Result<usize> {
+        self.recover_once()?;
         self.withdraw_all_queued_now()
     }
 
     /// 批量撤回的实际收集与一批落账，不重复启动恢复（同 [`Self::withdraw_queued_now`]）。
-    fn withdraw_all_queued_now(&mut self) -> usize {
+    fn withdraw_all_queued_now(&mut self) -> std::io::Result<usize> {
         let ids: Vec<u64> = self
             .flow
             .unsettled()
@@ -832,7 +850,7 @@ impl Agent {
             .map(|(id, _)| id)
             .collect();
         if ids.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let events = ids
             .iter()
@@ -843,8 +861,8 @@ impl Agent {
                 })
             })
             .collect();
-        self.record_batch(events);
-        ids.len()
+        self.record_batch(events)?;
+        Ok(ids.len())
     }
 
     /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
@@ -864,9 +882,9 @@ impl Agent {
     ///
     /// 每个 Agent 实例至多执行一次：运行期投影由 `record` 在事件落账后增量更新，
     /// 同进程失败 break 后 Queued / 已退回状态已在 `self.flow` 中，不重复补偿。
-    fn restore_inbox_once(&mut self) {
+    fn restore_inbox_once(&mut self) -> std::io::Result<()> {
         if self.inbox_restored {
-            return;
+            return Ok(());
         }
         self.inbox_restored = true;
 
@@ -878,7 +896,7 @@ impl Agent {
 
         // 未开步认领先落退回事实（record 同步更新投影），这些 id 回到 turn 队首。
         if self.flow.has_unopened_claim() {
-            self.record(Event::Inbox(InboxEvent::ReturnClaimed));
+            self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
         }
 
         // 已开步却未结算：其打开轮已被 recover_open_calls 强制闭合为 Interrupted，
@@ -902,8 +920,9 @@ impl Agent {
                     reason: "interrupted".to_string(),
                 },
                 entry_seq,
-            }));
+            }))?;
         }
+        Ok(())
     }
 
     /// 运行结果到收件箱结算终态的映射；未产生答复的结束统一记 `unanswered` 短码。
@@ -935,7 +954,7 @@ impl Agent {
     }
 
     /// 把一条已认领的内存派生步输入入账，返回该用户条目在账本中的序号。
-    fn record_user_input(&mut self, input: UserInput) -> u64 {
+    fn record_user_input(&mut self, input: UserInput) -> std::io::Result<u64> {
         self.record(Self::user_event(&input))
     }
 
@@ -944,7 +963,7 @@ impl Agent {
     /// 带 `flow_id`（外部 turn / steer 提交）时，把 User 事件与 `EntryLinked` 合并为
     /// 同一持久批次（一次 fsync，对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次
     /// 追加之间、只留下没有 entry_seq 的 User 的窗口；内部派生 step 无提交 id，只写 User。
-    fn record_claimed_input(&mut self, input: UserInput) -> u64 {
+    fn record_claimed_input(&mut self, input: UserInput) -> std::io::Result<u64> {
         match input.flow_id {
             Some(id) => {
                 let user_seq = self.ledger.next_seq();
@@ -954,9 +973,9 @@ impl Agent {
                         id,
                         entry_seq: user_seq,
                     }),
-                ]);
+                ])?;
                 debug_assert_eq!(seqs.first().copied(), Some(user_seq));
-                user_seq
+                Ok(user_seq)
             }
             None => self.record(Self::user_event(&input)),
         }
@@ -967,7 +986,7 @@ impl Agent {
     /// 已开步意味着 User 可能已入账、工具可能已执行，不能退回重放（对齐 DSH 开步后
     /// 不 returnClaim、pi placed 提交随 run 结束结算）；未开步（`opened:false`）与已终态
     /// 者跳过——前者由 [`Self::close_claims_before_step`] 的 `ReturnClaimed` 退回队列。
-    fn settle_opened_claims(&mut self, ids: &[u64], outcome: &RunOutcome) {
+    fn settle_opened_claims(&mut self, ids: &[u64], outcome: &RunOutcome) -> std::io::Result<()> {
         let settle = Self::settle_outcome(outcome);
         let events: Vec<Event> = ids
             .iter()
@@ -987,8 +1006,9 @@ impl Agent {
             })
             .collect();
         if !events.is_empty() {
-            self.record_batch(events);
+            self.record_batch(events)?;
         }
+        Ok(())
     }
 
     /// 步前取消 / 准入拒绝时闭合认领状态并返回给定轮结果。
@@ -1004,14 +1024,14 @@ impl Agent {
         internal_steps: Vec<UserInput>,
         claimed_ids: &[u64],
         outcome: RunOutcome,
-    ) -> RunOutcome {
+    ) -> std::io::Result<RunOutcome> {
         // 先退回未开批次：ReturnClaimed 后这些 id 回到 Queued，不会被下面的已开步结算命中。
         if self.flow.has_unopened_claim() {
-            self.record(Event::Inbox(InboxEvent::ReturnClaimed));
+            self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
         }
-        self.settle_opened_claims(claimed_ids, &outcome);
+        self.settle_opened_claims(claimed_ids, &outcome)?;
         self.inbox.return_steps_front(internal_steps);
-        outcome
+        Ok(outcome)
     }
 
     async fn run_turn(
@@ -1020,7 +1040,7 @@ impl Agent {
         first_user: UserInput,
         external_steps: Vec<UserInput>,
         claimed_ids: &mut Vec<u64>,
-    ) -> RunOutcome {
+    ) -> std::io::Result<RunOutcome> {
         let mut step = 0u64;
         let mut first_user = Some(first_user);
         // drain 同批认领的外部 steer 只在第一步入账；后续工具步改由步边界句柄认领。
@@ -1035,7 +1055,7 @@ impl Agent {
 
             // 运行中跨线程 steer 在步边界落账并认领（第一步 drain 批次尚未开步时顺延）。
             // 认领后仍处于“未开步可退回窗口”，准入拒绝 / 取消由 ReturnClaimed 整批退回。
-            let (live_inputs, live_ids) = self.claim_step_steers();
+            let (live_inputs, live_ids) = self.claim_step_steers()?;
             persisted.extend(live_inputs);
             claimed_ids.extend(live_ids);
 
@@ -1066,17 +1086,17 @@ impl Agent {
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。第一步打开 drain
             // 认领批次，后续有运行中 steer 新批次时同样在此打开；无未开批次则不写空事件。
             step += 1;
-            self.record(Event::StepStarted { turn, step });
+            self.record(Event::StepStarted { turn, step })?;
             if self.flow.has_unopened_claim() {
-                self.record(Event::Inbox(InboxEvent::StepOpened));
+                self.record(Event::Inbox(InboxEvent::StepOpened))?;
             }
             // 外部 steer 在前、内部派生在后，统一作为本步 step 输入入账。
             let mut step_texts = persisted;
             step_texts.extend(internal_steps);
             let exit = self
                 .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
-                .await;
-            self.record(Event::StepEnded { turn, step });
+                .await?;
+            self.record(Event::StepEnded { turn, step })?;
 
             match exit {
                 StepExit::End(outcome) => {
@@ -1084,8 +1104,8 @@ impl Agent {
                     // close_claims_before_step 提前返回（未开批次退回 Queued、更早开步
                     // 批次结算），不会到这里。此处把仍 Claimed 的已开步提交用同一轮结果
                     // 逐条结算，entry_seq 取 EntryLinked 写进投影的关联（pi place≠settle）。
-                    self.settle_opened_claims(claimed_ids, &outcome);
-                    return outcome;
+                    self.settle_opened_claims(claimed_ids, &outcome)?;
+                    return Ok(outcome);
                 }
                 StepExit::Continue(info) => {
                     // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
@@ -1099,7 +1119,7 @@ impl Agent {
                             notes,
                         } = update;
                         for text in notes {
-                            self.record(Event::InjectedContext { turn, text });
+                            self.record(Event::InjectedContext { turn, text })?;
                         }
                         self.apply_update(system, options, model, tools);
                     }
@@ -1116,7 +1136,7 @@ impl Agent {
         turn_text: Option<UserInput>,
         step_texts: Vec<UserInput>,
         bare_continue_used: &mut bool,
-    ) -> StepExit {
+    ) -> std::io::Result<StepExit> {
         // 认领的消息只在入账后进入事实源；模型重试发生在调用内部，不会重入这里重复写。
         // 每个 turn 的第一步先落一次运行时上下文（时间 / 目录 / 环境），再落用户消息。
         if let Some(input) = turn_text {
@@ -1124,30 +1144,30 @@ impl Agent {
                 self.record(Event::RuntimeContext {
                     turn,
                     text: context,
-                });
+                })?;
             }
-            self.record_claimed_input(input);
+            self.record_claimed_input(input)?;
         }
         for input in step_texts {
             // 外部 steer 带 flow_id，走 User+EntryLinked 同批；内部派生为单条 User。
-            self.record_claimed_input(input);
+            self.record_claimed_input(input)?;
         }
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。
         let mut overflow_retried = false;
         let reply = loop {
             // 请求前最后时机：先按最新账本落主动压缩检查点。
-            self.maybe_compact().await;
+            self.maybe_compact().await?;
 
             // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
             if self.cancel.is_cancelled() {
-                return StepExit::End(self.aborted(String::new()));
+                return Ok(StepExit::End(self.aborted(String::new())));
             }
 
             // 压缩 / 异步准备期间可能又有插队消息：二次取队列（对齐 pi 在
             // prepareNextTurn 之后再 poll 一次 steering），在本次请求前入账。
             for input in self.inbox.drain_steps() {
-                self.record_user_input(input);
+                self.record_user_input(input)?;
             }
 
             // 每次请求前钩子：可换系统提示 / 选项 / 模型 / 工具集。
@@ -1157,7 +1177,7 @@ impl Agent {
             }
 
             // 工具集相对上次请求有增删时，先落变更声明，再投影，保证本次上下文可见。
-            self.announce_tool_changes(turn, step);
+            self.announce_tool_changes(turn, step)?;
 
             // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
             // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
@@ -1189,7 +1209,7 @@ impl Agent {
                 Ok(reply) => break reply,
                 // 取消不是模型故障：记中止并退出，不写 TurnFailed。
                 Err(error) if error.code == ErrorCode::Aborted => {
-                    return StepExit::End(self.aborted(String::new()));
+                    return Ok(StepExit::End(self.aborted(String::new())));
                 }
                 Err(error) if error.code == ErrorCode::ContextTooLong && !overflow_retried => {
                     overflow_retried = true;
@@ -1198,25 +1218,25 @@ impl Agent {
                         .compact_on_overflow(&self.ledger, &self.cancel)
                         .await;
                     if self.cancel.is_cancelled() {
-                        return StepExit::End(self.aborted(String::new()));
+                        return Ok(StepExit::End(self.aborted(String::new())));
                     }
                     if let Some((up_to_seq, summary)) = checkpoint {
-                        self.record(Event::Compaction { up_to_seq, summary });
+                        self.record(Event::Compaction { up_to_seq, summary })?;
                         continue;
                     }
                     // 压缩器不支持 / 无法再压：按普通失败结束，不无限重试。
-                    return StepExit::End(RunOutcome::Failed {
+                    return Ok(StepExit::End(RunOutcome::Failed {
                         code: error.code,
                         message: error.message,
-                    });
+                    }));
                 }
                 Err(error) => {
                     // 请求错不伪装成工具结果：到顶 / 不可重试即结束本轮；
                     // 失败原因由 run 统一落成 TurnEnded::Failed。
-                    return StepExit::End(RunOutcome::Failed {
+                    return Ok(StepExit::End(RunOutcome::Failed {
                         code: error.code,
                         message: error.message,
-                    });
+                    }));
                 }
             }
         };
@@ -1227,11 +1247,13 @@ impl Agent {
             calls: reply.calls.clone(),
             stop: reply.stop,
             reasoning: reply.reasoning.clone(),
-        });
+        })?;
 
         // 流出阶段被中止：不执行工具，直接结束本轮。
         if reply.stop == Stop::Aborted {
-            return StepExit::End(self.aborted(reply.text.clone().unwrap_or_default()));
+            return Ok(StepExit::End(
+                self.aborted(reply.text.clone().unwrap_or_default()),
+            ));
         }
 
         // 模型没有调工具：默认停；判官可注入下一步内容，或要求一次性裸续步。
@@ -1242,25 +1264,25 @@ impl Agent {
                 for text in decision.inject_steps {
                     self.inbox.push_step(text);
                 }
-                return StepExit::Continue(StepInfo {
+                return Ok(StepExit::Continue(StepInfo {
                     turn,
                     step,
                     reply,
                     tool_results: Vec::new(),
-                });
+                }));
             }
 
             if decision.continue_once && !*bare_continue_used {
                 *bare_continue_used = true;
-                return StepExit::Continue(StepInfo {
+                return Ok(StepExit::Continue(StepInfo {
                     turn,
                     step,
                     reply,
                     tool_results: Vec::new(),
-                });
+                }));
             }
 
-            return StepExit::End(RunOutcome::Completed);
+            return Ok(StepExit::End(RunOutcome::Completed));
         }
 
         // 有工具调用：按执行模式闭合批次，并聚合终止标记、附加上下文与 step 事实。
@@ -1292,7 +1314,7 @@ impl Agent {
                         Ok(()) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
-                            });
+                            })?;
                             let ran = self.run_tool_threaded(turn, step, call).await;
                             self.hook.after(call, ran)
                         }
@@ -1303,7 +1325,7 @@ impl Agent {
                         &mut all_terminate,
                         &mut contexts,
                         &mut tool_results,
-                    );
+                    )?;
                 }
             }
             ToolExecutionMode::Parallel => {
@@ -1316,7 +1338,7 @@ impl Agent {
                         Ok(()) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
-                            });
+                            })?;
                             prepared.push((call.clone(), None));
                         }
                     }
@@ -1349,7 +1371,7 @@ impl Agent {
                         &mut all_terminate,
                         &mut contexts,
                         &mut tool_results,
-                    );
+                    )?;
                 }
             }
         }
@@ -1361,7 +1383,9 @@ impl Agent {
 
         // 批次执行期间收到取消：剩余调用已补闭合结果，不再发起下一次模型请求。
         if self.cancel.is_cancelled() {
-            return StepExit::End(self.aborted(reply.text.clone().unwrap_or_default()));
+            return Ok(StepExit::End(
+                self.aborted(reply.text.clone().unwrap_or_default()),
+            ));
         }
 
         let info = StepInfo {
@@ -1375,22 +1399,22 @@ impl Agent {
         if let Some(decision) = self.hooks.after_tool_batch(&info).await {
             // 显式结束优先：工具结果已落账，但不再回灌模型。
             if decision.end_turn {
-                return StepExit::End(RunOutcome::Completed);
+                return Ok(StepExit::End(RunOutcome::Completed));
             }
             if !decision.inject_steps.is_empty() {
                 for text in decision.inject_steps {
                     self.inbox.push_step(text);
                 }
-                return StepExit::Continue(info);
+                return Ok(StepExit::Continue(info));
             }
         }
 
         // 对齐 pi：一批调用全部要求 terminate 才结束本轮；否则结果回灌，进入下一步。
         if all_terminate {
-            return StepExit::End(RunOutcome::Completed);
+            return Ok(StepExit::End(RunOutcome::Completed));
         }
 
-        StepExit::Continue(info)
+        Ok(StepExit::Continue(info))
     }
 
     /// 单个调用执行前的统一闸门：截断残参、已取消、未知工具、before 钩子。
@@ -1419,7 +1443,7 @@ impl Agent {
         all_terminate: &mut bool,
         contexts: &mut Vec<String>,
         tool_results: &mut Vec<(String, bool, String)>,
-    ) {
+    ) -> std::io::Result<()> {
         if !output.terminate {
             *all_terminate = false;
         }
@@ -1430,8 +1454,9 @@ impl Agent {
             call_id: call_id.to_string(),
             is_error: output.is_error,
             content: output.content.clone(),
-        });
+        })?;
         tool_results.push((call_id.to_string(), output.is_error, output.content.clone()));
+        Ok(())
     }
 
     /// 启动一个同步工具线程；注册表与执行器用 Arc 移入线程，结果经 oneshot 返回。
@@ -1564,11 +1589,11 @@ impl Agent {
     }
 
     /// 检测工具集增删并落一条变更声明；首个请求只建立基线，不把全量工具当“新增”。
-    fn announce_tool_changes(&mut self, turn: u64, step: u64) {
+    fn announce_tool_changes(&mut self, turn: u64, step: u64) -> std::io::Result<()> {
         let current: BTreeSet<String> = self.tools.names().into_iter().collect();
         let Some(previous) = self.announced_tools.clone() else {
             self.announced_tools = Some(current);
-            return;
+            return Ok(());
         };
 
         let added: Vec<String> = current.difference(&previous).cloned().collect();
@@ -1579,26 +1604,28 @@ impl Agent {
                 step,
                 added,
                 removed,
-            });
+            })?;
         }
         self.announced_tools = Some(current);
+        Ok(())
     }
 
     /// 按压缩策略落一个检查点；策略自身需保证已压缩过的区间不重复落。
-    async fn maybe_compact(&mut self) {
+    async fn maybe_compact(&mut self) -> std::io::Result<()> {
         let checkpoint = self
             .compactor
             .maybe_compact(&self.ledger, &self.cancel)
             .await;
         if let Some((up_to_seq, summary)) = checkpoint {
-            self.record(Event::Compaction { up_to_seq, summary });
+            self.record(Event::Compaction { up_to_seq, summary })?;
         }
+        Ok(())
     }
 
     /// 崩溃 / 重启恢复：重放账本，给每个没有结果的工具调用补闭合错误结果，
     /// 给打开轮中未结束的步补 `StepEnded`，并给没有结束事件的打开轮补
     /// `Interrupted`。幂等。
-    pub fn recover_open_calls(&mut self) {
+    pub fn recover_open_calls(&mut self) -> std::io::Result<()> {
         let mut order = Vec::new();
         let mut started = HashSet::new();
         let mut answered = HashSet::new();
@@ -1669,20 +1696,80 @@ impl Agent {
                 call_id,
                 is_error: true,
                 content: format!("[{code}] {message}"),
-            });
+            })?;
         }
 
         // 工具结果先闭合，再补步边界，最后结束崩溃时仍打开的轮次。顺序对齐 DSH
         // step/end 的 finally 先于 turn/end 的外层 finally（agent.ts:373-375,407-410，
         // 参考源码 HEAD d87fa15）。
         if let Some((turn, step)) = open_step {
-            self.record(Event::StepEnded { turn, step });
+            self.record(Event::StepEnded { turn, step })?;
         }
         if let Some(turn) = open_turn {
             self.record(Event::TurnEnded {
                 turn,
                 reason: TurnEnd::Interrupted,
-            });
+            })?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ModelError, ModelStream};
+
+    struct UnusedModel;
+
+    impl Model for UnusedModel {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a ModelRequest,
+            _cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            unreachable!("账本在提交用户输入前失败，不应调用模型")
+        }
+    }
+
+    #[tokio::test]
+    async fn ledger_write_failure_ends_run_and_poisons_later_appends() {
+        let mut agent = Agent::new(Box::new(UnusedModel));
+        let submission_id = agent
+            .enqueue(Turn::new("已持久入队").request_id("durable-before-failure"))
+            .unwrap();
+        agent.ledger.fail_next_append_for_test();
+
+        let outcome = agent.run_pending().await;
+        match outcome {
+            RunOutcome::Failed { code, message } => {
+                assert_eq!(code, ErrorCode::Server);
+                assert!(message.contains("账本持久化失败"), "{message}");
+            }
+            other => panic!("认领写盘失败应结束本次驱动，实际为 {other:?}"),
+        }
+        assert_eq!(
+            agent.ledger.records().len(),
+            1,
+            "只有失败前的 Submitted 可发布"
+        );
+        assert_eq!(
+            agent.flow.turn,
+            vec![submission_id],
+            "认领失败后仍保持 Queued"
+        );
+        assert!(
+            matches!(
+                agent.flow.submissions[&submission_id].status,
+                crate::inbox_flow::FlowStatus::Queued
+            ),
+            "不能把未落盘的 Claimed 当成当前状态"
+        );
+
+        let error = agent
+            .enqueue(Turn::new("再次写入"))
+            .expect_err("首次失败后必须拒绝后续追加");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.to_string().contains("此前写入失败"));
     }
 }

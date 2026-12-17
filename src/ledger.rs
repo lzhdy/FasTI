@@ -158,6 +158,10 @@ pub struct Ledger {
     active_turn_start: Option<usize>,
     /// 追加文件句柄；`None` 是纯内存账本（单元测试用）。
     sink: Option<BufWriter<std::fs::File>>,
+    /// 首次写入失败后置位；此后拒绝所有追加，避免调用方把不确定的落盘状态当成成功。
+    poisoned: Option<String>,
+    #[cfg(test)]
+    fail_next_append: Option<std::io::Error>,
     /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存账本为 `None`。
     _lock: Option<File>,
     /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
@@ -268,6 +272,9 @@ impl Ledger {
             user_turn_start: HashMap::new(),
             active_turn_start: None,
             sink: Some(BufWriter::new(file)),
+            poisoned: None,
+            #[cfg(test)]
+            fail_next_append: None,
             _lock: Some(lock),
             run_id: run_id.into(),
         };
@@ -275,10 +282,27 @@ impl Ledger {
         Ok(ledger)
     }
 
+    /// 兼容测试 / 内存调用的追加入口；文件写入失败时 panic。生产 Agent 路径使用
+    /// [`Self::try_append`] / [`Self::try_append_batch`] 处理致命存储错误。
     pub fn append(&mut self, event: Event) -> u64 {
         self.append_batch(vec![event])
             .pop()
             .expect("单事件批次必返回其序号")
+    }
+
+    /// 同 [`Self::append`]，文件写入失败时 panic；新代码应优先使用 fallible 版本。
+    pub fn append_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
+        self.try_append_batch(events)
+            .expect("账本追加 / flush / fsync 失败")
+    }
+
+    pub fn try_append(&mut self, event: Event) -> std::io::Result<u64> {
+        Ok(self.try_append_batch(vec![event])?[0])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_append_for_test(&mut self) {
+        self.fail_next_append = Some(std::io::Error::other("注入的账本写盘失败"));
     }
 
     /// 把多个事件作为一个持久批次追加：连续序号、全部写完后只 flush + fsync 一次。
@@ -287,33 +311,55 @@ impl Ledger {
     /// 消除两次逐事件 fsync 之间“只留下 User、没有关联”的应用层崩溃窗口。
     /// 注意这不是关系数据库事务：跨步骤的认领 / 结算配对仍靠上层幂等恢复，
     /// 完整多对象原子提交留待 SQLite 事务（见问题 004；pi durable 由存储事务统一提交）。
-    pub fn append_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
-        let mut seqs = Vec::with_capacity(events.len());
+    ///
+    /// 任一步写盘 / flush / fsync 失败都会毒化账本：不发布本批 records，后续追加直接
+    /// 返回错误。失败时操作系统实际保存了多少前缀并不确定，因此不能继续把内存状态
+    /// 当成已持久事实；重开时只接受完整且序号严格递增的前缀。
+    pub fn try_append_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+        if let Some(reason) = &self.poisoned {
+            return Err(std::io::Error::other(format!(
+                "账本此前写入失败，已停止追加：{reason}"
+            )));
+        }
+        #[cfg(test)]
+        if let Some(error) = self.fail_next_append.take() {
+            self.poisoned = Some(error.to_string());
+            return Err(error);
+        }
 
-        if let Some(writer) = self.sink.as_mut() {
-            for event in &events {
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                let line: JournalLine<&Event> = JournalLine {
-                    v: JOURNAL_VERSION,
-                    seq,
-                    ts_ms: now_ms(),
-                    run: self.run_id.clone(),
-                    event,
-                };
-                // 序列化失败属于程序缺陷；写盘失败按存储致命错误处理，不静默丢账。
-                // 先把整批写入 BufWriter，再统一 flush + fsync；返回即视为整批已持久确认。
-                serde_json::to_writer(writer.by_ref(), &line).expect("账本事件序列化失败");
-                writer.write_all(b"\n").expect("账本追加写盘失败");
-                seqs.push(seq);
+        let mut seqs = Vec::with_capacity(events.len());
+        let write_result: std::io::Result<()> = (|| {
+            if let Some(writer) = self.sink.as_mut() {
+                for event in &events {
+                    let seq = self.next_seq;
+                    self.next_seq += 1;
+                    let line: JournalLine<&Event> = JournalLine {
+                        v: JOURNAL_VERSION,
+                        seq,
+                        ts_ms: now_ms(),
+                        run: self.run_id.clone(),
+                        event,
+                    };
+                    serde_json::to_writer(writer.by_ref(), &line).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })?;
+                    writer.write_all(b"\n")?;
+                    seqs.push(seq);
+                }
+                writer.flush()?;
+                writer.get_ref().sync_all()?;
+            } else {
+                for _ in &events {
+                    seqs.push(self.next_seq);
+                    self.next_seq += 1;
+                }
             }
-            writer.flush().expect("账本 flush 失败");
-            writer.get_ref().sync_all().expect("账本 fsync 失败");
-        } else {
-            for _ in &events {
-                seqs.push(self.next_seq);
-                self.next_seq += 1;
-            }
+            Ok(())
+        })();
+
+        if let Err(error) = write_result {
+            self.poisoned = Some(error.to_string());
+            return Err(error);
         }
 
         let first_new_index = self.records.len();
@@ -323,7 +369,7 @@ impl Ledger {
         for index in first_new_index..self.records.len() {
             self.note_turn_event(index);
         }
-        seqs
+        Ok(seqs)
     }
 
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
