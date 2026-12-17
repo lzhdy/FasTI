@@ -309,9 +309,35 @@ struct Slot {
     started: bool,
     ended: bool,
     id: String,
+    /// 事件里的 `call_id`；单独用于身份一致性检查，不用 `fc_*` item id 冒充。
+    call_id: String,
+    /// Responses 条目的 `fc_*` item id，与执行期 `call_id` 分开保存。
+    provider_item_id: String,
+    /// 同一 output_index 出现多个 item / call 身份时，继续拼接会把不同调用混在一起。
+    identity_conflict: bool,
     name: String,
     text: String,
     arguments: String,
+}
+
+impl Slot {
+    fn bind_identity(current: &mut String, incoming: &str) -> bool {
+        if incoming.is_empty() {
+            return false;
+        }
+        if current.is_empty() {
+            *current = incoming.to_string();
+            false
+        } else {
+            current != incoming
+        }
+    }
+
+    fn observe_tool_ids(&mut self, provider_item_id: &str, call_id: &str) {
+        let item_conflict = Self::bind_identity(&mut self.provider_item_id, provider_item_id);
+        let call_conflict = Self::bind_identity(&mut self.call_id, call_id);
+        self.identity_conflict |= item_conflict || call_conflict;
+    }
 }
 
 /// Responses SSE 事件 → 统一 12 事件的有状态翻译器。
@@ -391,6 +417,10 @@ impl ResponsesTranslator {
                     "reasoning" => slot.kind = Some(SlotKind::Thinking),
                     "function_call" => {
                         slot.kind = Some(SlotKind::Tool);
+                        slot.observe_tool_ids(
+                            item.get("id").and_then(Value::as_str).unwrap_or(""),
+                            item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                        );
                         slot.id = call_id_of(item);
                         slot.name = item
                             .get("name")
@@ -458,6 +488,10 @@ impl ResponsesTranslator {
                 }
                 let slot = self.slot(index);
                 slot.kind.get_or_insert(SlotKind::Tool);
+                slot.observe_tool_ids(
+                    event.get("item_id").and_then(Value::as_str).unwrap_or(""),
+                    "",
+                );
                 Self::start_if_needed(slot, index, &mut events);
                 slot.arguments.push_str(delta);
                 events.push(ModelEvent::ToolCallDelta {
@@ -483,6 +517,11 @@ impl ResponsesTranslator {
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str);
 
+                let identity_conflict = self
+                    .slots
+                    .values()
+                    .any(|slot| slot.kind == Some(SlotKind::Tool) && slot.identity_conflict);
+
                 if matches!(status, "failed" | "cancelled") {
                     let message = response
                         .pointer("/error/message")
@@ -495,6 +534,13 @@ impl ResponsesTranslator {
                     self.error_sent = true;
                     self.terminal = true;
                     events.push(Self::error_event(ErrorCode::Server, message.to_string()));
+                } else if identity_conflict {
+                    self.error_sent = true;
+                    self.terminal = true;
+                    events.push(Self::error_event(
+                        ErrorCode::Server,
+                        "Responses 同一 output_index 对应多个工具调用，拒绝合并".to_string(),
+                    ));
                 } else if kind == "response.incomplete"
                     || (kind == "response.completed" && status == "incomplete")
                 {
@@ -677,6 +723,10 @@ impl ResponsesTranslator {
             }
             "function_call" => {
                 slot.kind.get_or_insert(SlotKind::Tool);
+                slot.observe_tool_ids(
+                    item.get("id").and_then(Value::as_str).unwrap_or(""),
+                    item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                );
                 if let Some(id) = item.get("call_id").and_then(Value::as_str) {
                     if !id.is_empty() {
                         slot.id = id.to_string();
@@ -1160,15 +1210,15 @@ mod tests {
         let mut all = Vec::new();
         all.extend(t.accept(
             &json!({"type":"response.output_item.added","output_index":1,
-            "item":{"type":"function_call","call_id":"c1","name":"count"}}),
+            "item":{"type":"function_call","id":"fc1","call_id":"c1","name":"count"}}),
         ));
-        all.extend(t.accept(&json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"p\":"})));
+        all.extend(t.accept(&json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc1","delta":"{\"p\":"})));
         all.extend(t.accept(
-            &json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"1}"}),
+            &json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc1","delta":"1}"}),
         ));
         all.extend(t.accept(
             &json!({"type":"response.output_item.done","output_index":1,"item":{
-            "type":"function_call","call_id":"c1","name":"count","arguments":"{\"p\":1}"}}),
+            "type":"function_call","id":"fc1","call_id":"c1","name":"count","arguments":"{\"p\":1}"}}),
         ));
         all.extend(t.accept(
             &json!({"type":"response.completed","response":{"status":"completed","usage":{}}}),
@@ -1198,6 +1248,41 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn parallel_tool_calls_without_output_index_are_not_silently_merged() {
+        let mut t = ResponsesTranslator::new();
+        let call = |id: &str, args: &str| {
+            json!({"type":"function_call","id":format!("fc_{id}"),
+                "call_id":format!("call_{id}"),"name":"echo","arguments":args})
+        };
+
+        // 非合规服务端省略所有 output_index，并在两段参数之后才依次发送 done。
+        t.accept(&json!({"type":"response.output_item.added","item":call("a","")}));
+        t.accept(&json!({"type":"response.function_call_arguments.delta",
+            "item_id":"fc_a","delta":"{\"text\":\"a\"}"}));
+        t.accept(&json!({"type":"response.output_item.added","item":call("b","")}));
+        t.accept(&json!({"type":"response.function_call_arguments.delta",
+            "item_id":"fc_b","delta":"{\"text\":\"b\"}"}));
+        t.accept(&json!({"type":"response.output_item.done","item":call("a",r#"{"text":"a"}"#)}));
+        t.accept(&json!({"type":"response.output_item.done","item":call("b",r#"{"text":"b"}"#)}));
+        let events = t.accept(&json!({
+            "type":"response.completed",
+            "response":{"status":"completed","usage":{}}
+        }));
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelEvent::Error {
+                error: ModelError { code: ErrorCode::Server, message, .. },
+                ..
+            } if message.contains("output_index")
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Done { .. })));
+        assert!(t.finish().is_empty());
     }
 
     #[test]
