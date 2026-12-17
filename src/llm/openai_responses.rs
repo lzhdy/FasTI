@@ -583,7 +583,7 @@ impl ResponsesTranslator {
                         self.error_sent = true;
                         self.terminal = true;
                         events.push(Self::error_event(
-                            ErrorCode::Server,
+                            ErrorCode::Unknown,
                             format!("Response 未完成: {}", incomplete_reason.unwrap_or("无原因")),
                         ));
                     }
@@ -1487,6 +1487,40 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn non_length_incomplete_reasons_are_non_retryable_errors() {
+        for reason in ["content_filter", "max_time_limit"] {
+            let mut t = ResponsesTranslator::new();
+            t.accept(&json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": "半截"
+            }));
+            let events = t.accept(&json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": reason}
+                }
+            }));
+
+            let error = events
+                .iter()
+                .find_map(|event| match event {
+                    ModelEvent::Error { error, .. } => Some(error),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{reason} 必须产生错误，实际事件：{events:?}"));
+            assert_eq!(error.code, ErrorCode::Unknown, "原因：{reason}");
+            assert!(!error.code.retryable(), "原因：{reason} 不应退避重试");
+            assert!(error.message.contains(reason));
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, ModelEvent::Done { .. })));
+            assert!(t.finish().is_empty());
+        }
     }
 
     #[test]
