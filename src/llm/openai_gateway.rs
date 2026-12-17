@@ -74,8 +74,8 @@ mod tests {
     use crate::llm::driver::HttpChatModel;
     use crate::llm::transport::{HttpTransport, WireResponse};
     use crate::ports::{CancelToken, Model};
-    use crate::types::{DoneReason, ErrorCode, ErrorTerm, ModelEvent, Msg};
-    use futures_util::stream;
+    use crate::types::{DoneReason, ErrorCode, ErrorTerm, ModelError, ModelEvent, Msg};
+    use futures_util::{stream, StreamExt};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -89,6 +89,9 @@ mod tests {
             chunks: Vec<Vec<u8>>,
         },
         Connect(ModelError),
+        PendingConnect,
+        PendingResponse,
+        PendingErrorBody,
     }
 
     struct ScriptedTransport {
@@ -102,8 +105,20 @@ mod tests {
         async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError> {
             self.sent_bodies.borrow_mut().push(request.body);
             self.sent_headers.borrow_mut().push(request.headers);
-            match self.scripts.borrow_mut().remove(0) {
+            let script = self.scripts.borrow_mut().remove(0);
+            match script {
                 Script::Connect(error) => Err(error),
+                Script::PendingConnect => std::future::pending().await,
+                Script::PendingResponse => Ok(WireResponse {
+                    status: 200,
+                    retry_after_ms: None,
+                    body: Box::pin(stream::pending()),
+                }),
+                Script::PendingErrorBody => Ok(WireResponse {
+                    status: 429,
+                    retry_after_ms: None,
+                    body: Box::pin(stream::pending()),
+                }),
                 Script::Response {
                     status,
                     retry_after_ms,
@@ -203,6 +218,52 @@ mod tests {
             .find(|(k, _)| k == "authorization")
             .map(|(_, v)| v.clone());
         assert_eq!(auth.as_deref(), Some("Bearer k"));
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_pending_network_phases() {
+        let cases = [
+            ("connect", Script::PendingConnect, false),
+            ("response body", Script::PendingResponse, true),
+            ("error body", Script::PendingErrorBody, false),
+        ];
+        for (pending_name, pending, expects_start) in cases {
+            let (model, _, _) = model_with(vec![pending], Some("k"));
+            let request = request();
+            let cancel = CancelToken::default();
+            let mut stream = model.stream(&request, &cancel).expect("应有流");
+
+            if expects_start {
+                let start = stream.next().await.expect("应有 Start");
+                assert!(matches!(start, ModelEvent::Start));
+            }
+
+            let next = stream.next();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let cancel_later = async {
+                    tokio::task::yield_now().await;
+                    cancel.cancel();
+                };
+                let (event, ()) = tokio::join!(next, cancel_later);
+                event
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{pending_name} 等待期间取消应及时唤醒"));
+
+            assert!(
+                matches!(
+                    outcome,
+                    Some(ModelEvent::Error {
+                        term: ErrorTerm::Aborted,
+                        error: ModelError {
+                            code: ErrorCode::Aborted,
+                            ..
+                        }
+                    })
+                ),
+                "{pending_name} 应返回 Aborted，实际 {outcome:?}"
+            );
+        }
     }
 
     #[tokio::test]

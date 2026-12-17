@@ -125,10 +125,12 @@ async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelT
     let mut bytes = Vec::new();
     let drain = async {
         while bytes.len() < ERROR_BODY_LIMIT {
-            if cancel.is_cancelled() {
-                return;
-            }
-            match body.next().await {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                chunk = body.next() => chunk,
+            };
+            match next_chunk {
                 Some(Ok(chunk)) => {
                     let remaining = ERROR_BODY_LIMIT - bytes.len();
                     let take = chunk.len().min(remaining);
@@ -176,26 +178,41 @@ async fn step<'a, D: FrameDecoder, T: HttpTransport>(
                     m.out.push_back(aborted_event());
                     m.phase = Phase::Ended;
                 } else {
-                    match m.transport.send(wire).await {
-                        Err(error) => {
+                    let send = m.transport.send(wire);
+                    tokio::pin!(send);
+                    let sent = tokio::select! {
+                        biased;
+                        _ = m.cancel.cancelled() => None,
+                        result = &mut send => Some(result),
+                    };
+                    match sent {
+                        None => {
+                            m.out.push_back(aborted_event());
+                            m.phase = Phase::Ended;
+                        }
+                        Some(Err(error)) => {
                             // Start 之前：建连 / 超时类错误，恢复层可重试。
                             m.out.push_back(error_event(error));
                             m.phase = Phase::Ended;
                         }
-                        Ok(response) if !(200..300).contains(&response.status) => {
+                        Some(Ok(response)) if !(200..300).contains(&response.status) => {
                             let code =
                                 classify_http_error(response.status, response.body, m.cancel).await;
-                            let mut error = ModelError::new(
-                                code,
-                                format!("模型网关返回 HTTP {}", response.status),
-                            );
-                            if let Some(wait_ms) = response.retry_after_ms {
-                                error = error.with_retry_after(wait_ms);
+                            if code == ErrorCode::Aborted {
+                                m.out.push_back(aborted_event());
+                            } else {
+                                let mut error = ModelError::new(
+                                    code,
+                                    format!("模型网关返回 HTTP {}", response.status),
+                                );
+                                if let Some(wait_ms) = response.retry_after_ms {
+                                    error = error.with_retry_after(wait_ms);
+                                }
+                                m.out.push_back(error_event(error));
                             }
-                            m.out.push_back(error_event(error));
                             m.phase = Phase::Ended;
                         }
-                        Ok(response) => {
+                        Some(Ok(response)) => {
                             // 响应头成功才算“开始出流”，先发整体 Start。
                             m.out.push_back(ModelEvent::Start);
                             m.phase = Phase::Reading(response.body);
@@ -215,7 +232,17 @@ async fn step<'a, D: FrameDecoder, T: HttpTransport>(
                     return m.out.pop_front().map(|e| (e, m));
                 }
 
-                match body.next().await {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = m.cancel.cancelled() => {
+                        m.out.push_back(aborted_event());
+                        m.phase = Phase::Ended;
+                        return m.out.pop_front().map(|e| (e, m));
+                    }
+                    chunk = body.next() => chunk,
+                };
+
+                match next_chunk {
                     None => {
                         // 连接关闭：冲出最后一个无换行帧，再让协议兜底收尾（幂等）。
                         if let Some(last) = m.framer.finish() {

@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::Stream;
+use tokio::sync::watch;
 
 use crate::inbox_flow::InboxFlow;
 use crate::ledger::{Event, Ledger, TurnHistory};
@@ -352,7 +352,8 @@ impl Compactor for NoCompaction {
 #[derive(Clone)]
 pub struct CancelToken {
     /// 本令牌自身的取消状态；`u8::MAX` 表示未取消，其余取值与 [`CancelSource`] 对应。
-    state: Arc<AtomicU8>,
+    /// watch 同时给异步等待者提供唤醒，状态仍是唯一事实来源。
+    state: Arc<watch::Sender<u8>>,
     /// 外层（父任务 / 会话 / 宿主）取消源。父取消对子令牌单向级联；
     /// 子令牌自身的取消或复位都不影响父。
     parent: Option<Arc<CancelToken>>,
@@ -363,7 +364,7 @@ const NOT_CANCELLED: u8 = u8::MAX;
 impl Default for CancelToken {
     fn default() -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(NOT_CANCELLED)),
+            state: Arc::new(watch::channel(NOT_CANCELLED).0),
             parent: None,
         }
     }
@@ -373,7 +374,7 @@ impl CancelToken {
     /// 派生一个子取消令牌：父令牌取消会级联到它，子令牌自身的取消 / 复位不影响父。
     pub fn child(&self) -> CancelToken {
         CancelToken {
-            state: Arc::new(AtomicU8::new(NOT_CANCELLED)),
+            state: Arc::new(watch::channel(NOT_CANCELLED).0),
             parent: Some(Arc::new(self.clone())),
         }
     }
@@ -385,16 +386,37 @@ impl CancelToken {
 
     /// 以指定来源取消（父任务 / 宿主销毁 / 钩子）；只写本令牌自身，不向父传播。
     pub fn cancel_by(&self, source: CancelSource) {
-        self.state.store(source as u8, Ordering::SeqCst);
+        self.state.send_replace(source as u8);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        if self.state.load(Ordering::SeqCst) != NOT_CANCELLED {
+        if *self.state.borrow() != NOT_CANCELLED {
             return true;
         }
         self.parent
             .as_ref()
             .is_some_and(|parent| parent.is_cancelled())
+    }
+
+    /// 异步等待本令牌或任一父层取消。先订阅整条父链再检查状态，避免“检查后、
+    /// 睡眠前”的取消丢失；单纯 reset 会唤醒循环，但未取消时继续等待。
+    pub async fn cancelled(&self) {
+        let mut receivers = Vec::new();
+        let mut current = Some(self);
+        while let Some(token) = current {
+            receivers.push(token.state.subscribe());
+            current = token.parent.as_deref();
+        }
+
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let changes = receivers
+                .iter_mut()
+                .map(|receiver| Box::pin(receiver.changed()));
+            let _ = futures_util::future::select_all(changes).await;
+        }
     }
 
     /// 取消来源；父层取消是更根本的原因，优先于子层自身来源。均未取消时为 `None`。
@@ -404,7 +426,7 @@ impl CancelToken {
                 return Some(source);
             }
         }
-        Self::decode(self.state.load(Ordering::SeqCst))
+        Self::decode(*self.state.borrow())
     }
 
     /// 清除本令牌自身的取消标记，不影响父令牌。
@@ -412,7 +434,7 @@ impl CancelToken {
     /// 仅供内核在一次新的驱动开始时重建易失的“本次运行”取消层（等价于 pi 为每次
     /// invocation 新建 controller）；不对宿主暴露，避免误清父任务 / 销毁信号。
     pub(crate) fn reset_local(&self) {
-        self.state.store(NOT_CANCELLED, Ordering::SeqCst);
+        self.state.send_replace(NOT_CANCELLED);
     }
 
     fn decode(value: u8) -> Option<CancelSource> {
@@ -640,3 +662,23 @@ pub struct NoHooks;
 
 #[async_trait::async_trait(?Send)]
 impl TurnHooks for NoHooks {}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn cancelled_wait_wakes_from_parent() {
+        let parent = CancelToken::default();
+        let child = parent.child();
+        let mut waiting = Box::pin(child.cancelled());
+
+        assert!(waiting.as_mut().now_or_never().is_none());
+        parent.cancel_by(CancelSource::Disposed);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("父层取消应唤醒子令牌等待");
+        assert_eq!(child.source(), Some(CancelSource::Disposed));
+    }
+}
