@@ -82,12 +82,25 @@ pub trait HttpTransport {
     async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError>;
 }
 
-/// 解析 `Retry-After`：数字按秒，HTTP-date 按与当前时间的差值换算。
-/// 已过期的日期返回 0；无法解析或秒数乘 1000 溢出时返回 `None`。
+/// 解析 `Retry-After`：数字按秒（允许小数与负数），HTTP-date 按与当前时间的差值换算。
+/// 已过期的日期和非正秒数返回 0；无法解析或秒数乘 1000 溢出时返回 `None`。
 pub fn retry_after_ms(value: &str) -> Option<u64> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {
         return secs.checked_mul(1000);
+    }
+    if let Ok(secs) = value.parse::<f64>() {
+        if !secs.is_finite() {
+            return None;
+        }
+        if secs <= 0.0 {
+            return Some(0);
+        }
+        let delay_ms = secs * 1000.0;
+        if !delay_ms.is_finite() || delay_ms >= u64::MAX as f64 {
+            return None;
+        }
+        return Some(delay_ms.ceil() as u64);
     }
 
     let retry_at = httpdate::parse_http_date(value).ok()?;
@@ -173,6 +186,8 @@ mod tests {
     fn parses_retry_delay_headers_with_millisecond_precedence() {
         assert_eq!(retry_after_ms("30"), Some(30_000));
         assert_eq!(retry_after_ms(" 2 "), Some(2_000));
+        assert_eq!(retry_after_ms("1.5"), Some(1_500));
+        assert_eq!(retry_after_ms("-1"), Some(0));
         assert_eq!(server_retry_delay_ms(Some("250"), Some("30")), Some(250));
         assert_eq!(server_retry_delay_ms(Some("12.5"), Some("30")), Some(13));
         assert_eq!(server_retry_delay_ms(Some("-1"), Some("30")), Some(0));

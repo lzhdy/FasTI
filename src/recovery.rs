@@ -93,10 +93,10 @@ impl RecoveryPolicy for BoundedRetry {
 
         let attempt = retries_done + 1;
 
-        // 对齐 DSH：正的 Retry-After 不抖动，未超上限原样采用；超过上限不在
-        // 重试层长等，交还错误下游 / 运行时（延迟重排与唤醒归 004、005）。
-        // 未给 Retry-After（或给了 0）时，用指数值乘比例抖动，再封顶。
-        let delay_ms = match error.retry_after_ms.filter(|wait| *wait > 0) {
+        // 对齐 pi：服务端显式给出的 Retry-After（含 0）不抖动，未超上限原样采用；
+        // 超过上限不在重试层长等，交还错误下游 / 运行时（延迟重排与唤醒归 004、005）。
+        // 只有未给 Retry-After 时，才用指数值乘比例抖动，再封顶。
+        let delay_ms = match error.retry_after_ms {
             Some(wait) if wait <= self.cfg.max_delay_ms => wait,
             Some(_) => return RecoveryAction::GiveUp,
             None => {
@@ -390,6 +390,23 @@ mod tests {
             cache_read_tokens: cache_read,
             cache_write_tokens: None,
         }
+    }
+
+    #[test]
+    fn explicit_zero_retry_after_requests_immediate_retry() {
+        let mut policy = BoundedRetry::new(RetryConfig {
+            base_delay_ms: 500,
+            jitter_ratio: 0.0,
+            ..RetryConfig::default()
+        });
+        let error = ModelError::new(ErrorCode::RateLimit, "slow down").with_retry_after(0);
+        assert_eq!(
+            policy.recover(&error, 0),
+            RecoveryAction::Retry {
+                attempt: 1,
+                delay_ms: 0,
+            }
+        );
     }
 
     #[test]
