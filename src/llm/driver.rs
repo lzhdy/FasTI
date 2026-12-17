@@ -116,8 +116,8 @@ fn error_event(error: ModelError) -> ModelEvent {
 
 const ERROR_BODY_LIMIT: usize = 16 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(15);
-// 对齐 pi `utils/retry.ts:7-24` 的通用配额 / 预算 / 账单不可重试模式；
-// 这里只取与具体厂商套餐、活动文案无关的四项，不声称覆盖其全部正则。
+// 对齐 pi `utils/retry.ts:7-42` 的配额 / 预算 / 账单与套餐用量模式；
+// 不声称覆盖所有厂商的结构化错误通道。
 const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
     b"GoUsageLimitError",
     b"FreeUsageLimitError",
@@ -129,6 +129,8 @@ const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
     b"billing",
     b"subscription_sharing_usage_limit_exceeded",
     b"subscription_sharing_workplace_individual_usage_limit_exceeded",
+    b"Monthly Google AI Ultra allowance reached",
+    b"is not available on the Google AI Ultra plan",
 ];
 const ZAI_USAGE_LIMIT_CODE: u64 = 1308;
 // 上下文 / 请求体积溢出的高置信英文模式，出处见 pi `utils/overflow.ts:40-71`。
@@ -178,9 +180,35 @@ const NON_CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"service unavailable",
 ];
 
-fn contains_marker(text: &[u8], marker: &[u8]) -> bool {
+fn find_marker(text: &[u8], marker: &[u8]) -> Option<usize> {
     text.windows(marker.len())
-        .any(|window| window.eq_ignore_ascii_case(marker))
+        .position(|window| window.eq_ignore_ascii_case(marker))
+}
+
+fn contains_marker(text: &[u8], marker: &[u8]) -> bool {
+    find_marker(text, marker).is_some()
+}
+
+const GOOGLE_ULTRA_LIMIT_PREFIXES: &[&[u8]] = &[b"reached your monthly", b"reached today's"];
+const GOOGLE_ULTRA_LIMIT_SUFFIXES: &[&[u8]] = &[b"allowance", b"limit"];
+
+/// pi 将 “reached your monthly/today's ... allowance/limit” 视为 Google Ultra
+/// 长周期用量耗尽；只在同一行内按先后顺序匹配，避免把 JSON 中无关字段拼在一起。
+fn contains_google_ultra_limit(text: &[u8]) -> bool {
+    for prefix in GOOGLE_ULTRA_LIMIT_PREFIXES {
+        let mut rest = text;
+        while let Some(pos) = find_marker(rest, prefix) {
+            rest = &rest[pos + prefix.len()..];
+            let line_end = rest
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+                .unwrap_or(rest.len());
+            if contains_any_marker(&rest[..line_end], GOOGLE_ULTRA_LIMIT_SUFFIXES) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn contains_any_marker(text: &[u8], markers: &[&[u8]]) -> bool {
@@ -196,7 +224,9 @@ fn contains_context_overflow_marker(text: &[u8]) -> bool {
 
 /// 非 2xx 错误体与 OpenAI 风格流内错误共用额度 / 预算 / 账单标记。
 pub(super) fn contains_quota_error_marker(text: &[u8]) -> bool {
-    contains_any_marker(text, QUOTA_ERROR_MARKERS) || contains_zai_usage_limit_code(text)
+    contains_any_marker(text, QUOTA_ERROR_MARKERS)
+        || contains_google_ultra_limit(text)
+        || contains_zai_usage_limit_code(text)
 }
 
 /// 对齐 pi 对 z.ai `"code":1308` / `"code":"1308"` 的识别；允许 JSON 空白，
@@ -479,6 +509,10 @@ mod tests {
             "available balance",
             "subscription_sharing_usage_limit_exceeded",
             "subscription_sharing_workplace_individual_usage_limit_exceeded",
+            "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+            "Monthly Google AI Ultra allowance reached (resets in 1 day).",
+            "gemini-test is not available on the Google AI Ultra plan. Choose another model.",
+            "You've reached today's limit for Google AI Ultra.",
         ] {
             let payload = format!(r#"{{"error":{{"message":"{message}"}}}}"#);
             let body: ByteStream = Box::pin(stream::iter(vec![Ok(payload.into_bytes())]));
