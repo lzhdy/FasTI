@@ -17,11 +17,14 @@
 //! 模型仍在生成的长 turn 中途状态要等本轮结束才刷新，实时进度属未来 SSE / LoopSink。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
-//! `POST /v1/withdraw`（撤回排队）、`POST /v1/cancel`（中止当前运行）。
+//! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
+//! 历史重放）、`POST /v1/withdraw`（撤回排队）、`POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
-//! - 结果字段只含所属轮次的最终纯文本，不含工具调用 / 思考块等结构化片段；无 SSE 流、
-//!   TLS、鉴权、多租户与房间 / actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
+//! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
+//!   步骤 / 工具事实，但不含思考块、多模态与实时增量，且同样在每轮驱动结束后才发布。
+//!   无 SSE 流、TLS、鉴权、多租户与房间 / actor 分流；cancel / withdraw 均为进程内
+//!   易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
@@ -41,11 +44,14 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission};
+use crate::ledger::{Event, TurnHistory};
 use crate::ports::CancelToken;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
+/// request_id → 所属 turn 的完整 events 响应 JSON；与状态表同在驱动结束后发布。
+type ReplayTable = Arc<Mutex<HashMap<String, String>>>;
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
@@ -59,6 +65,7 @@ pub struct HostHandle {
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
     state: StateTable,
+    replays: ReplayTable,
 }
 
 impl HostHandle {
@@ -136,6 +143,7 @@ pub struct Host {
     agent: Agent,
     wake: Arc<Notify>,
     state: StateTable,
+    replays: ReplayTable,
     handle: HostHandle,
 }
 
@@ -144,6 +152,7 @@ impl Host {
     pub fn new(agent: Agent) -> Self {
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
+        let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let handle = HostHandle {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),
@@ -151,11 +160,13 @@ impl Host {
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
             state: state.clone(),
+            replays: replays.clone(),
         };
         Self {
             agent,
             wake,
             state,
+            replays,
             handle,
         }
     }
@@ -174,6 +185,7 @@ impl Host {
             mut agent,
             wake,
             state,
+            replays,
             handle,
         } = self;
 
@@ -187,7 +199,7 @@ impl Host {
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
-                publish_flow(&state, &agent);
+                publish_flow(&state, &replays, &agent);
             }
         });
 
@@ -330,7 +342,22 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         buf.extend_from_slice(&chunk[..n]);
     }
 
-    if let Some(rid) = path.strip_prefix("/v1/submissions/") {
+    if let Some(rest) = path.strip_prefix("/v1/submissions/") {
+        let events_path = rest
+            .strip_suffix("/events")
+            .filter(|rid| !rid.is_empty() && !rid.contains('/'));
+        if let Some(rid) = events_path {
+            if method != "GET" {
+                return respond_json(
+                    &mut sock,
+                    405,
+                    "Method Not Allowed",
+                    &error_json("该路径仅支持 GET"),
+                )
+                .await;
+            }
+            return get_submission_events(&mut sock, &handle, rid).await;
+        }
         if method != "GET" {
             return respond_json(
                 &mut sock,
@@ -340,10 +367,10 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        if rid.is_empty() || rid.contains('/') {
+        if rest.is_empty() || rest.contains('/') {
             return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
         }
-        return get_submission(&mut sock, &handle, rid).await;
+        return get_submission(&mut sock, &handle, rest).await;
     }
 
     if path == "/v1/withdraw" {
@@ -509,6 +536,42 @@ async fn get_submission(
     }
 }
 
+async fn get_submission_events(
+    sock: &mut TcpStream,
+    handle: &HostHandle,
+    request_id: &str,
+) -> std::io::Result<()> {
+    let known = handle
+        .state
+        .lock()
+        .expect("宿主状态锁中毒")
+        .contains_key(request_id);
+    if !known {
+        return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
+    }
+    // 已接收但尚未落账 / 尚未关联 entry_seq 时没有 turn 历史，返回空列表而不是 404：
+    // rid 已被宿主接受，只是还没有可重放事实。
+    let body = handle
+        .replays
+        .lock()
+        .expect("宿主重放锁中毒")
+        .get(request_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "request_id": request_id,
+                "turn": null,
+                "source": null,
+                "mode": null,
+                "audience": null,
+                "entry_seq": null,
+                "events": [],
+            })
+            .to_string()
+        });
+    respond_json(sock, 200, "OK", &body).await
+}
+
 /// POST 接收后、内核落账前的临时状态；驱动投影发布后即被权威结果覆盖。
 fn accepted_json(request_id: &str) -> String {
     serde_json::json!({
@@ -526,21 +589,23 @@ fn accepted_json(request_id: &str) -> String {
 
 /// 每轮驱动结束后把收件箱投影全量发布到状态表（第一版 O(提交总数)，
 /// 提交量增大后改为经 LoopSink 增量更新）。fold 失败时保留上一份快照，不杀驱动。
-fn publish_flow(state: &StateTable, agent: &Agent) {
+fn publish_flow(state: &StateTable, replays: &ReplayTable, agent: &Agent) {
     let Ok(flow) = agent.ledger.inbox_flow() else {
         return;
     };
-    // 一次扫描建立 User 序号→所属 turn 最终回复，避免逐条提交重复扫账本。
-    let replies = agent.ledger.reply_text_by_user_seq();
+    // 一次扫描建立 User 序号→所属 turn 历史，避免逐条提交重复扫账本。
+    let histories = agent.ledger.turn_history_by_user_seq();
     let mut table = state.lock().expect("宿主状态锁中毒");
+    let mut replay_table = replays.lock().expect("宿主重放锁中毒");
     for sub in flow.submissions.values() {
+        let history = sub.entry_seq.and_then(|seq| histories.get(&seq));
         // 仅成功终态返回共享回复；排队 / 运行中 / 撤回 / 中止 / 失败均为 null，
         // 不把中止残文或未完成输出当作该请求的最终结果。
         let result = if matches!(
             sub.status,
             FlowStatus::Settled(SettleOutcome::Answered | SettleOutcome::Done)
         ) {
-            sub.entry_seq.and_then(|seq| replies.get(&seq).cloned())
+            history.and_then(|history| history.text.clone())
         } else {
             None
         };
@@ -548,7 +613,87 @@ fn publish_flow(state: &StateTable, agent: &Agent) {
             sub.request_id.clone(),
             submission_json(sub, result.as_deref()),
         );
+        // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
+        // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
+        if let Some(history) = history {
+            replay_table.insert(sub.request_id.clone(), replay_json(sub, history));
+        }
     }
+}
+
+/// 把 turn 原始记录投影成稳定、精简的 UI 事件；不暴露系统上下文、Inbox 控制事件、
+/// 思考签名 / reasoning 或厂商私有 replay 数据。工具链路统一使用 `call_id`。
+fn replay_json(sub: &FlowSubmission, history: &TurnHistory) -> String {
+    let events: Vec<serde_json::Value> = history
+        .records
+        .iter()
+        .filter_map(|record| {
+            let seq = record.seq;
+            match &record.event {
+                Event::User(text) => Some(serde_json::json!({
+                    "seq": seq, "type": "user", "text": text,
+                })),
+                Event::UserParts { text, .. } => Some(serde_json::json!({
+                    "seq": seq, "type": "user", "text": text,
+                })),
+                Event::Assistant { text, calls, .. } => {
+                    let calls: Vec<serde_json::Value> = calls
+                        .iter()
+                        .map(|call| {
+                            serde_json::json!({
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            })
+                        })
+                        .collect();
+                    Some(serde_json::json!({
+                        "seq": seq,
+                        "type": "assistant",
+                        "text": text,
+                        "calls": calls,
+                    }))
+                }
+                Event::ToolStarted { call_id } => Some(serde_json::json!({
+                    "seq": seq, "type": "tool_started", "call_id": call_id,
+                })),
+                Event::ToolResult {
+                    call_id,
+                    is_error,
+                    content,
+                } => Some(serde_json::json!({
+                    "seq": seq,
+                    "type": "tool_result",
+                    "call_id": call_id,
+                    "is_error": is_error,
+                    "content": content,
+                })),
+                Event::StepStarted { step, .. } => Some(serde_json::json!({
+                    "seq": seq, "type": "step_started", "step": step,
+                })),
+                Event::StepEnded { step, .. } => Some(serde_json::json!({
+                    "seq": seq, "type": "step_ended", "step": step,
+                })),
+                Event::TurnEnded { reason, .. } => Some(serde_json::json!({
+                    "seq": seq,
+                    "type": "turn_ended",
+                    "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+                })),
+                _ => None,
+            }
+        })
+        .collect();
+
+    serde_json::json!({
+        "request_id": sub.request_id,
+        "turn": history.turn,
+        "entry_seq": sub.entry_seq,
+        "source": source_name(sub.draft.source),
+        "mode": mode_name(sub.draft.mode),
+        "audience": audience_json(&sub.draft.audience),
+        "events": events,
+    })
+    .to_string()
 }
 
 fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {

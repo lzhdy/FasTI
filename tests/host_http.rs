@@ -123,6 +123,75 @@ impl Model for BlockFirstModel {
     }
 }
 
+struct ToolThenTextModel {
+    calls: Rc<Cell<usize>>,
+}
+
+impl Model for ToolThenTextModel {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        if n == 1 {
+            let call = ToolCall {
+                id: "call-1".to_string(),
+                name: "echo".to_string(),
+                arguments: "{\"text\":\"hi\"}".to_string(),
+                thought_signature: None,
+            };
+            let events = vec![
+                ModelEvent::Start,
+                ModelEvent::ToolCallStart {
+                    index: 0,
+                    id: Some(call.id.clone()),
+                    name: Some(call.name.clone()),
+                },
+                ModelEvent::ToolCallEnd { index: 0, call },
+                ModelEvent::Done {
+                    reason: DoneReason::ToolUse,
+                    usage: None,
+                    replay: vec![],
+                },
+            ];
+            return Ok(stream::iter(events).boxed_local());
+        }
+        let text = "tool done";
+        let events = vec![
+            ModelEvent::Start,
+            ModelEvent::TextStart { index: 0 },
+            ModelEvent::TextDelta {
+                index: 0,
+                delta: text.to_string(),
+            },
+            ModelEvent::TextEnd {
+                index: 0,
+                content: text.to_string(),
+            },
+            ModelEvent::Done {
+                reason: DoneReason::Stop,
+                usage: None,
+                replay: vec![],
+            },
+        ];
+        Ok(stream::iter(events).boxed_local())
+    }
+}
+
+struct EchoTool;
+
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        Ok(ToolOutput::ok(format!("echo:{arguments}")))
+    }
+}
+
 async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!(
@@ -397,6 +466,55 @@ async fn cancel_aborts_running_turn_and_next_submission_runs_after_reset() {
             let mut buf = String::new();
             sock.read_to_string(&mut buf).await.unwrap();
             assert!(buf.starts_with("HTTP/1.1 405"), "{buf}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn submission_events_replay_tool_chain_with_call_id() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(ToolThenTextModel {
+                calls: calls.clone(),
+            }))
+            .tool(Box::new(EchoTool));
+            let port = spawn_agent(agent).await;
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"调用工具","request_id":"trace-1","source":"voice","audience":"all"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+            let answered = wait_status(port, "trace-1", "answered").await;
+            assert!(answered.contains("\"result\":\"tool done\""), "{answered}");
+            assert_eq!(calls.get(), 2);
+
+            let (status, body) = get_json(port, "/v1/submissions/trace-1/events").await;
+            assert_eq!(status, 200, "body={body}");
+            assert!(body.contains("\"request_id\":\"trace-1\""), "{body}");
+            assert!(body.contains("\"turn\":1"), "{body}");
+            assert!(body.contains("\"source\":\"voice\""), "{body}");
+            assert!(body.contains("\"audience\":\"all\""), "{body}");
+            assert!(body.contains("\"type\":\"step_started\""), "{body}");
+            assert!(body.contains("\"type\":\"assistant\""), "{body}");
+            assert!(
+                body.contains("\"call_id\":\"call-1\"") && body.contains("\"name\":\"echo\""),
+                "助手调用应保留 call_id 与工具名：{body}"
+            );
+            assert!(body.contains("\"type\":\"tool_started\""), "{body}");
+            assert!(
+                body.contains("\"type\":\"tool_result\"")
+                    && body.contains("\"is_error\":false")
+                    && body.contains("echo:"),
+                "工具结果应按同一 call_id 回放：{body}"
+            );
+            assert!(body.contains("\"type\":\"turn_ended\""), "{body}");
+
+            let (status, _) = get_json(port, "/v1/submissions/no-such-rid/events").await;
+            assert_eq!(status, 404);
         })
         .await;
 }

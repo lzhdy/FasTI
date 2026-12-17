@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,39 @@ pub enum Event {
 pub struct Record {
     pub seq: u64,
     pub event: Event,
+}
+
+/// 某条用户入账所属 turn 的只读历史切片（含 turn 边界内的原始账本记录）。
+///
+/// 同一 turn 的多条用户输入共享同一份历史；HTTP 等外层可据此投影工具链路，
+/// 不需要给每条 Assistant / Tool 事件硬加 request_id。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnHistory {
+    pub turn: u64,
+    pub text: Option<String>,
+    pub records: Vec<Record>,
+}
+
+/// turn 在账本数组中的半开区间与区间内用户事件序号。
+struct TurnRange {
+    turn: u64,
+    start: usize,
+    end: usize,
+    user_seqs: Vec<u64>,
+}
+
+impl TurnRange {
+    fn final_text(&self, records: &[Record]) -> Option<String> {
+        records[self.start..self.end]
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::Assistant {
+                    text: Some(text), ..
+                } if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+    }
 }
 
 /// 落盘的一行：带格式版本、全局序号、时间与来源运行的事件信封。
@@ -240,53 +274,75 @@ impl Ledger {
     /// 决定（HTTP 宿主只对 answered/done 暴露）。未闭合的末轮同样参与，便于驱动
     /// 结束后的只读投影；调用方应自行确认其结算态。
     pub fn reply_text_by_user_seq(&self) -> HashMap<u64, String> {
-        struct TurnBuf {
-            users: Vec<u64>,
-            text: Option<String>,
-        }
         let mut out = HashMap::new();
-        let mut current: Option<TurnBuf> = None;
-
-        let flush = |buf: Option<TurnBuf>, out: &mut HashMap<u64, String>| {
-            if let Some(buf) = buf {
-                if let Some(text) = buf.text {
-                    for seq in buf.users {
-                        out.insert(seq, text.clone());
-                    }
-                }
+        for range in self.turn_ranges() {
+            let Some(text) = range.final_text(&self.records) else {
+                continue;
+            };
+            for seq in range.user_seqs {
+                out.insert(seq, text.clone());
             }
-        };
+        }
+        out
+    }
 
-        for record in &self.records {
+    /// 建立“用户入账序号 → 所属 turn 历史”的只读映射，供外层重放工具链路。
+    ///
+    /// 与 [`Self::reply_text_by_user_seq`] 使用同一边界扫描；未闭合的末轮也包含。
+    /// 返回原始记录而不是 HTTP JSON，避免把传输格式塞进内核账本。
+    pub fn turn_history_by_user_seq(&self) -> HashMap<u64, Arc<TurnHistory>> {
+        let mut out = HashMap::new();
+        for range in self.turn_ranges() {
+            let text = range.final_text(&self.records);
+            let history = Arc::new(TurnHistory {
+                turn: range.turn,
+                text,
+                records: self.records[range.start..range.end].to_vec(),
+            });
+            for seq in range.user_seqs {
+                out.insert(seq, history.clone());
+            }
+        }
+        out
+    }
+
+    fn turn_ranges(&self) -> Vec<TurnRange> {
+        let mut out = Vec::new();
+        let mut current: Option<TurnRange> = None;
+
+        for (index, record) in self.records.iter().enumerate() {
             match &record.event {
-                Event::TurnStarted { .. } => {
-                    // 异常未闭合就开新一轮：先交出上一轮缓冲，不丢已入账文本。
-                    flush(current.take(), &mut out);
-                    current = Some(TurnBuf {
-                        users: Vec::new(),
-                        text: None,
+                Event::TurnStarted { turn } => {
+                    // 异常未闭合就开新一轮：先交出上一轮，不丢已入账事实。
+                    if let Some(mut previous) = current.take() {
+                        previous.end = index;
+                        out.push(previous);
+                    }
+                    current = Some(TurnRange {
+                        turn: *turn,
+                        start: index,
+                        end: index + 1,
+                        user_seqs: Vec::new(),
                     });
                 }
                 Event::User(_) | Event::UserParts { .. } => {
-                    if let Some(buf) = current.as_mut() {
-                        buf.users.push(record.seq);
-                    }
-                }
-                Event::Assistant {
-                    text: Some(text), ..
-                } if !text.is_empty() => {
-                    // 多步 turn 取最后一条非空文本（末步总结覆盖中间插话）。
-                    if let Some(buf) = current.as_mut() {
-                        buf.text = Some(text.clone());
+                    if let Some(range) = current.as_mut() {
+                        range.user_seqs.push(record.seq);
                     }
                 }
                 Event::TurnEnded { .. } => {
-                    flush(current.take(), &mut out);
+                    if let Some(mut range) = current.take() {
+                        range.end = index + 1;
+                        out.push(range);
+                    }
                 }
                 _ => {}
             }
         }
-        flush(current.take(), &mut out);
+        if let Some(mut range) = current.take() {
+            range.end = self.records.len();
+            out.push(range);
+        }
         out
     }
 
