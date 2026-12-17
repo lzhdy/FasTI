@@ -11,17 +11,23 @@
 //! - HTTP 连接任务只持有可 Clone 的 [`HostHandle`]，经既有易失 [`SteerHandle`] 投递
 //!   [`Turn`] 并 [`tokio::sync::Notify`] 唤醒，不直接碰 `Agent` / 账本。
 //!
+//! 读状态（GET）：连接任务不能跨模型 await 访问被驱动独占的 `Agent`，因此宿主维护一张
+//! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），驱动每轮 `run_pending`
+//! 结束后用 `Ledger::inbox_flow()` 投影按 `request_id` 权威覆盖。GET 是轮询最终一致：
+//! 模型仍在生成的长 turn 中途状态要等本轮结束才刷新，实时进度属未来 SSE / LoopSink。
+//!
 //! 诚实边界（本刀**未做**）：
-//! - 只有 `POST /v1/turns` 写入口；没有 GET 状态 / 结果重放、撤回 / 停止 / steer 专用
-//!   路由、SSE 流、鉴权、TLS、多租户与房间 / actor 分流。
+//! - 有 `POST /v1/turns` 与 `GET /v1/submissions/:request_id`；没有结果文本重放、
+//!   撤回 / 停止 / steer 专用路由、SSE 流、鉴权、TLS、多租户与房间 / actor 分流。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB。
 //! - 未提供可执行 `bin/`；离线脚本模型的可运行装配见 `examples/host_http.rs`。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -30,7 +36,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn};
-use crate::store::{Audience, InputSource, QueueMode};
+use crate::inbox_flow::{FlowStatus, FlowSubmission};
+use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
+
+/// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
+type StateTable = Arc<Mutex<HashMap<String, String>>>;
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
@@ -41,6 +51,7 @@ pub struct HostHandle {
     bus: SteerHandle,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
+    state: StateTable,
 }
 
 impl HostHandle {
@@ -57,6 +68,14 @@ impl HostHandle {
             None => self.generated_id(),
         };
         turn.request_id = Some(request_id.clone());
+        // 先在状态表登记“宿主已接收、尚未落账”，使 POST 后立即 GET 不必等驱动；
+        // 已存在的键（可能已被内核结算）不回退为 accepted，驱动投影随后权威覆盖。
+        {
+            let mut table = self.state.lock().expect("宿主状态锁中毒");
+            table
+                .entry(request_id.clone())
+                .or_insert_with(|| accepted_json(&request_id));
+        }
         // FollowUp 与 Steer 都经同一跨线程 Turn 通道：flush 时按 Turn.mode 落账，
         // 空闲时 FollowUp 也会在本次 drain 作为新 turn 认领（不另造提交通道 / RPC 枚举）。
         self.bus.send(turn);
@@ -83,6 +102,7 @@ impl HostHandle {
 pub struct Host {
     agent: Agent,
     wake: Arc<Notify>,
+    state: StateTable,
     handle: HostHandle,
 }
 
@@ -90,14 +110,17 @@ impl Host {
     /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主。
     pub fn new(agent: Agent) -> Self {
         let wake = Arc::new(Notify::new());
+        let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let handle = HostHandle {
             bus: agent.steer_handle(),
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
+            state: state.clone(),
         };
         Self {
             agent,
             wake,
+            state,
             handle,
         }
     }
@@ -115,6 +138,7 @@ impl Host {
         let Host {
             mut agent,
             wake,
+            state,
             handle,
         } = self;
 
@@ -128,6 +152,7 @@ impl Host {
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
+                publish_flow(&state, &agent);
             }
         });
 
@@ -261,6 +286,22 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         buf.extend_from_slice(&chunk[..n]);
     }
 
+    if let Some(rid) = path.strip_prefix("/v1/submissions/") {
+        if method != "GET" {
+            return respond_json(
+                &mut sock,
+                405,
+                "Method Not Allowed",
+                &error_json("该路径仅支持 GET"),
+            )
+            .await;
+        }
+        if rid.is_empty() || rid.contains('/') {
+            return respond_json(&mut sock, 404, "Not Found", &error_json("未知子资源")).await;
+        }
+        return get_submission(&mut sock, &handle, rid).await;
+    }
+
     if path != "/v1/turns" {
         return respond_json(&mut sock, 404, "Not Found", &error_json("未知路径")).await;
     }
@@ -327,6 +368,99 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let request_id = handle.submit(turn);
     let payload = serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
     respond_json(&mut sock, 202, "Accepted", &payload).await
+}
+
+async fn get_submission(
+    sock: &mut TcpStream,
+    handle: &HostHandle,
+    request_id: &str,
+) -> std::io::Result<()> {
+    // 锁只覆盖 HashMap 查找与 clone，不跨 await；连接任务不接触 Agent。
+    let json = handle
+        .state
+        .lock()
+        .expect("宿主状态锁中毒")
+        .get(request_id)
+        .cloned();
+    match json {
+        Some(body) => respond_json(sock, 200, "OK", &body).await,
+        None => respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await,
+    }
+}
+
+/// POST 接收后、内核落账前的临时状态；驱动投影发布后即被权威结果覆盖。
+fn accepted_json(request_id: &str) -> String {
+    serde_json::json!({
+        "request_id": request_id,
+        "status": "accepted",
+        "detail": "已进入宿主易失通道，等待驱动落账",
+        "entry_seq": null,
+        "source": null,
+        "mode": null,
+        "audience": null,
+    })
+    .to_string()
+}
+
+/// 每轮驱动结束后把收件箱投影全量发布到状态表（第一版 O(提交总数)，
+/// 提交量增大后改为经 LoopSink 增量更新）。fold 失败时保留上一份快照，不杀驱动。
+fn publish_flow(state: &StateTable, agent: &Agent) {
+    let Ok(flow) = agent.ledger.inbox_flow() else {
+        return;
+    };
+    let mut table = state.lock().expect("宿主状态锁中毒");
+    for sub in flow.submissions.values() {
+        table.insert(sub.request_id.clone(), submission_json(sub));
+    }
+}
+
+fn submission_json(sub: &FlowSubmission) -> String {
+    let (status, detail) = match &sub.status {
+        FlowStatus::Queued => ("queued", None),
+        FlowStatus::Claimed { opened: false } => ("claimed", None),
+        FlowStatus::Claimed { opened: true } => ("running", None),
+        FlowStatus::Settled(SettleOutcome::Answered) => ("answered", None),
+        FlowStatus::Settled(SettleOutcome::Done) => ("done", None),
+        FlowStatus::Settled(SettleOutcome::Unanswered { reason }) => {
+            ("unanswered", Some(reason.clone()))
+        }
+    };
+    let draft = &sub.draft;
+    serde_json::json!({
+        "request_id": sub.request_id,
+        "status": status,
+        "detail": detail,
+        "entry_seq": sub.entry_seq,
+        "source": source_name(draft.source),
+        "mode": mode_name(draft.mode),
+        "audience": audience_json(&draft.audience),
+    })
+    .to_string()
+}
+
+fn source_name(source: InputSource) -> &'static str {
+    match source {
+        InputSource::UserText => "user_text",
+        InputSource::Voice => "voice",
+        InputSource::Scheduled => "scheduled",
+        InputSource::Proactive => "proactive",
+        InputSource::System => "system",
+    }
+}
+
+fn mode_name(mode: QueueMode) -> &'static str {
+    match mode {
+        QueueMode::FollowUp => "follow_up",
+        QueueMode::Steer => "steer",
+    }
+}
+
+fn audience_json(audience: &Audience) -> serde_json::Value {
+    match audience {
+        Audience::Default => serde_json::json!("default"),
+        Audience::All => serde_json::json!("all"),
+        Audience::Persona(id) => serde_json::json!({ "persona": id }),
+    }
 }
 
 fn find_body_start(buf: &[u8]) -> Option<usize> {

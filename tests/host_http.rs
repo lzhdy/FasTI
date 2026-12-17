@@ -160,3 +160,80 @@ async fn invalid_source_is_rejected_before_enqueue() {
         })
         .await;
 }
+
+async fn get_json(port: u16, path: &str) -> (u16, String) {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n");
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+async fn wait_status(port: u16, request_id: &str, expected: &str) -> String {
+    let needle = format!("\"status\":\"{expected}\"");
+    for _ in 0..100 {
+        let (status, body) = get_json(port, &format!("/v1/submissions/{request_id}")).await;
+        assert_eq!(status, 200, "查询 {request_id} 应返回 200：{body}");
+        if body.contains(&needle) {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{request_id} 状态未在超时内变为 {expected}");
+}
+
+#[tokio::test]
+async fn get_submission_reports_progress_and_unknown_is_404() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+
+            let (status, _) = get_json(port, "/v1/submissions/does-not-exist").await;
+            assert_eq!(status, 404);
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"查状态","request_id":"g1","source":"voice","audience":{"persona":"p1"}}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+
+            // 落账前可能是 accepted，落账后可能已在队列 / 运行 / 完成；GET 都应能按 rid 命中。
+            let (status, immediate) = get_json(port, "/v1/submissions/g1").await;
+            assert_eq!(status, 200, "body={immediate}");
+            assert!(immediate.contains("g1"), "响应应回显 request_id：{immediate}");
+
+            let answered = wait_status(port, "g1", "answered").await;
+            assert!(
+                !answered.contains("\"entry_seq\":null"),
+                "answered 提交应关联 User entry_seq：{answered}"
+            );
+            assert!(answered.contains("\"source\":\"voice\""), "{answered}");
+            assert!(
+                answered.contains("\"audience\":{\"persona\":\"p1\"}"),
+                "{answered}"
+            );
+
+            // 完成后重复 POST 同一 rid：幂等不重跑，GET 状态不得回退为 accepted。
+            let (status, _) =
+                post_json(port, "/v1/turns", r#"{"text":"重试","request_id":"g1"}"#).await;
+            assert_eq!(status, 202);
+            let again = wait_status(port, "g1", "answered").await;
+            assert!(again.contains("\"status\":\"answered\""), "{again}");
+            assert_eq!(calls.get(), 1);
+        })
+        .await;
+}
