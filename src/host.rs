@@ -12,9 +12,10 @@
 //!   [`Turn`] 并 [`tokio::sync::Notify`] 唤醒，不直接碰 `Agent` / 账本。
 //!
 //! 读状态（GET）：连接任务不能跨模型 await 访问被驱动独占的 `Agent`，因此宿主维护一张
-//! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），驱动每轮 `run_pending`
-//! 结束后用 `Ledger::inbox_flow()` 投影按 `request_id` 权威覆盖。GET 是轮询最终一致：
-//! 模型仍在生成的长 turn 中途状态要等本轮结束才刷新，实时进度属未来 SSE / LoopSink。
+//! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
+//! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered；每轮 `run_pending`
+//! 结束后再用账本投影发布 answered/done、最终 result 与事件历史。GET 仍是轮询只读快照，
+//! 工具 / 助手文本的实时增量属未来 SSE / 事件订阅。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -44,15 +45,38 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
-use crate::inbox_flow::{FlowStatus, FlowSubmission};
+use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, TurnHistory};
-use crate::ports::CancelToken;
+use crate::ports::{CancelToken, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
 /// request_id → 所属 turn 的完整 events 响应 JSON；与状态表同在驱动结束后发布。
 type ReplayTable = Arc<Mutex<HashMap<String, String>>>;
+
+/// 账本收件箱状态变化后的即时发布口。只刷新可直接由投影决定的状态；
+/// answered/done 的 result 与 events 要等 turn 历史可重放后由 `publish_flow` 发布。
+struct HostStatusSink {
+    state: StateTable,
+}
+
+impl LoopSink for HostStatusSink {
+    fn on_inbox_changed(&mut self, flow: &InboxFlow) {
+        let mut table = self.state.lock().expect("宿主状态锁中毒");
+        for sub in flow.submissions.values() {
+            let publish = matches!(
+                &sub.status,
+                FlowStatus::Queued
+                    | FlowStatus::Claimed { .. }
+                    | FlowStatus::Settled(SettleOutcome::Unanswered { .. })
+            );
+            if publish {
+                table.insert(sub.request_id.clone(), submission_json(sub, None));
+            }
+        }
+    }
+}
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
@@ -154,6 +178,9 @@ impl Host {
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
+        let agent = agent.loop_sink(Box::new(HostStatusSink {
+            state: state.clone(),
+        }));
         let handle = HostHandle {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),

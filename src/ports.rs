@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 
+use crate::inbox_flow::InboxFlow;
 use crate::ledger::{Event, Ledger};
 use crate::types::{
     AssistantReply, CallOptions, CancelSource, ModelError, ModelEvent, ModelRequest, Msg, ToolCall,
@@ -256,6 +257,11 @@ pub enum LoopEvent {
 /// loop 编排事件的外发口；默认空实现供无界面运行与测试使用。
 pub trait LoopSink {
     fn on_loop_event(&mut self, _event: &LoopEvent) {}
+
+    /// 收件箱事件已落账并应用到内存投影后回调；可据此发布 queued / claimed /
+    /// running / unanswered 等即时状态。 answered/done 的最终文本与历史仍由
+    /// 外层在 turn 历史可投影后发布，不要求 sink 持有账本。
+    fn on_inbox_changed(&mut self, _flow: &InboxFlow) {}
 }
 
 /// 不消费 loop 事件的空出口。

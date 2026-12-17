@@ -613,7 +613,7 @@ async fn submission_events_page_by_ledger_seq() {
 }
 
 #[tokio::test]
-async fn existing_submission_is_queryable_while_first_run_is_still_blocked() {
+async fn existing_submission_is_visible_and_live_running_while_first_run_blocked() {
     LocalSet::new()
         .run_until(async {
             let calls = Rc::new(Cell::new(0));
@@ -632,10 +632,19 @@ async fn existing_submission_is_queryable_while_first_run_is_still_blocked() {
                 .await
                 .expect("首次模型调用应进入阻塞");
 
-            // run_pending 尚未返回，旧实现此时还没发布状态，会把已落账 rid 报成 404。
+            // run_pending 尚未返回：启动快照保证可查，落账后的 LoopSink 还应实时
+            // 把 queued 推进为 running，并回填 EntryLinked 已持久化的 User 序号。
             let (status, body) = get_json(port, "/v1/submissions/existing-1").await;
             assert_eq!(status, 200, "启动时应立即从账本恢复可读状态：{body}");
             assert!(body.contains("\"request_id\":\"existing-1\""), "{body}");
+            assert!(
+                body.contains("\"status\":\"running\""),
+                "模型执行中应立即显示 running：{body}"
+            );
+            assert!(
+                !body.contains("\"entry_seq\":null"),
+                "开步后应实时关联 User 序号：{body}"
+            );
 
             release.notify_one();
             let answered = wait_status(port, "existing-1", "answered").await;

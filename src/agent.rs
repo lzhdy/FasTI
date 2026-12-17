@@ -597,6 +597,7 @@ impl Agent {
                 self.flow
                     .apply(inbox_event)
                     .expect("收件箱事件违反状态机：内存投影与账本不一致");
+                self.loop_sink.on_inbox_changed(&self.flow);
             }
             self.loop_sink
                 .on_loop_event(&LoopEvent::Recorded { seq, event });
