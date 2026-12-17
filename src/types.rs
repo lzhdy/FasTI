@@ -353,6 +353,8 @@ pub enum TurnEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
     RateLimit,
+    /// HTTP 409；沿用 OpenAI/Anthropic SDK 的通用重试策略，不代表业务冲突可自动解决。
+    Conflict,
     Server,
     Timeout,
     Overloaded,
@@ -371,7 +373,12 @@ impl ErrorCode {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            Self::RateLimit | Self::Server | Self::Timeout | Self::Overloaded | Self::EmptyResponse
+            Self::RateLimit
+                | Self::Conflict
+                | Self::Server
+                | Self::Timeout
+                | Self::Overloaded
+                | Self::EmptyResponse
         )
     }
 
@@ -381,6 +388,7 @@ impl ErrorCode {
             401 => Self::Auth,
             402 | 403 => Self::Quota,
             408 | 504 => Self::Timeout,
+            409 => Self::Conflict,
             413 => Self::ContextTooLong,
             429 => Self::RateLimit,
             529 => Self::Overloaded,
@@ -470,5 +478,19 @@ impl ToolOutput {
     pub fn with_context(mut self, context: impl Into<String>) -> Self {
         self.context = Some(context.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_409_is_classified_conflict_and_retryable() {
+        let code = ErrorCode::from_http(409);
+        let error = ModelError::new(code, "conflict");
+        assert_eq!(code, ErrorCode::Conflict);
+        assert!(code.retryable());
+        assert!(error.should_retry());
     }
 }
