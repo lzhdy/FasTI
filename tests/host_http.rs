@@ -1203,16 +1203,21 @@ async fn head_requests_return_get_metadata_without_content() {
             );
             assert!(stream.ends_with("\r\n\r\n"), "SSE HEAD 不得发送 retry/event 内容：{stream}");
 
-            let assert_date = |raw: &str| {
+            let assert_uncached_response = |raw: &str| {
                 let headers = raw.split_once("\r\n\r\n").map_or(raw, |(heads, _)| heads);
                 let value = header_value(headers, "date");
                 httpdate::parse_http_date(&value)
                     .unwrap_or_else(|_| panic!("响应缺少合法 HTTP Date：{raw}"));
+                assert_eq!(
+                    header_value(headers, "cache-control"),
+                    "no-store",
+                    "会话状态 / 事件不得被共享或私有缓存存储：{raw}"
+                );
             };
-            assert_date(&get);
-            assert_date(&head);
-            assert_date(&events);
-            assert_date(&stream);
+            assert_uncached_response(&get);
+            assert_uncached_response(&head);
+            assert_uncached_response(&events);
+            assert_uncached_response(&stream);
 
             for (target, expected_status) in [
                 ("/v1/submissions/missing", "404"),
@@ -1228,7 +1233,7 @@ async fn head_requests_return_get_metadata_without_content() {
                 .await;
                 assert!(raw.starts_with(&format!("HTTP/1.1 {expected_status}")), "{raw}");
                 assert!(raw.ends_with("\r\n\r\n"), "HEAD 错误响应同样不得带内容：{raw}");
-                assert_date(&raw);
+                assert_uncached_response(&raw);
             }
 
             let wrong_method = raw_http_request(
@@ -1237,7 +1242,7 @@ async fn head_requests_return_get_metadata_without_content() {
             )
             .await;
             assert!(wrong_method.starts_with("HTTP/1.1 405"), "{wrong_method}");
-            assert_date(&wrong_method);
+            assert_uncached_response(&wrong_method);
             let headers = wrong_method.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
             assert!(
                 headers.lines().any(|line| line.trim() == "allow: get, head"),

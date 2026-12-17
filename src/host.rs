@@ -2487,6 +2487,7 @@ where
     let headers = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          date: {date}\r\n\
+         cache-control: no-store\r\n\
          content-type: application/json; charset=utf-8\r\n\
          content-length: {len}\r\n\
          {allow}connection: close\r\n\r\n",
