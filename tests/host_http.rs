@@ -436,6 +436,39 @@ async fn request_framing_is_validated_before_body_json() {
 }
 
 #[tokio::test]
+async fn truncated_content_length_is_rejected_before_body_slice() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let body = r#"{"text":"truncated","request_id":"truncated"}"#;
+            let declared = body.len() + 32;
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = format!(
+                "POST /v1/turns HTTP/1.1\r\n\
+                 host: local\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {declared}\r\n\
+                 connection: close\r\n\r\n\
+                 {body}"
+            );
+            sock.write_all(request.as_bytes()).await.unwrap();
+            // 半关闭写端，让服务端在收满声明长度前读到 EOF。
+            sock.shutdown().await.unwrap();
+
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                .await
+                .expect("服务器不应因越界 panic 而无响应或挂起")
+                .expect("读取截断请求响应失败");
+            let response = String::from_utf8_lossy(&raw);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(response.contains("不完整"), "{response}");
+            assert_eq!(calls.get(), 0, "截断请求不得入队或调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn invalid_source_is_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {

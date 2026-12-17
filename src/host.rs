@@ -873,6 +873,17 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
         buf.extend_from_slice(&chunk[..n]);
     }
+    if buf.len() < body_end {
+        // 对端在声明长度收满前关闭连接。不能把短缓冲区按 body_end 切片，
+        // 也不能把截断 JSON 当成完整请求处理。
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("请求体不完整：连接在收满 Content-Length 前关闭"),
+        )
+        .await;
+    }
 
     if let Some(rest) = path.strip_prefix("/v1/submissions/") {
         let stream_path = rest
