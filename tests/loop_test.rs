@@ -1349,6 +1349,21 @@ async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
 }
 
 #[tokio::test]
+async fn run_pending_on_empty_queue_writes_nothing_and_is_idempotent() {
+    // 调度器 / 唤醒循环可能在没有工作时反复调用 run_pending：不得调模型或追加账本。
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 0);
+    assert!(
+        agent.ledger.records().is_empty(),
+        "空队列驱动只广播内存事件，不写账本"
+    );
+}
+
+#[tokio::test]
 async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();
