@@ -19,7 +19,8 @@
 //! GET 仍是轮询只读快照；单 rid SSE 另推送 ledger/status/done、模型文本 / 思考 /
 //! 工具调用流与工具执行进度。
 //!
-//! 路由：`POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
+//! 路由：`GET|HEAD /v1/ready`（仅供就绪探针查看存储写能力）、
+//! `POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
@@ -36,7 +37,8 @@
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 驱动观察到账本毒化后，新提交 / steer 与撤回返回 503；已发布状态 / events / SSE
 //!   读模型和 cancel 仍可用。故障位只在一次驱动结束后更新，检查前进入通道的请求仍可能
-//!   得到 202；没有健康检查、自动重开或宿主自动退出。
+//!   得到 202。`GET|HEAD /v1/ready` 把该被动故障位暴露为就绪 / 未就绪，200 不是主动磁盘
+//!   写测试；没有独立 liveness、指标、自动重开或宿主自动退出。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
@@ -1412,6 +1414,29 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             &error_json("请求体不完整：连接在收满 Content-Length 前关闭"),
         )
         .await;
+    }
+
+    if path == "/v1/ready" {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        let storage_failed = handle.storage_failed.load(Ordering::Acquire);
+        let (status, reason, body) = if storage_failed {
+            (
+                503,
+                "Service Unavailable",
+                r#"{"status":"not_ready","storage":"poisoned"}"#,
+            )
+        } else {
+            (200, "OK", r#"{"status":"ready","storage":"writable"}"#)
+        };
+        return respond_json(head_request, &mut sock, status, reason, body).await;
     }
 
     if let Some(rest) = path.strip_prefix("/v1/submissions/") {
@@ -2829,6 +2854,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_supports_get_head_and_method_allow() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let host = Host::new(Agent::new(Box::new(UnusedModel)))
+                    .expect("空账本启动投影应合法");
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::task::spawn_local(host.serve(listener));
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"GET /v1/ready HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(response.starts_with("HTTP/1.1 200 OK"), "实际响应：{response}");
+                let (headers, body) = response
+                    .split_once("\r\n\r\n")
+                    .expect("HTTP 响应应含头体分隔");
+                let body: serde_json::Value =
+                    serde_json::from_str(body).expect("就绪响应应为 JSON");
+                assert_eq!(body["status"], "ready");
+                assert_eq!(body["storage"], "writable");
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .expect("响应应有 content-length")
+                    .to_owned();
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"HEAD /v1/ready HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                let (headers, body) = response
+                    .split_once("\r\n\r\n")
+                    .expect("HEAD 响应应含头部结束");
+                assert!(response.starts_with("HTTP/1.1 200 OK"), "实际响应：{response}");
+                assert!(body.is_empty(), "HEAD 不应返回响应体：{response}");
+                assert!(
+                    headers.contains(&format!("content-length: {content_length}\r\n")),
+                    "HEAD 应保留 GET 长度：{response}"
+                );
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"POST /v1/ready HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    response.starts_with("HTTP/1.1 405 Method Not Allowed"),
+                    "实际响应：{response}"
+                );
+                assert!(response.contains("allow: GET, HEAD\r\n"), "实际响应：{response}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn poisoned_ledger_makes_new_writes_503_but_keeps_last_read_model() {
         let local = tokio::task::LocalSet::new();
         local
@@ -2874,6 +2958,18 @@ mod tests {
                     response.starts_with("HTTP/1.1 503 Service Unavailable"),
                     "撤回也必须拒绝：{response}"
                 );
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"GET /v1/ready HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "就绪检查应反映存储毒化：{response}"
+                );
+                assert!(response.contains("\"status\":\"not_ready\""));
+                assert!(response.contains("\"storage\":\"poisoned\""));
 
                 let response = raw_roundtrip(
                     addr,
