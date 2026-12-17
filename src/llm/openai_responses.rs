@@ -327,7 +327,6 @@ pub struct ResponsesTranslator {
     terminal: bool,
     /// 已结束的工具块数量（用于 toolUse 完整性校验）。
     tool_ended: u32,
-    tool_seen: u32,
     /// `response.output_item.done` 中的 reasoning item；暂时缺少加密内容的条目也保留，
     /// 供终态 `response.output` 按 id 补抓，Done 时只交出已有非空加密内容的块。
     reasoning_replay: Vec<crate::types::ReasoningBlock>,
@@ -399,7 +398,6 @@ impl ResponsesTranslator {
                             .to_string();
                         // pi 在 added 即发 toolcall_start。
                         Self::start_if_needed(slot, index, &mut events);
-                        self.tool_seen += 1;
                     }
                     _ => {}
                 }
@@ -485,13 +483,20 @@ impl ResponsesTranslator {
                         ));
                     }
                 } else {
+                    // 按 output_index 对实际出现过的工具块去重计数；只收到 delta、
+                    // 漏掉 added 或 done 的调用也必须纳入完整性校验。
+                    let tool_seen = self
+                        .slots
+                        .values()
+                        .filter(|slot| slot.kind == Some(SlotKind::Tool))
+                        .count() as u32;
                     let mut reason = DoneReason::Stop;
-                    // 有完整工具调用时按 toolUse 收口（对齐 pi finalizeResponse）。
-                    if self.tool_ended > 0 {
+                    // 有工具调用时按 toolUse 收口（对齐 pi finalizeResponse）。
+                    if tool_seen > 0 {
                         reason = DoneReason::ToolUse;
                     }
                     // 工具参数没收尾却要进工具执行：参数可能被截断，按错误交出而不是半调用。
-                    if reason == DoneReason::ToolUse && self.tool_ended < self.tool_seen {
+                    if reason == DoneReason::ToolUse && self.tool_ended < tool_seen {
                         self.error_sent = true;
                         self.terminal = true;
                         events.push(Self::error_event(
@@ -1098,6 +1103,44 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn unfinished_tool_call_without_done_is_error_not_stop() {
+        let mut t = ResponsesTranslator::new();
+        t.accept(&json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "function_call", "call_id": "c1", "name": "count"}
+        }));
+        t.accept(&json!({
+            "type": "response.function_call_arguments.delta",
+            "output_index": 0,
+            "delta": "{\"p\":"
+        }));
+        let mut events = t.accept(&json!({
+            "type": "response.completed",
+            "response": {"status": "completed", "usage": {}}
+        }));
+        events.extend(t.finish());
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ModelEvent::Error {
+                    error: ModelError {
+                        code: ErrorCode::Server,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "缺少 output_item.done 的残调用必须报错，实际事件：{events:?}"
+        );
+        assert!(!events.iter().any(|e| matches!(e, ModelEvent::Done { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, ModelEvent::ToolCallEnd { .. })));
     }
 
     #[test]
