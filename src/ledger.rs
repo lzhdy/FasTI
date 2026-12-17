@@ -234,8 +234,10 @@ pub struct Ledger {
     poison_kind: Option<std::io::ErrorKind>,
     #[cfg(test)]
     fail_next_append: Option<std::io::Error>,
-    /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存账本为 `None`。
+    /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存 / 只读账本为 `None`。
     _lock: Option<File>,
+    /// 只读快照不取得写锁、不修复撕裂尾行，并在任何追加前直接拒绝。
+    read_only: bool,
     /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
     run_id: String,
 }
@@ -274,18 +276,39 @@ impl Ledger {
     /// 这是当前阶段的结构化文件桩 / 追加事件日志，可重放、可接冷恢复；
     /// 不是 004 的原子事务存储：撕裂尾行修复、fsync 策略、认领结算原子性由持久运行时负责。
     pub fn open(path: impl AsRef<Path>, run_id: impl Into<String>) -> std::io::Result<Self> {
-        let path = path.as_ref();
-        let lock = Self::acquire_lock(path)?;
+        Self::open_file(path.as_ref(), run_id.into(), false)
+    }
+
+    /// 只读打开一个已存在的 JSONL 账本快照，供检查工具与写宿主并行读取。
+    ///
+    /// 不取得排他写锁、不创建账本或 `.lock` 文件，也不截断末尾未换行的撕裂行；
+    /// 该行只在本次内存重放中忽略。完整行的解析 / 序号校验与可写打开同样严格。
+    /// 返回实例不能追加，也不应交给会执行恢复写操作的 Agent。
+    pub fn open_readonly(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_file(path.as_ref(), String::new(), true)
+    }
+
+    fn open_file(path: &Path, run_id: String, read_only: bool) -> std::io::Result<Self> {
+        let lock = if read_only {
+            None
+        } else {
+            Some(Self::acquire_lock(path)?)
+        };
         let mut records = Vec::new();
         let mut next_seq = 0u64;
         let mut previous_seq = None;
 
-        if path.exists() {
-            let bytes = fs::read(path)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if !read_only && error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if !bytes.is_empty() {
             // 换行是一行的提交边界：末尾没有换行说明最后一次写入在换行 / flush
-            // 完成前崩溃，按 pi JSONL `readLines` 口径在可写打开时截掉这段撕裂尾行。
+            // 完成前崩溃。可写打开按 pi JSONL `readLines` 口径截掉这段撕裂尾行；
+            // 只读打开不修改文件，仅忽略本次快照中的未完成尾行。
             let valid_len = complete_prefix_len(&bytes);
-            if valid_len < bytes.len() {
+            if !read_only && valid_len < bytes.len() {
                 let trunc = OpenOptions::new().write(true).open(path)?;
                 trunc.set_len(valid_len as u64)?;
                 trunc.sync_all()?;
@@ -336,22 +359,28 @@ impl Ledger {
             }
         }
 
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        #[cfg(test)]
-        let file = JournalFile::new(file);
+        let sink = if read_only {
+            None
+        } else {
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            #[cfg(test)]
+            let file = JournalFile::new(file);
+            Some(BufWriter::new(file))
+        };
 
         let mut ledger = Self {
             records,
             next_seq,
             user_turn_start: HashMap::new(),
             active_turn_start: None,
-            sink: Some(BufWriter::new(file)),
+            sink,
             poisoned: None,
             poison_kind: None,
             #[cfg(test)]
             fail_next_append: None,
-            _lock: Some(lock),
-            run_id: run_id.into(),
+            _lock: lock,
+            read_only,
+            run_id,
         };
         ledger.rebuild_turn_index();
         Ok(ledger)
@@ -393,6 +422,12 @@ impl Ledger {
     /// 返回错误。失败时操作系统实际保存了多少前缀并不确定，因此不能继续把内存状态
     /// 当成已持久事实；重开时只接受完整且序号严格递增的前缀。
     pub fn try_append_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "只读账本快照不能追加；需要恢复或写入时请以可写模式重新打开",
+            ));
+        }
         if let Some(reason) = &self.poisoned {
             return Err(std::io::Error::other(format!(
                 "账本此前写入失败，已停止追加：{reason}"
@@ -849,6 +884,65 @@ mod tests {
 
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn readonly_snapshot_coexists_with_writer_and_rejects_append() {
+        let path = temp_journal("readonly-live");
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+
+        let missing = Ledger::open_readonly(&path).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists(), "只读打开不得创建账本");
+        assert!(
+            !std::path::Path::new(&lock_path).exists(),
+            "只读打开不得创建锁文件"
+        );
+
+        let mut writer = Ledger::open(&path, "writer").unwrap();
+        writer.append(Event::User("一".into()));
+        let mut viewer = Ledger::open_readonly(&path).unwrap();
+        assert_eq!(viewer.records().len(), 1);
+        assert_eq!(viewer.next_seq(), 1);
+        let denied = viewer.try_append(Event::User("只读".into())).unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+
+        writer.append(Event::User("二".into()));
+        assert_eq!(writer.records().len(), 2);
+        drop(viewer);
+        drop(writer);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn readonly_snapshot_ignores_but_does_not_repair_torn_tail() {
+        let path = temp_journal("readonly-torn");
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("完整".into()));
+        }
+        let _ = fs::remove_file(&lock_path);
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(br#"{"v":1,"seq":1,"event":{"User":"torn"#)
+                .unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+
+        let viewer = Ledger::open_readonly(&path).unwrap();
+        assert_eq!(viewer.records().len(), 1);
+        assert_eq!(viewer.next_seq(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before, "只读检查不得截断尾行");
+        assert!(!std::path::Path::new(&lock_path).exists());
+
+        drop(viewer);
+        let _ = fs::remove_file(&path);
         let _ = fs::remove_file(lock_path);
     }
 
