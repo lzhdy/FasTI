@@ -35,6 +35,8 @@
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB。
+//!   SSE 单帧写出与 flush 有 15 秒超时，超时只断开该慢客户端；普通 JSON 响应以及请求
+//!   头 / 请求体读取尚无独立超时。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
 //!   无 key 的固定脚本模型示例见 `examples/host_http.rs`。
 
@@ -44,10 +46,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Notify};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{timeout, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
@@ -444,6 +446,8 @@ impl LoopSink for HostStatusSink {
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+/// 单个 SSE 帧写净的最长阻塞时间；超时丢弃连接，避免慢客户端永久占住连接任务。
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
@@ -1156,9 +1160,8 @@ async fn stream_submission_events(
                 cache-control: no-store\r\n\
                 connection: close\r\n\
                 x-accel-buffering: no\r\n\r\n";
-    sock.write_all(head.as_bytes()).await?;
-    sock.write_all(b"retry: 1000\n\n").await?;
-    sock.flush().await?;
+    write_sse_frame(sock, head).await?;
+    write_sse_frame(sock, "retry: 1000\n\n").await?;
 
     // 首拍延后，避免连接刚建立就发送无意义注释；错过的心跳不补发一串。
     let mut heartbeat = tokio::time::interval_at(
@@ -1243,21 +1246,19 @@ async fn stream_submission_events(
         for event in &batch {
             let seq = event["seq"].as_u64().unwrap_or(cursor);
             let frame = format!("id: {seq}\nevent: ledger\ndata: {event}\n\n");
-            sock.write_all(frame.as_bytes()).await?;
+            write_sse_frame(sock, &frame).await?;
         }
 
         if last_status.as_ref() != Some(&status) {
             let frame = format!("event: status\ndata: {status}\n\n");
-            sock.write_all(frame.as_bytes()).await?;
+            write_sse_frame(sock, &frame).await?;
             last_status = Some(status.clone());
         }
-        sock.flush().await?;
 
         if stream_should_close(&status, complete) {
             let done = serde_json::json!({ "request_id": request_id }).to_string();
             let frame = format!("event: done\ndata: {done}\n\n");
-            sock.write_all(frame.as_bytes()).await?;
-            sock.flush().await?;
+            write_sse_frame(sock, &frame).await?;
             break;
         }
 
@@ -1274,8 +1275,7 @@ async fn stream_submission_events(
             progress = tool_progress.recv() => (None, Some(progress), None),
             call = tool_calls.recv() => (None, None, Some(call)),
             _ = heartbeat.tick() => {
-                sock.write_all(b": keep-alive\n\n").await?;
-                sock.flush().await?;
+                write_sse_frame(sock, ": keep-alive\n\n").await?;
                 (None, None, None)
             }
             read = sock.read(&mut discarded) => {
@@ -1330,6 +1330,25 @@ async fn stream_submission_events(
     Ok(())
 }
 
+/// 写净一帧并 flush。超时会取消本次写 future；调用方随即因错误结束连接并关闭 socket，
+/// 因此不尝试在超时后复用已经写了一半的 HTTP 响应。
+async fn write_sse_frame<W>(writer: &mut W, frame: &str) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let write = async {
+        writer.write_all(frame.as_bytes()).await?;
+        writer.flush().await
+    };
+    match timeout(SSE_WRITE_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SSE 帧写超时，关闭慢客户端连接",
+        )),
+    }
+}
+
 async fn write_model_delta(sock: &mut TcpStream, delta: &LiveModelDelta) -> std::io::Result<()> {
     let data = serde_json::json!({
         "turn": delta.turn,
@@ -1339,8 +1358,7 @@ async fn write_model_delta(sock: &mut TcpStream, delta: &LiveModelDelta) -> std:
     });
     let event_name = delta.kind.event_name();
     let frame = format!("event: {event_name}\ndata: {data}\n\n");
-    sock.write_all(frame.as_bytes()).await?;
-    sock.flush().await
+    write_sse_frame(sock, &frame).await
 }
 
 async fn write_tool_progress(
@@ -1355,8 +1373,7 @@ async fn write_tool_progress(
         "text": progress.text,
     });
     let frame = format!("event: tool_progress\ndata: {data}\n\n");
-    sock.write_all(frame.as_bytes()).await?;
-    sock.flush().await
+    write_sse_frame(sock, &frame).await
 }
 
 async fn write_tool_call(sock: &mut TcpStream, call: &LiveToolCall) -> std::io::Result<()> {
@@ -1397,15 +1414,13 @@ async fn write_tool_call(sock: &mut TcpStream, call: &LiveToolCall) -> std::io::
         ),
     };
     let frame = format!("event: {event_name}\ndata: {data}\n\n");
-    sock.write_all(frame.as_bytes()).await?;
-    sock.flush().await
+    write_sse_frame(sock, &frame).await
 }
 
 async fn write_resync(sock: &mut TcpStream, reason: &str) -> std::io::Result<()> {
     let data = serde_json::json!({ "reason": reason });
     let frame = format!("event: resync\ndata: {data}\n\n");
-    sock.write_all(frame.as_bytes()).await?;
-    sock.flush().await
+    write_sse_frame(sock, &frame).await
 }
 
 fn stream_should_close(status_json: &str, complete: bool) -> bool {
@@ -1878,6 +1893,19 @@ mod tests {
 
         let returned = InboxEvent::ReturnClaimed;
         assert_eq!(claimed_pair().affected_ids(&returned), vec![1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_frame_write_times_out_when_peer_stops_reading() {
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let frame = "event: status\ndata: {\"status\":\"running\"}\n\n".repeat(1024);
+        let outer = SSE_WRITE_TIMEOUT + Duration::from_secs(1);
+
+        let result = tokio::time::timeout(outer, write_sse_frame(&mut writer, &frame))
+            .await
+            .expect("内部写超时必须结束连接任务，而不是无限等待");
+        let error = result.expect_err("不读取数据的对端应触发写超时");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
