@@ -536,12 +536,17 @@ impl Agent {
             let turn = self.turn_no;
             self.record(Event::TurnStarted { turn });
 
-            outcome = self.run_turn(turn, primary_input, extra_inputs, ids).await;
+            outcome = self
+                .run_turn(turn, primary_input, extra_inputs, ids.clone())
+                .await;
 
             self.record(Event::TurnEnded {
                 turn,
                 reason: TurnEnd::from(&outcome),
             });
+            // 结算在 run_turn 的 StepExit::End 已完成，TurnEnded 也已持久化；
+            // 立刻允许外层发布本轮结果 / 历史，不被后续 turn 的模型调用阻塞。
+            self.loop_sink.on_turn_ended(&self.ledger, &self.flow, &ids);
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
             if !matches!(outcome, RunOutcome::Completed) {

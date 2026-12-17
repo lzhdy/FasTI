@@ -259,9 +259,13 @@ pub trait LoopSink {
     fn on_loop_event(&mut self, _event: &LoopEvent) {}
 
     /// 收件箱事件已落账并应用到内存投影后回调；可据此发布 queued / claimed /
-    /// running / unanswered 等即时状态。 answered/done 的最终文本与历史仍由
-    /// 外层在 turn 历史可投影后发布，不要求 sink 持有账本。
+    /// running / unanswered 等即时状态。
     fn on_inbox_changed(&mut self, _flow: &InboxFlow) {}
+
+    /// 一个 turn 的 `TurnEnded` 已落账并应用到投影后回调。此时该轮认领与结算
+    /// 均已完成，`claimed_ids` 可用于只发布本轮提交的最终结果和历史，不必等
+    /// 同一次 `run_pending` 后续 turn 全部排空。
+    fn on_turn_ended(&mut self, _ledger: &Ledger, _flow: &InboxFlow, _claimed_ids: &[u64]) {}
 }
 
 /// 不消费 loop 事件的空出口。

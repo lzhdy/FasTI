@@ -70,15 +70,16 @@ async fn spawn_host() -> (u16, Rc<Cell<usize>>) {
     (port, calls)
 }
 
-/// 第一次模型调用阻塞在 release 上，用于确定性地制造“第一轮仍在运行”的窗口；
-/// 后续调用立即返回，避免撤回失败时测试永久挂起（而是产生额外调用计数断言失败）。
-struct BlockFirstModel {
+/// 指定若干次模型调用阻塞在 release 上，用于确定性制造某一轮仍在运行的窗口；
+/// 其他调用立即返回，避免无关用例因额外阻塞而挂死。
+struct BlockNthModel {
     calls: Rc<Cell<usize>>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
+    block_calls: Vec<usize>,
 }
 
-impl Model for BlockFirstModel {
+impl Model for BlockNthModel {
     fn stream<'a>(
         &'a self,
         _request: &'a ModelRequest,
@@ -88,8 +89,9 @@ impl Model for BlockFirstModel {
         self.calls.set(n);
         let entered = self.entered.clone();
         let release = self.release.clone();
+        let block_calls = self.block_calls.clone();
         let fut = async move {
-            if n == 1 {
+            if block_calls.contains(&n) {
                 entered.notify_one();
                 release.notified().await;
             }
@@ -378,10 +380,11 @@ async fn withdraw_while_first_turn_running_settles_queued_followup_without_model
             let calls = Rc::new(Cell::new(0));
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
-            let agent = Agent::new(Box::new(BlockFirstModel {
+            let agent = Agent::new(Box::new(BlockNthModel {
                 calls: calls.clone(),
                 entered: entered.clone(),
                 release: release.clone(),
+                block_calls: vec![1],
             }));
             let port = spawn_agent(agent).await;
 
@@ -426,10 +429,11 @@ async fn cancel_aborts_running_turn_and_next_submission_runs_after_reset() {
             let calls = Rc::new(Cell::new(0));
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
-            let agent = Agent::new(Box::new(BlockFirstModel {
+            let agent = Agent::new(Box::new(BlockNthModel {
                 calls: calls.clone(),
                 entered: entered.clone(),
                 release: release.clone(),
+                block_calls: vec![1],
             }));
             let port = spawn_agent(agent).await;
 
@@ -613,16 +617,75 @@ async fn submission_events_page_by_ledger_seq() {
 }
 
 #[tokio::test]
+async fn completed_turn_is_published_before_later_turn_finishes() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockNthModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                block_calls: vec![1, 2],
+            }));
+            let port = spawn_agent(agent).await;
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"第一轮","request_id":"batch-a"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第一轮模型调用应进入阻塞");
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"第二轮","request_id":"batch-b"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+            // 第二条已在第一条阻塞时提交；释放第一条后，它会在同一次排空里被认领。
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("第二轮模型调用应进入阻塞");
+
+            // 第二轮仍在模型等待中；第一轮已经 TurnEnded + Settled，必须先发布，
+            // 不能等整个 run_pending 把后续队列全部排空。
+            let (status, first) = get_json(port, "/v1/submissions/batch-a").await;
+            assert_eq!(status, 200, "body={first}");
+            assert!(first.contains("\"status\":\"answered\""), "{first}");
+            assert!(first.contains("\"result\":\"done\""), "{first}");
+            let (status, events) = get_json(port, "/v1/submissions/batch-a/events").await;
+            assert_eq!(status, 200, "body={events}");
+            assert!(events.contains("\"turn\":1"), "{events}");
+            assert!(events.contains("\"type\":\"turn_ended\""), "{events}");
+
+            release.notify_one();
+            let second = wait_status(port, "batch-b", "answered").await;
+            assert!(second.contains("\"result\":\"done\""), "{second}");
+            assert_eq!(calls.get(), 2);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn existing_submission_is_visible_and_live_running_while_first_run_blocked() {
     LocalSet::new()
         .run_until(async {
             let calls = Rc::new(Cell::new(0));
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
-            let mut agent = Agent::new(Box::new(BlockFirstModel {
+            let mut agent = Agent::new(Box::new(BlockNthModel {
                 calls: calls.clone(),
                 entered: entered.clone(),
                 release: release.clone(),
+                block_calls: vec![1],
             }));
             // 模拟宿主启动前账本里已有一条 Queued；此时尚未进入模型调用。
             agent.enqueue(Turn::new("已有输入").request_id("existing-1"));

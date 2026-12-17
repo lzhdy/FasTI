@@ -13,9 +13,9 @@
 //!
 //! 读状态（GET）：连接任务不能跨模型 await 访问被驱动独占的 `Agent`，因此宿主维护一张
 //! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
-//! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered；每轮 `run_pending`
-//! 结束后再用账本投影发布 answered/done、最终 result 与事件历史。GET 仍是轮询只读快照，
-//! 工具 / 助手文本的实时增量属未来 SSE / 事件订阅。
+//! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered；每个 turn
+//! 结束后按本轮认领 id 发布 answered/done、最终 result 与事件历史，驱动收尾再做
+//! 一次全量兜底发布。GET 仍是轮询只读快照，工具 / 助手文本的实时增量属未来 SSE / 事件订阅。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -24,7 +24,7 @@
 //!
 //! 诚实边界（**未做**）：
 //! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
-//!   步骤 / 工具事实，但不含思考块、多模态与实时增量，且同样在每轮驱动结束后才发布。
+//!   步骤 / 工具事实，但不含思考块、多模态与实时增量，且在所属 turn 结束后才发布。
 //!   无 SSE 流、TLS、鉴权、多租户与房间 / actor 分流；cancel / withdraw 均为进程内
 //!   易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
@@ -46,19 +46,20 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
-use crate::ledger::{Event, TurnHistory};
+use crate::ledger::{Event, Ledger, TurnHistory};
 use crate::ports::{CancelToken, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
-/// request_id → 所属 turn 的完整 events 响应 JSON；与状态表同在驱动结束后发布。
+/// request_id → 所属 turn 的完整 events 响应 JSON；turn 结束或驱动收尾时发布。
 type ReplayTable = Arc<Mutex<HashMap<String, String>>>;
 
-/// 账本收件箱状态变化后的即时发布口。只刷新可直接由投影决定的状态；
-/// answered/done 的 result 与 events 要等 turn 历史可重放后由 `publish_flow` 发布。
+/// 账本收件箱状态变化后的即时发布口。排队 / 运行状态由投影直接刷新；
+/// turn 结束后再按本轮认领 id 发布 answered/done 的 result 与 events。
 struct HostStatusSink {
     state: StateTable,
+    replays: ReplayTable,
 }
 
 impl LoopSink for HostStatusSink {
@@ -74,6 +75,24 @@ impl LoopSink for HostStatusSink {
             if publish {
                 table.insert(sub.request_id.clone(), submission_json(sub, None));
             }
+        }
+    }
+
+    fn on_turn_ended(&mut self, ledger: &Ledger, flow: &InboxFlow, claimed_ids: &[u64]) {
+        let histories = ledger.turn_history_by_user_seq();
+        let mut table = self.state.lock().expect("宿主状态锁中毒");
+        let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        for id in claimed_ids {
+            let Some(sub) = flow.submissions.get(id) else {
+                continue;
+            };
+            let history = sub.entry_seq.and_then(|seq| histories.get(&seq));
+            publish_submission(
+                &mut table,
+                &mut replay_table,
+                sub,
+                history.map(|history| &**history),
+            );
         }
     }
 }
@@ -180,6 +199,7 @@ impl Host {
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
+            replays: replays.clone(),
         }));
         let handle = HostHandle {
             bus: agent.steer_handle(),
@@ -727,25 +747,37 @@ fn publish_flow(state: &StateTable, replays: &ReplayTable, agent: &Agent) {
     let mut replay_table = replays.lock().expect("宿主重放锁中毒");
     for sub in flow.submissions.values() {
         let history = sub.entry_seq.and_then(|seq| histories.get(&seq));
-        // 仅成功终态返回共享回复；排队 / 运行中 / 撤回 / 中止 / 失败均为 null，
-        // 不把中止残文或未完成输出当作该请求的最终结果。
-        let result = if matches!(
-            sub.status,
-            FlowStatus::Settled(SettleOutcome::Answered | SettleOutcome::Done)
-        ) {
-            history.and_then(|history| history.text.clone())
-        } else {
-            None
-        };
-        table.insert(
-            sub.request_id.clone(),
-            submission_json(sub, result.as_deref()),
+        publish_submission(
+            &mut table,
+            &mut replay_table,
+            sub,
+            history.map(|history| &**history),
         );
-        // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
-        // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
-        if let Some(history) = history {
-            replay_table.insert(sub.request_id.clone(), replay_json(sub, history));
-        }
+    }
+}
+
+/// 发布一条提交的状态快照；有所属 turn 历史时同时刷新 events 重放表。
+fn publish_submission(
+    table: &mut HashMap<String, String>,
+    replay_table: &mut HashMap<String, String>,
+    sub: &FlowSubmission,
+    history: Option<&TurnHistory>,
+) {
+    // 仅成功终态返回共享回复；排队 / 运行中 / 撤回 / 中止 / 失败均为 null，
+    // 不把中止残文或未完成输出当作该请求的最终结果。
+    let result = if matches!(
+        sub.status,
+        FlowStatus::Settled(SettleOutcome::Answered | SettleOutcome::Done)
+    ) {
+        history.and_then(|history| history.text.as_deref())
+    } else {
+        None
+    };
+    table.insert(sub.request_id.clone(), submission_json(sub, result));
+    // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
+    // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
+    if let Some(history) = history {
+        replay_table.insert(sub.request_id.clone(), replay_json(sub, history));
     }
 }
 
