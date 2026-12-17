@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::Stream;
 
 use crate::inbox_flow::InboxFlow;
-use crate::ledger::{Event, Ledger};
+use crate::ledger::{Event, Ledger, TurnHistory};
 use crate::types::{
     AssistantReply, CallOptions, CancelSource, ModelError, ModelEvent, ModelRequest, Msg, ToolCall,
     ToolOutput, ToolSpec,
@@ -265,7 +265,7 @@ pub trait LoopSink {
     /// 一个 turn 的 `TurnEnded` 已落账并应用到投影后回调。此时该轮认领与结算
     /// 均已完成，`claimed_ids` 可用于只发布本轮提交的最终结果和历史，不必等
     /// 同一次 `run_pending` 后续 turn 全部排空。
-    fn on_turn_ended(&mut self, _ledger: &Ledger, _flow: &InboxFlow, _claimed_ids: &[u64]) {}
+    fn on_turn_ended(&mut self, _flow: &InboxFlow, _claimed_ids: &[u64], _history: &TurnHistory) {}
 }
 
 /// 不消费 loop 事件的空出口。

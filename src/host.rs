@@ -46,7 +46,7 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
-use crate::ledger::{Event, Ledger, TurnHistory};
+use crate::ledger::{Event, TurnHistory};
 use crate::ports::{CancelToken, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
@@ -78,21 +78,18 @@ impl LoopSink for HostStatusSink {
         }
     }
 
-    fn on_turn_ended(&mut self, ledger: &Ledger, flow: &InboxFlow, claimed_ids: &[u64]) {
-        let histories = ledger.turn_history_by_user_seq();
+    fn on_turn_ended(&mut self, flow: &InboxFlow, claimed_ids: &[u64], history: &TurnHistory) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
         for id in claimed_ids {
             let Some(sub) = flow.submissions.get(id) else {
                 continue;
             };
-            let history = sub.entry_seq.and_then(|seq| histories.get(&seq));
-            publish_submission(
-                &mut table,
-                &mut replay_table,
-                sub,
-                history.map(|history| &**history),
-            );
+            // 步前退出的 id 已退回 Queued 且没有 entry_seq，不能把同轮历史
+            // 错挂给尚未入账的提交；已开步提交在 TurnEnded 前均已结算。
+            let history = (sub.entry_seq.is_some() && matches!(sub.status, FlowStatus::Settled(_)))
+                .then_some(history);
+            publish_submission(&mut table, &mut replay_table, sub, history);
         }
     }
 }

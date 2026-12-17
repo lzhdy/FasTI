@@ -534,6 +534,7 @@ impl Agent {
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
             let turn = self.turn_no;
+            let turn_start = self.ledger.records().len();
             self.record(Event::TurnStarted { turn });
 
             outcome = self
@@ -546,7 +547,8 @@ impl Agent {
             });
             // 结算在 run_turn 的 StepExit::End 已完成，TurnEnded 也已持久化；
             // 立刻允许外层发布本轮结果 / 历史，不被后续 turn 的模型调用阻塞。
-            self.loop_sink.on_turn_ended(&self.ledger, &self.flow, &ids);
+            let history = self.ledger.turn_history_from(turn, turn_start);
+            self.loop_sink.on_turn_ended(&self.flow, &ids, &history);
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
             if !matches!(outcome, RunOutcome::Completed) {

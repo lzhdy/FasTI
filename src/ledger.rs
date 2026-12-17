@@ -115,6 +115,14 @@ impl TurnRange {
                 _ => None,
             })
     }
+
+    fn history(&self, records: &[Record]) -> TurnHistory {
+        TurnHistory {
+            turn: self.turn,
+            text: self.final_text(records),
+            records: records[self.start..self.end].to_vec(),
+        }
+    }
 }
 
 /// 落盘的一行：带格式版本、全局序号、时间与来源运行的事件信封。
@@ -293,17 +301,28 @@ impl Ledger {
     pub fn turn_history_by_user_seq(&self) -> HashMap<u64, Arc<TurnHistory>> {
         let mut out = HashMap::new();
         for range in self.turn_ranges() {
-            let text = range.final_text(&self.records);
-            let history = Arc::new(TurnHistory {
-                turn: range.turn,
-                text,
-                records: self.records[range.start..range.end].to_vec(),
-            });
+            let history = Arc::new(range.history(&self.records));
             for seq in range.user_seqs {
                 out.insert(seq, history.clone());
             }
         }
         out
+    }
+
+    /// 从调用方在 `TurnStarted` 前记录的 `start` 位置构造刚结束 turn 的历史。
+    /// 只复制这一轮记录，供轮末发布使用；不扫描或重建此前全部 turn。
+    pub(crate) fn turn_history_from(&self, turn: u64, start: usize) -> TurnHistory {
+        debug_assert!(matches!(
+            self.records.get(start).map(|record| &record.event),
+            Some(Event::TurnStarted { turn: started }) if *started == turn
+        ));
+        TurnRange {
+            turn,
+            start,
+            end: self.records.len(),
+            user_seqs: Vec::new(),
+        }
+        .history(&self.records)
     }
 
     fn turn_ranges(&self) -> Vec<TurnRange> {
