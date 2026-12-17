@@ -14,7 +14,7 @@
 //! 读状态（GET）：连接任务不能跨模型 await 访问被驱动独占的 `Agent`，因此宿主维护一张
 //! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
 //! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
-//! 的账本事实落账后刷新已入账提交的 events；每个 turn 结束后再按完整历史发布最终
+//! 的账本事实落账后增量追加 events；每个 turn 结束后再按完整历史发布最终
 //! answered/done 与 result，驱动收尾做一次全量兜底。GET 仍是轮询只读快照，
 //! 模型逐字增量、工具进度推送与 SSE / WebSocket 仍未接。
 //!
@@ -47,14 +47,72 @@ use tokio::sync::Notify;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
-use crate::ledger::{Event, Record, TurnHistory};
+use crate::ledger::{Event, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
-/// request_id → 所属 turn 的 events 响应 JSON；运行中随已落账事实、turn 结束或驱动收尾刷新。
-type ReplayTable = Arc<Mutex<HashMap<String, String>>>;
+/// request_id → 所属 turn 的结构化事件读模型；运行中只追加新可见事件。
+type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
+
+/// 一个提交的 events 快照。同一 turn 的多个提交各自保留元数据与事件 Vec；
+/// 新提交在 EntryLinked 时从当前 turn 的已可见事件一次性补齐此前事实。
+struct ReplaySnapshot {
+    sub: FlowSubmission,
+    turn: u64,
+    events: Vec<serde_json::Value>,
+}
+
+impl ReplaySnapshot {
+    fn from_history(sub: &FlowSubmission, history: &TurnHistory) -> Self {
+        let events = history
+            .records
+            .iter()
+            .filter_map(|record| replay_event(record.seq, &record.event))
+            .collect();
+        Self {
+            sub: sub.clone(),
+            turn: history.turn,
+            events,
+        }
+    }
+
+    fn from_live(sub: &FlowSubmission, turn: u64, events: &[serde_json::Value]) -> Self {
+        Self {
+            sub: sub.clone(),
+            turn,
+            events: events.to_vec(),
+        }
+    }
+
+    fn page_json(&self, query: EventsQuery) -> String {
+        // 可见事件保留账本序号且严格递增；partition_point 跳过游标前缀，
+        // 不再为每次 GET 解析并过滤整轮 JSON。
+        let start = self.events.partition_point(|event| {
+            event["seq"]
+                .as_u64()
+                .is_some_and(|seq| seq <= query.after_seq)
+        });
+        let remaining = self.events.len() - start;
+        let take = remaining.min(query.limit);
+        let visible = self.events[start..start + take].to_vec();
+        let has_more = remaining > take;
+        let next_after_seq = visible
+            .last()
+            .and_then(|event| event["seq"].as_u64())
+            .unwrap_or(query.after_seq);
+        replay_page_json(
+            &self.sub.request_id,
+            Some(self.turn),
+            Some(&self.sub),
+            visible,
+            query,
+            next_after_seq,
+            has_more,
+        )
+    }
+}
 
 /// 账本事件驱动的即时发布口。活动提交与当前 turn 记录只存在于宿主内存，
 /// 用于在 TurnEnded 前刷新已落账的用户 / 助手 / 工具事实。
@@ -64,7 +122,8 @@ struct HostStatusSink {
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
-    live_records: Vec<Record>,
+    /// 当前 turn 已投影的可见事件；不再为每个 rid 保存 / 复制全部原始 Record。
+    live_events: Vec<serde_json::Value>,
 }
 
 impl LoopSink for HostStatusSink {
@@ -99,15 +158,15 @@ impl LoopSink for HostStatusSink {
         };
         if let Event::TurnStarted { turn } = event {
             self.live_turn = Some(*turn);
-            self.live_records.clear();
+            self.live_events.clear();
         }
         let Some(turn) = self.live_turn else {
             return;
         };
-        self.live_records.push(Record {
-            seq: *seq,
-            event: event.clone(),
-        });
+        let visible = replay_event(*seq, event);
+        if let Some(event) = &visible {
+            self.live_events.push(event.clone());
+        }
         // TurnEnded 的完整历史与最终状态由紧接着的 on_turn_ended 发布，
         // 避免同一同步安全点重复构造。
         if matches!(event, Event::TurnEnded { .. }) || self.active.is_empty() {
@@ -117,12 +176,30 @@ impl LoopSink for HostStatusSink {
             return;
         }
 
-        let history = TurnHistory::from_records(turn, self.live_records.clone());
-        let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
         for sub in self.active.values() {
-            if sub.entry_seq.is_some() {
-                publish_submission(&mut table, &mut replay_table, sub, Some(&history));
+            if sub.entry_seq.is_none() {
+                continue;
+            }
+            let needs_backfill = !replay_table
+                .get(&sub.request_id)
+                .is_some_and(|snapshot| snapshot.turn == turn);
+            if needs_backfill {
+                // User 与 EntryLinked 同批落账：关联事件到达时，User 已在
+                // live_events 中，因此新关联的 rid 必须一次性补齐此前事实。
+                replay_table.insert(
+                    sub.request_id.clone(),
+                    ReplaySnapshot::from_live(sub, turn, &self.live_events),
+                );
+            } else if let Some(event) = &visible {
+                let snapshot = replay_table
+                    .get_mut(&sub.request_id)
+                    .expect("刚检查过的 events 快照不存在");
+                let already_published =
+                    snapshot.events.last().and_then(|last| last["seq"].as_u64()) == Some(*seq);
+                if !already_published {
+                    snapshot.events.push(event.clone());
+                }
             }
         }
     }
@@ -142,7 +219,7 @@ impl LoopSink for HostStatusSink {
         }
         self.active.clear();
         self.live_turn = None;
-        self.live_records.clear();
+        self.live_events.clear();
     }
 }
 
@@ -251,7 +328,7 @@ impl Host {
             replays: replays.clone(),
             active: HashMap::new(),
             live_turn: None,
-            live_records: Vec::new(),
+            live_events: Vec::new(),
         }));
         let handle = HostHandle {
             bus: agent.steer_handle(),
@@ -645,7 +722,7 @@ async fn get_submission(
 
 /// 事件历史按账本序号递增分页：`after_seq` 为排他下界，`limit` 限制本页可见事件。
 /// 默认 200 条、最大 1000 条；未知查询参数忽略，便于后续兼容扩展。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EventsQuery {
     after_seq: u64,
     limit: usize,
@@ -712,64 +789,16 @@ async fn get_submission_events(
         }
     };
     // 已接收但尚未落账 / 尚未关联 entry_seq 时没有 turn 历史，返回空列表而不是 404：
-    // rid 已被宿主接受，只是还没有可重放事实。
-    let body = handle
-        .replays
-        .lock()
-        .expect("宿主重放锁中毒")
-        .get(request_id)
-        .cloned()
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "request_id": request_id,
-                "turn": null,
-                "source": null,
-                "mode": null,
-                "audience": null,
-                "entry_seq": null,
-                "events": [],
-            })
-            .to_string()
-        });
-    let Ok(mut page) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return respond_json(
-            sock,
-            500,
-            "Internal Server Error",
-            &error_json("事件快照格式损坏"),
-        )
-        .await;
+    // rid 已被宿主接受，只是还没有可重放事实。只在锁内取结构化快照并序列化本页，
+    // 不把整份 events JSON 克隆到锁外再解析。
+    let body = {
+        let replay_table = handle.replays.lock().expect("宿主重放锁中毒");
+        match replay_table.get(request_id) {
+            Some(snapshot) => snapshot.page_json(query),
+            None => empty_replay_page_json(request_id, query),
+        }
     };
-    let Some(all_events) = page
-        .get_mut("events")
-        .and_then(serde_json::Value::as_array_mut)
-        .map(std::mem::take)
-    else {
-        return respond_json(
-            sock,
-            500,
-            "Internal Server Error",
-            &error_json("事件快照缺少 events 数组"),
-        )
-        .await;
-    };
-    let mut remaining = all_events.into_iter().filter(|event| {
-        event["seq"]
-            .as_u64()
-            .is_some_and(|seq| seq > query.after_seq)
-    });
-    let visible: Vec<_> = remaining.by_ref().take(query.limit).collect();
-    let has_more = remaining.next().is_some();
-    let next_after_seq = visible
-        .last()
-        .and_then(|event| event["seq"].as_u64())
-        .unwrap_or(query.after_seq);
-    page["events"] = serde_json::Value::Array(visible);
-    page["after_seq"] = serde_json::json!(query.after_seq);
-    page["next_after_seq"] = serde_json::json!(next_after_seq);
-    page["has_more"] = serde_json::json!(has_more);
-    page["limit"] = serde_json::json!(query.limit);
-    respond_json(sock, 200, "OK", &page.to_string()).await
+    respond_json(sock, 200, "OK", &body).await
 }
 
 /// POST 接收后、内核落账前的临时状态；驱动投影发布后即被权威结果覆盖。
@@ -811,7 +840,7 @@ fn publish_flow(state: &StateTable, replays: &ReplayTable, agent: &Agent) {
 /// 发布一条提交的状态快照；有所属 turn 历史时同时刷新 events 重放表。
 fn publish_submission(
     table: &mut HashMap<String, String>,
-    replay_table: &mut HashMap<String, String>,
+    replay_table: &mut HashMap<String, ReplaySnapshot>,
     sub: &FlowSubmission,
     history: Option<&TurnHistory>,
 ) {
@@ -829,81 +858,103 @@ fn publish_submission(
     // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
     // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
     if let Some(history) = history {
-        replay_table.insert(sub.request_id.clone(), replay_json(sub, history));
+        replay_table.insert(
+            sub.request_id.clone(),
+            ReplaySnapshot::from_history(sub, history),
+        );
     }
 }
 
-/// 把 turn 原始记录投影成稳定、精简的 UI 事件；不暴露系统上下文、Inbox 控制事件、
+/// 把一条原始账本事实投影成稳定、精简的 UI 事件；不暴露系统上下文、Inbox 控制事件、
 /// 思考签名 / reasoning 或厂商私有 replay 数据。工具链路统一使用 `call_id`。
-fn replay_json(sub: &FlowSubmission, history: &TurnHistory) -> String {
-    let events: Vec<serde_json::Value> = history
-        .records
-        .iter()
-        .filter_map(|record| {
-            let seq = record.seq;
-            match &record.event {
-                Event::User(text) => Some(serde_json::json!({
-                    "seq": seq, "type": "user", "text": text,
-                })),
-                Event::UserParts { text, .. } => Some(serde_json::json!({
-                    "seq": seq, "type": "user", "text": text,
-                })),
-                Event::Assistant { text, calls, .. } => {
-                    let calls: Vec<serde_json::Value> = calls
-                        .iter()
-                        .map(|call| {
-                            serde_json::json!({
-                                "call_id": call.id,
-                                "name": call.name,
-                                "arguments": call.arguments,
-                            })
-                        })
-                        .collect();
-                    Some(serde_json::json!({
-                        "seq": seq,
-                        "type": "assistant",
-                        "text": text,
-                        "calls": calls,
-                    }))
-                }
-                Event::ToolStarted { call_id } => Some(serde_json::json!({
-                    "seq": seq, "type": "tool_started", "call_id": call_id,
-                })),
-                Event::ToolResult {
-                    call_id,
-                    is_error,
-                    content,
-                } => Some(serde_json::json!({
-                    "seq": seq,
-                    "type": "tool_result",
-                    "call_id": call_id,
-                    "is_error": is_error,
-                    "content": content,
-                })),
-                Event::StepStarted { step, .. } => Some(serde_json::json!({
-                    "seq": seq, "type": "step_started", "step": step,
-                })),
-                Event::StepEnded { step, .. } => Some(serde_json::json!({
-                    "seq": seq, "type": "step_ended", "step": step,
-                })),
-                Event::TurnEnded { reason, .. } => Some(serde_json::json!({
-                    "seq": seq,
-                    "type": "turn_ended",
-                    "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
-                })),
-                _ => None,
-            }
-        })
-        .collect();
+fn replay_event(seq: u64, event: &Event) -> Option<serde_json::Value> {
+    Some(match event {
+        Event::User(text) => serde_json::json!({
+            "seq": seq, "type": "user", "text": text,
+        }),
+        Event::UserParts { text, .. } => serde_json::json!({
+            "seq": seq, "type": "user", "text": text,
+        }),
+        Event::Assistant { text, calls, .. } => {
+            let calls: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|call| {
+                    serde_json::json!({
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "seq": seq,
+                "type": "assistant",
+                "text": text,
+                "calls": calls,
+            })
+        }
+        Event::ToolStarted { call_id } => serde_json::json!({
+            "seq": seq, "type": "tool_started", "call_id": call_id,
+        }),
+        Event::ToolResult {
+            call_id,
+            is_error,
+            content,
+        } => serde_json::json!({
+            "seq": seq,
+            "type": "tool_result",
+            "call_id": call_id,
+            "is_error": is_error,
+            "content": content,
+        }),
+        Event::StepStarted { step, .. } => serde_json::json!({
+            "seq": seq, "type": "step_started", "step": step,
+        }),
+        Event::StepEnded { step, .. } => serde_json::json!({
+            "seq": seq, "type": "step_ended", "step": step,
+        }),
+        Event::TurnEnded { reason, .. } => serde_json::json!({
+            "seq": seq,
+            "type": "turn_ended",
+            "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
+        }),
+        _ => return None,
+    })
+}
 
+fn empty_replay_page_json(request_id: &str, query: EventsQuery) -> String {
+    replay_page_json(
+        request_id,
+        None,
+        None,
+        Vec::new(),
+        query,
+        query.after_seq,
+        false,
+    )
+}
+
+fn replay_page_json(
+    request_id: &str,
+    turn: Option<u64>,
+    sub: Option<&FlowSubmission>,
+    events: Vec<serde_json::Value>,
+    query: EventsQuery,
+    next_after_seq: u64,
+    has_more: bool,
+) -> String {
     serde_json::json!({
-        "request_id": sub.request_id,
-        "turn": history.turn,
-        "entry_seq": sub.entry_seq,
-        "source": source_name(sub.draft.source),
-        "mode": mode_name(sub.draft.mode),
-        "audience": audience_json(&sub.draft.audience),
+        "request_id": request_id,
+        "turn": turn,
+        "entry_seq": sub.and_then(|sub| sub.entry_seq),
+        "source": sub.map(|sub| source_name(sub.draft.source)),
+        "mode": sub.map(|sub| mode_name(sub.draft.mode)),
+        "audience": sub.map(|sub| audience_json(&sub.draft.audience)),
         "events": events,
+        "after_seq": query.after_seq,
+        "next_after_seq": next_after_seq,
+        "has_more": has_more,
+        "limit": query.limit,
     })
     .to_string()
 }

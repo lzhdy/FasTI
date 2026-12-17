@@ -580,11 +580,45 @@ async fn running_turn_events_include_completed_tool_before_next_model_call() {
             assert!(types.contains(&"tool_started"), "{types:?}");
             assert!(types.contains(&"tool_result"), "{types:?}");
             assert!(!types.contains(&"turn_ended"), "{types:?}");
+            let live_cursor = json["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .max()
+                .expect("至少已有 User 事件");
+
+            // 运行中游标同样走增量读模型：已读位置之后暂时没有新可见事件。
+            let (status, tail) = get_json(
+                port,
+                &format!("/v1/submissions/live-trace/events?after_seq={live_cursor}"),
+            )
+            .await;
+            assert_eq!(status, 200, "body={tail}");
+            let tail: serde_json::Value = serde_json::from_str(&tail).unwrap();
+            assert_eq!(tail["events"].as_array().unwrap().len(), 0, "{tail}");
+            assert_eq!(tail["next_after_seq"], live_cursor, "{tail}");
 
             release.notify_one();
             wait_status(port, "live-trace", "answered").await;
             let (_, body) = get_json(port, "/v1/submissions/live-trace/events").await;
             assert!(body.contains("\"type\":\"turn_ended\""), "{body}");
+
+            let (_, incremental) = get_json(
+                port,
+                &format!("/v1/submissions/live-trace/events?after_seq={live_cursor}"),
+            )
+            .await;
+            let incremental: serde_json::Value = serde_json::from_str(&incremental).unwrap();
+            let new_events = incremental["events"].as_array().unwrap();
+            assert!(!new_events.is_empty(), "轮末应能读到游标后的事实");
+            assert!(new_events
+                .iter()
+                .all(|event| event["seq"].as_u64().unwrap() > live_cursor));
+            assert!(
+                new_events.iter().any(|event| event["type"] == "turn_ended"),
+                "{incremental}"
+            );
             assert_eq!(calls.get(), 2);
         })
         .await;
