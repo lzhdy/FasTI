@@ -15,7 +15,8 @@
 //! 短锁状态表——`POST` 接收时先记 `accepted`（易失、尚未落账），收件箱事件落账后由
 //! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
 //! 的账本事实落账后增量追加 events；每个 turn 结束后再按完整历史发布最终
-//! answered/done 与 result，驱动收尾做一次全量兜底。GET 仍是轮询只读快照，
+//! answered/done 与 result，驱动收尾按当前投影对账，已闭轮且未变化的快照不重复重建。
+//! GET 仍是轮询只读快照，
 //! 模型逐字增量、工具进度推送与 SSE / WebSocket 仍未接。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
@@ -63,6 +64,9 @@ struct ReplaySnapshot {
     sub: FlowSubmission,
     turn: u64,
     events: SharedEvents,
+    /// 所属轮是否已有 TurnEnded。只有完整闭轮历史才能在后续收尾中安全跳过重建；
+    /// 崩溃恢复可能向未闭轮追加 ToolResult / TurnEnded，不能只凭提交状态跳过。
+    complete: bool,
 }
 
 impl ReplaySnapshot {
@@ -80,6 +84,7 @@ impl ReplaySnapshot {
             sub: sub.clone(),
             turn,
             events,
+            complete: false,
         }
     }
 
@@ -130,7 +135,15 @@ struct HostStatusSink {
 impl LoopSink for HostStatusSink {
     fn on_inbox_changed(&mut self, flow: &InboxFlow) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
+        let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
         for sub in flow.submissions.values() {
+            // events 响应也带提交状态；同步已有快照的元数据，避免收尾仅因
+            // 状态滞后而把整段历史判定为“需要重建”。
+            if let Some(snapshot) = replay_table.get_mut(&sub.request_id) {
+                if snapshot.sub != *sub {
+                    snapshot.sub = sub.clone();
+                }
+            }
             if matches!(sub.status, FlowStatus::Claimed { .. }) {
                 self.active.insert(sub.id, sub.clone());
             } else if matches!(sub.status, FlowStatus::Queued) {
@@ -348,8 +361,11 @@ impl Host {
             replays: replays.clone(),
         };
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
-        // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。
-        publish_flow(&state, &replays, &agent);
+        // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
+        // 一次性恢复尚未执行，不能直接使用它的空内存投影。
+        if let Ok(flow) = agent.ledger.inbox_flow() {
+            publish_flow(&state, &replays, &flow, &agent);
+        }
         Self {
             agent,
             wake,
@@ -387,7 +403,9 @@ impl Host {
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
-                publish_flow(&state, &replays, &agent);
+                // run_pending 的恢复与运行期 record 已维护该投影；只有启动首屏
+                // 才需要从账本重新 fold。
+                publish_flow(&state, &replays, agent.inbox_projection(), &agent);
             }
         });
 
@@ -848,22 +866,30 @@ fn accepted_json(request_id: &str) -> String {
     .to_string()
 }
 
-/// 每轮驱动结束后把收件箱投影全量发布到状态表（第一版 O(提交总数)，
-/// 提交量增大后改为经 LoopSink 增量更新）。fold 失败时保留上一份快照，不杀驱动。
-fn publish_flow(state: &StateTable, replays: &ReplayTable, agent: &Agent) {
-    let Ok(flow) = agent.ledger.inbox_flow() else {
-        return;
-    };
-    // 一次扫描建立 User 序号→所属 turn 历史，避免逐条提交重复扫账本。
-    let histories = agent.ledger.turn_history_by_user_seq();
+/// 驱动结束后把当前收件箱投影发布到状态表。正常轮次已由 `on_turn_ended`
+/// 发布最终状态 / 历史，因此已闭轮且提交元数据未变的 rid 直接跳过；只有启动、
+/// 崩溃补结算等缺少完整快照的提交才按需建立“User 序号→turn 历史”索引。
+fn publish_flow(state: &StateTable, replays: &ReplayTable, flow: &InboxFlow, agent: &Agent) {
     let mut table = state.lock().expect("宿主状态锁中毒");
     let mut replay_table = replays.lock().expect("宿主重放锁中毒");
+    let mut histories: Option<HashMap<u64, Arc<TurnHistory>>> = None;
     let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
     for sub in flow.submissions.values() {
-        let history = sub
-            .entry_seq
-            .and_then(|seq| histories.get(&seq))
-            .map(|history| &**history);
+        let request_id = &sub.request_id;
+        if table.contains_key(request_id)
+            && replay_table
+                .get(request_id)
+                .is_some_and(|snapshot| snapshot.complete && snapshot.sub == *sub)
+        {
+            continue;
+        }
+        let history = match sub.entry_seq {
+            Some(seq) => {
+                let all = histories.get_or_insert_with(|| agent.ledger.turn_history_by_user_seq());
+                all.get(&seq).map(|history| &**history)
+            }
+            None => None,
+        };
         let events = history.map(|history| {
             projected_turns
                 .entry(history.turn)
@@ -897,12 +923,19 @@ fn publish_submission(
     // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
     if let Some(history) = history {
         let events = events.unwrap_or_else(|| ReplaySnapshot::events_from_history(history));
+        let complete = history.records.iter().any(|record| {
+            matches!(
+                &record.event,
+                Event::TurnEnded { turn, .. } if *turn == history.turn
+            )
+        });
         replay_table.insert(
             sub.request_id.clone(),
             ReplaySnapshot {
                 sub: sub.clone(),
                 turn: history.turn,
                 events,
+                complete,
             },
         );
     }
