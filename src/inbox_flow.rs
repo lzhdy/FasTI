@@ -1,9 +1,10 @@
 //! 事件溯源的收件箱 / 提交状态机（问题 004，对齐 DSH `agent/inbox` 投影）。
 //!
-//! 与 [`crate::store`] 的关系：`store` 是“关系表 + 短事务”的候选后端实验；本模块
-//! 走 DSH 路线——认领 / 退回 / 结算都是不可变事件，当前队列与提交状态由
-//! [`fold`] 从事件序列重放得到，未来这些事件作为控制事实追加进 [`crate::ledger::Ledger`]，
-//! 与用户消息、工具调用共用同一只追加日志，避免 JSONL 与 SQLite 两套事实源双写。
+//! 与 [`crate::store`] 的关系：[`crate::store`] / [`crate::sqlite_store`] 是“关系表 + 短事务”
+//! 的候选后端实验（尚未接 Agent）；当前走 DSH 路线——认领 / 退回 / 结算都是不可变事件，
+//! 作为 [`crate::ledger::Event::Inbox`] 与用户消息、工具调用共用同一只 JSONL 追加账本。
+//! Agent 运行期在账本 fsync 成功后把事件增量 `apply` 进内存投影，启动时由
+//! [`crate::ledger::Ledger::inbox_flow`] 全量 [`fold`] 重建，避免 JSONL 与 SQLite 两套事实源双写。
 //!
 //! 认领分两段（对应 DSH `claim.pending` 与 `step/start`）：
 //! 1. [`InboxEvent::Claimed`] 把一个步边界批次移出队列，进入“尚未开步”的 pending；
