@@ -18,7 +18,7 @@ use crate::ports::{
     ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
-use crate::store::{Audience, InputSource, NewSubmission, SettleOutcome};
+use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::types::{
     CallOptions, CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd,
 };
@@ -117,6 +117,9 @@ pub struct Turn {
     pub audience: Audience,
     /// 调用方提供的幂等键；同一键重试复用首次提交、不重复执行。`None` 时用内部序号键。
     pub request_id: Option<String>,
+    /// 入队模式：默认 [`QueueMode::FollowUp`]（本轮停后再处理）；
+    /// [`QueueMode::Steer`] 在下一个步边界并入当前轮（插话）。
+    pub mode: QueueMode,
 }
 
 impl Turn {
@@ -126,7 +129,14 @@ impl Turn {
             source: InputSource::UserText,
             audience: Audience::Default,
             request_id: None,
+            mode: QueueMode::FollowUp,
         }
+    }
+
+    /// 标记为运行中插话（steer / next-step），而非排队的后续任务（follow-up / next-turn）。
+    pub fn steer(mut self) -> Self {
+        self.mode = QueueMode::Steer;
+        self
     }
 
     pub fn source(mut self, source: InputSource) -> Self {
@@ -362,7 +372,13 @@ impl Agent {
     pub async fn run(&mut self, turn: impl Into<Turn>) -> RunOutcome {
         let turn = turn.into();
         self.begin_run();
-        self.submit_turn(turn.text, turn.source, turn.audience, turn.request_id);
+        self.submit_turn(
+            turn.text,
+            turn.source,
+            turn.audience,
+            turn.request_id,
+            turn.mode,
+        );
         let outcome = self.drain_turns().await;
         self.finish_run(outcome)
     }
@@ -377,6 +393,24 @@ impl Agent {
         self.begin_run();
         let outcome = self.drain_turns().await;
         self.finish_run(outcome)
+    }
+
+    /// 只把一条输入持久入队、不驱动模型（007 外层宿主在两次驱动之间提交，或未来
+    /// 串行命令 actor 调用）。返回首次提交 id；带相同 `request_id` 的重试幂等返回旧 id。
+    ///
+    /// 提交前先做一次启动恢复，保证重开后幂等查询基于完整 fold、崩溃残留认领已退回 /
+    /// 补结算。入队后由 [`Self::run_pending`] 或 [`Self::run`] 认领；当前不做运行中
+    /// 跨线程提交（运行中 `&mut Agent` 被循环占用，需另建易失意图句柄，见问题清单 007-S1）。
+    pub fn enqueue(&mut self, turn: impl Into<Turn>) -> u64 {
+        let turn = turn.into();
+        self.recover_once();
+        self.submit_turn(
+            turn.text,
+            turn.source,
+            turn.audience,
+            turn.request_id,
+            turn.mode,
+        )
     }
 
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
@@ -415,25 +449,40 @@ impl Agent {
                 outcome = self.aborted(String::new());
                 break;
             }
-            // turn 队列以收件箱投影为权威（对齐 DSH nextTurn 读 fold、claim 移除）：
-            // 队首即下一条 Queued 提交；Claimed 落账后它被移出队列并进入待开步批次。
-            let Some(id) = self.flow.turn.first().copied() else {
+            // 收件箱投影为权威（对齐 DSH claim：每个步边界取全部 next-step，需要时再取
+            // 一个 next-turn；pi applyBoundary 同构）。有 turn 队首时以它为主输入并带上
+            // 当前全部 steer；没有 turn 但有 steer（空闲插话）时，最早一条 steer 开轮，
+            // 其余 steer 同批并入。两者皆空才结束本次排空。
+            let turn_head = self.flow.turn.first().copied();
+            let step_head = self.flow.step.first().copied();
+            let Some(primary) = turn_head.or(step_head) else {
                 break;
             };
-            let text = self
+            let ids = self.flow.boundary_ids(turn_head.is_some());
+            let primary_input = self
                 .flow
                 .submissions
-                .get(&id)
+                .get(&primary)
                 .map(|sub| sub.draft.input.clone())
-                .expect("投影 turn 队首必有对应提交");
-            self.record(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+                .expect("认领主 id 在投影中必有提交");
+            let extra_inputs: Vec<UserInput> = ids
+                .iter()
+                .filter(|id| **id != primary)
+                .filter_map(|id| {
+                    self.flow
+                        .submissions
+                        .get(id)
+                        .map(|sub| sub.draft.input.clone())
+                })
+                .collect();
+            self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }));
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             self.turn_no += 1;
             let turn = self.turn_no;
             self.record(Event::TurnStarted { turn });
 
-            outcome = self.run_turn(turn, text).await;
+            outcome = self.run_turn(turn, primary_input, extra_inputs, ids).await;
 
             self.record(Event::TurnEnded {
                 turn,
@@ -533,6 +582,7 @@ impl Agent {
         source: InputSource,
         audience: Audience,
         request_id: Option<String>,
+        mode: QueueMode,
     ) -> u64 {
         if let Some(rid) = request_id.as_deref() {
             if let Some(existing) = self.flow.id_for_request(rid) {
@@ -545,6 +595,7 @@ impl Agent {
         let mut draft = NewSubmission::user_text(rid, text);
         draft.source = source;
         draft.audience = audience;
+        draft.mode = mode;
         draft.input.flow_id = Some(id);
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
         id
@@ -735,56 +786,93 @@ impl Agent {
         }
     }
 
-    /// 把一条已认领的用户输入入账，返回该用户条目在账本中的序号。
+    /// 把一条已认领的内存派生步输入入账，返回该用户条目在账本中的序号。
     fn record_user_input(&mut self, input: UserInput) -> u64 {
         self.record(Self::user_event(&input))
     }
 
+    /// 入账一条步输入并关联其持久提交，返回 User 条目序号。
+    ///
+    /// 带 `flow_id`（外部 turn / steer 提交）时，把 User 事件与 `EntryLinked` 合并为
+    /// 同一持久批次（一次 fsync，对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次
+    /// 追加之间、只留下没有 entry_seq 的 User 的窗口；内部派生 step 无提交 id，只写 User。
+    fn record_claimed_input(&mut self, input: UserInput) -> u64 {
+        match input.flow_id {
+            Some(id) => {
+                let user_seq = self.ledger.next_seq();
+                let seqs = self.record_batch(vec![
+                    Self::user_event(&input),
+                    Event::Inbox(InboxEvent::EntryLinked {
+                        id,
+                        entry_seq: user_seq,
+                    }),
+                ]);
+                debug_assert_eq!(seqs.first().copied(), Some(user_seq));
+                user_seq
+            }
+            None => self.record(Self::user_event(&input)),
+        }
+    }
+
     /// 步前取消 / 准入拒绝时退回尚未入账的认领批次，并返回给定轮结果。
     ///
-    /// turn 退回由 `ReturnClaimed` 事件完成：投影把未开步批次幂等插回 turn
-    /// 队首（对齐 DSH `returnClaims`）；用 `has_unopened_claim` 门控，开步后
-    /// 或后续 step 边界 pending 已空时为 no-op。step 是内存派生队列，直接退回。
-    fn return_claimed(&mut self, step_texts: Vec<UserInput>, outcome: RunOutcome) -> RunOutcome {
+    /// 持久认领批次（主 turn 与同批外部 steer）由一个 `ReturnClaimed` 事件按各自模式
+    /// 幂等插回 step / turn 队首（对齐 DSH `returnClaims`）；用 `has_unopened_claim`
+    /// 门控，开步后或后续 step 边界 pending 已空时为 no-op。参数 `internal_steps` 只是
+    /// 无提交 id 的内存派生消息，单独退回内存队列，不写收件箱事件。
+    fn return_claimed(
+        &mut self,
+        internal_steps: Vec<UserInput>,
+        outcome: RunOutcome,
+    ) -> RunOutcome {
         if self.flow.has_unopened_claim() {
             self.record(Event::Inbox(InboxEvent::ReturnClaimed));
         }
-        self.inbox.return_steps_front(step_texts);
+        self.inbox.return_steps_front(internal_steps);
         outcome
     }
 
-    async fn run_turn(&mut self, turn: u64, first_user: UserInput) -> RunOutcome {
+    async fn run_turn(
+        &mut self,
+        turn: u64,
+        first_user: UserInput,
+        external_steps: Vec<UserInput>,
+        claimed_ids: Vec<u64>,
+    ) -> RunOutcome {
         let mut step = 0u64;
         // 认领批次只在第一步开步时固化一次；id 随消息在退回 / 重认领间保持。
         let flow_id = first_user.flow_id;
         let mut first_user = Some(first_user);
+        // 同批认领的外部 steer 只在第一步入账；后续工具步的内部派生消息走内存队列。
+        let mut external_steps = Some(external_steps);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
         let mut bare_continue_used = false;
-        // 本 turn 首条用户入账序号，跨多个 step 保持，结算时回填 Submission.entry_seq。
-        let mut first_entry_seq: Option<u64> = None;
 
         loop {
-            // 认领：先取空插队消息，第一步再带上本 turn 的输入。
+            // 第一步取主输入与同批外部 steer；每个步边界再取内存派生插队消息。
             let turn_text = first_user.take();
-            let step_texts = self.inbox.drain_steps();
+            let external = external_steps.take().unwrap_or_default();
+            let internal_steps = self.inbox.drain_steps();
 
             // 认领后、开步前是“可退回窗口”：取消或准入拒绝都不写 User、不开 Step。
+            // 持久批次（主输入 + steer）由 ReturnClaimed 按模式退回，内存派生单独退回。
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(step_texts, outcome);
+                return self.return_claimed(internal_steps, outcome);
             }
             let admission_inputs: Vec<String> = turn_text
                 .iter()
                 .map(|input| input.text.clone())
-                .chain(step_texts.iter().map(|input| input.text.clone()))
+                .chain(external.iter().map(|input| input.text.clone()))
+                .chain(internal_steps.iter().map(|input| input.text.clone()))
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
                 let outcome = RunOutcome::Blocked { reason };
-                return self.return_claimed(step_texts, outcome);
+                return self.return_claimed(internal_steps, outcome);
             }
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(step_texts, outcome);
+                return self.return_claimed(internal_steps, outcome);
             }
 
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。
@@ -793,15 +881,11 @@ impl Agent {
             if step == 1 && flow_id.is_some() {
                 self.record(Event::Inbox(InboxEvent::StepOpened));
             }
+            // 外部 steer 在前、内部派生在后，统一作为本步 step 输入入账。
+            let mut step_texts = external;
+            step_texts.extend(internal_steps);
             let exit = self
-                .run_step(
-                    turn,
-                    step,
-                    turn_text,
-                    step_texts,
-                    &mut bare_continue_used,
-                    &mut first_entry_seq,
-                )
+                .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
                 .await;
             self.record(Event::StepEnded { turn, step });
 
@@ -809,12 +893,25 @@ impl Agent {
                 StepExit::End(outcome) => {
                     // 能走到 End 说明已过第一步开步；未开步的取消 / 准入拒绝走
                     // return_claimed 提前返回，提交保持 Queued，不会到这里结算。
-                    if let Some(id) = flow_id {
-                        self.record(Event::Inbox(InboxEvent::Settled {
-                            id,
-                            outcome: Self::settle_outcome(&outcome),
-                            entry_seq: first_entry_seq,
+                    // 同批主输入与全部 steer 用同一轮结果逐条结算，entry_seq 取入账时
+                    // EntryLinked 写进投影的关联（对齐 pi place 后随 run 结束再结算）。
+                    let settle = Self::settle_outcome(&outcome);
+                    let mut settled = Vec::new();
+                    for id in &claimed_ids {
+                        let Some(sub) = self.flow.submissions.get(id) else {
+                            continue;
+                        };
+                        if !matches!(sub.status, crate::inbox_flow::FlowStatus::Claimed { .. }) {
+                            continue;
+                        }
+                        settled.push(Event::Inbox(InboxEvent::Settled {
+                            id: *id,
+                            outcome: settle.clone(),
+                            entry_seq: sub.entry_seq,
                         }));
+                    }
+                    if !settled.is_empty() {
+                        self.record_batch(settled);
                     }
                     return outcome;
                 }
@@ -847,7 +944,6 @@ impl Agent {
         turn_text: Option<UserInput>,
         step_texts: Vec<UserInput>,
         bare_continue_used: &mut bool,
-        first_entry_seq: &mut Option<u64>,
     ) -> StepExit {
         // 认领的消息只在入账后进入事实源；模型重试发生在调用内部，不会重入这里重复写。
         // 每个 turn 的第一步先落一次运行时上下文（时间 / 目录 / 环境），再落用户消息。
@@ -858,30 +954,11 @@ impl Agent {
                     text: context,
                 });
             }
-            // 仅首步携带 turn 输入。入账与提交关联作为同一持久批次（一次 fsync，
-            // 对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次追加之间、
-            // 只留下没有 entry_seq 的 User 的应用层窗口；无提交 id 时单条入账。
-            let flow_id = input.flow_id;
-            let user_event = Self::user_event(&input);
-            let entry_seq = match flow_id {
-                Some(id) => {
-                    let user_seq = self.ledger.next_seq();
-                    let seqs = self.record_batch(vec![
-                        user_event,
-                        Event::Inbox(InboxEvent::EntryLinked {
-                            id,
-                            entry_seq: user_seq,
-                        }),
-                    ]);
-                    debug_assert_eq!(seqs.first().copied(), Some(user_seq));
-                    user_seq
-                }
-                None => self.record(user_event),
-            };
-            *first_entry_seq = Some(entry_seq);
+            self.record_claimed_input(input);
         }
         for input in step_texts {
-            self.record_user_input(input);
+            // 外部 steer 带 flow_id，走 User+EntryLinked 同批；内部派生为单条 User。
+            self.record_claimed_input(input);
         }
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。

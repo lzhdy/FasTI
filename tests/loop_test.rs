@@ -3307,3 +3307,144 @@ async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------- 007-S1：外部 steer 与 turn 同批认领 / 入账 / 结算 ----------
+
+fn ledger_user_texts(agent: &Agent) -> Vec<String> {
+    agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::User(text) => Some(text.clone()),
+            Event::UserParts { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-batch");
+    let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .journal(path.clone(), "steer-batch")
+        .unwrap();
+
+    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    let steer_id = agent.enqueue(Turn::new("补充插话").steer().request_id("s1"));
+
+    let outcome = agent.run_pending().await;
+    assert!(matches!(outcome, RunOutcome::Completed));
+    assert_eq!(model.calls(), 1, "turn 与同批 steer 只发起一次模型请求");
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string(), "补充插话".to_string()],
+        "主输入先入账，steer 作为本步补充随后入账"
+    );
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    for (rid, id) in [("main", main_id), ("s1", steer_id)] {
+        let sub = flow.submissions.get(&id).expect(rid);
+        assert!(
+            matches!(&sub.status, FlowStatus::Settled(SettleOutcome::Answered)),
+            "{rid} 应随 turn 结束结算为 Answered，实际 {:?}",
+            sub.status
+        );
+        assert!(sub.entry_seq.is_some(), "{rid} 应关联 User 条目序号");
+    }
+    assert_ne!(
+        flow.submissions[&main_id].entry_seq, flow.submissions[&steer_id].entry_seq,
+        "两条输入关联到不同 User 条目"
+    );
+
+    // 重开后已结算提交不重放、不重复入账、不调用模型。
+    let replay = ScriptedModel::new(vec![]);
+    let mut reopened = Agent::new(Box::new(replay.clone()))
+        .journal(path.clone(), "steer-batch")
+        .unwrap();
+    let again = reopened.run_pending().await;
+    assert!(matches!(again, RunOutcome::Completed));
+    assert_eq!(replay.calls(), 0);
+    assert_eq!(ledger_user_texts(&reopened).len(), 2);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+struct RejectFirstAdmission {
+    reject_next: bool,
+}
+
+impl fasthi_loop::ports::Admission for RejectFirstAdmission {
+    fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
+        if self.reject_next {
+            self.reject_next = false;
+            Err("首次准入拒绝".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-return");
+    let model = ScriptedModel::new(vec![Ok(final_reply("完成"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .admission(Box::new(RejectFirstAdmission { reject_next: true }))
+        .journal(path.clone(), "steer-return")
+        .unwrap();
+
+    agent.enqueue(Turn::new("主任务").request_id("main"));
+    agent.enqueue(Turn::new("待撤插话").steer().request_id("s1"));
+
+    let blocked = agent.run_pending().await;
+    assert!(matches!(blocked, RunOutcome::Blocked { .. }));
+    assert_eq!(model.calls(), 0, "准入拒绝不得调用模型");
+    assert!(
+        ledger_user_texts(&agent).is_empty(),
+        "开步前拒绝不得写入任何 User"
+    );
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    let main_id = flow.id_for_request("main").unwrap();
+    let steer_id = flow.id_for_request("s1").unwrap();
+    assert!(matches!(
+        flow.submissions[&main_id].status,
+        FlowStatus::Queued
+    ));
+    assert!(matches!(
+        flow.submissions[&steer_id].status,
+        FlowStatus::Queued
+    ));
+
+    // 步前退回后显式撤回 steer；准入已放行，再次驱动只跑主 turn。
+    assert!(agent.withdraw_queued("s1"));
+    let outcome = agent.run_pending().await;
+    assert!(matches!(outcome, RunOutcome::Completed));
+    assert_eq!(model.calls(), 1);
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string()],
+        "被撤回的 steer 不入账"
+    );
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(matches!(
+        flow.submissions[&main_id].status,
+        FlowStatus::Settled(SettleOutcome::Answered)
+    ));
+    assert!(matches!(
+        flow.submissions[&steer_id].status,
+        FlowStatus::Settled(SettleOutcome::Unanswered { ref reason })
+            if reason == "aborted"
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
