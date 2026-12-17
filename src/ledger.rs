@@ -331,6 +331,17 @@ impl Ledger {
                         format!("{} 第 {} 行无法解析：{e}", path.display(), idx + 1),
                     )
                 })?;
+                if line.v != JOURNAL_VERSION {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{} 第 {} 行格式版本 {} 不受支持（当前仅支持 {JOURNAL_VERSION}）",
+                            path.display(),
+                            idx + 1,
+                            line.v
+                        ),
+                    ));
+                }
                 if let Some(previous) = previous_seq {
                     if line.seq <= previous {
                         return Err(std::io::Error::new(
@@ -966,6 +977,42 @@ mod tests {
         let error = Ledger::open(&path, "recovery").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("严格大于"), "{error}");
+
+        let _ = fs::remove_file(&path);
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn reopened_journal_rejects_unsupported_format_version_in_any_complete_line() {
+        let path = temp_journal("unsupported-version");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("一".into()));
+            ledger.append(Event::User("二".into()));
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        second["v"] = serde_json::json!(JOURNAL_VERSION + 1);
+        lines[1] = serde_json::to_string(&second).unwrap();
+        let rewritten = format!("{}\n", lines.join("\n"));
+        fs::write(&path, &rewritten).unwrap();
+
+        let error = Ledger::open(&path, "recovery").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("第 2 行格式版本 2"), "{error}");
+        assert!(error.to_string().contains("当前仅支持 1"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), rewritten);
+
+        let readonly_error = Ledger::open_readonly(&path).unwrap_err();
+        assert_eq!(readonly_error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            readonly_error.to_string().contains("格式版本 2"),
+            "{readonly_error}"
+        );
 
         let _ = fs::remove_file(&path);
         let mut lock_path = path.into_os_string();
