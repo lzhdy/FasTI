@@ -23,7 +23,7 @@ pub mod store;
 pub mod tools;
 pub mod types;
 
-pub use agent::{Agent, RunOutcome, Turn};
+pub use agent::{Agent, RunOutcome, Turn, WithdrawHandle};
 pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
 pub use llm::Assembler;

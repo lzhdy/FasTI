@@ -1424,6 +1424,128 @@ async fn parent_cancel_is_not_reset_by_later_drives() {
     assert_eq!(queued_turn_texts(&agent), vec!["第一次".to_string()]);
 }
 
+/// 第一次被模型调用时，经撤回命令句柄请求撤回指定提交；之后每步正常回复。
+#[derive(Clone)]
+struct WithdrawOnFirstCall {
+    handle: WithdrawHandle,
+    target: String,
+    calls: Rc<Cell<usize>>,
+}
+
+impl WithdrawOnFirstCall {
+    fn new(handle: WithdrawHandle, target: &str) -> Self {
+        Self {
+            handle,
+            target: target.to_string(),
+            calls: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.get()
+    }
+}
+
+impl Model for WithdrawOnFirstCall {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        if n == 0 {
+            // 此刻 drain 正持有 &mut Agent 执行当前 turn：只能投递跨线程意图，
+            // 真正的 Withdrawn 由下一个 turn 边界的单写者安全点落账。
+            self.handle.request_queued(self.target.clone());
+        }
+        Ok(stream::iter(reply_events(final_reply("完成"))).boxed_local())
+    }
+}
+
+#[tokio::test]
+async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
+    let path = temp_journal("withdraw-during-run");
+
+    // 用粘滞的父级取消连续提交三条：都在步前停下并保持 Queued、不调用模型。
+    let parent = CancelToken::default();
+    parent.cancel_by(CancelSource::Parent);
+    let blocked = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(blocked.clone()))
+        .cancel_token(parent)
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wdr-block")
+        .unwrap();
+    for (rid, text) in [("m1", "第一条"), ("m2", "第二条"), ("m3", "第三条")] {
+        let outcome = agent.run(Turn::new(text).request_id(rid)).await;
+        assert!(matches!(
+            outcome,
+            RunOutcome::Aborted {
+                source: CancelSource::Parent,
+                ..
+            }
+        ));
+    }
+    assert_eq!(
+        queued_turn_texts(&agent),
+        vec![
+            "第一条".to_string(),
+            "第二条".to_string(),
+            "第三条".to_string()
+        ]
+    );
+    assert_eq!(blocked.calls(), 0);
+    drop(agent);
+
+    // 重开正常驱动：第一条执行期间请求撤回第二条；turn 边界落 Withdrawn，第三条续跑。
+    let handle = WithdrawHandle::default();
+    let model = WithdrawOnFirstCall::new(handle.clone(), "m2");
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .withdraw_bus(handle)
+        .journal(&path, "wdr-run")
+        .unwrap();
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "第二条认领前被撤回，只调用第一、三条");
+    assert!(queued_turn_texts(&agent).is_empty());
+
+    // 第二条开步前撤回，从未入账 User；第一、三条按序各入账一次。
+    let user_texts: Vec<String> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::User(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["第一条".to_string(), "第三条".to_string()]);
+
+    let withdrawn: Vec<u64> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn.len(), 1, "恰好落一条 Withdrawn");
+
+    // m2 在投影中为撤回终态，外部 request_id 仍可反查到该提交。
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    let m2 = flow.id_for_request("m2").expect("m2 提交仍在投影");
+    assert!(matches!(
+        flow.submissions.get(&m2).map(|s| &s.status),
+        Some(fasthi_loop::inbox_flow::FlowStatus::Settled(
+            fasthi_loop::store::SettleOutcome::Unanswered { reason }
+        )) if reason == "aborted"
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
     let path = temp_journal("pending-resume");

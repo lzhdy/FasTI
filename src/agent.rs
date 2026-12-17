@@ -6,8 +6,7 @@
 //! （002/004/005/006）。
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::inbox::{Inbox, UserInput};
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
@@ -90,6 +89,8 @@ pub struct Agent {
     hooks: Box<dyn TurnHooks>,
     execution_mode: ToolExecutionMode,
     cancel: CancelToken,
+    /// 运行中跨线程排队撤回意图；只存请求，落账在 turn 安全点由单写者完成。
+    withdrawals: WithdrawHandle,
     /// 随每次请求下发的厂商无关调用选项（思考强度 / 缓存 / 工具选择）。
     call_options: CallOptions,
     /// 随每次请求下发的系统提示；由外层装配，内核不把它写进对话账本。
@@ -156,6 +157,40 @@ impl From<&str> for Turn {
     }
 }
 
+/// 运行期可跨线程投递的“排队撤回”意图句柄（005 最小进程内命令接缝）。
+///
+/// [`Agent::withdraw_queued`] 需独占 `&mut Agent` 才能追加账本；当
+/// [`Agent::run`] / [`Agent::run_pending`] 正持有该独占引用排空队列时，外层宿主
+/// （未来的 HTTP / 前端停止按钮回调）可 clone 本句柄，在不碰账本的情况下请求撤回。
+/// Agent 在每个 turn 认领前的单写者安全点取出意图，仍复用 `withdraw_queued` 落
+/// `Withdrawn` 事件（对齐 pi 撤回排队 submission：
+/// `packages/durable/src/harness/submissions.ts:149-158`，HEAD `cd55b23`）。
+///
+/// 边界（诚实）：
+/// - 意图只存进程内存、**不持久化**：消费前进程崩溃则丢失，但目标消息仍保持 Queued，
+///   不会被误删；持久撤回以已落账的 `Withdrawn` 为准，跨重启命令表属 005 调度 / 命令层。
+/// - 只对消费时仍为 Queued 的提交生效；已认领 / 已开步 / 已结算不会被撤回，运行中中止
+///   仍走 [`CancelToken`]。它不是 pi 的持久 task `abortRequested`，也不是会话级
+///   `abortConversation`（`scheduler.ts:710-724`）。
+#[derive(Clone, Default)]
+pub struct WithdrawHandle {
+    pending: Arc<Mutex<HashSet<String>>>,
+}
+
+impl WithdrawHandle {
+    /// 请求在下一个 turn 安全点按外部 `request_id` 撤回一条仍在排队的提交。
+    /// 重复请求幂等；未知键或消费时已非 Queued 均无效果、不写事件。
+    pub fn request_queued(&self, request_id: impl Into<String>) {
+        let mut pending = self.pending.lock().expect("撤回意图锁中毒");
+        pending.insert(request_id.into());
+    }
+
+    /// 单写者安全点取出并清空全部待处理 request_id（顺序不影响结果，按集合去重）。
+    fn take_pending(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.pending.lock().expect("撤回意图锁中毒"))
+    }
+}
+
 impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
         Self {
@@ -176,6 +211,7 @@ impl Agent {
             hooks: Box::new(NoHooks),
             execution_mode: ToolExecutionMode::default(),
             cancel: CancelToken::default(),
+            withdrawals: WithdrawHandle::default(),
             call_options: CallOptions::default(),
             system_prompt: None,
             runtime_context: None,
@@ -268,6 +304,13 @@ impl Agent {
         self
     }
 
+    /// 注入共享的排队撤回命令句柄：宿主可在装配 Agent 前先持有同一句柄，
+    /// 也可在运行中经 [`Agent::withdraw_handle`] 取克隆投递撤回请求。
+    pub fn withdraw_bus(mut self, handle: WithdrawHandle) -> Self {
+        self.withdrawals = handle;
+        self
+    }
+
     /// 设置随每次模型请求下发的系统提示。
     pub fn system(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
@@ -347,6 +390,9 @@ impl Agent {
     async fn drain_turns(&mut self) -> RunOutcome {
         let mut outcome = RunOutcome::Completed;
         loop {
+            // 单写者安全点：先消费运行中跨线程投递的排队撤回（仅落账 Queued 撤回，
+            // 不触碰正在执行的 turn），再查取消与认领，使撤回 / 停止在 turn 边界可见。
+            self.apply_withdraw_requests();
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
@@ -387,6 +433,11 @@ impl Agent {
     /// 取得可跨线程触发的取消句柄；在步边界、重试前和退避等待中生效。
     pub fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
+    }
+
+    /// 取得运行中可跨线程请求撤回排队消息的命令句柄；撤回在 turn 安全点落账。
+    pub fn withdraw_handle(&self) -> WithdrawHandle {
+        self.withdrawals.clone()
     }
 
     /// 构造一个带当前取消来源的中止结果。
@@ -493,6 +544,12 @@ impl Agent {
         // 撤回可能发生在重开后、任何 run 之前（如外层收到取消请求）：先做一次性
         // 启动恢复，从账本重建投影并退回 / 结算崩溃残留认领，再判定是否仍可撤回。
         self.recover_once();
+        self.withdraw_queued_now(request_id)
+    }
+
+    /// 撤回单条排队提交的实际判定与落账，不重复启动恢复；调用方须已完成
+    /// [`Self::recover_once`]（公开命令）或处于已恢复的 drain 安全点。
+    fn withdraw_queued_now(&mut self, request_id: &str) -> bool {
         let Some(id) = self.flow.id_for_request(request_id) else {
             return false;
         };
@@ -510,6 +567,14 @@ impl Agent {
         true
     }
 
+    /// 在 drain 的 turn 边界消费运行中积累的跨线程撤回意图。启动恢复已在
+    /// `begin_run` 完成；未命中 / 非 Queued 的请求不写事件，重复请求已在句柄去重。
+    fn apply_withdraw_requests(&mut self) {
+        for request_id in self.withdrawals.take_pending() {
+            self.withdraw_queued_now(&request_id);
+        }
+    }
+
     /// 一次性撤回所有仍在队列（Queued）的提交，返回撤回条数（0 表示无待处理）。
     ///
     /// 对齐 DSH `Inbox.clear()` 持久清空全部待处理输入
@@ -525,6 +590,11 @@ impl Agent {
     /// 不含运行中任务 abort、跨线程命令通道或 HTTP 入口（属 005 调度 / 命令层）。
     pub fn withdraw_all_queued(&mut self) -> usize {
         self.recover_once();
+        self.withdraw_all_queued_now()
+    }
+
+    /// 批量撤回的实际收集与一批落账，不重复启动恢复（同 [`Self::withdraw_queued_now`]）。
+    fn withdraw_all_queued_now(&mut self) -> usize {
         let ids: Vec<u64> = self
             .flow
             .unsettled()
