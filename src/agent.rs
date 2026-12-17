@@ -503,6 +503,44 @@ impl Agent {
         true
     }
 
+    /// 一次性撤回所有仍在队列（Queued）的提交，返回撤回条数（0 表示无待处理）。
+    ///
+    /// 对齐 DSH `Inbox.clear()` 持久清空全部待处理输入
+    /// （`packages/core/agent-loop/src/inbox.ts:188-193`，HEAD `d87fa15`）：只移除尚未
+    /// 认领 / 已在步前退回的排队消息；已开步（可能已入账或有工具副作用）与已结算提交
+    /// 不在 Queued 分类中，不会被本方法撤回，运行中中止仍走取消与崩溃恢复语义。
+    ///
+    /// 与单条 [`Self::withdraw_queued`] 一样先做惰性启动恢复：重开后未驱动也能清掉
+    /// 残留 Queued。多条 `Withdrawn` 经同一批次落账（一次 fsync）；重复调用时已撤回者
+    /// 为终态，返回 0 且不追加事件。当前 step 队列尚无外部提交入口（见问题 007），
+    /// 收集覆盖 turn/step 两类 Queued，顺序按 id 升序以保证重放确定。
+    /// 这是显式批量撤回命令，不改变“取消当前 drain 时未开步消息默认保留队列”的语义；
+    /// 不含运行中任务 abort、跨线程命令通道或 HTTP 入口（属 005 调度 / 命令层）。
+    pub fn withdraw_all_queued(&mut self) -> usize {
+        self.recover_once();
+        let ids: Vec<u64> = self
+            .flow
+            .unsettled()
+            .into_iter()
+            .filter(|(_, kind)| *kind == UnsettledKind::Queued)
+            .map(|(id, _)| id)
+            .collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        let events = ids
+            .iter()
+            .map(|id| {
+                Event::Inbox(InboxEvent::Withdrawn {
+                    id: *id,
+                    reason: "aborted".to_string(),
+                })
+            })
+            .collect();
+        self.record_batch(events);
+        ids.len()
+    }
+
     /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
     ///
     /// 对齐 DSH agent 挂载后只调用一次的 `restoreInterrupted()`（启动恢复），

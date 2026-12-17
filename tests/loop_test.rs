@@ -1548,6 +1548,84 @@ async fn withdraw_after_reopen_without_drive_restores_and_skips() {
 }
 
 #[tokio::test]
+async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
+    let path = temp_journal("withdraw-all");
+
+    // 预置会话级取消：每条 run 都在认领前中止，两条提交保持 Queued、模型 0 调用。
+    let token = CancelToken::default();
+    token.cancel_by(CancelSource::Parent);
+    let mut first = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .cancel_token(token)
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wa-1")
+        .unwrap();
+
+    for (rid, text) in [("wa-r1", "排队一"), ("wa-r2", "排队二")] {
+        assert_eq!(
+            first.run(Turn::new(text).request_id(rid)).await,
+            RunOutcome::Aborted {
+                source: CancelSource::Parent,
+                partial: String::new(),
+            }
+        );
+    }
+    assert_eq!(
+        queued_turn_texts(&first),
+        vec!["排队一".to_string(), "排队二".to_string()]
+    );
+
+    // 一次批量撤回两条；重复清空返回 0 且不追加事件。
+    assert_eq!(first.withdraw_all_queued(), 2);
+    assert!(queued_turn_texts(&first).is_empty());
+    assert_eq!(first.withdraw_all_queued(), 0);
+
+    let withdrawn_count = first
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { .. })
+            )
+        })
+        .count();
+    assert_eq!(withdrawn_count, 2, "每条排队提交各落一条 Withdrawn");
+    let claimed_count = first
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Claimed { .. })
+            )
+        })
+        .count();
+    let user_count = first
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(claimed_count, 0, "认领前批量撤回不写 Claimed");
+    assert_eq!(user_count, 0, "被撤回消息从未入账为 User");
+    drop(first);
+
+    // 重开后调度驱动不得重跑已批量撤回的提交（撤回终态持久，取消标记不持久）。
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let mut reopened = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wa-2")
+        .unwrap();
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 0);
+    assert!(queued_turn_texts(&reopened).is_empty());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn turn_numbers_continue_across_reopen_without_duplicate() {
     let path = temp_journal("turn-seq");
 
