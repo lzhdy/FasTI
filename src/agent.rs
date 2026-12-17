@@ -1139,7 +1139,7 @@ impl Agent {
 
             // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
             // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
-            let mut messages = self.ledger.project();
+            let mut messages = self.ledger.project_for_model();
             messages = self.hooks.transform_messages(messages, &self.cancel).await;
 
             let request = ModelRequest {

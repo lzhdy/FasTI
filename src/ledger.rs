@@ -449,6 +449,16 @@ impl Ledger {
 
     /// 由账本投影出当前上下文。若存在压缩检查点，最早的那个生效区间用摘要替代。
     pub fn project(&self) -> Vec<Msg> {
+        self.project_inner(false)
+    }
+
+    /// 构造发给模型的历史。中止回复仍由 `project()` 保留给界面 / 账本读模型，
+    /// 但整个 Assistant 不进入后续请求，避免半截 reasoning / 文本破坏厂商前缀配对。
+    pub fn project_for_model(&self) -> Vec<Msg> {
+        self.project_inner(true)
+    }
+
+    fn project_inner(&self, skip_aborted_assistant: bool) -> Vec<Msg> {
         let checkpoint = self.records.iter().rev().find_map(|r| match &r.event {
             Event::Compaction { up_to_seq, summary } => Some((*up_to_seq, summary.clone())),
             _ => None,
@@ -477,17 +487,22 @@ impl Ledger {
                 if r.seq <= up_to_seq {
                     continue;
                 }
-                Self::map_event(&r.event, &mut out, &hidden_calls);
+                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
             }
         } else {
             for r in &self.records {
-                Self::map_event(&r.event, &mut out, &hidden_calls);
+                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
             }
         }
         out
     }
 
-    fn map_event(event: &Event, out: &mut Vec<Msg>, hidden_calls: &HashSet<&str>) {
+    fn map_event(
+        event: &Event,
+        out: &mut Vec<Msg>,
+        hidden_calls: &HashSet<&str>,
+        skip_aborted_assistant: bool,
+    ) {
         match event {
             Event::User(text) => out.push(Msg::User(text.clone())),
             Event::UserParts { text, images } => out.push(Msg::UserParts {
@@ -506,24 +521,28 @@ impl Ledger {
                 }
                 out.push(Msg::Context(text));
             }
-            // 中止的回复只保留文本：其工具参数可能残缺、也不会执行，
-            // 投影出 tool_calls 却没有配对结果会让模型接口报错。原始 calls 仍留在账本事件里。
+            // 普通读模型保留中止文本但清空 calls，避免孤立工具请求；原始 calls 仍留在账本。
+            // 发给模型时，上方分支跳过整个事件（包括 reasoning），不回放未完成轮次。
             Event::Assistant {
                 text,
                 calls,
                 stop,
                 reasoning,
-            } => out.push(Msg::Assistant {
-                text: text.clone(),
-                calls: if *stop == Stop::Aborted {
-                    Vec::new()
-                } else {
-                    calls.clone()
-                },
-                // 思考回放与正文同生命周期：中止回复的正文仍保留，思考块也保留；
-                // 残的是工具调用参数（已在上面清空 calls），不是思考文本。
-                reasoning: reasoning.clone(),
-            }),
+            } => {
+                if skip_aborted_assistant && *stop == Stop::Aborted {
+                    return;
+                }
+                out.push(Msg::Assistant {
+                    text: text.clone(),
+                    calls: if *stop == Stop::Aborted {
+                        Vec::new()
+                    } else {
+                        calls.clone()
+                    },
+                    // 普通读模型让思考块与中止正文一起保留；模型出站已在上方整体跳过。
+                    reasoning: reasoning.clone(),
+                });
+            }
             Event::ToolResult {
                 call_id,
                 is_error,
@@ -582,7 +601,7 @@ mod tests {
             images: vec![ImagePart::new("QUJD", "image/png")],
         };
         let mut out = Vec::new();
-        Ledger::map_event(&event, &mut out, &HashSet::new());
+        Ledger::map_event(&event, &mut out, &HashSet::new(), false);
         assert_eq!(
             out[0],
             Msg::UserParts {

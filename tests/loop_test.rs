@@ -641,6 +641,51 @@ async fn aborted_partial_is_projected_as_assistant_text() {
 }
 
 #[tokio::test]
+async fn next_model_request_skips_aborted_assistant_but_ledger_projection_keeps_it() {
+    let model = ScriptedModel::new(vec![
+        Ok(AssistantReply {
+            text: Some("中止的半截回复".to_string()),
+            calls: vec![],
+            stop: Stop::Aborted,
+            reasoning: vec![],
+        }),
+        Ok(AssistantReply {
+            text: Some("已恢复".to_string()),
+            calls: vec![],
+            stop: Stop::Completed,
+            reasoning: vec![],
+        }),
+    ]);
+    let seen = model.clone();
+    let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
+
+    assert!(matches!(
+        agent.run("第一条").await,
+        RunOutcome::Aborted { .. }
+    ));
+    assert!(matches!(agent.run("第二条").await, RunOutcome::Completed));
+
+    let requests = seen.seen.borrow();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().any(|message| matches!(
+        message,
+        Msg::User(text) if text == "第二条"
+    )));
+    assert!(!requests[1].messages.iter().any(|message| matches!(
+        message,
+        Msg::Assistant {
+            text: Some(text), ..
+        } if text == "中止的半截回复"
+    )));
+    assert!(agent.ledger.project().iter().any(|message| matches!(
+        message,
+        Msg::Assistant {
+            text: Some(text), ..
+        } if text == "中止的半截回复"
+    )));
+}
+
+#[tokio::test]
 async fn aborted_undispatched_calls_are_not_closed_by_recovery() {
     // 流出中断时可能带着残缺调用：它们从未派发，恢复时也不应补结果，
     // 否则投影会出现“有工具结果、没有工具请求”的孤立消息。
