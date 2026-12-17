@@ -468,7 +468,19 @@ impl ResponsesTranslator {
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str);
 
-                if kind == "response.incomplete"
+                if matches!(status, "failed" | "cancelled") {
+                    let message = response
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or(match status {
+                            "failed" => "Response 状态为 failed",
+                            _ => "Response 状态为 cancelled",
+                        });
+                    self.error_sent = true;
+                    self.terminal = true;
+                    events.push(Self::error_event(ErrorCode::Server, message.to_string()));
+                } else if kind == "response.incomplete"
                     || (kind == "response.completed" && status == "incomplete")
                 {
                     if incomplete_reason == Some("max_output_tokens") {
@@ -1103,6 +1115,43 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn failed_terminal_status_does_not_turn_tool_call_into_done() {
+        let mut t = ResponsesTranslator::new();
+        t.accept(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "count",
+                "arguments": "{\"p\":1}"
+            }
+        }));
+        let events = t.accept(&json!({
+            "type": "response.completed",
+            "response": {
+                "status": "failed",
+                "error": {"code": "server_error", "message": "provider rejected"},
+                "usage": {}
+            }
+        }));
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ModelEvent::Error {
+                error: ModelError {
+                    code: ErrorCode::Server,
+                    message,
+                    ..
+                },
+                ..
+            } if message.contains("provider rejected")
+        )));
+        assert!(!events.iter().any(|e| matches!(e, ModelEvent::Done { .. })));
+        assert!(t.finish().is_empty());
     }
 
     #[test]
