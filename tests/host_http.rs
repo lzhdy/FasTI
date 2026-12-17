@@ -518,3 +518,36 @@ async fn submission_events_replay_tool_chain_with_call_id() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn existing_submission_is_queryable_while_first_run_is_still_blocked() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut agent = Agent::new(Box::new(BlockFirstModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+            }));
+            // 模拟宿主启动前账本里已有一条 Queued；此时尚未进入模型调用。
+            agent.enqueue(Turn::new("已有输入").request_id("existing-1"));
+            let port = spawn_agent(agent).await;
+
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("首次模型调用应进入阻塞");
+
+            // run_pending 尚未返回，旧实现此时还没发布状态，会把已落账 rid 报成 404。
+            let (status, body) = get_json(port, "/v1/submissions/existing-1").await;
+            assert_eq!(status, 200, "启动时应立即从账本恢复可读状态：{body}");
+            assert!(body.contains("\"request_id\":\"existing-1\""), "{body}");
+
+            release.notify_one();
+            let answered = wait_status(port, "existing-1", "answered").await;
+            assert!(answered.contains("\"result\":\"done\""), "{answered}");
+            assert_eq!(calls.get(), 1);
+        })
+        .await;
+}

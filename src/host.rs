@@ -162,6 +162,9 @@ impl Host {
             state: state.clone(),
             replays: replays.clone(),
         };
+        // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
+        // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。
+        publish_flow(&state, &replays, &agent);
         Self {
             agent,
             wake,
