@@ -1292,6 +1292,81 @@ async fn cancel_before_claim_records_source_and_keeps_message() {
     assert_eq!(model.calls(), 0);
 }
 
+/// 仅第一次准入检查时以用户停止取消，之后放行：模拟“停止当前生成”。
+struct CancelOnceInAdmission {
+    token: CancelToken,
+    fired: bool,
+}
+
+impl Admission for CancelOnceInAdmission {
+    fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
+        if !self.fired {
+            self.fired = true;
+            self.token.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn user_stop_resets_on_next_drive_and_reclaims_queued_turn() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("继续完成"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    // 运行中拿到的是本次驱动的易失子层句柄（pi 每次 invocation 的 controller）。
+    let token = agent.cancellation();
+    agent = agent.admission(Box::new(CancelOnceInAdmission {
+        token,
+        fired: false,
+    }));
+
+    let first = agent.run("停一下").await;
+    assert_eq!(
+        first,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            partial: String::new(),
+        }
+    );
+    // 开步前停止：消息退回队列，未调用模型。
+    assert_eq!(queued_turn_texts(&agent), vec!["停一下".to_string()]);
+    assert_eq!(model.calls(), 0);
+
+    // 同一实例再次驱动：易失运行层已在新驱动开始时复位，退回的消息被重新认领并完成。
+    let second = agent.run_pending().await;
+    assert_eq!(second, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1);
+    assert!(queued_turn_texts(&agent).is_empty());
+}
+
+#[tokio::test]
+async fn parent_cancel_is_not_reset_by_later_drives() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let parent = CancelToken::default();
+    parent.cancel_by(CancelSource::Parent);
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .cancel_token(parent)
+        .sleeper(Box::new(NoSleep));
+
+    assert!(matches!(
+        agent.run("第一次").await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            ..
+        }
+    ));
+    // 父 / 宿主级取消跨驱动粘滞，run_pending 也不会复位；消息始终留在队列。
+    assert!(matches!(
+        agent.run_pending().await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            ..
+        }
+    ));
+    assert_eq!(model.calls(), 0);
+    assert_eq!(queued_turn_texts(&agent), vec!["第一次".to_string()]);
+}
+
 #[tokio::test]
 async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
     let path = temp_journal("pending-resume");

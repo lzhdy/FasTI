@@ -303,8 +303,11 @@ impl Compactor for NoCompaction {
 /// 已经在执行的同步工具不会被强杀，只能等其返回；工具超时 / 隔离归问题 002。
 #[derive(Clone)]
 pub struct CancelToken {
-    /// `u8::MAX` 表示未取消；其余取值的数值与 [`CancelSource`] 对应。
+    /// 本令牌自身的取消状态；`u8::MAX` 表示未取消，其余取值与 [`CancelSource`] 对应。
     state: Arc<AtomicU8>,
+    /// 外层（父任务 / 会话 / 宿主）取消源。父取消对子令牌单向级联；
+    /// 子令牌自身的取消或复位都不影响父。
+    parent: Option<Arc<CancelToken>>,
 }
 
 const NOT_CANCELLED: u8 = u8::MAX;
@@ -313,28 +316,59 @@ impl Default for CancelToken {
     fn default() -> Self {
         Self {
             state: Arc::new(AtomicU8::new(NOT_CANCELLED)),
+            parent: None,
         }
     }
 }
 
 impl CancelToken {
+    /// 派生一个子取消令牌：父令牌取消会级联到它，子令牌自身的取消 / 复位不影响父。
+    pub fn child(&self) -> CancelToken {
+        CancelToken {
+            state: Arc::new(AtomicU8::new(NOT_CANCELLED)),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
     /// 以“用户停止”为来源取消。
     pub fn cancel(&self) {
         self.cancel_by(CancelSource::User);
     }
 
-    /// 以指定来源取消（父任务 / 宿主销毁 / 钩子）。
+    /// 以指定来源取消（父任务 / 宿主销毁 / 钩子）；只写本令牌自身，不向父传播。
     pub fn cancel_by(&self, source: CancelSource) {
         self.state.store(source as u8, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::SeqCst) != NOT_CANCELLED
+        if self.state.load(Ordering::SeqCst) != NOT_CANCELLED {
+            return true;
+        }
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.is_cancelled())
     }
 
-    /// 取消来源；尚未取消时为 `None`。
+    /// 取消来源；父层取消是更根本的原因，优先于子层自身来源。均未取消时为 `None`。
     pub fn source(&self) -> Option<CancelSource> {
-        match self.state.load(Ordering::SeqCst) {
+        if let Some(parent) = self.parent.as_ref() {
+            if let Some(source) = parent.source() {
+                return Some(source);
+            }
+        }
+        Self::decode(self.state.load(Ordering::SeqCst))
+    }
+
+    /// 清除本令牌自身的取消标记，不影响父令牌。
+    ///
+    /// 仅供内核在一次新的驱动开始时重建易失的“本次运行”取消层（等价于 pi 为每次
+    /// invocation 新建 controller）；不对宿主暴露，避免误清父任务 / 销毁信号。
+    pub(crate) fn reset_local(&self) {
+        self.state.store(NOT_CANCELLED, Ordering::SeqCst);
+    }
+
+    fn decode(value: u8) -> Option<CancelSource> {
+        match value {
             NOT_CANCELLED => None,
             0 => Some(CancelSource::User),
             1 => Some(CancelSource::Parent),

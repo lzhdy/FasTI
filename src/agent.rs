@@ -258,9 +258,13 @@ impl Agent {
         self
     }
 
-    /// 注入外部取消句柄（父任务 / 宿主销毁等外层来源）；不注入则内核自建。
+    /// 注入外层取消句柄（父任务 / 宿主销毁等持久来源）。
+    ///
+    /// 该令牌作为父层：一旦取消，本 Agent 后续每次驱动都会在认领前停下，且不会被
+    /// 新的一次 `run` / `run_pending` 复位。运行中“停止当前生成”的易失信号由内核
+    /// 每次驱动自建的子层承接（见 [`Agent::cancellation`]），当次结束后可再次驱动。
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
-        self.cancel = token;
+        self.cancel = token.child();
         self
     }
 
@@ -316,6 +320,9 @@ impl Agent {
 
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
     fn begin_run(&mut self) {
+        // 每次驱动对应一个新的易失“本次运行”取消层：上一次用户停止不粘到下一次；
+        // builder 注入的父 / 宿主令牌在父链上，reset_local 不会清除它。
+        self.cancel.reset_local();
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
         self.recover_once();
     }
