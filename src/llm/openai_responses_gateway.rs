@@ -61,7 +61,7 @@ impl ChatProtocol for ResponsesProtocol {
     }
 
     fn decoder(&self) -> Self::Decoder {
-        ResponsesTranslator::new()
+        ResponsesTranslator::new().with_model(self.model.clone())
     }
 }
 

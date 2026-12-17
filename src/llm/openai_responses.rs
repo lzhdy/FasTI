@@ -211,13 +211,17 @@ pub fn build_request_body(
                     }
                 }
                 for call in calls {
-                    input.push(json!({
+                    let mut item = json!({
                         "type": "function_call",
                         "call_id": normalize_call_id(&call.id),
                         "name": call.name,
                         "arguments": call.arguments,
                         "status": "completed",
-                    }));
+                    });
+                    if let Some(id) = function_call_item_id(reasoning, &call.id, model) {
+                        item["id"] = json!(id);
+                    }
+                    input.push(item);
                 }
             }
             Msg::Tool {
@@ -326,6 +330,31 @@ fn single_text_message_replay(blocks: &[crate::types::ReasoningBlock]) -> Option
     Some(&first.payload)
 }
 
+/// 工具条目 ID 与执行层 call_id 分开保存。只有同一 call_id 的元数据唯一、
+/// 且 ID 形似本协议的 function_call item 时才回填；歧义或跨类型 ID 一律省略。
+fn function_call_item_id<'a>(
+    blocks: &'a [crate::types::ReasoningBlock],
+    call_id: &str,
+    model: &str,
+) -> Option<&'a str> {
+    let mut matches = blocks.iter().filter(|block| {
+        block.kind == OPENAI_FUNCTION_CALL_KIND
+            && block.payload.get("call_id").and_then(Value::as_str) == Some(call_id)
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    if first.payload.get("model").and_then(Value::as_str) != Some(model) {
+        return None;
+    }
+    first
+        .payload
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.starts_with("fc_") && !id.is_empty() && id.len() <= 64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotKind {
     Text,
@@ -373,6 +402,8 @@ impl Slot {
 /// Responses SSE 事件 → 统一 12 事件的有状态翻译器。
 #[derive(Default)]
 pub struct ResponsesTranslator {
+    /// 本轮响应所属模型；回放 function_call item id 时据此避免跨模型复用。
+    model: Option<String>,
     slots: HashMap<u32, Slot>,
     usage: Option<Usage>,
     finish_reason: Option<DoneReason>,
@@ -394,10 +425,17 @@ pub struct ResponsesTranslator {
 pub(crate) const OPENAI_REASONING_KIND: &str = "openai-response-reasoning";
 /// 文本 message 的服务端 item id / phase；与加密 reasoning 共用既有 replay 账本通道。
 pub(crate) const OPENAI_MESSAGE_KIND: &str = "openai-response-message";
+/// function_call 的服务端 item id；payload 同时保存执行层 call_id 用于精确配对。
+pub(crate) const OPENAI_FUNCTION_CALL_KIND: &str = "openai-response-function-call";
 
 impl ResponsesTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
     }
 
     fn error_event(code: ErrorCode, message: String) -> ModelEvent {
@@ -832,8 +870,26 @@ impl ResponsesTranslator {
                         arguments: std::mem::take(&mut slot.arguments),
                         thought_signature: None,
                     };
+                    let provider_replay = if slot.provider_item_id.is_empty() {
+                        None
+                    } else {
+                        let mut payload = json!({
+                            "call_id": normalize_call_id(&slot.id),
+                            "id": slot.provider_item_id,
+                        });
+                        if let Some(model) = &self.model {
+                            payload["model"] = json!(model);
+                        }
+                        Some(payload)
+                    };
                     events.push(ModelEvent::ToolCallEnd { index, call });
                     self.tool_ended += 1;
+                    if let Some(payload) = provider_replay {
+                        self.output_replay.push(crate::types::ReasoningBlock {
+                            kind: OPENAI_FUNCTION_CALL_KIND.to_string(),
+                            payload,
+                        });
+                    }
                 }
             }
             _ => {}
@@ -950,6 +1006,18 @@ impl crate::llm::driver::FrameDecoder for ResponsesTranslator {
                         .get("id")
                         .and_then(Value::as_str)
                         .is_some_and(|id| !id.is_empty()),
+                    OPENAI_FUNCTION_CALL_KIND => {
+                        block
+                            .payload
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                            && block
+                                .payload
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| id.starts_with("fc_") && id.len() <= 64)
+                    }
                     _ => false,
                 })
                 .collect();
@@ -1351,19 +1419,19 @@ mod tests {
 
     #[test]
     fn function_call_lifecycle_maps_to_tool_use() {
-        let mut t = ResponsesTranslator::new();
+        let mut t = ResponsesTranslator::new().with_model("gpt");
         let mut all = Vec::new();
         all.extend(t.accept(
             &json!({"type":"response.output_item.added","output_index":1,
-            "item":{"type":"function_call","id":"fc1","call_id":"c1","name":"count"}}),
+            "item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"count"}}),
         ));
-        all.extend(t.accept(&json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc1","delta":"{\"p\":"})));
+        all.extend(t.accept(&json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\"p\":"})));
         all.extend(t.accept(
-            &json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc1","delta":"1}"}),
+            &json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"1}"}),
         ));
         all.extend(t.accept(
             &json!({"type":"response.output_item.done","output_index":1,"item":{
-            "type":"function_call","id":"fc1","call_id":"c1","name":"count","arguments":"{\"p\":1}"}}),
+            "type":"function_call","id":"fc_1","call_id":"c1","name":"count","arguments":"{\"p\":1}"}}),
         ));
         all.extend(t.accept(
             &json!({"type":"response.completed","response":{"status":"completed","usage":{}}}),
@@ -1386,13 +1454,45 @@ mod tests {
         assert_eq!(end.id, "c1");
         assert_eq!(end.name, "count");
         assert_eq!(end.arguments, r#"{"p":1}"#);
-        assert!(all.iter().any(|e| matches!(
-            e,
-            ModelEvent::Done {
-                reason: DoneReason::ToolUse,
-                ..
-            }
-        )));
+        let mut assembler = crate::llm::Assembler::default();
+        for event in all {
+            assembler.push(event);
+        }
+        let reply = assembler.finish().expect("完整工具调用应成功装配");
+        assert_eq!(reply.calls.len(), 1);
+        let next_request = ModelRequest {
+            system: None,
+            messages: vec![Msg::Assistant {
+                text: reply.text,
+                calls: reply.calls,
+                reasoning: reply.reasoning,
+            }],
+            tools: vec![],
+            options: CallOptions::default(),
+        };
+        let body = build_request_body("gpt", &next_request, &ResponsesCompat::default(), None);
+        let function_call = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(function_call["id"], json!("fc_1"));
+        assert_eq!(function_call["call_id"], json!("c1"));
+
+        let switched = build_request_body(
+            "gpt-other",
+            &next_request,
+            &ResponsesCompat::default(),
+            None,
+        );
+        let switched_call = switched["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert!(switched_call.get("id").is_none());
     }
 
     #[test]

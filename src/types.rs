@@ -21,7 +21,7 @@ pub struct ToolCall {
 /// 内核不解释 [`ReasoningBlock::payload`]，只负责落账、投影与透传；各协议翻译器按
 /// [`ReasoningBlock::kind`] 取自己认得的形态写回线上字段。这样 DeepSeek 的
 /// `reasoning_content`、Google 的加密 `thoughtSignature`、OpenAI Responses 的
-/// reasoning item 与文本 message item 可以共用同一条账本/投影通道，而不必让内核
+/// reasoning item、文本 message item 与 function_call item 可以共用同一条账本/投影通道，而不必让内核
 /// 枚举各家私有结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningBlock {
