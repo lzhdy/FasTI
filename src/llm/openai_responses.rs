@@ -640,8 +640,10 @@ impl ResponsesTranslator {
                         });
                     self.error_sent = true;
                     self.terminal = true;
-                    let code =
-                        provider_stream_error_code(response.get("error").unwrap_or(&Value::Null));
+                    let code = provider_stream_error_code(
+                        response.get("error").unwrap_or(&Value::Null),
+                        message,
+                    );
                     events.push(Self::error_event(code, message.to_string()));
                 } else if identity_conflict {
                     self.error_sent = true;
@@ -701,7 +703,7 @@ impl ResponsesTranslator {
                 self.error_sent = true;
                 self.terminal = true;
                 events.push(Self::error_event(
-                    provider_stream_error_code(event),
+                    provider_stream_error_code(event, &message),
                     message,
                 ));
             }
@@ -721,6 +723,7 @@ impl ResponsesTranslator {
                 self.terminal = true;
                 let code = provider_stream_error_code(
                     event.pointer("/response/error").unwrap_or(&Value::Null),
+                    &message,
                 );
                 events.push(Self::error_event(code, message));
             }
@@ -917,11 +920,13 @@ fn output_index(event: &Value) -> u32 {
         .unwrap_or(0) as u32
 }
 
-/// 流内 failed 响应此前一律归 Server，导致明确的额度耗尽也进入有界退避。
-/// 目前只映射 pi 同样明确列为不可重试的 `insufficient_quota`；其余 provider
-/// 错误码仍保守按 Server，不伪造尚未核实的分类。
-fn provider_stream_error_code(error: &Value) -> ErrorCode {
-    if error.get("code").and_then(Value::as_str) == Some("insufficient_quota") {
+/// 流内 failed / error 与非 2xx 共用 pi 的通用额度、预算和账单标记。
+/// 同时检查结构化 code 与最终错误消息；其余 provider 错误仍保守按 Server。
+fn provider_stream_error_code(error: &Value, message: &str) -> ErrorCode {
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+    if super::driver::contains_quota_error_marker(code.as_bytes())
+        || super::driver::contains_quota_error_marker(message.as_bytes())
+    {
         ErrorCode::Quota
     } else {
         ErrorCode::Server
@@ -1642,22 +1647,29 @@ mod tests {
     }
 
     #[test]
-    fn insufficient_quota_failed_response_is_non_retryable() {
-        let mut t = ResponsesTranslator::new();
-        let events = t.accept(&json!({
-            "type": "response.failed",
-            "response": {
-                "status": "failed",
-                "error": {"code": "insufficient_quota", "message": "quota exhausted"}
-            }
-        }));
-        let Some(ModelEvent::Error { error, .. }) = events.first() else {
-            panic!("failed 响应应产生错误事件");
-        };
-        assert_eq!(error.code, ErrorCode::Quota);
-        assert!(!error.code.retryable());
-        assert!(error.message.contains("quota exhausted"));
-        assert!(t.finish().is_empty());
+    fn quota_markers_in_failed_response_code_or_message_are_non_retryable() {
+        for (code, message) in [
+            ("insufficient_quota", "quota exhausted"),
+            ("server_error", "QUOTA EXCEEDED"),
+            ("server_error", "out of budget"),
+            ("server_error", "billing hard limit"),
+        ] {
+            let mut t = ResponsesTranslator::new();
+            let events = t.accept(&json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {"code": code, "message": message}
+                }
+            }));
+            let Some(ModelEvent::Error { error, .. }) = events.first() else {
+                panic!("failed 响应应产生错误事件");
+            };
+            assert_eq!(error.code, ErrorCode::Quota, "错误正文：{message}");
+            assert!(!error.code.retryable());
+            assert!(error.message.contains(message));
+            assert!(t.finish().is_empty());
+        }
     }
 
     #[test]
@@ -1665,15 +1677,15 @@ mod tests {
         let mut t = ResponsesTranslator::new();
         let events = t.accept(&json!({
             "type": "error",
-            "code": "insufficient_quota",
-            "message": "quota exhausted"
+            "code": "server_error",
+            "message": "out of budget"
         }));
         let Some(ModelEvent::Error { error, .. }) = events.first() else {
             panic!("顶层 error 事件应产生错误事件");
         };
         assert_eq!(error.code, ErrorCode::Quota);
         assert!(!error.code.retryable());
-        assert!(error.message.contains("quota exhausted"));
+        assert!(error.message.contains("out of budget"));
 
         let later = t.accept(&json!({
             "type": "response.output_item.done",

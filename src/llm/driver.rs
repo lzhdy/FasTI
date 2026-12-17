@@ -125,6 +125,14 @@ const QUOTA_ERROR_MARKERS: &[&[u8]] = &[
     b"billing",
 ];
 
+/// 非 2xx 错误体与 Responses 流内错误共用同一组保守英文标记。
+pub(super) fn contains_quota_error_marker(text: &[u8]) -> bool {
+    QUOTA_ERROR_MARKERS.iter().any(|marker| {
+        text.windows(marker.len())
+            .any(|window| window.eq_ignore_ascii_case(marker))
+    })
+}
+
 /// 非 2xx 也读取一小段错误体，避免 HTTP 429 + 配额 / 账单耗尽被状态码
 /// 误判成可重试限流。最多 16 KiB / 15 秒；截断、流错误或超时都退回状态码分类，
 /// 不让错误处理本身无限等待或吃内存。错误正文不进入模型消息 / 账本。
@@ -151,11 +159,7 @@ async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelT
 
     if cancel.is_cancelled() {
         ErrorCode::Aborted
-    } else if QUOTA_ERROR_MARKERS.iter().any(|marker| {
-        bytes
-            .windows(marker.len())
-            .any(|window| window.eq_ignore_ascii_case(marker))
-    }) {
+    } else if contains_quota_error_marker(&bytes) {
         ErrorCode::Quota
     } else {
         ErrorCode::from_http(status)
