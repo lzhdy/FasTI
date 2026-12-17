@@ -1,7 +1,7 @@
 //! 账本：只追加、带递增序号的完整事实，是唯一事实源。
 //! 压缩 / 裁剪不删原文，只追加压缩检查点；上下文由投影得到。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -226,6 +226,68 @@ impl Ledger {
             Event::Inbox(event) => Some(event.clone()),
             _ => None,
         }))
+    }
+
+    /// 建立“用户入账序号 → 其所属 turn 最后一条非空助手文本”的只读映射。
+    ///
+    /// `Assistant` 事件本身不带 turn 号，但事件按全局序号追加，且
+    /// `TurnStarted` 先于该轮任何 User 入账、`TurnEnded` 在轮末写入，因此用 turn
+    /// 边界把同一轮内的所有 `User` / `UserParts` 序号映射到该轮最终助手文本。
+    /// 同一批共享一次模型回复的多条提交（各自关联首条 User 序号）由此得到相同
+    /// result，而不是按 request_id 伪造各自独立回答。
+    ///
+    /// 中止 / 失败轮若已流出半截文本也会进入映射；是否对外返回由上层按结算状态
+    /// 决定（HTTP 宿主只对 answered/done 暴露）。未闭合的末轮同样参与，便于驱动
+    /// 结束后的只读投影；调用方应自行确认其结算态。
+    pub fn reply_text_by_user_seq(&self) -> HashMap<u64, String> {
+        struct TurnBuf {
+            users: Vec<u64>,
+            text: Option<String>,
+        }
+        let mut out = HashMap::new();
+        let mut current: Option<TurnBuf> = None;
+
+        let flush = |buf: Option<TurnBuf>, out: &mut HashMap<u64, String>| {
+            if let Some(buf) = buf {
+                if let Some(text) = buf.text {
+                    for seq in buf.users {
+                        out.insert(seq, text.clone());
+                    }
+                }
+            }
+        };
+
+        for record in &self.records {
+            match &record.event {
+                Event::TurnStarted { .. } => {
+                    // 异常未闭合就开新一轮：先交出上一轮缓冲，不丢已入账文本。
+                    flush(current.take(), &mut out);
+                    current = Some(TurnBuf {
+                        users: Vec::new(),
+                        text: None,
+                    });
+                }
+                Event::User(_) | Event::UserParts { .. } => {
+                    if let Some(buf) = current.as_mut() {
+                        buf.users.push(record.seq);
+                    }
+                }
+                Event::Assistant {
+                    text: Some(text), ..
+                } if !text.is_empty() => {
+                    // 多步 turn 取最后一条非空文本（末步总结覆盖中间插话）。
+                    if let Some(buf) = current.as_mut() {
+                        buf.text = Some(text.clone());
+                    }
+                }
+                Event::TurnEnded { .. } => {
+                    flush(current.take(), &mut out);
+                }
+                _ => {}
+            }
+        }
+        flush(current.take(), &mut out);
+        out
     }
 
     /// 由账本投影出当前上下文。若存在压缩检查点，最早的那个生效区间用摘要替代。
@@ -598,5 +660,51 @@ mod tests {
         assert!(matches!(user_event, Event::User(text) if text == "结算前崩溃"));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reply_map_groups_same_turn_users_under_final_text() {
+        let mut ledger = Ledger::default();
+
+        // 第一轮：同批两条用户输入共享一次模型回复。
+        ledger.append(Event::TurnStarted { turn: 1 });
+        let u1 = ledger.append(Event::User("第一条".to_string()));
+        let u2 = ledger.append(Event::User("同批第二条".to_string()));
+        ledger.append(Event::Assistant {
+            text: Some("最终回复一".to_string()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+
+        // 第二轮：UserParts 入账，文本不得与第一轮串。
+        ledger.append(Event::TurnStarted { turn: 2 });
+        let u3 = ledger.append(Event::UserParts {
+            text: "第二轮".to_string(),
+            images: Vec::new(),
+        });
+        ledger.append(Event::Assistant {
+            text: Some("最终回复二".to_string()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::TurnEnded {
+            turn: 2,
+            reason: TurnEnd::Completed,
+        });
+
+        let map = ledger.reply_text_by_user_seq();
+        assert_eq!(map.get(&u1).map(String::as_str), Some("最终回复一"));
+        assert_eq!(
+            map.get(&u2).map(String::as_str),
+            Some("最终回复一"),
+            "同 turn 多条输入必须共享同一最终回复，不按条伪造"
+        );
+        assert_eq!(map.get(&u3).map(String::as_str), Some("最终回复二"));
     }
 }

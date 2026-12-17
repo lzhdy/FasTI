@@ -515,6 +515,7 @@ fn accepted_json(request_id: &str) -> String {
         "status": "accepted",
         "detail": "已进入宿主易失通道，等待驱动落账",
         "entry_seq": null,
+        "result": null,
         "source": null,
         "mode": null,
         "audience": null,
@@ -528,13 +529,28 @@ fn publish_flow(state: &StateTable, agent: &Agent) {
     let Ok(flow) = agent.ledger.inbox_flow() else {
         return;
     };
+    // 一次扫描建立 User 序号→所属 turn 最终回复，避免逐条提交重复扫账本。
+    let replies = agent.ledger.reply_text_by_user_seq();
     let mut table = state.lock().expect("宿主状态锁中毒");
     for sub in flow.submissions.values() {
-        table.insert(sub.request_id.clone(), submission_json(sub));
+        // 仅成功终态返回共享回复；排队 / 运行中 / 撤回 / 中止 / 失败均为 null，
+        // 不把中止残文或未完成输出当作该请求的最终结果。
+        let result = if matches!(
+            sub.status,
+            FlowStatus::Settled(SettleOutcome::Answered | SettleOutcome::Done)
+        ) {
+            sub.entry_seq.and_then(|seq| replies.get(&seq).cloned())
+        } else {
+            None
+        };
+        table.insert(
+            sub.request_id.clone(),
+            submission_json(sub, result.as_deref()),
+        );
     }
 }
 
-fn submission_json(sub: &FlowSubmission) -> String {
+fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
     let (status, detail) = match &sub.status {
         FlowStatus::Queued => ("queued", None),
         FlowStatus::Claimed { opened: false } => ("claimed", None),
@@ -551,6 +567,7 @@ fn submission_json(sub: &FlowSubmission) -> String {
         "status": status,
         "detail": detail,
         "entry_seq": sub.entry_seq,
+        "result": result,
         "source": source_name(draft.source),
         "mode": mode_name(draft.mode),
         "audience": audience_json(&draft.audience),

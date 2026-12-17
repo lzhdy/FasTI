@@ -281,6 +281,10 @@ async fn get_submission_reports_progress_and_unknown_is_404() {
                 !answered.contains("\"entry_seq\":null"),
                 "answered 提交应关联 User entry_seq：{answered}"
             );
+            assert!(
+                answered.contains("\"result\":\"ok\""),
+                "answered 提交应返回所属 turn 的最终助手文本：{answered}"
+            );
             assert!(answered.contains("\"source\":\"voice\""), "{answered}");
             assert!(
                 answered.contains("\"audience\":{\"persona\":\"p1\"}"),
@@ -333,6 +337,10 @@ async fn withdraw_while_first_turn_running_settles_queued_followup_without_model
             assert!(r1.contains("\"status\":\"answered\""), "{r1}");
             let r2 = wait_status(port, "r2", "unanswered").await;
             assert!(r2.contains("aborted"), "撤回原因应落账：{r2}");
+            assert!(
+                r2.contains("\"result\":null"),
+                "未成功应答的提交不得返回结果文本：{r2}"
+            );
             assert_eq!(calls.get(), 1, "被撤回的排队 follow-up 不应调用模型");
 
             // 既无 request_id 也未 all=true：参数错误，且不影响已结束状态。
