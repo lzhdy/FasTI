@@ -149,7 +149,6 @@ const CONTEXT_OVERFLOW_MARKERS: &[&[u8]] = &[
     b"prompt is too long",
     b"prompt too long",
     b"prompt exceeds max length",
-    b"request_too_large",
     b"decoded body exceeds",
     b"input is too long for requested model",
     b"range of input length should be",
@@ -217,9 +216,30 @@ fn contains_any_marker(text: &[u8], markers: &[&[u8]]) -> bool {
 
 fn contains_context_overflow_marker(text: &[u8]) -> bool {
     contains_any_marker(text, CONTEXT_OVERFLOW_MARKERS)
+        || contains_request_too_large_code(text)
         || CONTEXT_OVERFLOW_SEQUENCES
             .iter()
             .any(|markers| markers.iter().all(|marker| contains_marker(text, marker)))
+}
+
+/// pi 用标识符边界匹配 `request_too_large`，避免 `plugin_request_too_large`
+/// 这类更长错误码被误当成 Anthropic 请求体积溢出。
+fn contains_request_too_large_code(text: &[u8]) -> bool {
+    const CODE: &[u8] = b"request_too_large";
+
+    text.windows(CODE.len()).enumerate().any(|(start, window)| {
+        if !window.eq_ignore_ascii_case(CODE) {
+            return false;
+        }
+        let end = start + CODE.len();
+        let previous_is_ident = start > 0 && is_ascii_ident_byte(text[start - 1]);
+        let next_is_ident = text.get(end).is_some_and(|byte| is_ascii_ident_byte(*byte));
+        !previous_is_ident && !next_is_ident
+    })
+}
+
+fn is_ascii_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// 非 2xx 错误体与 OpenAI 风格流内错误共用额度 / 预算 / 账单标记。
@@ -619,6 +639,16 @@ mod tests {
                 400,
                 r#"{"error":{"code":"request_too_large","message":"Request exceeds the maximum size"}}"#,
                 ErrorCode::ContextTooLong,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"plugin_request_too_large","message":"plugin rejected request"}}"#,
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"request_too_large_extra","message":"unrelated provider error"}}"#,
+                ErrorCode::InvalidRequest,
             ),
             (413, "", ErrorCode::ContextTooLong),
             (
