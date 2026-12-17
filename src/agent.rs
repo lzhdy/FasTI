@@ -6,7 +6,10 @@
 //! （002/004/005/006）。
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::inbox::{Inbox, UserInput};
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
@@ -76,7 +79,7 @@ pub struct Agent {
     /// 收件箱事件 fold 的增量当前态：启动从账本重建，运行期在事件落账后同步。
     flow: InboxFlow,
     model: Box<dyn Model>,
-    tools: Registry,
+    tools: Arc<Registry>,
     compactor: Box<dyn Compactor>,
     sleeper: Box<dyn Sleeper>,
     decider: Box<dyn Decider>,
@@ -85,7 +88,7 @@ pub struct Agent {
     admission: Box<dyn Admission>,
     sink: Box<dyn StreamSink>,
     loop_sink: Box<dyn LoopSink>,
-    runner: Box<dyn ToolRunner>,
+    runner: Arc<dyn ToolRunner>,
     hooks: Box<dyn TurnHooks>,
     execution_mode: ToolExecutionMode,
     cancel: CancelToken,
@@ -269,7 +272,7 @@ impl Agent {
             inbox: Inbox::default(),
             flow: InboxFlow::default(),
             model,
-            tools: Registry::new(),
+            tools: Arc::new(Registry::new()),
             compactor: Box::new(NoCompaction),
             sleeper: Box::new(StdSleeper),
             decider: Box::new(DefaultDecider),
@@ -278,7 +281,7 @@ impl Agent {
             admission: Box::new(AllowAll),
             sink: Box::new(NoSink),
             loop_sink: Box::new(NoLoopSink),
-            runner: Box::new(InProcessRunner),
+            runner: Arc::new(InProcessRunner),
             hooks: Box::new(NoHooks),
             execution_mode: ToolExecutionMode::default(),
             cancel: CancelToken::default(),
@@ -294,7 +297,9 @@ impl Agent {
     }
 
     pub fn tool(mut self, tool: Box<dyn crate::ports::Tool>) -> Self {
-        self.tools.register(tool);
+        Arc::get_mut(&mut self.tools)
+            .expect("工具注册表只在运行前由构建器持有")
+            .register(tool);
         self
     }
 
@@ -338,7 +343,7 @@ impl Agent {
 
     /// 替换工具执行后端（超时 / 子进程 / WASM 隔离，问题 005）。
     pub fn tool_runner(mut self, runner: Box<dyn ToolRunner>) -> Self {
-        self.runner = runner;
+        self.runner = Arc::from(runner);
         self
     }
 
@@ -638,7 +643,7 @@ impl Agent {
         }
         if let Some(tools) = tools {
             // 不重置 announced_tools：下一次请求前的差异声明要相对旧集合算出增删。
-            self.tools = tools;
+            self.tools = Arc::new(tools);
         }
     }
 
@@ -1265,7 +1270,7 @@ impl Agent {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
                             });
-                            let ran = self.run_tool_threaded(turn, step, call);
+                            let ran = self.run_tool_threaded(turn, step, call).await;
                             self.hook.after(call, ran)
                         }
                     };
@@ -1302,7 +1307,7 @@ impl Agent {
                 let executed = if runnable.is_empty() {
                     Vec::new()
                 } else {
-                    self.run_tools_parallel(turn, step, &runnable)
+                    self.run_tools_parallel(turn, step, &runnable).await
                 };
 
                 let mut exec_index = 0;
@@ -1406,106 +1411,133 @@ impl Agent {
         tool_results.push((call_id.to_string(), output.is_error, output.content.clone()));
     }
 
-    /// 在独立工作线程执行一个已放行的调用，进度经通道实时转回 loop 出口。
-    /// 即使是串行模式也走同一通道，保证工具进度回报路径一致。
-    fn run_tool_threaded(&mut self, turn: u64, step: u64, call: &ToolCall) -> ToolOutput {
-        let tools = &self.tools;
-        let runner = self.runner.as_ref();
-        let cancel = self.cancel.clone();
-        let sink = &mut *self.loop_sink;
-        let (tx, rx) = mpsc::channel::<ProgressMsg>();
-
-        let result = std::thread::scope(|scope| {
-            let tool = tools.get(&call.name).expect("prepare_call 已确认工具存在");
-            let handle = scope.spawn(move || {
-                let pid = call.id.clone();
-                let pname = call.name.clone();
-                let ctx = ToolCtx::new(
-                    call.id.clone(),
-                    cancel,
-                    Arc::new(move |text: &str| {
-                        let _ = tx.send(ProgressMsg {
-                            call_id: pid.clone(),
-                            name: pname.clone(),
-                            text: text.to_string(),
-                        });
-                    }),
-                );
-                runner.execute(tool, call, &ctx)
-            });
-
-            while let Ok(progress) = rx.recv() {
-                sink.on_loop_event(&LoopEvent::ToolProgress {
-                    turn,
-                    step,
-                    call_id: progress.call_id,
-                    name: progress.name,
-                    text: progress.text,
-                });
-            }
-
-            handle
-                .join()
-                .unwrap_or_else(|_| ToolOutput::error(format!("工具 {} 执行线程异常", call.name)))
+    /// 启动一个同步工具线程；注册表与执行器用 Arc 移入线程，结果经 oneshot 返回。
+    fn spawn_tool(
+        tools: Arc<Registry>,
+        runner: Arc<dyn ToolRunner>,
+        cancel: CancelToken,
+        call: ToolCall,
+        progress_tx: mpsc::UnboundedSender<ProgressMsg>,
+    ) -> oneshot::Receiver<ToolOutput> {
+        let (result_tx, result_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let Some(tool) = tools.get(&call.name) else {
+                let _ = result_tx.send(ToolOutput::error(format!(
+                    "工具 {} 在执行前已被移除",
+                    call.name
+                )));
+                return;
+            };
+            let pid = call.id.clone();
+            let pname = call.name.clone();
+            let ctx = ToolCtx::new(
+                call.id.clone(),
+                cancel,
+                Arc::new(move |text: &str| {
+                    let _ = progress_tx.send(ProgressMsg {
+                        call_id: pid.clone(),
+                        name: pname.clone(),
+                        text: text.to_string(),
+                    });
+                }),
+            );
+            let output = runner.execute(tool, &call, &ctx);
+            let _ = result_tx.send(output);
         });
+        result_rx
+    }
 
-        result
+    fn emit_tool_progress(&mut self, turn: u64, step: u64, progress: ProgressMsg) {
+        self.loop_sink.on_loop_event(&LoopEvent::ToolProgress {
+            turn,
+            step,
+            call_id: progress.call_id,
+            name: progress.name,
+            text: progress.text,
+        });
+    }
+
+    /// 在独立工作线程执行一个已放行的调用；等待时让出执行器，不阻塞宿主连接。
+    async fn run_tool_threaded(&mut self, turn: u64, step: u64, call: &ToolCall) -> ToolOutput {
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressMsg>();
+        let mut result_rx = Self::spawn_tool(
+            self.tools.clone(),
+            self.runner.clone(),
+            self.cancel.clone(),
+            call.clone(),
+            progress_tx,
+        );
+
+        let output = loop {
+            tokio::select! {
+                Some(progress) = progress_rx.recv() => {
+                    self.emit_tool_progress(turn, step, progress);
+                }
+                result = &mut result_rx => {
+                    break result.unwrap_or_else(|_| {
+                        ToolOutput::error(format!("工具 {} 执行线程异常", call.name))
+                    });
+                }
+            }
+        };
+        // result 与 progress 是两个通道；等工作线程退出并关闭唯一发送端，确保末尾进度不丢。
+        while let Some(progress) = progress_rx.recv().await {
+            self.emit_tool_progress(turn, step, progress);
+        }
+        output
     }
 
     /// 并发执行一批已放行的调用；进度实时外发，结果按 `calls` 原序返回。
-    fn run_tools_parallel(&mut self, turn: u64, step: u64, calls: &[ToolCall]) -> Vec<ToolOutput> {
-        let tools = &self.tools;
-        let runner = self.runner.as_ref();
-        let cancel = self.cancel.clone();
-        let sink = &mut *self.loop_sink;
-        let (tx, rx) = mpsc::channel::<ProgressMsg>();
+    async fn run_tools_parallel(
+        &mut self,
+        turn: u64,
+        step: u64,
+        calls: &[ToolCall],
+    ) -> Vec<ToolOutput> {
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressMsg>();
+        let mut pending = FuturesUnordered::new();
+        for (index, call) in calls.iter().enumerate() {
+            let result_rx = Self::spawn_tool(
+                self.tools.clone(),
+                self.runner.clone(),
+                self.cancel.clone(),
+                call.clone(),
+                progress_tx.clone(),
+            );
+            pending.push(async move { (index, result_rx.await) });
+        }
+        drop(progress_tx);
 
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(calls.len());
-            for call in calls {
-                let tool = tools.get(&call.name).expect("prepare_call 已确认工具存在");
-                let tx = tx.clone();
-                let cancel = cancel.clone();
-                let call = call.clone();
-                handles.push(scope.spawn(move || {
-                    let pid = call.id.clone();
-                    let pname = call.name.clone();
-                    let ctx = ToolCtx::new(
-                        call.id.clone(),
-                        cancel,
-                        Arc::new(move |text: &str| {
-                            let _ = tx.send(ProgressMsg {
-                                call_id: pid.clone(),
-                                name: pname.clone(),
-                                text: text.to_string(),
-                            });
-                        }),
-                    );
-                    runner.execute(tool, &call, &ctx)
-                }));
+        let mut outputs: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
+        let mut remaining = calls.len();
+        while remaining > 0 {
+            tokio::select! {
+                Some(progress) = progress_rx.recv() => {
+                    self.emit_tool_progress(turn, step, progress);
+                }
+                Some((index, result)) = pending.next() => {
+                    let output = result.unwrap_or_else(|_| {
+                        ToolOutput::error(format!("工具 {} 执行线程异常", calls[index].name))
+                    });
+                    outputs[index] = Some(output);
+                    remaining -= 1;
+                }
+                else => break,
             }
-            // 主线程不持有发送端；工作线程全部结束后通道关闭，recv 循环退出。
-            drop(tx);
+        }
+        while let Some(progress) = progress_rx.recv().await {
+            self.emit_tool_progress(turn, step, progress);
+        }
 
-            while let Ok(progress) = rx.recv() {
-                sink.on_loop_event(&LoopEvent::ToolProgress {
-                    turn,
-                    step,
-                    call_id: progress.call_id,
-                    name: progress.name,
-                    text: progress.text,
-                });
-            }
-
-            let mut outputs = Vec::with_capacity(handles.len());
-            for (index, handle) in handles.into_iter().enumerate() {
-                outputs.push(handle.join().unwrap_or_else(|_| {
-                    let name = &calls[index].name;
-                    ToolOutput::error(format!("工具 {name} 执行线程异常"))
-                }));
-            }
-            outputs
-        })
+        outputs
+            .into_iter()
+            .enumerate()
+            .map(|(index, output)| {
+                output.unwrap_or_else(|| {
+                    ToolOutput::error(format!("工具 {} 未返回执行结果", calls[index].name))
+                })
+            })
+            .collect()
     }
 
     /// 检测工具集增删并落一条变更声明；首个请求只建立基线，不把全量工具当“新增”。

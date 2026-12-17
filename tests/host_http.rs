@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -221,6 +222,22 @@ impl Tool for EchoTool {
     }
 
     fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        Ok(ToolOutput::ok(format!("echo:{arguments}")))
+    }
+}
+
+struct LongTool {
+    finished: Arc<AtomicBool>,
+}
+
+impl Tool for LongTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        std::thread::sleep(Duration::from_millis(1500));
+        self.finished.store(true, Ordering::SeqCst);
         Ok(ToolOutput::ok(format!("echo:{arguments}")))
     }
 }
@@ -1072,6 +1089,59 @@ async fn sse_streams_live_events_and_closes_after_complete_terminal_snapshot() {
             assert_eq!(status, 404);
             let (status, _) = get_json(port, "/v1/submissions/sse-1/stream?after_seq=nope").await;
             assert_eq!(status, 400);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sse_writes_tool_started_while_long_tool_is_still_running() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let finished = Arc::new(AtomicBool::new(false));
+            let agent = Agent::new(Box::new(ToolThenTextModel {
+                calls: calls.clone(),
+                first_gate: Some((entered.clone(), release.clone())),
+                second_gate: None,
+            }))
+            .tool(Box::new(LongTool {
+                finished: finished.clone(),
+            }));
+            let port = spawn_agent(agent).await;
+
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"执行长工具","request_id":"sse-tool-live"}"#,
+            )
+            .await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("模型应进入阻塞");
+
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = "GET /v1/submissions/sse-tool-live/stream?after_seq=0 HTTP/1.1\r\n\
+                           host: local\r\nconnection: close\r\n\r\n";
+            sock.write_all(request.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            read_sse_until(&mut sock, &mut raw, b"\"status\":\"running\"").await;
+
+            release.notify_one();
+            read_sse_until(&mut sock, &mut raw, b"\"type\":\"tool_started\"").await;
+            assert!(
+                !finished.load(Ordering::SeqCst),
+                "工具尚未结束时，宿主应已调度并写出 tool_started：{}",
+                String::from_utf8_lossy(&raw)
+            );
+
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                .await
+                .expect("SSE 应在工具与后续模型完成后关闭")
+                .expect("读取 SSE 结束失败");
+            assert!(finished.load(Ordering::SeqCst));
         })
         .await;
 }
