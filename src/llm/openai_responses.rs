@@ -532,6 +532,38 @@ impl ResponsesTranslator {
                 });
             }
 
+            "response.function_call_arguments.done" => {
+                let index = output_index(event);
+                let Some(arguments) = event.get("arguments").and_then(Value::as_str) else {
+                    return events;
+                };
+                let slot = self.slot(index);
+                if slot.ended {
+                    return events;
+                }
+                slot.kind.get_or_insert(SlotKind::Tool);
+                slot.observe_tool_ids(
+                    event.get("item_id").and_then(Value::as_str).unwrap_or(""),
+                    "",
+                );
+                Self::start_if_needed(slot, index, &mut events);
+                let prefix_len = slot.arguments.len();
+                if arguments.starts_with(&slot.arguments) {
+                    let missing = arguments[prefix_len..].to_string();
+                    slot.arguments.push_str(&missing);
+                    if !missing.is_empty() {
+                        events.push(ModelEvent::ToolCallDelta {
+                            index,
+                            arguments_delta: missing,
+                        });
+                    }
+                } else {
+                    // 权威全文与已发增量不是前缀关系时，不能再发“追加”帧；
+                    // 修正内部原文，最终 ToolCallEnd 仍以 output_item.done 为准。
+                    slot.arguments = arguments.to_string();
+                }
+            }
+
             "response.output_item.done" => {
                 let index = output_index(event);
                 let item = event.get("item").cloned().unwrap_or(Value::Null);
@@ -1356,6 +1388,56 @@ mod tests {
         assert_eq!(end.arguments, r#"{"p":1}"#);
         assert!(all.iter().any(|e| matches!(
             e,
+            ModelEvent::Done {
+                reason: DoneReason::ToolUse,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn function_arguments_done_emits_only_missing_suffix() {
+        let mut t = ResponsesTranslator::new();
+        t.accept(
+            &json!({"type":"response.output_item.added","output_index":0,
+            "item":{"type":"function_call","id":"fc1","call_id":"c1","name":"count"}}),
+        );
+        t.accept(&json!({"type":"response.function_call_arguments.delta",
+            "output_index":0,"item_id":"fc1","delta":"{\"p\":"}));
+
+        let events = t.accept(&json!({
+            "type":"response.function_call_arguments.done",
+            "output_index":0,
+            "item_id":"fc1",
+            "arguments":"{\"p\":1}"
+        }));
+        let suffix: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ToolCallDelta {
+                    arguments_delta, ..
+                } => Some(arguments_delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(suffix, vec!["1}"]);
+
+        t.accept(
+            &json!({"type":"response.output_item.done","output_index":0,"item":{
+                "type":"function_call","id":"fc1","call_id":"c1","name":"count",
+                "arguments":"{\"p\":1}"
+            }}),
+        );
+        let terminal = t.accept(&json!({
+            "type":"response.completed",
+            "response":{"status":"completed","usage":{}}
+        }));
+        assert!(!terminal
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Error { .. })));
+        let done = t.finish();
+        assert!(done.iter().any(|event| matches!(
+            event,
             ModelEvent::Done {
                 reason: DoneReason::ToolUse,
                 ..
