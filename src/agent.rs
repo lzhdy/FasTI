@@ -317,6 +317,13 @@ impl Agent {
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
     fn begin_run(&mut self) {
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
+        self.recover_once();
+    }
+
+    /// 首次访问持久状态前的幂等恢复：闭合悬空工具 / 轮并重建收件箱投影。
+    /// `run` / `run_pending` 经 [`Self::begin_run`] 调用；不驱动队列的管理命令
+    /// （如撤回）在查询投影前也调用一次，避免重开后内存为空而静默失败。
+    fn recover_once(&mut self) {
         self.recover_open_calls();
         self.restore_inbox_once();
     }
@@ -476,6 +483,9 @@ impl Agent {
     /// 跨重启不保留（见问题清单 005），本方法只把调用方明确要求撤回的这一条落账。
     /// 当前无 HTTP / 前端 / 调度器自动调用，仅库 API 与测试。
     pub fn withdraw_queued(&mut self, request_id: &str) -> bool {
+        // 撤回可能发生在重开后、任何 run 之前（如外层收到取消请求）：先做一次性
+        // 启动恢复，从账本重建投影并退回 / 结算崩溃残留认领，再判定是否仍可撤回。
+        self.recover_once();
         let Some(id) = self.flow.id_for_request(request_id) else {
             return false;
         };

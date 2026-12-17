@@ -1497,6 +1497,57 @@ async fn withdraw_queued_rejects_started_or_unknown_without_event() {
 }
 
 #[tokio::test]
+async fn withdraw_after_reopen_without_drive_restores_and_skips() {
+    let path = temp_journal("withdraw-before-drive");
+
+    // 首轮认领前取消，消息以 Queued 落盘后关闭。
+    let aborted_model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let token = CancelToken::default();
+    token.cancel_by(CancelSource::Parent);
+    let mut first = Agent::new(Box::new(aborted_model))
+        .cancel_token(token)
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wd-r1")
+        .unwrap();
+    assert_eq!(
+        first
+            .run(Turn::new("重启后先撤回").request_id("wd-rid"))
+            .await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            partial: String::new(),
+        }
+    );
+    drop(first);
+
+    // 重开后不调用 run/run_pending（不排空队列），直接执行管理撤回命令：
+    // 撤回内部应先完成一次性恢复并从账本找到该 Queued 提交。
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let mut reopened = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "wd-r2")
+        .unwrap();
+    assert!(
+        reopened.withdraw_queued("wd-rid"),
+        "重开后、驱动前应能经惰性恢复撤回残留 Queued"
+    );
+    assert!(queued_turn_texts(&reopened).is_empty());
+
+    // 之后调度驱动也不会执行已撤回消息。
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 0);
+    let user_count = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();
