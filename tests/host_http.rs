@@ -589,6 +589,50 @@ async fn malformed_header_field_lines_are_rejected() {
 }
 
 #[tokio::test]
+async fn control_characters_in_header_values_are_rejected() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let invalid_requests = [
+                "GET /v1/submissions/nul-value HTTP/1.1\r\nhost: local\r\nx-test: bad\0value\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/bell-value HTTP/1.1\r\nhost: local\r\nx-test: bad\x07value\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/cr-value HTTP/1.1\r\nhost: local\r\nx-test: bad\rvalue\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/del-value HTTP/1.1\r\nhost: local\r\nx-test: bad\x7fvalue\r\nconnection: close\r\n\r\n",
+            ];
+
+            for request in invalid_requests {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回 400 并关闭")
+                    .expect("读取非法字段值响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            }
+
+            let valid_requests = [
+                "GET /v1/submissions/empty-value HTTP/1.1\r\nhost: local\r\nx-empty:\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/tab-value HTTP/1.1\r\nhost: local\r\nx-test: visible\tvalue\r\nconnection: close\r\n\r\n",
+            ];
+            for request in valid_requests {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回最终响应并关闭")
+                    .expect("读取合法字段值响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+            }
+            assert_eq!(calls.get(), 0, "字段值校验用例不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn malformed_request_line_is_rejected_instead_of_ignoring_extra_tokens() {
     LocalSet::new()
         .run_until(async {

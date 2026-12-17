@@ -38,7 +38,8 @@
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
 //!   JSON 只解析长度头划定的精确区间；HTTP/1.1 的 `Expect: 100-continue` 在等待
-//!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。
+//!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。HTTP/1.1 必须恰好
+//!   一个 Host；请求行 / 版本、字段名和字段值控制字节按 HTTP 语法严格校验。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -779,6 +780,17 @@ fn is_http_token(value: &str) -> bool {
         })
 }
 
+/// RFC 9110 §5.5：field-value 只允许 SP / HTAB、VCHAR 与 obs-text。
+/// 本项目选择拒绝其他控制字节（包括 DEL），而不是事后替换或继续传给具体字段解析器。
+fn is_valid_field_value(value: &str) -> bool {
+    value.bytes().all(|byte| {
+        byte == b'\t'
+            || byte == b' '
+            || (0x21..=0x7e).contains(&byte)
+            || (0x80..=0xff).contains(&byte)
+    })
+}
+
 /// RFC 9112 §2.3：HTTP-version = HTTP-name "/" DIGIT "." DIGIT，且名称区分大小写。
 fn parse_http_version(value: &str) -> Option<(u8, u8)> {
     let digits = value.strip_prefix("HTTP/")?.as_bytes();
@@ -896,6 +908,10 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             invalid_header_syntax = true;
             continue;
         }
+        if !is_valid_field_value(value) {
+            invalid_header_syntax = true;
+            continue;
+        }
         if key.eq_ignore_ascii_case("host") {
             host_count += 1;
         } else if key.eq_ignore_ascii_case("content-length") {
@@ -926,7 +942,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             &mut sock,
             400,
             "Bad Request",
-            &error_json("请求头字段名或折叠行语法非法"),
+            &error_json("请求头字段名、字段值或折叠行语法非法"),
         )
         .await;
     }
