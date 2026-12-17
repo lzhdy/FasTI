@@ -66,7 +66,7 @@ async fn main() {
     local
         .run_until(async move {
             let agent = Agent::new(Box::new(EchoModel));
-            let host = Host::new(agent);
+            let host = Host::new(agent).expect("空账本启动投影应合法");
             if let Err(e) = host.serve(listener).await {
                 eprintln!("accept 循环结束：{e}");
             }

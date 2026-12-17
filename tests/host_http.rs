@@ -56,7 +56,7 @@ impl Model for CountModel {
 }
 
 async fn spawn_agent(agent: Agent) -> u16 {
-    let host = Host::new(agent);
+    let host = Host::new(agent).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::task::spawn_local(host.serve(listener));

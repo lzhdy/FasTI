@@ -61,7 +61,7 @@ use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
-use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
+use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
@@ -572,7 +572,11 @@ pub struct Host {
 
 impl Host {
     /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主。
-    pub fn new(agent: Agent) -> Self {
+    ///
+    /// 启动投影损坏时返回 [`FlowError`]，而不是跳过首屏、把已有提交当成不存在。
+    pub fn new(agent: Agent) -> Result<Self, FlowError> {
+        // 在创建任何共享状态前 fail-closed；损坏的控制事件不能被静默忽略。
+        let startup_flow = agent.ledger.inbox_flow()?;
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
@@ -609,17 +613,15 @@ impl Host {
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
         // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
         // 一次性恢复尚未执行，不能直接使用它的空内存投影。
-        if let Ok(flow) = agent.ledger.inbox_flow() {
-            publish_flow(&state, &replays, &flow, &agent);
-        }
-        Self {
+        publish_flow(&state, &replays, &startup_flow, &agent);
+        Ok(Self {
             agent,
             wake,
             state,
             replays,
             dirty,
             handle,
-        }
+        })
     }
 
     /// 取得可 Clone 给连接 / 定时任务的提交句柄。
@@ -2553,8 +2555,41 @@ mod tests {
     }
 
     #[test]
+    fn startup_rejects_invalid_inbox_projection_instead_of_serving_without_it() {
+        let path = std::env::temp_dir().join(format!(
+            "fasti-invalid-inbox-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("系统时钟应晚于 Unix epoch")
+                .as_nanos()
+        ));
+        let mut agent = Agent::new(Box::new(UnusedModel))
+            .journal(&path, "invalid-inbox-test")
+            .expect("临时账本应能打开");
+        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+            id: 1,
+            draft: NewSubmission::user_text("rid-1", "hello"),
+        }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![999] }));
+        drop(agent);
+
+        let reopened = Agent::new(Box::new(UnusedModel))
+            .journal(&path, "invalid-inbox-test-reopen")
+            .expect("完整账本记录应能解析");
+        let error = match Host::new(reopened) {
+            Ok(_) => panic!("损坏的收件箱投影必须阻止宿主启动"),
+            Err(error) => error,
+        };
+        std::fs::remove_file(path).expect("临时账本应能删除");
+        assert_eq!(error, FlowError::UnknownId(999));
+    }
+
+    #[test]
     fn generated_http_request_id_skips_ids_known_after_restart() {
-        let host = Host::new(Agent::new(Box::new(UnusedModel)));
+        let host = Host::new(Agent::new(Box::new(UnusedModel))).expect("空账本启动投影应合法");
         let handle = host.handle();
         // 模拟上一进程在同一毫秒留下的两个键；重启后原子计数从 0 重新开始。
         for n in 0..2 {
@@ -2679,7 +2714,8 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let host = Host::new(Agent::new(Box::new(UnusedModel)));
+                let host =
+                    Host::new(Agent::new(Box::new(UnusedModel))).expect("空账本启动投影应合法");
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let connections = Arc::new(Semaphore::new(2));

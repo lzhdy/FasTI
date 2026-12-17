@@ -75,6 +75,7 @@ async fn run() -> Result<(), String> {
     LocalSet::new()
         .run_until(async move {
             Host::new(agent)
+                .map_err(|error| format!("恢复收件箱投影失败：{error}"))?
                 .serve(listener)
                 .await
                 .map_err(|error| format!("HTTP 宿主结束：{error}"))

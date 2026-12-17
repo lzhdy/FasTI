@@ -129,7 +129,8 @@ async fn run() -> Result<(), String> {
     let local = LocalSet::new();
     local
         .run_until(async move {
-            let host = Host::new(agent);
+            let host =
+                Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
             host.serve(listener)
                 .await
                 .map_err(|e| format!("HTTP 宿主结束：{e}"))
