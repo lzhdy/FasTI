@@ -5,6 +5,7 @@
 //! 测试用录制字节实现，不依赖网络与真实密钥。重试不在这一层，归 [`crate::recovery`]。
 
 use std::pin::Pin;
+use std::time::SystemTime;
 
 use futures_util::Stream;
 
@@ -68,7 +69,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ModelError>> + '
 /// 共用驱动会有限读取一小段用于错误分类，读取上限 / 超时见 driver。
 pub struct WireResponse {
     pub status: u16,
-    /// 已从 `Retry-After` 解析出的等待毫秒（仅 delta-seconds；HTTP-date 暂不解析）。
+    /// 已从 `Retry-After` 解析出的等待毫秒（delta-seconds 或 HTTP-date）。
     pub retry_after_ms: Option<u64>,
     pub body: ByteStream,
 }
@@ -79,10 +80,20 @@ pub trait HttpTransport {
     async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError>;
 }
 
-/// 解析 `Retry-After` 头值。数字按秒；HTTP 日期格式需要时钟换算，当前不支持，
-/// 返回 `None` 交由上层走默认指数退避（不臆造时间）。
+/// 解析 `Retry-After`：数字按秒，HTTP-date 按与当前时间的差值换算。
+/// 已过期的日期返回 0；无法解析或秒数乘 1000 溢出时返回 `None`。
 pub fn retry_after_ms(value: &str) -> Option<u64> {
-    value.trim().parse::<u64>().ok().map(|secs| secs * 1000)
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return secs.checked_mul(1000);
+    }
+
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    let delay_ms = retry_at
+        .duration_since(SystemTime::now())
+        .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0);
+    Some(delay_ms)
 }
 
 /// 给每个请求补一组固定头的传输装饰。
@@ -125,7 +136,21 @@ mod tests {
     fn parses_delta_seconds() {
         assert_eq!(retry_after_ms("30"), Some(30_000));
         assert_eq!(retry_after_ms(" 2 "), Some(2_000));
-        assert_eq!(retry_after_ms("Wed, 21 Oct 2099 07:28:00 GMT"), None);
+    }
+
+    #[test]
+    fn parses_http_date_and_clamps_past_date_to_zero() {
+        assert_eq!(retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0));
+        assert!(matches!(
+            retry_after_ms("Wed, 21 Oct 2099 07:28:00 GMT"),
+            Some(ms) if ms > 0
+        ));
+        assert_eq!(retry_after_ms("not a date"), None);
+    }
+
+    #[test]
+    fn overflowing_delta_seconds_is_unavailable_not_panicking() {
+        assert_eq!(retry_after_ms(&u64::MAX.to_string()), None);
     }
 
     #[test]
