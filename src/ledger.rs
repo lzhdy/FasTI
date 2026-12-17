@@ -22,10 +22,18 @@ const JOURNAL_VERSION: u32 = 1;
 type JournalFile = File;
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum JournalFailure {
+    PartialWrite,
+    Flush,
+    Sync,
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 struct JournalFile {
     inner: File,
-    fail_next_partial_batch: bool,
+    fail_next: Option<JournalFailure>,
     reject_all_writes: bool,
 }
 
@@ -34,12 +42,16 @@ impl JournalFile {
     fn new(inner: File) -> Self {
         Self {
             inner,
-            fail_next_partial_batch: false,
+            fail_next: None,
             reject_all_writes: false,
         }
     }
 
-    fn sync_all(&self) -> std::io::Result<()> {
+    fn sync_all(&mut self) -> std::io::Result<()> {
+        if matches!(self.fail_next, Some(JournalFailure::Sync)) {
+            self.fail_next = None;
+            return Err(std::io::Error::other("注入：fsync 失败"));
+        }
         self.inner.sync_all()
     }
 }
@@ -50,15 +62,15 @@ impl Write for JournalFile {
         if self.reject_all_writes {
             return Err(std::io::Error::other("注入：拒绝残留缓冲继续写入"));
         }
-        if self.fail_next_partial_batch {
-            self.fail_next_partial_batch = false;
+        if matches!(self.fail_next, Some(JournalFailure::PartialWrite)) {
             if let Some(first_newline) = buf.iter().position(|byte| *byte == b'\n') {
                 // 第一条记录完整落盘，第二条只写一个前缀；随后拒绝 BufWriter
-                // 丢弃时的重试，模拟进程已崩溃、不会再刷剩余缓冲。
+                // 丢弃时的重试，模拟崩溃后不会再刷剩余缓冲。
                 let prefix_end = first_newline + 1 + 8;
                 if prefix_end < buf.len() {
                     self.inner.write_all(&buf[..prefix_end])?;
                     self.inner.flush()?;
+                    self.fail_next = None;
                     self.reject_all_writes = true;
                     return Err(std::io::Error::other("注入：第二批记录写到一半失败"));
                 }
@@ -68,6 +80,10 @@ impl Write for JournalFile {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if matches!(self.fail_next, Some(JournalFailure::Flush)) {
+            self.fail_next = None;
+            return Err(std::io::Error::other("注入：flush 失败"));
+        }
         self.inner.flush()
     }
 }
@@ -409,7 +425,7 @@ impl Ledger {
                     seqs.push(seq);
                 }
                 writer.flush()?;
-                writer.get_ref().sync_all()?;
+                writer.get_mut().sync_all()?;
             } else {
                 for _ in &events {
                     seqs.push(self.next_seq);
@@ -923,12 +939,7 @@ mod tests {
         {
             let mut ledger = Ledger::open(&path, "writer").unwrap();
             ledger.append(Event::User("已提交".into()));
-            ledger
-                .sink
-                .as_mut()
-                .unwrap()
-                .get_mut()
-                .fail_next_partial_batch = true;
+            ledger.sink.as_mut().unwrap().get_mut().fail_next = Some(JournalFailure::PartialWrite);
 
             let error = ledger
                 .try_append_batch(vec![
@@ -974,6 +985,58 @@ mod tests {
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
         let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn flush_and_sync_failures_poison_instance_but_complete_lines_reopen() {
+        for (failure, tag) in [
+            (JournalFailure::Flush, "flush-failure"),
+            (JournalFailure::Sync, "sync-failure"),
+        ] {
+            let path = temp_journal(tag);
+            {
+                let mut ledger = Ledger::open(&path, "writer").unwrap();
+                ledger.append(Event::User("旧记录".into()));
+                ledger.sink.as_mut().unwrap().get_mut().fail_next = Some(failure);
+
+                let error = ledger
+                    .try_append_batch(vec![
+                        Event::User("新记录一".into()),
+                        Event::User("新记录二".into()),
+                    ])
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::Other, "{tag}");
+                assert_eq!(ledger.records().len(), 1, "{tag}");
+                assert_eq!(
+                    ledger.poison_kind(),
+                    Some(std::io::ErrorKind::Other),
+                    "{tag} 必须毒化"
+                );
+                assert!(ledger.try_append(Event::User("拒绝".into())).is_err());
+                assert_eq!(ledger.records().len(), 1, "{tag}");
+            }
+
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.ends_with(b"\n"), "{tag} 已写完所有行");
+            assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 3);
+
+            let mut recovered = Ledger::open(&path, "recovery").unwrap();
+            assert_eq!(recovered.records().len(), 3, "{tag}");
+            assert_eq!(recovered.next_seq(), 3, "{tag}");
+            assert_eq!(recovered.append(Event::User("重开后".into())), 3);
+            drop(recovered);
+
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text.lines().count(), 4, "{tag}");
+            for line in text.lines() {
+                serde_json::from_str::<JournalLine<Event>>(line).unwrap();
+            }
+
+            let _ = fs::remove_file(&path);
+            let mut lock_path = path.into_os_string();
+            lock_path.push(".lock");
+            let _ = fs::remove_file(lock_path);
+        }
     }
 
     #[test]
