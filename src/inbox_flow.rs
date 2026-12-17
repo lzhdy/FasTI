@@ -332,6 +332,15 @@ impl InboxFlow {
     pub fn has_unopened_claim(&self) -> bool {
         !self.pending.is_empty()
     }
+
+    /// 按调用方幂等键返回首次提交 id（对齐 pi `submissionByRequest`）；
+    /// 重复 `request_id` 的 `Submitted` 事件在 fold 时已被忽略，故恒为首次 id。
+    pub fn id_for_request(&self, request_id: &str) -> Option<u64> {
+        self.submissions
+            .values()
+            .find(|s| s.request_id == request_id)
+            .map(|s| s.id)
+    }
 }
 
 /// 未结算提交在崩溃恢复时的安全分类，见 [`InboxFlow::unsettled`]。

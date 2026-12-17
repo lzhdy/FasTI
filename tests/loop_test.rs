@@ -228,10 +228,10 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
 
     assert_eq!(
         agent
-            .run_with(
-                "语音叫桌宠",
-                InputSource::Voice,
-                Audience::Persona("pet-1".into())
+            .run(
+                Turn::new("语音叫桌宠")
+                    .source(InputSource::Voice)
+                    .audience(Audience::Persona("pet-1".into()))
             )
             .await,
         RunOutcome::Completed
@@ -254,6 +254,76 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
     let again = reopened.submissions.values().next().expect("一条提交");
     assert_eq!(again.draft.source, InputSource::Voice);
     assert_eq!(again.draft.audience, Audience::Persona("pet-1".into()));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen() {
+    let path = temp_journal("idempotent");
+    let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "idem-1")
+        .unwrap();
+
+    assert_eq!(
+        agent.run(Turn::new("你好").request_id("req-1")).await,
+        RunOutcome::Completed
+    );
+    // 同键重试：即使携带不同文本，也复用首次提交，不再调模型 / 重复 User 入账。
+    assert_eq!(
+        agent
+            .run(Turn::new("被忽略的重试文本").request_id("req-1"))
+            .await,
+        RunOutcome::Completed
+    );
+    assert_eq!(model.calls(), 1, "已结算的同 request_id 不得再次执行");
+
+    let count_submitted = |agent: &Agent| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter(|r| match &r.event {
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Submitted { draft, .. }) => {
+                    draft.request_id == "req-1"
+                }
+                _ => false,
+            })
+            .count()
+    };
+    assert_eq!(
+        count_submitted(&agent),
+        1,
+        "同一 request_id 只落一条 Submitted"
+    );
+    let user_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 1, "首次 User 不重复入账");
+    let records_before_reopen = agent.ledger.records().len();
+    drop(agent);
+
+    // 重开后投影由账本重建，同键仍命中且幂等路径不追加任何账本事件。
+    let no_model = ScriptedModel::new(vec![]);
+    let mut reopened = Agent::new(Box::new(no_model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "idem-2")
+        .unwrap();
+    assert_eq!(
+        reopened.run(Turn::new("你好").request_id("req-1")).await,
+        RunOutcome::Completed
+    );
+    assert_eq!(count_submitted(&reopened), 1);
+    assert_eq!(
+        reopened.ledger.records().len(),
+        records_before_reopen,
+        "幂等命中不应追加账本事件"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

@@ -104,6 +104,58 @@ pub struct Agent {
     inbox_restored: bool,
 }
 
+/// 一轮外部输入的内容与提交元数据（问题 007 来源 / 定向、004 幂等键）。
+///
+/// 纯文本可直接 `agent.run("...")`（默认文本来源、未定向、无外部幂等键）；
+/// 需要元数据时用 builder，例如
+/// `Turn::new("hi").source(InputSource::Voice).request_id("r-1")`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub text: String,
+    pub source: InputSource,
+    pub audience: Audience,
+    /// 调用方提供的幂等键；同一键重试复用首次提交、不重复执行。`None` 时用内部序号键。
+    pub request_id: Option<String>,
+}
+
+impl Turn {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            source: InputSource::UserText,
+            audience: Audience::Default,
+            request_id: None,
+        }
+    }
+
+    pub fn source(mut self, source: InputSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub fn audience(mut self, audience: Audience) -> Self {
+        self.audience = audience;
+        self
+    }
+
+    pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+}
+
+impl From<String> for Turn {
+    fn from(text: String) -> Self {
+        Turn::new(text)
+    }
+}
+
+impl From<&str> for Turn {
+    fn from(text: &str) -> Self {
+        Turn::new(text)
+    }
+}
+
 impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
         Self {
@@ -240,27 +292,15 @@ impl Agent {
         Ok(self)
     }
 
-    /// 放入一条默认文本来源、未定向的用户任务并把队列跑完。
-    /// 失败 / 中止时停下，未处理的后续任务留在队列。
-    pub async fn run(&mut self, text: impl Into<String>) -> RunOutcome {
-        self.run_with(text, InputSource::UserText, Audience::Default)
-            .await
-    }
-
-    /// 放入一条带来源（文本 / 语音 / 定时 / 主动 / 系统）与定向（默认 / 指定角色 /
-    /// 广播）的用户任务（问题 007 接缝）。来源与定向随 `Submitted` 落账并可重放，
-    /// 供外层房间编排 / 前端适配读取；当前单 Agent 循环不按它们分流，也不据此改投影。
-    pub async fn run_with(
-        &mut self,
-        text: impl Into<String>,
-        source: InputSource,
-        audience: Audience,
-    ) -> RunOutcome {
+    /// 放入一轮用户输入并把队列跑完；可直接传文本，或传 [`Turn`] 指定来源 / 定向 /
+    /// 幂等键。失败 / 中止时停下，未处理的后续任务留在队列。
+    pub async fn run(&mut self, turn: impl Into<Turn>) -> RunOutcome {
+        let turn = turn.into();
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
 
         self.recover_open_calls();
         self.restore_inbox_once();
-        self.submit_turn(text, source, audience);
+        self.submit_turn(turn.text, turn.source, turn.audience, turn.request_id);
 
         let mut outcome = RunOutcome::Completed;
         loop {
@@ -370,13 +410,32 @@ impl Agent {
     /// 收件箱投影即队列，`run` 循环下一次认领时从 turn 队首取出。提交 id 取该
     /// 事件的账本序号，重开后续号不冲突；首条 User 入账后立即写 `EntryLinked`
     /// 关联序号，`Settled.entry_seq` 再留同一结算快照。
-    fn submit_turn(&mut self, text: impl Into<String>, source: InputSource, audience: Audience) {
+    ///
+    /// 带外部 `request_id` 且投影中已存在时（含重启重放）对齐 pi `admitSubmission`：
+    /// 不再追加 `Submitted`、不分配新 id，直接复用首次提交；其内容 / 来源 / 定向以
+    /// 首次为准。已结算提交不在队列中，因此不会被再次执行；仍 Queued 的（如步前
+    /// 拒绝 / 取消退回）则由本次 `run` 继续认领。
+    fn submit_turn(
+        &mut self,
+        text: impl Into<String>,
+        source: InputSource,
+        audience: Audience,
+        request_id: Option<String>,
+    ) -> u64 {
+        if let Some(rid) = request_id.as_deref() {
+            if let Some(existing) = self.flow.id_for_request(rid) {
+                return existing;
+            }
+        }
+
         let id = self.ledger.next_seq();
-        let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+        let rid = request_id.unwrap_or_else(|| format!("local-{id}"));
+        let mut draft = NewSubmission::user_text(rid, text);
         draft.source = source;
         draft.audience = audience;
         draft.input.flow_id = Some(id);
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        id
     }
 
     /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
