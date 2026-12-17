@@ -149,6 +149,11 @@ struct JournalLine<E> {
 pub struct Ledger {
     records: Vec<Record>,
     next_seq: u64,
+    /// User / UserParts 序号到所属 TurnStarted 在 records 中的下标。
+    /// 打开旧账本时重建，追加时增量维护；只服务外层历史定位，不改变事件语义。
+    user_turn_start: HashMap<u64, usize>,
+    /// 当前未闭轮的起点；遇到 TurnEnded 或下一个 TurnStarted 时切换 / 清空。
+    active_turn_start: Option<usize>,
     /// 追加文件句柄；`None` 是纯内存账本（单元测试用）。
     sink: Option<BufWriter<std::fs::File>>,
     /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
@@ -203,12 +208,16 @@ impl Ledger {
 
         let file = OpenOptions::new().create(true).append(true).open(path)?;
 
-        Ok(Self {
+        let mut ledger = Self {
             records,
             next_seq,
+            user_turn_start: HashMap::new(),
+            active_turn_start: None,
             sink: Some(BufWriter::new(file)),
             run_id: run_id.into(),
-        })
+        };
+        ledger.rebuild_turn_index();
+        Ok(ledger)
     }
 
     pub fn append(&mut self, event: Event) -> u64 {
@@ -252,8 +261,12 @@ impl Ledger {
             }
         }
 
+        let first_new_index = self.records.len();
         for (seq, event) in seqs.iter().copied().zip(events) {
             self.records.push(Record { seq, event });
+        }
+        for index in first_new_index..self.records.len() {
+            self.note_turn_event(index);
         }
         seqs
     }
@@ -265,6 +278,43 @@ impl Ledger {
 
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    fn rebuild_turn_index(&mut self) {
+        self.user_turn_start.clear();
+        self.active_turn_start = None;
+        for index in 0..self.records.len() {
+            self.note_turn_event(index);
+        }
+    }
+
+    fn note_turn_event(&mut self, index: usize) {
+        let seq = self.records[index].seq;
+        match &self.records[index].event {
+            Event::TurnStarted { .. } => self.active_turn_start = Some(index),
+            Event::TurnEnded { .. } => self.active_turn_start = None,
+            Event::User(_) | Event::UserParts { .. } => {
+                if let Some(start) = self.active_turn_start {
+                    // 与 turn_ranges 一样，异常重复 seq 时后出现的归属覆盖先前值。
+                    self.user_turn_start.insert(seq, start);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 从已知 turn 起点找到半开结束下标：包含首个 TurnEnded；若先遇到下一个
+    /// TurnStarted，则不包含后者；未闭轮延伸到当前账本末尾。
+    fn turn_end_from(&self, start: usize) -> usize {
+        let mut end = start + 1;
+        while end < self.records.len() {
+            match &self.records[end].event {
+                Event::TurnEnded { .. } => return end + 1,
+                Event::TurnStarted { .. } => break,
+                _ => end += 1,
+            }
+        }
+        end
     }
 
     /// 从账本中的收件箱控制事件重放当前队列 / 认领 / 结算投影（问题 004）。
@@ -305,28 +355,35 @@ impl Ledger {
 
     /// 建立指定“用户入账序号 → 所属 turn 历史”的只读映射，供宿主按需重放。
     ///
-    /// 与 [`Self::reply_text_by_user_seq`] 使用同一边界扫描；未闭合的末轮也包含。
-    /// 只复制 `wanted` 命中的 turn 记录，避免一次脏提交触发全部历史轮次的深拷贝。
-    /// 返回原始记录而不是 HTTP JSON，避免把传输格式塞进内核账本。
+    /// 通过 `user_turn_start` 直接定位轮次起点，只向后读取命中的 turn，不扫描
+    /// 无关旧轮；未闭合的末轮也包含。只复制 `wanted` 命中的 turn 记录，同一轮
+    /// 多个 User 序号共享一个 `Arc<TurnHistory>`。返回原始记录而不是 HTTP JSON。
     pub fn turn_histories_for_user_seqs(
         &self,
         wanted: &HashSet<u64>,
     ) -> HashMap<u64, Arc<TurnHistory>> {
-        let mut out = HashMap::new();
-        if wanted.is_empty() {
-            return out;
-        }
-        for range in self.turn_ranges() {
-            let matched: Vec<u64> = range
-                .user_seqs
-                .iter()
-                .copied()
-                .filter(|seq| wanted.contains(seq))
-                .collect();
-            if matched.is_empty() {
-                continue;
+        let mut by_start: HashMap<usize, Vec<u64>> = HashMap::new();
+        for seq in wanted {
+            if let Some(start) = self.user_turn_start.get(seq) {
+                by_start.entry(*start).or_default().push(*seq);
             }
-            let history = Arc::new(range.history(&self.records));
+        }
+
+        let mut out = HashMap::new();
+        for (start, matched) in by_start {
+            let turn = match &self.records[start].event {
+                Event::TurnStarted { turn } => *turn,
+                _ => continue,
+            };
+            let history = Arc::new(
+                TurnRange {
+                    turn,
+                    start,
+                    end: self.turn_end_from(start),
+                    user_seqs: Vec::new(),
+                }
+                .history(&self.records),
+            );
             for seq in matched {
                 out.insert(seq, history.clone());
             }
@@ -857,5 +914,60 @@ mod tests {
         assert!(ledger
             .turn_histories_for_user_seqs(&HashSet::new())
             .is_empty());
+    }
+
+    #[test]
+    fn turn_index_rebuilds_on_open_and_tracks_new_unclosed_turn() {
+        let path = temp_journal("turn-index");
+        let first_user;
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::TurnStarted { turn: 1 });
+            first_user = ledger.append(Event::User("已闭轮用户".to_string()));
+            ledger.append(Event::Assistant {
+                text: Some("已闭轮回复".to_string()),
+                calls: Vec::new(),
+                stop: Stop::Completed,
+                reasoning: Vec::new(),
+            });
+            ledger.append(Event::TurnEnded {
+                turn: 1,
+                reason: TurnEnd::Completed,
+            });
+        }
+
+        let mut ledger = Ledger::open(&path, "recovery").unwrap();
+        let reopened = ledger.turn_histories_for_user_seqs(&HashSet::from([first_user]));
+        assert_eq!(reopened[&first_user].turn, 1);
+        assert!(reopened[&first_user]
+            .records
+            .iter()
+            .any(|record| matches!(&record.event, Event::TurnEnded { .. })));
+
+        ledger.append(Event::TurnStarted { turn: 2 });
+        let second_user = ledger.append(Event::User("未闭轮用户".to_string()));
+        ledger.append(Event::Assistant {
+            text: Some("恢复后当前文本".to_string()),
+            calls: Vec::new(),
+            stop: Stop::Aborted,
+            reasoning: Vec::new(),
+        });
+
+        let histories =
+            ledger.turn_histories_for_user_seqs(&HashSet::from([first_user, second_user]));
+        assert_eq!(histories.len(), 2);
+        assert_eq!(histories[&first_user].turn, 1);
+        assert_eq!(histories[&second_user].turn, 2);
+        assert_eq!(
+            histories[&second_user].text.as_deref(),
+            Some("恢复后当前文本")
+        );
+        assert!(!histories[&second_user]
+            .records
+            .iter()
+            .any(|record| matches!(&record.event, Event::TurnEnded { .. })));
+
+        drop(ledger);
+        let _ = fs::remove_file(&path);
     }
 }
