@@ -230,12 +230,13 @@ pub struct NoSink;
 
 impl StreamSink for NoSink {}
 
-/// loop 生命周期事件（对应 pi `AgentEvent` 去掉模型增量后的部分）。
+/// loop 生命周期与易失实时事件（对应 pi `AgentEvent` 的编排 / 增量部分）。
 ///
-/// 与 [`StreamSink`] 的分工：模型逐字 / 逐块走 [`ModelEvent`]；轮次、步、消息入账、
+/// 与 [`StreamSink`] 的分工：模型原始流块仍先送 [`StreamSink`]；需要让宿主读模型
+/// 统一外发的文本增量会额外转成 [`LoopEvent::ModelTextDelta`]。轮次、步、消息入账、
 /// 工具开始 / 进度 / 结束、重试等编排事实走这里。其中落账事实携带与 JSONL 账本一致的
-/// 完整 [`Event`]，前台可直接渲染，不必再回读文件。回调是同步的：慢的外发（网络推送）
-/// 应由实现内部转异步队列，避免拖慢循环。
+/// 完整 [`Event`]，前台可直接渲染，不必再回读文件；文本 / 工具进度不落账本。
+/// 回调是同步的：慢的外发（网络推送）应由实现内部转异步队列，避免拖慢循环。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoopEvent {
     /// 一次 `run` 开始（先于崩溃恢复与认领）。
@@ -244,6 +245,13 @@ pub enum LoopEvent {
     RunEnded { reason: crate::types::TurnEnd },
     /// 一条事实已写入账本（含全局序号）。
     Recorded { seq: u64, event: Event },
+    /// 模型文本增量（不落账本，仅实时外发；重连后只能由最终 Assistant 事件对齐）。
+    ModelTextDelta {
+        turn: u64,
+        step: u64,
+        index: u32,
+        delta: String,
+    },
     /// 工具执行中的增量进度（不落账本，仅实时外发）。
     ToolProgress {
         turn: u64,

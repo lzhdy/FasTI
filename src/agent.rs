@@ -1147,6 +1147,8 @@ impl Agent {
             match recovery::complete_with_retry(
                 self.model.as_ref(),
                 &request,
+                turn,
+                step,
                 self.recovery.as_mut(),
                 &mut self.ledger,
                 self.sleeper.as_ref(),

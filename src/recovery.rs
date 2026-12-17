@@ -124,6 +124,9 @@ async fn consume_once(
     request: &ModelRequest,
     cancel: &CancelToken,
     sink: &mut dyn StreamSink,
+    loop_sink: &mut dyn LoopSink,
+    turn: u64,
+    step: u64,
 ) -> (Result<AssistantReply, ModelError>, bool) {
     // 同步配置 / 建连前错误：尚未开始出流，可按策略重试。
     let mut stream = match model.stream(request, cancel) {
@@ -151,6 +154,14 @@ async fn consume_once(
 
         let is_done = matches!(event, ModelEvent::Done { .. });
         output_started = true;
+        if let ModelEvent::TextDelta { index, delta } = &event {
+            loop_sink.on_loop_event(&LoopEvent::ModelTextDelta {
+                turn,
+                step,
+                index: *index,
+                delta: delta.clone(),
+            });
+        }
         sink.on_event(&event);
         assembler.push(event);
 
@@ -185,6 +196,8 @@ async fn consume_once(
 pub async fn complete_with_retry(
     model: &dyn Model,
     request: &ModelRequest,
+    turn: u64,
+    step: u64,
     policy: &mut dyn RecoveryPolicy,
     ledger: &mut Ledger,
     sleeper: &dyn Sleeper,
@@ -199,7 +212,8 @@ pub async fn complete_with_retry(
             return Err(ModelError::new(ErrorCode::Aborted, "调用前已取消"));
         }
 
-        let (attempt, output_started) = consume_once(model, request, cancel, sink).await;
+        let (attempt, output_started) =
+            consume_once(model, request, cancel, sink, loop_sink, turn, step).await;
 
         match attempt {
             Ok(reply) => return Ok(reply),

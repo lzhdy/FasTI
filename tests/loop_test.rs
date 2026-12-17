@@ -2430,6 +2430,7 @@ fn event_tag(event: &LoopEvent) -> String {
     match event {
         LoopEvent::RunStarted => "run_start".to_string(),
         LoopEvent::RunEnded { .. } => "run_end".to_string(),
+        LoopEvent::ModelTextDelta { .. } => "model_delta".to_string(),
         LoopEvent::ToolProgress { call_id, text, .. } => {
             format!("progress:{call_id}:{text}")
         }
@@ -2447,6 +2448,9 @@ fn event_tag(event: &LoopEvent) -> String {
 
 impl LoopSink for LoopCollect {
     fn on_loop_event(&mut self, event: &LoopEvent) {
+        if matches!(event, LoopEvent::ModelTextDelta { .. }) {
+            return;
+        }
         self.tags.borrow_mut().push(event_tag(event));
     }
 }

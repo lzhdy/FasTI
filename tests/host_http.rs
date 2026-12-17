@@ -1031,8 +1031,16 @@ async fn sse_streams_live_events_and_closes_after_complete_terminal_snapshot() {
             assert!(text.contains("\"type\":\"user\""), "{text}");
             assert!(text.contains("\"type\":\"turn_ended\""), "{text}");
             assert!(text.contains("\"status\":\"answered\""), "{text}");
+            assert!(text.contains("event: model_delta"), "{text}");
+            assert!(text.contains("\"delta\":\"done\""), "{text}");
             assert!(text.contains("\"result\":\"done\""), "{text}");
             assert!(text.contains("event: done"), "{text}");
+
+            let (status, history) =
+                get_json(port, "/v1/submissions/sse-1/events?after_seq=0").await;
+            assert_eq!(status, 200, "{history}");
+            assert!(!history.contains("model_delta"), "增量不得混入账本历史");
+            assert_eq!(history.matches("\"type\":\"assistant\"").count(), 1);
 
             // 已超过最大账本 seq 的重连只补发当前状态与 done，不重复 ledger 事件。
             let (status, body) = get_json(

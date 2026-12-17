@@ -44,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{broadcast, watch, Notify};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
@@ -59,6 +59,14 @@ type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
 /// 本次驱动后仍需对账的提交 id；启动首屏不使用该集合。
 type DirtyTable = Arc<Mutex<HashSet<u64>>>;
 type SharedEvents = Arc<Mutex<Vec<serde_json::Value>>>;
+
+#[derive(Clone)]
+struct LiveTextDelta {
+    turn: u64,
+    step: u64,
+    index: u32,
+    delta: String,
+}
 
 /// 一个提交的 events 快照。元数据按 request_id 保存，事件 Vec 由同一 turn 的
 /// 主输入与 steer 共享，避免每个 rid 各复制一份用户 / 助手 / 工具事实。
@@ -130,6 +138,8 @@ struct HostStatusSink {
     dirty: DirtyTable,
     /// 账本 / 读模型变化的合并通知；SSE 连接收到后自行按 rid 取增量。
     changes: watch::Sender<u64>,
+    /// 模型文本块的易失广播；不进入账本，慢客户端丢块后由最终 Assistant 对齐。
+    deltas: broadcast::Sender<LiveTextDelta>,
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
@@ -187,6 +197,21 @@ impl LoopSink for HostStatusSink {
     }
 
     fn on_loop_event(&mut self, event: &LoopEvent) {
+        if let LoopEvent::ModelTextDelta {
+            turn,
+            step,
+            index,
+            delta,
+        } = event
+        {
+            let _ = self.deltas.send(LiveTextDelta {
+                turn: *turn,
+                step: *step,
+                index: *index,
+                delta: delta.clone(),
+            });
+            return;
+        }
         let LoopEvent::Recorded { seq, event } = event else {
             return;
         };
@@ -284,6 +309,7 @@ pub struct HostHandle {
     state: StateTable,
     replays: ReplayTable,
     changes: watch::Sender<u64>,
+    deltas: broadcast::Sender<LiveTextDelta>,
 }
 
 impl HostHandle {
@@ -374,11 +400,13 @@ impl Host {
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         let (changes, _) = watch::channel(0);
+        let (deltas, _) = broadcast::channel(256);
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
             dirty: dirty.clone(),
             changes: changes.clone(),
+            deltas: deltas.clone(),
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
@@ -392,6 +420,7 @@ impl Host {
             state: state.clone(),
             replays: replays.clone(),
             changes,
+            deltas,
         };
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
         // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
@@ -938,7 +967,9 @@ async fn stream_submission_events(
         }
     };
     let mut changes = handle.changes.subscribe();
+    let mut deltas = handle.deltas.subscribe();
     let mut cursor = query.after_seq;
+    let mut current_turn = None;
     let mut last_status = None;
 
     let head = "HTTP/1.1 200 OK\r\n\
@@ -951,20 +982,39 @@ async fn stream_submission_events(
     sock.flush().await?;
 
     loop {
-        let (status, events, complete) = {
+        // watch 可能先于 delta 广播唤醒；处理终态前先排空已排队的文本块，
+        // 否则连接可能在发送最后一个 delta 前就 done / close。
+        loop {
+            match deltas.try_recv() {
+                Ok(delta) if current_turn == Some(delta.turn) => {
+                    write_model_delta(sock, &delta).await?;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    write_delta_resync(sock).await?;
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+
+        let (status, turn, events, complete) = {
             let table = handle.state.lock().expect("宿主状态锁中毒");
             let replay_table = handle.replays.lock().expect("宿主重放锁中毒");
             let Some(status) = table.get(request_id).cloned() else {
                 break;
             };
             let snapshot = replay_table.get(request_id);
+            let turn = snapshot.map(|snapshot| snapshot.turn);
             let events = snapshot.map(|snapshot| snapshot.events.clone());
             (
                 status,
+                turn,
                 events,
                 snapshot.is_some_and(|snapshot| snapshot.complete),
             )
         };
+        current_turn = turn;
 
         let mut batch = Vec::new();
         if let Some(events) = events {
@@ -998,22 +1048,59 @@ async fn stream_submission_events(
         }
 
         let mut discarded = [0u8; 256];
-        tokio::select! {
+        let mut disconnected = false;
+        let delta = tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
                     break;
                 }
+                None
             }
+            delta = deltas.recv() => Some(delta),
             read = sock.read(&mut discarded) => {
                 match read {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => disconnected = true,
                     Ok(_) => {}
                 }
+                None
+            }
+        };
+        if disconnected {
+            break;
+        }
+        if let Some(delta) = delta {
+            match delta {
+                Ok(delta) if current_turn == Some(delta.turn) => {
+                    write_model_delta(sock, &delta).await?;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    write_delta_resync(sock).await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }
     let _ = sock.shutdown().await;
     Ok(())
+}
+
+async fn write_model_delta(sock: &mut TcpStream, delta: &LiveTextDelta) -> std::io::Result<()> {
+    let data = serde_json::json!({
+        "turn": delta.turn,
+        "step": delta.step,
+        "index": delta.index,
+        "delta": delta.delta,
+    });
+    let frame = format!("event: model_delta\ndata: {data}\n\n");
+    sock.write_all(frame.as_bytes()).await?;
+    sock.flush().await
+}
+
+async fn write_delta_resync(sock: &mut TcpStream) -> std::io::Result<()> {
+    sock.write_all(b"event: resync\ndata: {\"reason\":\"delta_lagged\"}\n\n")
+        .await?;
+    sock.flush().await
 }
 
 fn stream_should_close(status_json: &str, complete: bool) -> bool {
@@ -1418,6 +1505,7 @@ mod tests {
         let untouched = "{\"untouched\":true}".to_string();
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         let (changes, _) = watch::channel(0);
+        let (deltas, _) = broadcast::channel(16);
         state
             .lock()
             .expect("状态锁中毒")
@@ -1427,6 +1515,7 @@ mod tests {
             replays: Arc::new(Mutex::new(HashMap::new())),
             dirty: dirty.clone(),
             changes,
+            deltas,
             active: HashMap::new(),
             live_turn: None,
             live_events: None,
