@@ -9,7 +9,7 @@ use futures_util::stream::{self, StreamExt};
 use fasthi_loop::*;
 
 /// 测试辅助：把一条完整回复还原成一次性事件流（start/增量/end/done）。
-fn reply_events(reply: AssistantReply) -> Vec<ModelEvent> {
+fn reply_events(reply: AssistantReply, usage: Option<Usage>) -> Vec<ModelEvent> {
     let mut events = vec![ModelEvent::Start];
     let mut index = 0u32;
     if let Some(text) = reply.text.filter(|t| !t.is_empty()) {
@@ -54,7 +54,7 @@ fn reply_events(reply: AssistantReply) -> Vec<ModelEvent> {
     };
     events.push(ModelEvent::Done {
         reason,
-        usage: None,
+        usage,
         replay: vec![],
     });
     events
@@ -64,6 +64,7 @@ fn reply_events(reply: AssistantReply) -> Vec<ModelEvent> {
 #[derive(Clone)]
 struct ScriptedModel {
     steps: Rc<RefCell<Vec<Result<AssistantReply, ModelError>>>>,
+    usages: Rc<RefCell<Vec<Option<Usage>>>>,
     seen: Rc<RefCell<Vec<ModelRequest>>>,
 }
 
@@ -71,8 +72,14 @@ impl ScriptedModel {
     fn new(steps: Vec<Result<AssistantReply, ModelError>>) -> Self {
         Self {
             steps: Rc::new(RefCell::new(steps)),
+            usages: Rc::new(RefCell::new(Vec::new())),
             seen: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    fn with_usages(self, usages: Vec<Option<Usage>>) -> Self {
+        *self.usages.borrow_mut() = usages;
+        self
     }
 
     fn calls(&self) -> usize {
@@ -88,8 +95,16 @@ impl Model for ScriptedModel {
     ) -> Result<ModelStream<'a>, ModelError> {
         self.seen.borrow_mut().push(request.clone());
         let next = self.steps.borrow_mut().remove(0);
+        let usage = {
+            let mut usages = self.usages.borrow_mut();
+            if usages.is_empty() {
+                None
+            } else {
+                usages.remove(0)
+            }
+        };
         match next {
-            Ok(reply) => Ok(stream::iter(reply_events(reply)).boxed_local()),
+            Ok(reply) => Ok(stream::iter(reply_events(reply, usage)).boxed_local()),
             Err(error) => Err(error),
         }
     }
@@ -1585,7 +1600,7 @@ impl Model for WithdrawOnFirstCall {
                 None => self.handle.request_all_queued(),
             }
         }
-        Ok(stream::iter(reply_events(final_reply("完成"))).boxed_local())
+        Ok(stream::iter(reply_events(final_reply("完成"), None)).boxed_local())
     }
 }
 
@@ -2414,6 +2429,55 @@ async fn context_too_long_triggers_reactive_compaction_then_retry() {
     // 重试请求的投影已被摘要替代。
     let seen = model.seen.borrow();
     assert_eq!(seen[1].messages.len(), 1);
+    assert!(matches!(
+        &seen[1].messages[0],
+        Msg::Summary(text) if text == "旧对话摘要"
+    ));
+}
+
+#[tokio::test]
+async fn successful_reply_with_overflow_usage_compacts_and_does_not_record_bogus_answer() {
+    let first_usage = Usage {
+        input_tokens: 95,
+        output_tokens: 3,
+        reasoning_tokens: None,
+        cache_read_tokens: Some(6),
+        cache_write_tokens: None,
+    };
+    let second_usage = Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        reasoning_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    };
+    let model = ScriptedModel::new(vec![
+        Ok(final_reply("静默超长不应入账")),
+        Ok(final_reply("压缩后回答")),
+    ])
+    .with_usages(vec![Some(first_usage), Some(second_usage)]);
+    let forced = Rc::new(Cell::new(0u32));
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .context_window(Some(100))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("很长的任务").await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "用量溢出后应压缩并重试一次");
+    assert_eq!(forced.get(), 1);
+
+    let evs = events(&agent);
+    assert!(!evs.iter().any(
+        |e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "静默超长不应入账")
+    ));
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "压缩后回答")));
+
+    let seen = model.seen.borrow();
     assert!(matches!(
         &seen[1].messages[0],
         Msg::Summary(text) if text == "旧对话摘要"

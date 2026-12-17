@@ -14,7 +14,9 @@ use futures_util::StreamExt;
 use crate::ledger::{Event, Ledger};
 use crate::llm::Assembler;
 use crate::ports::{CancelToken, LoopEvent, LoopSink, Model, Sleeper, StreamSink};
-use crate::types::{AssistantReply, ErrorCode, ErrorTerm, ModelError, ModelEvent, ModelRequest};
+use crate::types::{
+    AssistantReply, ErrorCode, ErrorTerm, ModelError, ModelEvent, ModelRequest, Stop, Usage,
+};
 
 /// 有界重试参数，默认参考 DSH normal：最多 5 次重试、退避 500ms–10s。
 /// `jitter_ratio` 是 DSH 比例抖动幅度：实际间隔落在指数值的
@@ -119,9 +121,13 @@ impl RecoveryPolicy for BoundedRetry {
 /// 失败不能安全重发（内容可能已外发、参数可能已拼一半），因此直接把错误上交；
 /// 只有建立阶段（`stream()` 同步错误，或 `Start` 之前的错误事件）的可重试错误
 /// 才进入退避重试。
+/// 参数由调用方显式传入，避免把模型、账本和两类出口藏进全局状态；仅多一个上下文
+/// 窗口配置，故与 `complete_with_retry` 一样局部允许参数数量检查。
+#[allow(clippy::too_many_arguments)]
 async fn consume_once(
     model: &dyn Model,
     request: &ModelRequest,
+    context_window: Option<u64>,
     cancel: &CancelToken,
     sink: &mut dyn StreamSink,
     loop_sink: &mut dyn LoopSink,
@@ -219,9 +225,50 @@ async fn consume_once(
 
     let result = match failure {
         Some(error) => Err(error),
-        None => assembler.finish(),
+        None => {
+            let usage = assembler.usage().cloned();
+            match assembler.finish() {
+                Ok(reply) => {
+                    if is_usage_context_overflow(&reply, usage.as_ref(), context_window) {
+                        Err(ModelError::new(
+                            ErrorCode::ContextTooLong,
+                            "模型返回成功，但 token 用量表明上下文已耗尽或输入被截断",
+                        ))
+                    } else {
+                        Ok(reply)
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
     };
     (result, output_started)
+}
+
+/// pi `isContextOverflow` 的静默用量判定：
+/// - 正常结束时，`input + cacheRead` 必须严格大于窗口；
+/// - `length` 且输出为 0 时，输入达到窗口 99% 即视为 provider 截断输入后没有输出空间。
+///
+/// 用 u128 计算百分比，避免极大 token 数相乘溢出；缺少 usage / 窗口时不猜测。
+fn is_usage_context_overflow(
+    reply: &AssistantReply,
+    usage: Option<&Usage>,
+    context_window: Option<u64>,
+) -> bool {
+    let Some(window) = context_window.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let Some(usage) = usage else {
+        return false;
+    };
+    let input = u128::from(usage.input_tokens) + u128::from(usage.cache_read_tokens.unwrap_or(0));
+    let window = u128::from(window);
+
+    match reply.stop {
+        Stop::Completed => input > window,
+        Stop::MaxTokens if usage.output_tokens == 0 => input * 100 >= window * 99,
+        _ => false,
+    }
 }
 
 /// 按恢复策略跑完一次模型流式调用（含建立阶段重试）。
@@ -235,6 +282,7 @@ async fn consume_once(
 pub async fn complete_with_retry(
     model: &dyn Model,
     request: &ModelRequest,
+    context_window: Option<u64>,
     turn: u64,
     step: u64,
     policy: &mut dyn RecoveryPolicy,
@@ -251,8 +299,17 @@ pub async fn complete_with_retry(
             return Err(ModelError::new(ErrorCode::Aborted, "调用前已取消"));
         }
 
-        let (attempt, output_started) =
-            consume_once(model, request, cancel, sink, loop_sink, turn, step).await;
+        let (attempt, output_started) = consume_once(
+            model,
+            request,
+            context_window,
+            cancel,
+            sink,
+            loop_sink,
+            turn,
+            step,
+        )
+        .await;
 
         match attempt {
             Ok(reply) => return Ok(reply),
@@ -309,5 +366,69 @@ impl Jitter {
         self.0 = x;
         // 取高 53 位映射到 [0,1)，足够抖动使用。
         (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(stop: Stop) -> AssistantReply {
+        AssistantReply {
+            text: None,
+            calls: Vec::new(),
+            stop,
+            reasoning: Vec::new(),
+        }
+    }
+
+    fn usage(input: u64, output: u64, cache_read: Option<u64>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            reasoning_tokens: None,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: None,
+        }
+    }
+
+    #[test]
+    fn usage_overflow_uses_pi_strict_and_99_percent_thresholds() {
+        let normal = reply(Stop::Completed);
+        let exactly_full = usage(90, 4, Some(10));
+        assert!(!is_usage_context_overflow(
+            &normal,
+            Some(&exactly_full),
+            Some(100)
+        ));
+        let over_full = usage(90, 4, Some(11));
+        assert!(is_usage_context_overflow(
+            &normal,
+            Some(&over_full),
+            Some(100)
+        ));
+
+        let length = reply(Stop::MaxTokens);
+        let at_99_percent = usage(99, 0, None);
+        assert!(is_usage_context_overflow(
+            &length,
+            Some(&at_99_percent),
+            Some(100)
+        ));
+        let below_99_percent = usage(98, 0, None);
+        assert!(!is_usage_context_overflow(
+            &length,
+            Some(&below_99_percent),
+            Some(100)
+        ));
+        let produced_output = usage(99, 1, None);
+        assert!(!is_usage_context_overflow(
+            &length,
+            Some(&produced_output),
+            Some(100)
+        ));
+
+        assert!(!is_usage_context_overflow(&normal, Some(&over_full), None));
+        assert!(!is_usage_context_overflow(&normal, None, Some(100)));
     }
 }

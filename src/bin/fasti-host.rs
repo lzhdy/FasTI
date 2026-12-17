@@ -7,6 +7,9 @@
 //!   中转 / vLLM 等按各自 OpenAI 兼容根地址设置。
 //! - `FASTI_ADDR`：可选，默认 `127.0.0.1:8080`。
 //! - `FASTI_JOURNAL`：可选 JSONL 账本路径；设置后重开可回放事件并恢复 Queued。
+//! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，才按响应
+//!   usage 识别静默超长 / 零输出 length 截断并触发一次压缩重试。自定义兼容端点的
+//!   模型 id 不足以可靠推断窗口，因此未设置时关闭该判定。
 //!
 //! 运行：
 //! ```bash
@@ -16,7 +19,7 @@
 //! ```
 //!
 //! 本入口只装配 OpenAI Chat Completions 兼容协议，不是全 provider 网关；未做 TLS、
-//! 鉴权、SSE 与持久调度。自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
+//! 鉴权与持久调度。自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
 //! 不声称已完成真机模型联调。
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +35,7 @@ struct Config {
     base_url: String,
     addr: String,
     journal: Option<String>,
+    context_window: Option<u64>,
 }
 
 impl Config {
@@ -42,12 +46,21 @@ impl Config {
             .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let addr = optional_nonempty("FASTI_ADDR")?.unwrap_or_else(|| "127.0.0.1:8080".to_string());
         let journal = optional_nonempty("FASTI_JOURNAL")?;
+        let context_window = optional_nonempty("FASTI_CONTEXT_WINDOW_TOKENS")?
+            .map(|raw| {
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|tokens| *tokens > 0)
+                    .ok_or_else(|| "FASTI_CONTEXT_WINDOW_TOKENS 必须是大于 0 的整数".to_string())
+            })
+            .transpose()?;
         Ok(Self {
             api_key,
             model,
             base_url,
             addr,
             journal,
+            context_window,
         })
     }
 }
@@ -104,7 +117,7 @@ async fn run() -> Result<(), String> {
     )
     .map_err(|e| format!("装配模型失败：{}", e.message))?;
 
-    let mut agent = Agent::new(model);
+    let mut agent = Agent::new(model).context_window(config.context_window);
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -119,7 +132,7 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("监听 {} 失败：{e}", config.addr))?;
     eprintln!(
-        "fasti-host 已监听 http://{}（OpenAI 兼容模型 {}；HTTP 轮询，无 TLS/鉴权/SSE）",
+        "fasti-host 已监听 http://{}（OpenAI 兼容模型 {}；状态 / 事件轮询与 SSE，无 TLS/鉴权）",
         config.addr, config.model
     );
     if config.journal.is_some() {

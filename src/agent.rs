@@ -98,6 +98,9 @@ pub struct Agent {
     steers: SteerHandle,
     /// 随每次请求下发的厂商无关调用选项（思考强度 / 缓存 / 工具选择）。
     call_options: CallOptions,
+    /// 本次模型的输入上下文窗口（token）。仅在调用方明确知道时启用静默溢出判定；
+    /// 不从自定义 OpenAI 兼容端点的模型 id 猜测。
+    context_window: Option<u64>,
     /// 随每次请求下发的系统提示；由外层装配，内核不把它写进对话账本。
     system_prompt: Option<String>,
     /// 每个 turn 首次入账一次的运行时上下文（时间 / 目录 / 环境）。
@@ -288,6 +291,7 @@ impl Agent {
             withdrawals: WithdrawHandle::default(),
             steers: SteerHandle::default(),
             call_options: CallOptions::default(),
+            context_window: None,
             system_prompt: None,
             runtime_context: None,
             announced_tools: None,
@@ -305,6 +309,13 @@ impl Agent {
 
     pub fn compactor(mut self, c: Box<dyn Compactor>) -> Self {
         self.compactor = c;
+        self
+    }
+
+    /// 显式设置模型上下文窗口（token），用于识别“HTTP 成功但用量显示输入超长”。
+    /// `None` 保持关闭；传入 0 也视为未提供，避免把所有响应当成溢出。
+    pub fn context_window(mut self, tokens: Option<u64>) -> Self {
+        self.context_window = tokens.filter(|limit| *limit > 0);
         self
     }
 
@@ -1163,6 +1174,7 @@ impl Agent {
             match recovery::complete_with_retry(
                 self.model.as_ref(),
                 &request,
+                self.context_window,
                 turn,
                 step,
                 self.recovery.as_mut(),
