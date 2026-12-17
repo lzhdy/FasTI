@@ -2,11 +2,13 @@
 //! 压缩 / 裁剪不删原文，只追加压缩检查点；上下文由投影得到。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use fs2::FileExt;
 
 use serde::{Deserialize, Serialize};
 
@@ -156,17 +158,48 @@ pub struct Ledger {
     active_turn_start: Option<usize>,
     /// 追加文件句柄；`None` 是纯内存账本（单元测试用）。
     sink: Option<BufWriter<std::fs::File>>,
+    /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存账本为 `None`。
+    _lock: Option<File>,
     /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
     run_id: String,
 }
 
 impl Ledger {
-    /// 打开（或创建）一个 JSONL 账本：先把已有行全部读回，再以追加方式打开。
+    fn acquire_lock(path: &Path) -> std::io::Result<File> {
+        // 只确保目标文件存在；取锁前不读取、不截断，避免两个恢复者同时修改尾行。
+        OpenOptions::new().create(true).append(true).open(path)?;
+        let canonical = fs::canonicalize(path)?;
+        let mut lock_path = canonical.into_os_string();
+        lock_path.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        if let Err(error) = file.try_lock_exclusive() {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "JSONL 账本已被其他 Agent / fasti-host 独占锁定：{}",
+                        path.display()
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    /// 打开（或创建）一个 JSONL 账本并取得同路径 `.lock` 的 OS 排他锁，
+    /// 然后把已有行全部读回，再以追加方式打开。锁随返回的 `Ledger` 释放。
     ///
     /// 这是当前阶段的结构化文件桩 / 追加事件日志，可重放、可接冷恢复；
     /// 不是 004 的原子事务存储：撕裂尾行修复、fsync 策略、认领结算原子性由持久运行时负责。
     pub fn open(path: impl AsRef<Path>, run_id: impl Into<String>) -> std::io::Result<Self> {
         let path = path.as_ref();
+        let lock = Self::acquire_lock(path)?;
         let mut records = Vec::new();
         let mut next_seq = 0u64;
 
@@ -214,6 +247,7 @@ impl Ledger {
             user_turn_start: HashMap::new(),
             active_turn_start: None,
             sink: Some(BufWriter::new(file)),
+            _lock: Some(lock),
             run_id: run_id.into(),
         };
         ledger.rebuild_turn_index();
@@ -647,6 +681,24 @@ mod tests {
         ));
         let _ = fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn file_ledger_is_exclusively_locked_until_drop() {
+        let path = temp_journal("exclusive-lock");
+        let first = Ledger::open(&path, "first").unwrap();
+        let error = Ledger::open(&path, "second").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("独占锁定"), "{error}");
+
+        drop(first);
+        let reopened = Ledger::open(&path, "reopened").unwrap();
+        assert_eq!(reopened.next_seq(), 0);
+        drop(reopened);
+
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
     }
 
     #[test]

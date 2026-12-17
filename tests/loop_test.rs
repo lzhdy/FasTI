@@ -1177,6 +1177,7 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     );
 
     // 再次重开并手动恢复：已闭合的不重复补。
+    drop(agent);
     let mut again = Agent::new(Box::new(ScriptedModel::new(vec![])))
         .journal(&path, "again")
         .unwrap();
@@ -3555,6 +3556,7 @@ async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
     );
 
     // 重开后已结算提交不重放、不重复入账、不调用模型。
+    drop(agent);
     let replay = ScriptedModel::new(vec![]);
     let mut reopened = Agent::new(Box::new(replay.clone()))
         .journal(path.clone(), "steer-batch")
@@ -3772,6 +3774,7 @@ async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn
     );
 
     // 重开后已结算输入不重放、不重复调用模型。
+    drop(agent);
     let replay = ScriptedModel::new(vec![]);
     let mut reopened = Agent::new(Box::new(replay.clone()))
         .journal(path.clone(), "steer-live-tool")

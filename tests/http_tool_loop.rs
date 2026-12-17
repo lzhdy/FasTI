@@ -176,6 +176,7 @@ async fn http_model_runs_real_read_file_tool_and_replays_journal() {
         "工具结果应为 tool 角色消息"
     );
     drop(sent);
+    drop(agent);
 
     // 账本可重放，且工具开始 / 结果 / 最终答复成对落账。
     let ledger = Ledger::open(&journal_path, "verify").expect("重开账本");
@@ -300,6 +301,7 @@ async fn http_context_overflow_compacts_and_retries_once() {
         sent[1]
     );
     drop(sent);
+    drop(agent);
 
     let ledger = Ledger::open(&journal_path, "verify").expect("重开账本");
     assert!(
