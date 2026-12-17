@@ -69,7 +69,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ModelError>> + '
 /// 共用驱动会有限读取一小段用于错误分类，读取上限 / 超时见 driver。
 pub struct WireResponse {
     pub status: u16,
-    /// 已从 `Retry-After` 解析出的等待毫秒（delta-seconds 或 HTTP-date）。
+    /// 从 `Retry-After-MS` 或 `Retry-After` 解析出的等待毫秒。
     pub retry_after_ms: Option<u64>,
     pub body: ByteStream,
 }
@@ -94,6 +94,32 @@ pub fn retry_after_ms(value: &str) -> Option<u64> {
         .map(|delay| delay.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0);
     Some(delay_ms)
+}
+
+/// 解析非标准但被 OpenAI / pi 使用的 `retry-after-ms`。
+/// 非有限值或超出 `u64` 的值视为无效；负数按 0，正小数向上取整，避免缩短等待。
+pub fn retry_after_ms_header(value: &str) -> Option<u64> {
+    let millis = value.trim().parse::<f64>().ok()?;
+    if !millis.is_finite() || millis >= u64::MAX as f64 {
+        return None;
+    }
+    if millis <= 0.0 {
+        return Some(0);
+    }
+    Some(millis.ceil() as u64)
+}
+
+/// `retry-after-ms` 优先；缺失或无效时回退到标准 `Retry-After`。
+pub fn server_retry_delay_ms(
+    retry_after_ms_value: Option<&str>,
+    retry_after_value: Option<&str>,
+) -> Option<u64> {
+    if let Some(value) = retry_after_ms_value {
+        if let Some(ms) = retry_after_ms_header(value) {
+            return Some(ms);
+        }
+    }
+    retry_after_value.and_then(retry_after_ms)
 }
 
 /// 给每个请求补一组固定头的传输装饰。
@@ -133,9 +159,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_delta_seconds() {
+    fn parses_retry_delay_headers_with_millisecond_precedence() {
         assert_eq!(retry_after_ms("30"), Some(30_000));
         assert_eq!(retry_after_ms(" 2 "), Some(2_000));
+        assert_eq!(server_retry_delay_ms(Some("250"), Some("30")), Some(250));
+        assert_eq!(server_retry_delay_ms(Some("12.5"), Some("30")), Some(13));
+        assert_eq!(server_retry_delay_ms(Some("-1"), Some("30")), Some(0));
+        assert_eq!(server_retry_delay_ms(None, Some(" 2 ")), Some(2_000));
+        assert_eq!(
+            server_retry_delay_ms(Some("not-a-number"), Some("2")),
+            Some(2_000)
+        );
+        assert_eq!(server_retry_delay_ms(Some("NaN"), Some("2")), Some(2_000));
     }
 
     #[test]

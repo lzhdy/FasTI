@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 
 use crate::types::{ErrorCode, ModelError};
 
-use super::transport::{retry_after_ms, HttpTransport, WireRequest, WireResponse};
+use super::transport::{server_retry_delay_ms, HttpTransport, WireRequest, WireResponse};
 
 /// reqwest 客户端传输。连接池 / TLS 后端由内部 [`reqwest::Client`] 持有，可跨请求复用。
 pub struct ReqwestTransport {
@@ -60,11 +60,13 @@ impl HttpTransport for ReqwestTransport {
         let response = builder.send().await.map_err(map_reqwest_error)?;
 
         let status = response.status().as_u16();
-        let retry_after_ms = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(retry_after_ms);
+        let headers = response.headers();
+        let retry_after_ms = server_retry_delay_ms(
+            headers.get("retry-after-ms").and_then(|v| v.to_str().ok()),
+            headers
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
 
         let body = response
             .bytes_stream()
@@ -100,6 +102,7 @@ mod tests {
                 .write_all(
                     b"HTTP/1.1 429 Too Many Requests\r\n\
                       retry-after: 5\r\n\
+                      retry-after-ms: 250\r\n\
                       content-length: 2\r\n\
                       connection: close\r\n\r\nok",
                 )
@@ -114,7 +117,7 @@ mod tests {
 
         let response = transport.send(request).await.unwrap();
         assert_eq!(response.status, 429);
-        assert_eq!(response.retry_after_ms, Some(5_000));
+        assert_eq!(response.retry_after_ms, Some(250));
 
         let chunks: Vec<Result<Vec<u8>, ModelError>> = response.body.collect().await;
         let mut all = Vec::new();
