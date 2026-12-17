@@ -228,6 +228,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_429_insufficient_quota_is_non_retryable() {
+        let (model, _, _) = model_with(
+            vec![Script::Response {
+                status: 429,
+                retry_after_ms: Some(30_000),
+                chunks: vec![
+                    br#"{"error":{"code":"insufficient_quota","message":"quota"}}"#.to_vec(),
+                ],
+            }],
+            Some("k"),
+        );
+        let events = collect(&model).await;
+        let Some(ModelEvent::Error { error, .. }) = events.first() else {
+            panic!("期望 HTTP 错误事件");
+        };
+        assert_eq!(error.code, ErrorCode::Quota);
+        assert!(!error.code.retryable());
+        assert_eq!(error.retry_after_ms, Some(30_000));
+    }
+
+    #[tokio::test]
     async fn transport_connect_error_becomes_pre_start_error() {
         let (model, _, _) = model_with(
             vec![Script::Connect(ModelError::new(

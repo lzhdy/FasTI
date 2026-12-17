@@ -10,6 +10,7 @@
 //! 重试仍归 [`crate::recovery`]，本驱动不重发。
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use futures_util::{stream::unfold, StreamExt};
 
@@ -113,6 +114,44 @@ fn error_event(error: ModelError) -> ModelEvent {
     }
 }
 
+const ERROR_BODY_LIMIT: usize = 16 * 1024;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const QUOTA_ERROR_MARKER: &[u8] = b"insufficient_quota";
+
+/// 非 2xx 也读取一小段错误体，避免 HTTP 429 + insufficient_quota 被状态码
+/// 误判成可重试限流。最多 16 KiB / 15 秒；截断、流错误或超时都退回状态码分类，
+/// 不让错误处理本身无限等待或吃内存。错误正文不进入模型消息 / 账本。
+async fn classify_http_error(status: u16, mut body: ByteStream, cancel: &CancelToken) -> ErrorCode {
+    let mut bytes = Vec::new();
+    let drain = async {
+        while bytes.len() < ERROR_BODY_LIMIT {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => {
+                    let remaining = ERROR_BODY_LIMIT - bytes.len();
+                    let take = chunk.len().min(remaining);
+                    bytes.extend_from_slice(&chunk[..take]);
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(ERROR_BODY_TIMEOUT, drain).await;
+
+    if cancel.is_cancelled() {
+        ErrorCode::Aborted
+    } else if bytes
+        .windows(QUOTA_ERROR_MARKER.len())
+        .any(|window| window.eq_ignore_ascii_case(QUOTA_ERROR_MARKER))
+    {
+        ErrorCode::Quota
+    } else {
+        ErrorCode::from_http(status)
+    }
+}
+
 fn aborted_event() -> ModelEvent {
     ModelEvent::Error {
         term: ErrorTerm::Aborted,
@@ -144,8 +183,10 @@ async fn step<'a, D: FrameDecoder, T: HttpTransport>(
                             m.phase = Phase::Ended;
                         }
                         Ok(response) if !(200..300).contains(&response.status) => {
+                            let code =
+                                classify_http_error(response.status, response.body, m.cancel).await;
                             let mut error = ModelError::new(
-                                ErrorCode::from_http(response.status),
+                                code,
                                 format!("模型网关返回 HTTP {}", response.status),
                             );
                             if let Some(wait_ms) = response.retry_after_ms {
@@ -213,5 +254,18 @@ async fn step<'a, D: FrameDecoder, T: HttpTransport>(
                 // 本块只有心跳 / 空帧且仍在 Reading：继续读下一块。
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_error_body_times_out_to_status_classification() {
+        let body: ByteStream = Box::pin(stream::pending());
+        let code = classify_http_error(429, body, &CancelToken::default()).await;
+        assert_eq!(code, ErrorCode::RateLimit);
     }
 }

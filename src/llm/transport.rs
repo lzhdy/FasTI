@@ -64,8 +64,8 @@ pub fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: Str
 /// 响应体字节块流；块错误也是统一模型错误（传输中断 / 超时等）。
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, ModelError>> + 'static>>;
 
-/// 拿到响应头后的 HTTP 响应。非 2xx 时 `body` 仍可能带厂商错误 JSON，
-/// 当前网关先按状态码分类，错误体细化解析是后续传输实现的事。
+/// 拿到响应头后的 HTTP 响应。非 2xx 时 `body` 仍可能带厂商错误 JSON；
+/// 共用驱动会有限读取一小段用于错误分类，读取上限 / 超时见 driver。
 pub struct WireResponse {
     pub status: u16,
     /// 已从 `Retry-After` 解析出的等待毫秒（仅 delta-seconds；HTTP-date 暂不解析）。
