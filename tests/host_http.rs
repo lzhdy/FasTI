@@ -616,6 +616,54 @@ async fn malformed_request_line_is_rejected_instead_of_ignoring_extra_tokens() {
 }
 
 #[tokio::test]
+async fn http_version_syntax_and_major_support_are_enforced() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let cases = [
+                (
+                    "GET /v1/submissions/bad-version HTTP/1.10\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/bad-version HTTP/1.a\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/lowercase-version http/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/unsupported-major HTTP/2.0\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 505",
+                ),
+                (
+                    "GET /v1/submissions/higher-minor-without-host HTTP/1.2\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/higher-minor HTTP/1.2\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 404",
+                ),
+            ];
+
+            for (request, expected) in cases {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回最终响应并关闭")
+                    .expect("读取 HTTP 版本校验响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with(expected), "期望 {expected}，实际 {response}");
+            }
+            assert_eq!(calls.get(), 0, "版本错误或只读请求不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn invalid_source_is_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {

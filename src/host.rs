@@ -779,6 +779,18 @@ fn is_http_token(value: &str) -> bool {
         })
 }
 
+/// RFC 9112 §2.3：HTTP-version = HTTP-name "/" DIGIT "." DIGIT，且名称区分大小写。
+fn parse_http_version(value: &str) -> Option<(u8, u8)> {
+    let digits = value.strip_prefix("HTTP/")?.as_bytes();
+    if digits.len() != 3 || digits[1] != b'.' {
+        return None;
+    }
+    if !digits[0].is_ascii_digit() || !digits[2].is_ascii_digit() {
+        return None;
+    }
+    Some((digits[0] - b'0', digits[2] - b'0'))
+}
+
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
@@ -834,7 +846,26 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         )
         .await;
     }
-    let http_11 = version == "HTTP/1.1";
+    let Some((major, minor)) = parse_http_version(version) else {
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("HTTP 版本必须形如 HTTP/1.1，且区分大小写"),
+        )
+        .await;
+    };
+    if major != 1 {
+        return respond_json(
+            &mut sock,
+            505,
+            "HTTP Version Not Supported",
+            &error_json("仅支持 HTTP/1.x 文本消息语法"),
+        )
+        .await;
+    }
+    // RFC 9110 §6.2：同一主版本的更高次版本按已实现的最高次版本处理。
+    let http_11 = minor >= 1;
     let path = raw_path.split('?').next().unwrap_or("");
     let raw_query = raw_path
         .split_once('?')
