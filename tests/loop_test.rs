@@ -1634,6 +1634,81 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
 }
 
 #[tokio::test]
+async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() {
+    // 驱动完全停下、消息步前退回 Queued 后，在两次驱动之间（无 drain 持有 &mut）
+    // 投递撤回意图：句柄只写内存，跨下一次 begin_run（复位运行取消 + 幂等恢复）滞留，
+    // 由下次 drain 认领前安全点落 Withdrawn，不重新认领、不调模型、不入 User。
+    let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    let token = agent.cancellation();
+    let handle = agent.withdraw_handle();
+    agent = agent.admission(Box::new(CancelOnceInAdmission {
+        token,
+        fired: false,
+    }));
+
+    let first = agent.run(Turn::new("停一下").request_id("m1")).await;
+    assert!(matches!(
+        first,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            ..
+        }
+    ));
+    assert_eq!(queued_turn_texts(&agent), vec!["停一下".to_string()]);
+    assert_eq!(model.calls(), 0);
+
+    // 空闲期投递：意图只在句柄内存，尚未到 turn 安全点，账本不写 Withdrawn。
+    handle.request_queued("m1");
+    let withdrawn_before = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { .. })
+            )
+        })
+        .count();
+    assert_eq!(withdrawn_before, 0, "消费前不得落 Withdrawn");
+
+    // 再次驱动：begin_run 复位易失取消，drain 顶先消费滞留撤回，队列空后 Completed。
+    let second = agent.run_pending().await;
+    assert_eq!(second, RunOutcome::Completed);
+    assert_eq!(model.calls(), 0, "撤回先于认领，消息不再执行");
+    assert!(queued_turn_texts(&agent).is_empty());
+
+    let user_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 0, "步前退回后撤回，User 从未入账");
+
+    let withdrawn: Vec<u64> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Withdrawn { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn.len(), 1, "恰好落一条 Withdrawn");
+
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    let m1 = flow.id_for_request("m1").expect("m1 提交仍在投影");
+    assert!(matches!(
+        flow.submissions.get(&m1).map(|s| &s.status),
+        Some(fasthi_loop::inbox_flow::FlowStatus::Settled(
+            fasthi_loop::store::SettleOutcome::Unanswered { reason }
+        )) if reason == "aborted"
+    ));
+}
+
+#[tokio::test]
 async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
     let path = temp_journal("pending-resume");
 
