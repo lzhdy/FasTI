@@ -1617,6 +1617,9 @@ impl EventsQuery {
         let mut limit = None;
         for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
             let Some((key, value)) = pair.split_once('=') else {
+                if pair == "after_seq" || pair == "limit" {
+                    return Err(format!("{pair} 必须使用 key=value 形式"));
+                }
                 continue;
             };
             match key {

@@ -1427,6 +1427,8 @@ async fn submission_events_page_by_ledger_seq() {
             assert_eq!(tail["next_after_seq"], after_seq);
 
             for query in [
+                "after_seq",
+                "limit",
                 "after_seq=nope",
                 "after_seq=-1",
                 "after_seq=1&after_seq=2",
