@@ -364,6 +364,18 @@ impl Ledger {
                 });
             }
             if !read_only && valid_len < bytes.len() {
+                // 截断会永久丢弃未换行尾部，因此在修改文件前再验证收件箱状态机。
+                // 没有尾行修复时仍保持原有职责划分：Ledger 可打开完整事件，Host / Agent
+                // 在驱动或发布前对同一 fold 错误 fail-closed。
+                Self::fold_inbox_records(&records).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{} 收件箱投影校验失败，暂不修复撕裂尾行：{error}",
+                            path.display()
+                        ),
+                    )
+                })?;
                 let trunc = OpenOptions::new().write(true).open(path)?;
                 trunc.set_len(valid_len as u64)?;
                 trunc.sync_all()?;
@@ -554,7 +566,11 @@ impl Ledger {
     /// 返回 [`FlowError`]，重放 fail-closed。当前为全量重放，含历史运行已结算
     /// 提交；按 turn / 崩溃边界截断、开步后中断批恢复尚未实现。
     pub fn inbox_flow(&self) -> Result<InboxFlow, FlowError> {
-        fold_inbox(self.records.iter().filter_map(|r| match &r.event {
+        Self::fold_inbox_records(&self.records)
+    }
+
+    fn fold_inbox_records(records: &[Record]) -> Result<InboxFlow, FlowError> {
+        fold_inbox(records.iter().filter_map(|r| match &r.event {
             Event::Inbox(event) => Some(event.clone()),
             _ => None,
         }))
@@ -1022,12 +1038,18 @@ mod tests {
 
     #[test]
     fn invalid_complete_lines_are_rejected_before_torn_tail_repair() {
-        for corruption in ["malformed", "version", "sequence"] {
+        for corruption in ["malformed", "version", "sequence", "inbox"] {
             let path = temp_journal(&format!("{corruption}-before-repair"));
             {
                 let mut ledger = Ledger::open(&path, "writer").unwrap();
                 ledger.append(Event::User("一".into()));
-                ledger.append(Event::User("二".into()));
+                if corruption == "inbox" {
+                    ledger.append(Event::Inbox(crate::inbox_flow::InboxEvent::Claimed {
+                        ids: vec![999],
+                    }));
+                } else {
+                    ledger.append(Event::User("二".into()));
+                }
             }
 
             let text = fs::read_to_string(&path).unwrap();
@@ -1039,9 +1061,10 @@ mod tests {
                 let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
                 if corruption == "version" {
                     second["v"] = serde_json::json!(JOURNAL_VERSION + 1);
-                } else {
+                } else if corruption == "sequence" {
                     second["seq"] = first["seq"].clone();
                 }
+                // inbox 分支保留合法 JSON / 版本 / 序号，但 Claimed 引用不存在的 id。
                 lines[1] = serde_json::to_string(&second).unwrap();
             }
 
@@ -1051,6 +1074,9 @@ mod tests {
 
             let error = Ledger::open(&path, "recovery").unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            if corruption == "inbox" {
+                assert!(error.to_string().contains("999"), "{error}");
+            }
             assert_eq!(
                 fs::read(&path).unwrap(),
                 original,
