@@ -39,7 +39,7 @@
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
 //!   JSON 只解析长度头划定的精确区间；HTTP/1.1 的 `Expect: 100-continue` 在等待
 //!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。HTTP/1.1 必须恰好
-//!   一个 Host；Host 值按 URI authority 语法校验。请求行 / 版本、字段名和字段值
+//!   一个 Host，HTTP/1.0 可省略但不得重复；Host 值按 URI authority 语法校验。请求行 / 版本、字段名和字段值
 //!   控制字节按 HTTP 语法严格校验；origin-form 与 http/https absolute-form 的
 //!   path/query 会校验并归一化到既有路由，CONNECT 与 `OPTIONS *` 显式返回 501。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
@@ -1229,12 +1229,12 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         )
         .await;
     }
-    if http_11 && host_count != 1 {
+    if host_count > 1 || (http_11 && host_count == 0) {
         return respond_json(
             &mut sock,
             400,
             "Bad Request",
-            &error_json("HTTP/1.1 请求必须且只能包含一个 Host 头"),
+            &error_json("Host 数量非法：HTTP/1.1 必须恰好一个，其他版本最多一个"),
         )
         .await;
     }

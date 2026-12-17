@@ -555,6 +555,10 @@ async fn http11_requires_exactly_one_host_but_http10_may_omit_it() {
                     "GET /v1/submissions/http10-without-host HTTP/1.0\r\n\r\n",
                     "HTTP/1.1 404",
                 ),
+                (
+                    "GET /v1/submissions/http10-two-hosts HTTP/1.0\r\nhost: one\r\nHost: two\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
             ];
 
             for (request, expected) in cases {
