@@ -607,10 +607,11 @@ impl Agent {
             let event = self.ledger.records()[first + offset].event.clone();
             // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
             if let Event::Inbox(inbox_event) = &event {
+                let changed_ids = self.flow.affected_ids(inbox_event);
                 self.flow
                     .apply(inbox_event)
                     .expect("收件箱事件违反状态机：内存投影与账本不一致");
-                self.loop_sink.on_inbox_changed(&self.flow);
+                self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
             }
             self.loop_sink
                 .on_loop_event(&LoopEvent::Recorded { seq, event });

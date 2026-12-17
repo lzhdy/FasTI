@@ -130,6 +130,20 @@ impl InboxFlow {
         }
     }
 
+    /// 事件直接影响到的提交 id，供运行期发布读模型时避免扫描全部提交。
+    /// `StepOpened` / `ReturnClaimed` 自身不带 id，取应用事件前的 pending 批次。
+    /// 重复 `Submitted` 可能返回不存在的新 id；调用方按投影取不到时跳过即可。
+    pub fn affected_ids(&self, event: &InboxEvent) -> Vec<u64> {
+        match event {
+            InboxEvent::Submitted { id, .. }
+            | InboxEvent::EntryLinked { id, .. }
+            | InboxEvent::Settled { id, .. }
+            | InboxEvent::Withdrawn { id, .. } => vec![*id],
+            InboxEvent::Claimed { ids } => ids.clone(),
+            InboxEvent::StepOpened | InboxEvent::ReturnClaimed => self.pending.clone(),
+        }
+    }
+
     fn submit(&mut self, id: u64, draft: NewSubmission) -> Result<(), FlowError> {
         // 幂等：相同 request_id 的重放 / 重试保留首次提交，不重复入队。
         if self

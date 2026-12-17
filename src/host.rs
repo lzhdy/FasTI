@@ -133,10 +133,13 @@ struct HostStatusSink {
 }
 
 impl LoopSink for HostStatusSink {
-    fn on_inbox_changed(&mut self, flow: &InboxFlow) {
+    fn on_inbox_changed(&mut self, flow: &InboxFlow, changed_ids: &[u64]) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
-        for sub in flow.submissions.values() {
+        for id in changed_ids {
+            let Some(sub) = flow.submissions.get(id) else {
+                continue;
+            };
             // events 响应也带提交状态；同步已有快照的元数据，避免收尾仅因
             // 状态滞后而把整段历史判定为“需要重建”。
             if let Some(snapshot) = replay_table.get_mut(&sub.request_id) {
@@ -1139,4 +1142,67 @@ async fn respond_json(
     sock.flush().await?;
     let _ = sock.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox_flow::InboxEvent;
+    use crate::store::NewSubmission;
+
+    fn submitted_pair() -> InboxFlow {
+        let mut flow = InboxFlow::default();
+        for id in 1..=2 {
+            let event = InboxEvent::Submitted {
+                id,
+                draft: NewSubmission::user_text(format!("rid-{id}"), "hello"),
+            };
+            flow.apply(&event).expect("测试提交应合法");
+        }
+        flow
+    }
+
+    fn claimed_pair() -> InboxFlow {
+        let mut flow = submitted_pair();
+        flow.apply(&InboxEvent::Claimed { ids: vec![1, 2] })
+            .expect("测试认领批次应合法");
+        flow
+    }
+
+    #[test]
+    fn inbox_callback_only_publishes_changed_ids() {
+        let flow = submitted_pair();
+        let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
+        let untouched = "{\"untouched\":true}".to_string();
+        state
+            .lock()
+            .expect("状态锁中毒")
+            .insert("rid-1".to_string(), untouched.clone());
+        let mut sink = HostStatusSink {
+            state: state.clone(),
+            replays: Arc::new(Mutex::new(HashMap::new())),
+            active: HashMap::new(),
+            live_turn: None,
+            live_events: None,
+        };
+
+        sink.on_inbox_changed(&flow, &[2]);
+
+        let table = state.lock().expect("状态锁中毒");
+        assert_eq!(table.get("rid-1"), Some(&untouched));
+        let published: serde_json::Value =
+            serde_json::from_str(table.get("rid-2").expect("变化 rid 应发布"))
+                .expect("合法状态 JSON");
+        assert_eq!(published["request_id"], "rid-2");
+        assert_eq!(published["status"], "queued");
+    }
+
+    #[test]
+    fn pending_events_expand_to_the_whole_claim_batch() {
+        let opened = InboxEvent::StepOpened;
+        assert_eq!(claimed_pair().affected_ids(&opened), vec![1, 2]);
+
+        let returned = InboxEvent::ReturnClaimed;
+        assert_eq!(claimed_pair().affected_ids(&returned), vec![1, 2]);
+    }
 }
