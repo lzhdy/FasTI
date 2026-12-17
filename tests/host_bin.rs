@@ -1,6 +1,12 @@
-//! `fasti-host` 启动配置的离线契约：缺配置必须清楚失败，不能 panic 或偷偷联网。
+//! `fasti-host` 的离线进程契约：配置失败清楚退出；回环假模型下验证重启恢复与幂等。
 
-use std::process::{Command, Output};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 fn host_command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fasti-host"))
@@ -67,4 +73,294 @@ fn invalid_journal_exits_2_before_serving() {
     let text = stderr(&output);
     assert!(text.contains("打开 JSONL 账本失败"), "{text}");
     assert!(!text.contains("panicked"), "{text}");
+}
+
+struct MockModel {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockModel {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟模型端口");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if let Some(body) = read_model_request(stream) {
+                    recorded.lock().unwrap().push(body);
+                }
+            }
+        });
+        Self {
+            port,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+impl Drop for MockModel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_model_request(stream: TcpStream) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let count = reader.read_line(&mut line).ok()?;
+        if count == 0 {
+            return None;
+        }
+        headers.push_str(&line);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let mut body = vec![0; content_length];
+    reader.read_exact(&mut body).ok()?;
+
+    let payload = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"restart-ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let mut stream = reader.into_inner();
+    stream.write_all(response.as_bytes()).ok()?;
+    String::from_utf8(body).ok()
+}
+
+struct HostProcess {
+    child: Child,
+}
+
+impl HostProcess {
+    fn start(journal: &std::path::Path, model_port: u16) -> (Self, u16) {
+        let port = free_port();
+        let child = host_command()
+            .env_clear()
+            .env("FASTI_API_KEY", "offline-not-a-real-key")
+            .env("FASTI_MODEL", "offline-test-model")
+            .env(
+                "FASTI_BASE_URL",
+                format!("http://127.0.0.1:{model_port}/v1"),
+            )
+            .env("FASTI_ADDR", format!("127.0.0.1:{port}"))
+            .env("FASTI_JOURNAL", journal)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动 fasti-host 子进程");
+        let mut process = Self { child };
+        process.wait_until_up(port);
+        (process, port)
+    }
+
+    fn wait_until_up(&mut self, port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("fasti-host 提前退出：{status}");
+            }
+            if request_raw(port, "GET", "/v1/submissions/startup-probe", None).is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        panic!("等待 fasti-host 监听超时");
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn request_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .ok()?;
+    let payload = body.map(|value| value.to_string()).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some((status, body.to_string()))
+}
+
+fn request_json(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let (status, text) = request_raw(port, method, path, body)
+        .unwrap_or_else(|| panic!("HTTP 请求失败：{method} {path}"));
+    let json = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("响应不是 JSON：{error}; status={status}, body={text}"));
+    (status, json)
+}
+
+fn wait_answered(port: u16, request_id: &str) -> serde_json::Value {
+    let path = format!("/v1/submissions/{request_id}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = None;
+    while Instant::now() < deadline {
+        let (status, body) = request_json(port, "GET", &path, None);
+        assert_eq!(status, 200, "{body}");
+        if body["status"] == "answered" {
+            return body;
+        }
+        last = Some(body);
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等待 answered 超时：{last:?}");
+}
+
+#[test]
+fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun() {
+    let unique = format!(
+        "fasti_host_restart_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let model = MockModel::start();
+
+    let first_body = serde_json::json!({
+        "text": "first-process",
+        "request_id": "restart-first",
+        "source": "user_text",
+        "audience": "all"
+    });
+    let (mut host, first_port) = HostProcess::start(&journal, model.port);
+    let (status, accepted) = request_json(first_port, "POST", "/v1/turns", Some(&first_body));
+    assert_eq!(status, 202, "{accepted}");
+    assert_eq!(accepted["request_id"], "restart-first");
+    let answered = wait_answered(first_port, "restart-first");
+    assert_eq!(answered["result"], "restart-ok");
+    assert_eq!(model.request_count(), 1);
+
+    // 已完成并 fsync 的 turn 后终止进程，再用同一 JSONL 启动全新进程。
+    host.stop();
+    let (mut restarted, second_port) = HostProcess::start(&journal, model.port);
+    let (status, restored) =
+        request_json(second_port, "GET", "/v1/submissions/restart-first", None);
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["status"], "answered");
+    assert_eq!(restored["result"], "restart-ok");
+    assert_eq!(restored["audience"], "all");
+
+    let (status, events) = request_json(
+        second_port,
+        "GET",
+        "/v1/submissions/restart-first/events",
+        None,
+    );
+    assert_eq!(status, 200, "{events}");
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "assistant" && event["text"] == "restart-ok"));
+
+    // 同 rid 重试不得重跑；再提交一条新消息，最终应恰好只有两次模型请求。
+    let (status, _) = request_json(second_port, "POST", "/v1/turns", Some(&first_body));
+    assert_eq!(status, 202);
+    let second_body = serde_json::json!({
+        "text": "second-process",
+        "request_id": "restart-second"
+    });
+    let (status, _) = request_json(second_port, "POST", "/v1/turns", Some(&second_body));
+    assert_eq!(status, 202);
+    let answered = wait_answered(second_port, "restart-second");
+    assert_eq!(answered["result"], "restart-ok");
+    assert_eq!(model.request_count(), 2, "重复 request_id 不应再次请求模型");
+
+    restarted.stop();
+    drop(host);
+    drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
 }
