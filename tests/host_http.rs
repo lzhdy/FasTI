@@ -469,6 +469,64 @@ async fn truncated_content_length_is_rejected_before_body_slice() {
 }
 
 #[tokio::test]
+async fn expect_100_continue_is_answered_before_waiting_for_body() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let body = r#"{"text":"continue","request_id":"continue"}"#;
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let headers = format!(
+                "POST /v1/turns HTTP/1.1\r\n\
+                 host: local\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {}\r\n\
+                 expect: 100-continue\r\n\
+                 connection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(headers.as_bytes()).await.unwrap();
+
+            let mut interim = [0u8; 128];
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut interim))
+                .await
+                .expect("等待 100 Continue 时不应先等待请求体")
+                .expect("读取 100 Continue 失败");
+            let interim = String::from_utf8_lossy(&interim[..n]);
+            assert!(interim.starts_with("HTTP/1.1 100 Continue"), "{interim}");
+
+            sock.write_all(body.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                .await
+                .expect("最终响应应结束")
+                .expect("读取最终响应失败");
+            let final_response = String::from_utf8_lossy(&raw);
+            assert!(
+                final_response.starts_with("HTTP/1.1 202"),
+                "{final_response}"
+            );
+            wait_calls(&calls, 1).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn unsupported_expectation_gets_417_without_waiting_for_body() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let raw = raw_post_with_headers(
+                port,
+                "content-length: 0\r\nexpect: something-unsupported\r\n",
+                "",
+            )
+            .await;
+            assert!(raw.starts_with("HTTP/1.1 417"), "{raw}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn invalid_source_is_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {

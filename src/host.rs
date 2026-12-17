@@ -37,7 +37,8 @@
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
-//!   JSON 只解析长度头划定的精确区间。
+//!   JSON 只解析长度头划定的精确区间；HTTP/1.1 的 `Expect: 100-continue` 在等待
+//!   请求体前发送 100，未知 Expect 返回 417，HTTP/1.0 忽略该头。
 //!   SSE 帧与普通 JSON 响应的写出 / flush 均有 15 秒超时，超时只断开该慢客户端；
 //!   请求头与请求体共享开始读取后 15 秒总时限，超时返回 408。
 //! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
@@ -797,6 +798,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    let http_11 = version == "HTTP/1.1";
     let path = raw_path.split('?').next().unwrap_or("");
     let raw_query = raw_path
         .split_once('?')
@@ -806,6 +809,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let mut content_length: Option<usize> = None;
     let mut invalid_content_length = false;
     let mut unsupported_transfer_encoding = false;
+    let mut expect_continue = false;
+    let mut unsupported_expectation = false;
     let mut last_event_id = None;
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
@@ -820,6 +825,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             } else if key.eq_ignore_ascii_case("transfer-encoding") {
                 // 当前只支持长度帧；不能忽略 TE 后按 Content-Length 或空体解析。
                 unsupported_transfer_encoding = true;
+            } else if key.eq_ignore_ascii_case("expect") && http_11 {
+                for expectation in value.split(',') {
+                    if expectation.trim().eq_ignore_ascii_case("100-continue") {
+                        expect_continue = true;
+                    } else {
+                        unsupported_expectation = true;
+                    }
+                }
             } else if key.eq_ignore_ascii_case("last-event-id") {
                 last_event_id = Some(value.trim().to_string());
             }
@@ -843,6 +856,15 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         )
         .await;
     }
+    if unsupported_expectation {
+        return respond_json(
+            &mut sock,
+            417,
+            "Expectation Failed",
+            &error_json("仅支持 Expect: 100-continue"),
+        )
+        .await;
+    }
     let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY {
         return respond_json(
@@ -855,6 +877,11 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     let body_end = body_start + content_length;
+    if expect_continue && buf.len() == body_start && body_end > body_start {
+        // 客户端可能正等待 100 后才发 body；不能先进入 read 形成相互等待。
+        // 已收到部分 / 全部 body、CL=0 或已有最终 framing 错误时不发 interim。
+        write_http_frame(&mut sock, "HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
     while buf.len() < body_end {
         let n = match timeout_at(request_deadline, sock.read(&mut chunk)).await {
             Ok(read) => read?,
