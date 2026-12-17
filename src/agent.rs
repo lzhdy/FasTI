@@ -306,22 +306,27 @@ impl Agent {
 
     /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
     fn record(&mut self, event: Event) -> u64 {
-        let seq = self.ledger.append(event);
-        let event = self
-            .ledger
-            .records()
-            .last()
-            .map(|record| record.event.clone())
-            .expect("账本追加后必有末条记录");
-        // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
-        if let Event::Inbox(inbox_event) = &event {
-            self.flow
-                .apply(inbox_event)
-                .expect("收件箱事件违反状态机：内存投影与账本不一致");
+        self.record_batch(vec![event])
+            .pop()
+            .expect("单事件批次必返回其序号")
+    }
+
+    /// 同一持久批次记录多条事实：账本一次 fsync，成功后按序更新收件箱投影并广播。
+    fn record_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
+        let seqs = self.ledger.append_batch(events);
+        let first = self.ledger.records().len() - seqs.len();
+        for (offset, seq) in seqs.iter().copied().enumerate() {
+            let event = self.ledger.records()[first + offset].event.clone();
+            // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
+            if let Event::Inbox(inbox_event) = &event {
+                self.flow
+                    .apply(inbox_event)
+                    .expect("收件箱事件违反状态机：内存投影与账本不一致");
+            }
+            self.loop_sink
+                .on_loop_event(&LoopEvent::Recorded { seq, event });
         }
-        self.loop_sink
-            .on_loop_event(&LoopEvent::Recorded { seq, event });
-        seq
+        seqs
     }
 
     /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
@@ -433,16 +438,21 @@ impl Agent {
         }
     }
 
+    /// 构造一条用户入账事件（纯映射，便于与依赖其序号的关联事件组成同一批次）。
+    fn user_event(input: &UserInput) -> Event {
+        if input.images.is_empty() {
+            Event::User(input.text.clone())
+        } else {
+            Event::UserParts {
+                text: input.text.clone(),
+                images: input.images.clone(),
+            }
+        }
+    }
+
     /// 把一条已认领的用户输入入账，返回该用户条目在账本中的序号。
     fn record_user_input(&mut self, input: UserInput) -> u64 {
-        if input.images.is_empty() {
-            self.record(Event::User(input.text))
-        } else {
-            self.record(Event::UserParts {
-                text: input.text,
-                images: input.images,
-            })
-        }
+        self.record(Self::user_event(&input))
     }
 
     /// 步前取消 / 准入拒绝时退回尚未入账的认领批次，并返回给定轮结果。
@@ -563,14 +573,27 @@ impl Agent {
                     text: context,
                 });
             }
-            // 仅首步携带 turn 输入；入账后立即把序号关联到提交（对齐 pi placed
-            // 即挂 entry），再经出参供结算事件留同一快照，缩短崩溃关联丢失窗口。
+            // 仅首步携带 turn 输入。入账与提交关联作为同一持久批次（一次 fsync，
+            // 对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次追加之间、
+            // 只留下没有 entry_seq 的 User 的应用层窗口；无提交 id 时单条入账。
             let flow_id = input.flow_id;
-            let entry_seq = self.record_user_input(input);
+            let user_event = Self::user_event(&input);
+            let entry_seq = match flow_id {
+                Some(id) => {
+                    let user_seq = self.ledger.next_seq();
+                    let seqs = self.record_batch(vec![
+                        user_event,
+                        Event::Inbox(InboxEvent::EntryLinked {
+                            id,
+                            entry_seq: user_seq,
+                        }),
+                    ]);
+                    debug_assert_eq!(seqs.first().copied(), Some(user_seq));
+                    user_seq
+                }
+                None => self.record(user_event),
+            };
             *first_entry_seq = Some(entry_seq);
-            if let Some(id) = flow_id {
-                self.record(Event::Inbox(InboxEvent::EntryLinked { id, entry_seq }));
-            }
         }
         for input in step_texts {
             self.record_user_input(input);

@@ -161,29 +161,50 @@ impl Ledger {
     }
 
     pub fn append(&mut self, event: Event) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+        self.append_batch(vec![event])
+            .pop()
+            .expect("单事件批次必返回其序号")
+    }
+
+    /// 把多个事件作为一个持久批次追加：连续序号、全部写完后只 flush + fsync 一次。
+    ///
+    /// 用于必须同时落盘的相邻事实（当前是 User 入账与其提交关联 `EntryLinked`），
+    /// 消除两次逐事件 fsync 之间“只留下 User、没有关联”的应用层崩溃窗口。
+    /// 注意这不是关系数据库事务：跨步骤的认领 / 结算配对仍靠上层幂等恢复，
+    /// 完整多对象原子提交留待 SQLite 事务（见问题 004；pi durable 由存储事务统一提交）。
+    pub fn append_batch(&mut self, events: Vec<Event>) -> Vec<u64> {
+        let mut seqs = Vec::with_capacity(events.len());
 
         if let Some(writer) = self.sink.as_mut() {
-            let line: JournalLine<&Event> = JournalLine {
-                v: JOURNAL_VERSION,
-                seq,
-                ts_ms: now_ms(),
-                run: self.run_id.clone(),
-                event: &event,
-            };
-            // 序列化失败属于程序缺陷；写盘 / flush / fsync 失败按存储致命错误处理，不静默丢账。
-            // 先 flush 把 BufWriter 缓冲推入内核，再 sync_all 落盘；append 返回即视为已持久确认，
-            // 对应 004“先持久再发布”。当前单文件事件频率低，逐事件 fsync 的代价可接受；
-            // 接 SQLite 后改由事务提交点统一 fsync（pi durable 即由 SQLite 事务 / 可选 JSONL fsync 负责）。
-            serde_json::to_writer(writer.by_ref(), &line).expect("账本事件序列化失败");
-            writer.write_all(b"\n").expect("账本追加写盘失败");
+            for event in &events {
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                let line: JournalLine<&Event> = JournalLine {
+                    v: JOURNAL_VERSION,
+                    seq,
+                    ts_ms: now_ms(),
+                    run: self.run_id.clone(),
+                    event,
+                };
+                // 序列化失败属于程序缺陷；写盘失败按存储致命错误处理，不静默丢账。
+                // 先把整批写入 BufWriter，再统一 flush + fsync；返回即视为整批已持久确认。
+                serde_json::to_writer(writer.by_ref(), &line).expect("账本事件序列化失败");
+                writer.write_all(b"\n").expect("账本追加写盘失败");
+                seqs.push(seq);
+            }
             writer.flush().expect("账本 flush 失败");
             writer.get_ref().sync_all().expect("账本 fsync 失败");
+        } else {
+            for _ in &events {
+                seqs.push(self.next_seq);
+                self.next_seq += 1;
+            }
         }
 
-        self.records.push(Record { seq, event });
-        seq
+        for (seq, event) in seqs.iter().copied().zip(events) {
+            self.records.push(Record { seq, event });
+        }
+        seqs
     }
 
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
@@ -423,6 +444,24 @@ mod tests {
             serde_json::from_str::<JournalLine<Event>>(line).unwrap();
         }
         assert!(lines[2].contains("三"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_batch_assigns_consecutive_seqs_and_reopens_all_lines() {
+        let path = temp_journal("batch");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            let seqs =
+                ledger.append_batch(vec![Event::User("一".into()), Event::User("二".into())]);
+            assert_eq!(seqs, vec![0, 1]);
+            assert_eq!(ledger.records().len(), 2);
+        }
+
+        let reopened = Ledger::open(&path, "recovery").unwrap();
+        assert_eq!(reopened.records().len(), 2);
+        assert_eq!(reopened.records()[0].seq, 0);
+        assert_eq!(reopened.records()[1].seq, 1);
         let _ = fs::remove_file(&path);
     }
 

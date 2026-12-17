@@ -185,6 +185,37 @@ fn count_interrupted(agent: &Agent) -> usize {
 }
 
 #[tokio::test]
+async fn user_entry_and_submission_link_share_one_consecutive_batch() {
+    let path = temp_journal("link-batch");
+    let model = ScriptedModel::new(vec![Ok(final_reply("好的"))]);
+    let mut agent = Agent::new(Box::new(model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "link-batch")
+        .unwrap();
+
+    assert_eq!(agent.run("你好").await, RunOutcome::Completed);
+
+    let records = agent.ledger.records();
+    let user_at = records
+        .iter()
+        .position(|r| matches!(r.event, Event::User(_)))
+        .expect("首步应写入 User 入账事件");
+    let user_seq = records[user_at].seq;
+
+    // User 与 EntryLinked 在同一持久批次中连续写入：序号相邻、关联指向该 User。
+    let link = records.get(user_at + 1).expect("User 后应紧跟 EntryLinked");
+    assert_eq!(link.seq, user_seq + 1);
+    match &link.event {
+        Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::EntryLinked { entry_seq, .. }) => {
+            assert_eq!(*entry_seq, user_seq)
+        }
+        other => panic!("期望 User 后紧邻 EntryLinked，实际为 {other:?}"),
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#)),
