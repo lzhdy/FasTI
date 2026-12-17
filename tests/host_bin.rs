@@ -714,7 +714,10 @@ fn killed_in_flight_tool_is_closed_unknown_and_not_replayed() {
             .filter(|event| event["type"] == "tool_result" && event["call_id"] == "call_1")
             .count();
         let has_turn_end = items.iter().any(|event| event["type"] == "turn_ended");
-        if user_count == 1 && result_count == 1 && has_turn_end {
+        let has_step_end = items
+            .iter()
+            .any(|event| event["type"] == "step_ended" && event["step"] == 1);
+        if user_count == 1 && result_count == 1 && has_turn_end && has_step_end {
             break events;
         }
         if Instant::now() >= deadline {
@@ -741,6 +744,23 @@ fn killed_in_flight_tool_is_closed_unknown_and_not_replayed() {
         "已启动但结果丢失必须标为 UNKNOWN，而不是 NOT_STARTED：{content}"
     );
     assert_eq!(model.request_count(), 1, "恢复不得自动重放旧模型 / 工具");
+
+    let step_start = items
+        .iter()
+        .position(|event| event["type"] == "step_started" && event["step"] == 1)
+        .expect("崩溃前应有 step_started");
+    let step_end = items
+        .iter()
+        .position(|event| event["type"] == "step_ended" && event["step"] == 1)
+        .expect("恢复应补 step_ended");
+    let turn_end = items
+        .iter()
+        .position(|event| event["type"] == "turn_ended")
+        .expect("恢复应补 turn_ended");
+    assert!(
+        step_start < step_end && step_end < turn_end,
+        "事件顺序应为 step_started < step_ended < turn_ended：{events}"
+    );
 
     let new_body = serde_json::json!({
         "text": "after-tool-crash",

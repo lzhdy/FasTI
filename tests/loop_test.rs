@@ -1099,6 +1099,40 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
         .count();
     assert_eq!(interrupted, 1, "打开的旧轮应补一次 Interrupted");
 
+    let step_ended_positions: Vec<usize> = agent
+        .ledger
+        .records()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            matches!(&record.event, Event::StepEnded { turn: 1, step: 1 }).then_some(index)
+        })
+        .collect();
+    assert_eq!(
+        step_ended_positions.len(),
+        1,
+        "崩溃步应补恰好一次 StepEnded"
+    );
+    let turn_ended_position = agent
+        .ledger
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(
+                &record.event,
+                Event::TurnEnded {
+                    turn: 1,
+                    reason: TurnEnd::Interrupted
+                }
+            )
+        })
+        .expect("应有恢复补出的 TurnEnded");
+    assert!(
+        step_ended_positions[0] < turn_ended_position,
+        "StepEnded 必须先于 TurnEnded，实际 step={} turn={turn_ended_position}",
+        step_ended_positions[0]
+    );
+
     // 再次重开并手动恢复：已闭合的不重复补。
     let mut again = Agent::new(Box::new(ScriptedModel::new(vec![])))
         .journal(&path, "again")
@@ -1111,6 +1145,13 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
         .filter(|r| matches!(&r.event, Event::ToolResult { call_id, .. } if call_id == "c9"))
         .count();
     assert_eq!(c9_after, 1, "恢复必须幂等");
+    let step_after = again
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(&r.event, Event::StepEnded { turn: 1, step: 1 }))
+        .count();
+    assert_eq!(step_after, 1, "StepEnded 恢复也必须幂等");
 
     let _ = std::fs::remove_file(&path);
 }

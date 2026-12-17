@@ -1573,12 +1573,14 @@ impl Agent {
     }
 
     /// 崩溃 / 重启恢复：重放账本，给每个没有结果的工具调用补闭合错误结果，
-    /// 并给没有结束事件的打开轮补 `Interrupted`。幂等。
+    /// 给打开轮中未结束的步补 `StepEnded`，并给没有结束事件的打开轮补
+    /// `Interrupted`。幂等。
     pub fn recover_open_calls(&mut self) {
         let mut order = Vec::new();
         let mut started = HashSet::new();
         let mut answered = HashSet::new();
         let mut open_turn: Option<u64> = None;
+        let mut open_step: Option<(u64, u64)> = None;
         let mut max_turn = 0u64;
 
         for record in self.ledger.records() {
@@ -1601,10 +1603,18 @@ impl Agent {
                 Event::TurnStarted { turn } => {
                     max_turn = max_turn.max(*turn);
                     open_turn = Some(*turn);
+                    open_step = None;
+                }
+                Event::StepStarted { turn, step } if open_turn == Some(*turn) => {
+                    open_step = Some((*turn, *step));
+                }
+                Event::StepEnded { turn, step } if open_step == Some((*turn, *step)) => {
+                    open_step = None;
                 }
                 Event::TurnEnded { turn, .. } => {
                     max_turn = max_turn.max(*turn);
                     open_turn = None;
+                    open_step = None;
                 }
                 _ => {}
             }
@@ -1639,7 +1649,12 @@ impl Agent {
             });
         }
 
-        // 工具结果先闭合，再结束崩溃时仍打开的轮次。
+        // 工具结果先闭合，再补步边界，最后结束崩溃时仍打开的轮次。顺序对齐 DSH
+        // step/end 的 finally 先于 turn/end 的外层 finally（agent.ts:373-375,407-410，
+        // 参考源码 HEAD d87fa15）。
+        if let Some((turn, step)) = open_step {
+            self.record(Event::StepEnded { turn, step });
+        }
         if let Some(turn) = open_turn {
             self.record(Event::TurnEnded {
                 turn,
