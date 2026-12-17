@@ -184,13 +184,30 @@ pub fn build_request_body(
                 }
                 if let Some(text) = text {
                     if !text.is_empty() {
-                        input.push(json!({
+                        let mut message = json!({
                             "type": "message",
                             "role": "assistant",
                             "id": format!("msg_fasti_{message_index}"),
                             "status": "completed",
                             "content": [{"type": "output_text", "text": text, "annotations": []}],
-                        }));
+                        });
+                        if let Some(replay) = single_text_message_replay(reasoning) {
+                            if let Some(id) = replay
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty() && id.len() <= 64)
+                            {
+                                message["id"] = json!(id);
+                                if let Some(phase) = replay
+                                    .get("phase")
+                                    .and_then(Value::as_str)
+                                    .filter(|phase| matches!(*phase, "commentary" | "final_answer"))
+                                {
+                                    message["phase"] = json!(phase);
+                                }
+                            }
+                        }
+                        input.push(message);
                     }
                 }
                 for call in calls {
@@ -296,6 +313,19 @@ fn system_message(text: &str) -> Value {
     })
 }
 
+/// 一个 `Msg::Assistant` 目前只有一段可见文本；只有对应唯一的服务端 message
+/// item 时才复用其 ID，多个 message item 时避免把 ID 绑到错误文本。
+fn single_text_message_replay(blocks: &[crate::types::ReasoningBlock]) -> Option<&Value> {
+    let mut messages = blocks
+        .iter()
+        .filter(|block| block.kind == OPENAI_MESSAGE_KIND);
+    let first = messages.next()?;
+    if messages.next().is_some() {
+        return None;
+    }
+    Some(&first.payload)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotKind {
     Text,
@@ -354,14 +384,16 @@ pub struct ResponsesTranslator {
     terminal: bool,
     /// 已结束的工具块数量（用于 toolUse 完整性校验）。
     tool_ended: u32,
-    /// `response.output_item.done` 中的 reasoning item；暂时缺少加密内容的条目也保留，
-    /// 供终态 `response.output` 按 id 补抓，Done 时只交出已有非空加密内容的块。
-    reasoning_replay: Vec<crate::types::ReasoningBlock>,
+    /// 已结束 output item 的厂商回放数据。reasoning 可暂时缺少加密内容，供终态
+    /// `response.output` 按 id 补抓；文本 message 保存服务端 item id / phase。
+    output_replay: Vec<crate::types::ReasoningBlock>,
 }
 
 /// 厂商回放块 kind：payload 为需在后续轮原样放回 `input` 的 Responses reasoning item
 /// （至少含 `encrypted_content`，可带 `id` / `summary`）。
 pub(crate) const OPENAI_REASONING_KIND: &str = "openai-response-reasoning";
+/// 文本 message 的服务端 item id / phase；与加密 reasoning 共用既有 replay 账本通道。
+pub(crate) const OPENAI_MESSAGE_KIND: &str = "openai-response-message";
 
 impl ResponsesTranslator {
     pub fn new() -> Self {
@@ -640,8 +672,9 @@ impl ResponsesTranslator {
             else {
                 continue;
             };
-            for block in &mut self.reasoning_replay {
-                if block.payload.get("id").and_then(Value::as_str) == Some(id)
+            for block in &mut self.output_replay {
+                if block.kind == OPENAI_REASONING_KIND
+                    && block.payload.get("id").and_then(Value::as_str) == Some(id)
                     && block.payload.get("encrypted_content").is_none()
                 {
                     block.payload["encrypted_content"] = json!(enc);
@@ -680,6 +713,24 @@ impl ResponsesTranslator {
                         index,
                         content: std::mem::take(&mut slot.text),
                     });
+                    if let Some(id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        let mut payload = json!({"id": id});
+                        if let Some(phase) = item
+                            .get("phase")
+                            .and_then(Value::as_str)
+                            .filter(|phase| matches!(*phase, "commentary" | "final_answer"))
+                        {
+                            payload["phase"] = json!(phase);
+                        }
+                        self.output_replay.push(crate::types::ReasoningBlock {
+                            kind: OPENAI_MESSAGE_KIND.to_string(),
+                            payload,
+                        });
+                    }
                 }
             }
             "reasoning" => {
@@ -716,7 +767,7 @@ impl ResponsesTranslator {
                     });
                 }
                 // slot 的可变借用到此结束，再写入翻译器级回放队列。
-                self.reasoning_replay.push(crate::types::ReasoningBlock {
+                self.output_replay.push(crate::types::ReasoningBlock {
                     kind: OPENAI_REASONING_KIND.to_string(),
                     payload,
                 });
@@ -854,14 +905,20 @@ impl crate::llm::driver::FrameDecoder for ResponsesTranslator {
             return Vec::new();
         }
         if let Some(reason) = self.finish_reason.take() {
-            let replay = std::mem::take(&mut self.reasoning_replay)
+            let replay = std::mem::take(&mut self.output_replay)
                 .into_iter()
-                .filter(|block| {
-                    block
+                .filter(|block| match block.kind.as_str() {
+                    OPENAI_REASONING_KIND => block
                         .payload
                         .get("encrypted_content")
                         .and_then(Value::as_str)
-                        .is_some_and(|enc| !enc.is_empty())
+                        .is_some_and(|enc| !enc.is_empty()),
+                    OPENAI_MESSAGE_KIND => block
+                        .payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty()),
+                    _ => false,
                 })
                 .collect();
             return vec![ModelEvent::Done {
@@ -977,6 +1034,62 @@ mod tests {
             body,
             build_request_body("gpt", &req, &ResponsesCompat::default(), None)
         );
+    }
+
+    #[test]
+    fn text_message_replay_reuses_only_unique_server_id_and_phase() {
+        let mut translator = ResponsesTranslator::new();
+        let mut assembler = crate::llm::Assembler::default();
+        for event in translator.accept(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_server_1",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "回答"}]
+            }
+        })) {
+            assembler.push(event);
+        }
+        for event in translator.accept(&json!({
+            "type": "response.completed",
+            "response": {"status": "completed", "usage": {}}
+        })) {
+            assembler.push(event);
+        }
+        for event in translator.finish() {
+            assembler.push(event);
+        }
+        let reply = assembler.finish().expect("完整文本响应应成功");
+        let request = ModelRequest {
+            system: None,
+            messages: vec![Msg::Assistant {
+                text: reply.text,
+                calls: reply.calls,
+                reasoning: reply.reasoning,
+            }],
+            tools: vec![],
+            options: CallOptions::default(),
+        };
+
+        let body = build_request_body("gpt", &request, &ResponsesCompat::default(), None);
+        let message = &body["input"][0];
+        assert_eq!(message["id"], json!("msg_server_1"));
+        assert_eq!(message["phase"], json!("final_answer"));
+
+        // 当前投影只有一段可见文本；若同轮有多个 message item，不猜该绑定哪个 ID。
+        let mut ambiguous = request.clone();
+        let Msg::Assistant { reasoning, .. } = &mut ambiguous.messages[0] else {
+            unreachable!()
+        };
+        reasoning.push(crate::types::ReasoningBlock {
+            kind: OPENAI_MESSAGE_KIND.to_string(),
+            payload: json!({"id": "msg_server_2", "phase": "commentary"}),
+        });
+        let body = build_request_body("gpt", &ambiguous, &ResponsesCompat::default(), None);
+        assert_eq!(body["input"][0]["id"], json!("msg_fasti_0"));
+        assert!(body["input"][0].get("phase").is_none());
     }
 
     #[test]

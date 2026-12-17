@@ -31,7 +31,7 @@ pub enum Event {
         text: Option<String>,
         calls: Vec<ToolCall>,
         stop: Stop,
-        /// 需在后续多轮请求中回放的思考块；旧账本缺该字段时按空处理。
+        /// 需在后续多轮请求中回放的厂商块；旧账本缺该字段时按空处理。
         #[serde(default)]
         reasoning: Vec<ReasoningBlock>,
     },
@@ -816,6 +816,36 @@ mod tests {
             .event;
         assert!(matches!(user_event, Event::User(text) if text == "结算前崩溃"));
 
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn assistant_provider_replay_blocks_survive_reopen_and_projection() {
+        let path = temp_journal("provider-message-replay");
+        let block = ReasoningBlock {
+            kind: "openai-response-message".to_string(),
+            payload: serde_json::json!({"id": "msg_server_1", "phase": "final_answer"}),
+        };
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("问题".to_string()));
+            ledger.append(Event::Assistant {
+                text: Some("回答".to_string()),
+                calls: Vec::new(),
+                stop: Stop::Completed,
+                reasoning: vec![block.clone()],
+            });
+        }
+
+        let reopened = Ledger::open(&path, "reader").unwrap();
+        let messages = reopened.project();
+        let Some(Msg::Assistant { reasoning, .. }) = messages
+            .iter()
+            .find(|message| matches!(message, Msg::Assistant { .. }))
+        else {
+            panic!("重开后缺少 Assistant 投影");
+        };
+        assert_eq!(reasoning, &vec![block]);
         let _ = fs::remove_file(&path);
     }
 

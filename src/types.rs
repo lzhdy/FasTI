@@ -16,12 +16,13 @@ pub struct ToolCall {
     pub thought_signature: Option<String>,
 }
 
-/// 需在后续请求中原样回放的厂商思考内容（对齐 pi thinking block / reasoning replay）。
+/// 需在后续请求中回放的厂商私有内容（对齐 pi content block signature / reasoning replay）。
 ///
 /// 内核不解释 [`ReasoningBlock::payload`]，只负责落账、投影与透传；各协议翻译器按
 /// [`ReasoningBlock::kind`] 取自己认得的形态写回线上字段。这样 DeepSeek 的
 /// `reasoning_content`、Google 的加密 `thoughtSignature`、OpenAI Responses 的
-/// reasoning item 可以共用同一条账本/投影通道，而不必让内核枚举各家私有结构。
+/// reasoning item 与文本 message item 可以共用同一条账本/投影通道，而不必让内核
+/// 枚举各家私有结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningBlock {
     /// 块形态。当前稳定形态：
@@ -106,7 +107,7 @@ pub enum Msg {
     Assistant {
         text: Option<String>,
         calls: Vec<ToolCall>,
-        /// 需在多轮历史中回放的思考块（DeepSeek reasoning_content / 签名等）。
+        /// 需在多轮历史中回放的厂商块（思考 / 签名 / 文本 item 元数据等）。
         /// 投影层原样携带；不支持的协议翻译器自行忽略，不发未知字段。
         reasoning: Vec<ReasoningBlock>,
     },
