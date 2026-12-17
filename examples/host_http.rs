@@ -10,8 +10,9 @@
 //!     -H 'content-type: application/json' \
 //!     -d '{"text":"你好","request_id":"demo-1"}'
 //!
-//! 本示例不持久化账本（内存）、不提供状态查询 / 流式输出 / 鉴权，见 `src/host.rs`
-//! 模块文档的“诚实边界”。
+//! 本示例不持久化账本（内存）；已支持 `GET /v1/submissions/:request_id` 状态与
+//! `result` 纯文本、`POST /v1/withdraw`、`POST /v1/cancel`，但无流式输出 / 鉴权。
+//! 需要 OpenAI 兼容真实模型与可选 JSONL 账本时用 `cargo run --bin fasti-host`。
 
 use futures_util::stream::{self, StreamExt};
 use tokio::net::TcpListener;
@@ -59,7 +60,7 @@ async fn main() {
     let listener = TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("无法监听 {addr}：{e}"));
-    eprintln!("FasTI 离线脚本宿主监听于 http://{addr}（仅 POST /v1/turns，无模型 key）");
+    eprintln!("FasTI 离线脚本宿主监听于 http://{addr}（提交 / 状态 / 撤回 / 取消，无模型 key）");
 
     let local = LocalSet::new();
     local

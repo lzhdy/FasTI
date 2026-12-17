@@ -1,0 +1,138 @@
+//! FasTI 最小常驻 HTTP 宿主（OpenAI 兼容协议，静态 API key）。
+//!
+//! 配置（全部通过环境变量，不把密钥写进命令行参数或账本）：
+//! - `FASTI_API_KEY`：必填；缺失 / 空白时明确报错并以状态码 2 退出。
+//! - `FASTI_MODEL`：必填，模型 id。
+//! - `FASTI_BASE_URL`：可选，默认 `https://api.openai.com/v1`；DeepSeek / Kimi /
+//!   中转 / vLLM 等按各自 OpenAI 兼容根地址设置。
+//! - `FASTI_ADDR`：可选，默认 `127.0.0.1:8080`。
+//! - `FASTI_JOURNAL`：可选 JSONL 账本路径；设置后重开可回放事件并恢复 Queued。
+//!
+//! 运行：
+//! ```bash
+//! FASTI_API_KEY=... FASTI_MODEL=deepseek-chat \
+//! FASTI_BASE_URL=https://api.deepseek.com/v1 \
+//! cargo run --offline --bin fasti-host
+//! ```
+//!
+//! 本入口只装配 OpenAI Chat Completions 兼容协议，不是全 provider 网关；未做 TLS、
+//! 鉴权、SSE 与持久调度。自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
+//! 不声称已完成真机模型联调。
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
+use fasthi_loop::{Agent, Host};
+use tokio::net::TcpListener;
+use tokio::task::LocalSet;
+
+struct Config {
+    api_key: String,
+    model: String,
+    base_url: String,
+    addr: String,
+    journal: Option<String>,
+}
+
+impl Config {
+    fn from_env() -> Result<Self, String> {
+        let api_key = required_env("FASTI_API_KEY")?;
+        let model = required_env("FASTI_MODEL")?;
+        let base_url = optional_nonempty("FASTI_BASE_URL")?
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let addr = optional_nonempty("FASTI_ADDR")?.unwrap_or_else(|| "127.0.0.1:8080".to_string());
+        let journal = optional_nonempty("FASTI_JOURNAL")?;
+        Ok(Self {
+            api_key,
+            model,
+            base_url,
+            addr,
+            journal,
+        })
+    }
+}
+
+fn required_env(name: &str) -> Result<String, String> {
+    optional_nonempty(name)?.ok_or_else(|| {
+        format!("缺少环境变量 {name}；请显式配置后再启动（本程序不会读取或打印密钥内容）")
+    })
+}
+
+fn optional_nonempty(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => {
+            Err(format!("环境变量 {name} 为空；请移除它或提供非空值"))
+        }
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("环境变量 {name} 不是合法 Unicode 文本"))
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Err(message) = run().await {
+        eprintln!("fasti-host: {message}");
+        std::process::exit(2);
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let config = Config::from_env()?;
+
+    // 与 examples/live_chat.rs 相同：显式构造 OpenAI 兼容 provider，避免让模型 id
+    // 暗中决定协议或 baseURL。密钥只传给协议层，不进入 ProviderInfo / 日志。
+    let provider = ProviderInfo {
+        id: "fasti-openai-compat".to_string(),
+        name: None,
+        base_url: Some(config.base_url.clone()),
+        env: Vec::new(),
+        api: Some("openAICompletions".to_string()),
+        apis: Vec::new(),
+        auth_kind: "env_api_key".to_string(),
+        source: "fasti-host binary".to_string(),
+    };
+    let transport =
+        ReqwestTransport::new().map_err(|e| format!("创建 HTTP 传输失败：{}", e.message))?;
+    let model = build_static(
+        StaticBuild::new(&provider, &config.model)
+            .api_key(config.api_key)
+            .protocol(Protocol::OpenAiCompletions),
+        transport,
+    )
+    .map_err(|e| format!("装配模型失败：{}", e.message))?;
+
+    let mut agent = Agent::new(model);
+    if let Some(path) = config.journal.as_deref() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        agent = agent
+            .journal(path, format!("host-{stamp}"))
+            .map_err(|e| format!("打开 JSONL 账本失败：{e}"))?;
+    }
+
+    let listener = TcpListener::bind(&config.addr)
+        .await
+        .map_err(|e| format!("监听 {} 失败：{e}", config.addr))?;
+    eprintln!(
+        "fasti-host 已监听 http://{}（OpenAI 兼容模型 {}；HTTP 轮询，无 TLS/鉴权/SSE）",
+        config.addr, config.model
+    );
+    if config.journal.is_some() {
+        eprintln!("fasti-host 已配置 JSONL 账本；重启后的恢复语义以内核测试为准");
+    }
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let host = Host::new(agent);
+            host.serve(listener)
+                .await
+                .map_err(|e| format!("HTTP 宿主结束：{e}"))
+        })
+        .await
+}

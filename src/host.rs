@@ -20,13 +20,14 @@
 //! `POST /v1/withdraw`（撤回排队）、`POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
-//! - 没有结果文本重放、steer 专用路由（复用提交端点 `mode:"steer"`）、SSE 流、鉴权、
-//!   TLS、多租户与房间 / actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
+//! - 结果字段只含所属轮次的最终纯文本，不含工具调用 / 思考块等结构化片段；无 SSE 流、
+//!   TLS、鉴权、多租户与房间 / actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB。
-//! - 未提供可执行 `bin/`；离线脚本模型的可运行装配见 `examples/host_http.rs`。
+//! - 可执行装配见 `src/bin/fasti-host.rs`（OpenAI 兼容静态 key，可选 JSONL 账本）；
+//!   无 key 的固定脚本模型示例见 `examples/host_http.rs`。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
