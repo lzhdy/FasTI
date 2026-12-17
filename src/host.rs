@@ -933,6 +933,21 @@ fn publish_selected_flow(
         {
             continue;
         }
+        // 运行期 queued / claimed / unanswered 已由 on_inbox_changed 发布。
+        // 没有 entry_seq 就没有 turn 历史需要补，收尾不必再生成一遍相同 JSON；
+        // answered/done 与有历史的恢复提交仍走下面的最终发布 / 补事件路径。
+        if only_ids.is_some()
+            && sub.entry_seq.is_none()
+            && table.contains_key(request_id)
+            && matches!(
+                sub.status,
+                FlowStatus::Queued
+                    | FlowStatus::Claimed { .. }
+                    | FlowStatus::Settled(SettleOutcome::Unanswered { .. })
+            )
+        {
+            continue;
+        }
         let history = match sub.entry_seq {
             Some(seq) => {
                 let all = histories.get_or_insert_with(|| agent.ledger.turn_history_by_user_seq());
@@ -1260,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_drain_only_publishes_selected_submissions() {
+    fn dirty_drain_skips_unselected_and_duplicate_status() {
         let flow = submitted_pair();
         let agent = Agent::new(Box::new(UnusedModel));
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
@@ -1280,6 +1295,7 @@ mod tests {
         assert!(table.contains_key("rid-2"));
         table.insert("rid-2".to_string(), "{\"after\":true}".to_string());
         drop(table);
+        dirty.lock().expect("脏 id 锁中毒").insert(2);
 
         publish_dirty_flow(&state, &replays, &dirty, &flow, &agent);
         let table = state.lock().expect("状态锁中毒");
