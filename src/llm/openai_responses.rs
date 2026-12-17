@@ -134,7 +134,7 @@ pub fn build_request_body(
         }
     }
 
-    for msg in &request.messages {
+    for (message_index, msg) in request.messages.iter().enumerate() {
         match msg {
             Msg::Summary(text) | Msg::Context(text) => input.push(system_message(text)),
             Msg::User(text) => {
@@ -187,6 +187,7 @@ pub fn build_request_body(
                         input.push(json!({
                             "type": "message",
                             "role": "assistant",
+                            "id": format!("msg_fasti_{message_index}"),
                             "status": "completed",
                             "content": [{"type": "output_text", "text": text, "annotations": []}],
                         }));
@@ -892,6 +893,39 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["name"], "count");
         assert!(body["tools"][0].get("function").is_none());
+    }
+
+    #[test]
+    fn assistant_messages_replay_with_unique_fallback_ids() {
+        let mut req = request();
+        req.system = None;
+        req.messages = vec![
+            Msg::Assistant {
+                text: Some("第一条".into()),
+                calls: vec![],
+                reasoning: vec![],
+            },
+            Msg::User("中间输入".into()),
+            Msg::Assistant {
+                text: Some("第二条".into()),
+                calls: vec![],
+                reasoning: vec![],
+            },
+        ];
+
+        let body = build_request_body("gpt", &req, &ResponsesCompat::default(), None);
+        let ids = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "message" && item["role"] == "assistant")
+            .map(|item| item["id"].as_str().unwrap_or("<missing>"))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["msg_fasti_0", "msg_fasti_2"]);
+        assert_eq!(
+            body,
+            build_request_body("gpt", &req, &ResponsesCompat::default(), None)
+        );
     }
 
     #[test]
