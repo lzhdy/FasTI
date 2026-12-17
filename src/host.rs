@@ -1568,7 +1568,8 @@ async fn get_submission(
 }
 
 /// 事件历史按账本序号递增分页：`after_seq` 为排他下界，`limit` 限制本页可见事件。
-/// 默认 200 条、最大 1000 条；未知查询参数忽略，便于后续兼容扩展。
+/// 默认 200 条、最大 1000 条；已知键在 + / 百分号解码后识别且不得重复，
+/// 未知查询参数忽略，便于后续兼容扩展。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EventsQuery {
     after_seq: u64,
@@ -1580,17 +1581,28 @@ impl EventsQuery {
         let mut after_seq = None;
         let mut limit = None;
         for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
-            let Some((key, value)) = pair.split_once('=') else {
-                if pair == "after_seq" || pair == "limit" {
-                    return Err(format!("{pair} 必须使用 key=value 形式"));
+            let (raw_key, raw_value) = match pair.split_once('=') {
+                Some((key, value)) => (key, Some(value)),
+                None => (pair, None),
+            };
+            // 查询采用 WHATWG form-urlencoded 的 + / percent 解码；无法形成 UTF-8
+            // 的未知键按未知参数忽略，已知键的非法值在下面返回 400。
+            let Ok(key) = decode_form_component(raw_key) else {
+                continue;
+            };
+            let Some(value) = raw_value else {
+                if key == "after_seq" || key == "limit" {
+                    return Err(format!("{key} 必须使用 key=value 形式"));
                 }
                 continue;
             };
-            match key {
+            match key.as_str() {
                 "after_seq" => {
                     if after_seq.is_some() {
                         return Err("after_seq 不能重复".to_string());
                     }
+                    let value = decode_form_component(value)
+                        .map_err(|_| "after_seq 必须是非负账本序号".to_string())?;
                     let parsed = value
                         .parse::<u64>()
                         .map_err(|_| "after_seq 必须是非负账本序号".to_string())?;
@@ -1600,6 +1612,8 @@ impl EventsQuery {
                     if limit.is_some() {
                         return Err("limit 不能重复".to_string());
                     }
+                    let value = decode_form_component(value)
+                        .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
                     let parsed = value
                         .parse::<usize>()
                         .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
@@ -2294,6 +2308,13 @@ fn decode_path_segment(raw: &str) -> Result<String, ()> {
         i += 3;
     }
     String::from_utf8(decoded).map_err(|_| ())
+}
+
+/// 查询名 / 值按 application/x-www-form-urlencoded 解码：字面 `+` 表示空格，
+/// `%2B` 经路径组件解码后仍为加号。这里复用严格 UTF-8 与非法转义检查；
+/// 进入路由前的 request-target 校验已拒绝畸形 `%` 转义。
+fn decode_form_component(raw: &str) -> Result<String, ()> {
+    decode_path_segment(&raw.replace('+', " "))
 }
 
 fn error_json(message: &str) -> String {

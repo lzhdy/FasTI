@@ -1386,6 +1386,26 @@ async fn submission_events_page_by_ledger_seq() {
                 .collect();
             assert!(all_seqs.len() > 2, "工具轮应产生足够事件：{full_body}");
 
+            // 百分号编码的字段名和值必须与裸写法等价；旧解析器会把它们当未知参数，
+            // 从而忽略 limit=2 并返回整页事件。
+            let (status, encoded_body) = get_json(
+                port,
+                "/v1/submissions/page-1/events?after%5Fseq=%30&lim%69t=%32",
+            )
+            .await;
+            assert_eq!(status, 200, "body={encoded_body}");
+            let encoded: serde_json::Value = serde_json::from_str(&encoded_body).unwrap();
+            let encoded_events = encoded["events"].as_array().unwrap();
+            assert_eq!(
+                encoded_events.len(),
+                2,
+                "编码后的 limit 应生效：{encoded_body}"
+            );
+            assert_eq!(
+                encoded_events[0]["seq"], all_seqs[0],
+                "编码后的 after_seq 应生效"
+            );
+
             let mut after_seq = 0;
             let mut seen_seqs = Vec::new();
             loop {
@@ -1433,10 +1453,12 @@ async fn submission_events_page_by_ledger_seq() {
 
             for query in [
                 "after_seq",
+                "after%5Fseq",
                 "limit",
                 "after_seq=nope",
                 "after_seq=-1",
                 "after_seq=1&after_seq=2",
+                "after_seq=1&after%5Fseq=2",
                 "limit=0",
                 "limit=1001",
                 "limit=1&limit=2",
