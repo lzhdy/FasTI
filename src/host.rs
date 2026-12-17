@@ -481,9 +481,9 @@ pub struct HostHandle {
 impl HostHandle {
     /// 提交一条输入并唤醒驱动，返回其幂等 `request_id`。
     ///
-    /// 调用方已在 [`Turn::request_id`] 设置键时原样使用；否则生成进程内 id
-    /// （`http-<启动后毫秒时间戳>-<计数>`，非加密唯一、不保证时钟回拨下全局不撞；
-    /// 内核幂等表本身也只在当前进程 / 已重放账本范围内去重）。
+    /// 调用方已在 [`Turn::request_id`] 设置键时原样使用；否则生成
+    /// `http-<Unix 毫秒>-<计数>`，并在宿主状态表中原子预留一个未被已知提交占用的键。
+    /// 这避免重启后计数归零 / 时钟回拨复用旧幂等键；不提供多宿主共享账本唯一性。
     ///
     /// 输入先进入易失通道，见模块文档“诚实边界”。
     pub fn submit(&self, mut turn: Turn) -> String {
@@ -543,8 +543,20 @@ impl HostHandle {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        format!("http-{millis}-{n}")
+        self.reserve_generated_id_at(millis)
+    }
+
+    fn reserve_generated_id_at(&self, millis: u128) -> String {
+        let mut table = self.state.lock().expect("宿主状态锁中毒");
+        loop {
+            let n = self.seq.fetch_add(1, Ordering::Relaxed);
+            let request_id = format!("http-{millis}-{n}");
+            if !table.contains_key(&request_id) {
+                // 在同一把状态锁内完成查重与预留，避免并发显式提交抢用同一候选。
+                table.insert(request_id.clone(), accepted_json(&request_id));
+                return request_id;
+            }
+        }
     }
 }
 
@@ -2538,6 +2550,22 @@ mod tests {
         flow.apply(&InboxEvent::Claimed { ids: vec![1, 2] })
             .expect("测试认领批次应合法");
         flow
+    }
+
+    #[test]
+    fn generated_http_request_id_skips_ids_known_after_restart() {
+        let host = Host::new(Agent::new(Box::new(UnusedModel)));
+        let handle = host.handle();
+        // 模拟上一进程在同一毫秒留下的两个键；重启后原子计数从 0 重新开始。
+        for n in 0..2 {
+            handle
+                .state
+                .lock()
+                .expect("状态锁中毒")
+                .insert(format!("http-42-{n}"), "{}".to_string());
+        }
+
+        assert_eq!(handle.reserve_generated_id_at(42), "http-42-2");
     }
 
     #[test]
