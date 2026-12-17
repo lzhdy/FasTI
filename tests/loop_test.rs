@@ -1293,6 +1293,62 @@ async fn cancel_before_claim_records_source_and_keeps_message() {
 }
 
 #[tokio::test]
+async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
+    let path = temp_journal("pending-resume");
+
+    // 首次运行在认领前取消：提交已持久化，消息保持 Queued，模型不被调用。
+    let aborted_model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
+    let token = CancelToken::default();
+    token.cancel_by(CancelSource::Parent);
+    let mut first = Agent::new(Box::new(aborted_model))
+        .cancel_token(token)
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "pend-1")
+        .unwrap();
+    assert_eq!(
+        first.run("重启后续跑").await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            partial: String::new(),
+        }
+    );
+    assert_eq!(queued_turn_texts(&first), vec!["重启后续跑".to_string()]);
+    drop(first);
+
+    // 重开后不提交新文本，仅由调度 / 恢复驱动入口消费既有 Queued。
+    let model = ScriptedModel::new(vec![Ok(final_reply("在的"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "pend-2")
+        .unwrap();
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1);
+    assert!(queued_turn_texts(&agent).is_empty());
+
+    let submitted = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| {
+            matches!(
+                &r.event,
+                Event::Inbox(fasthi_loop::inbox_flow::InboxEvent::Submitted { .. })
+            )
+        })
+        .count();
+    assert_eq!(submitted, 1, "run_pending 不得新增提交");
+    let user_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|r| matches!(r.event, Event::User(_)))
+        .count();
+    assert_eq!(user_count, 1, "首步 User 只在真正开跑时入账一次");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();

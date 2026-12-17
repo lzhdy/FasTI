@@ -296,12 +296,41 @@ impl Agent {
     /// 幂等键。失败 / 中止时停下，未处理的后续任务留在队列。
     pub async fn run(&mut self, turn: impl Into<Turn>) -> RunOutcome {
         let turn = turn.into();
-        self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
+        self.begin_run();
+        self.submit_turn(turn.text, turn.source, turn.audience, turn.request_id);
+        let outcome = self.drain_turns().await;
+        self.finish_run(outcome)
+    }
 
+    /// 不新增输入，只把当前已排队的 turn 跑到停（005 调度唤醒 / 重启续跑入口）。
+    ///
+    /// 启动恢复与 [`Agent::run`] 相同，随后直接消费收件箱投影中的 Queued；队列为空时
+    /// 返回 [`RunOutcome::Completed`] 且不写任何提交 / 用户事件。已开步却被中断的提交
+    /// 仍按 [`Agent::restore_inbox_once`] 的既有语义补结算、不自动重放（可能已有副作用）。
+    /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
+    pub async fn run_pending(&mut self) -> RunOutcome {
+        self.begin_run();
+        let outcome = self.drain_turns().await;
+        self.finish_run(outcome)
+    }
+
+    /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
+    fn begin_run(&mut self) {
+        self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
         self.recover_open_calls();
         self.restore_inbox_once();
-        self.submit_turn(turn.text, turn.source, turn.audience, turn.request_id);
+    }
 
+    /// 广播本次驱动结束并把结果原样返回。
+    fn finish_run(&mut self, outcome: RunOutcome) -> RunOutcome {
+        self.loop_sink.on_loop_event(&LoopEvent::RunEnded {
+            reason: TurnEnd::from(&outcome),
+        });
+        outcome
+    }
+
+    /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮非 Completed。
+    async fn drain_turns(&mut self) -> RunOutcome {
         let mut outcome = RunOutcome::Completed;
         loop {
             if self.cancel.is_cancelled() {
@@ -338,10 +367,6 @@ impl Agent {
                 break;
             }
         }
-
-        self.loop_sink.on_loop_event(&LoopEvent::RunEnded {
-            reason: TurnEnd::from(&outcome),
-        });
         outcome
     }
 
