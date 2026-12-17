@@ -471,6 +471,11 @@ impl ResponsesTranslator {
         let mut events = Vec::new();
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
 
+        // 错误终态后忽略残余事件，避免已失败的响应继续发出文本或工具增量。
+        if self.error_sent {
+            return events;
+        }
+
         // 终态后忽略残余增量。
         if self.response_terminal && !matches!(kind, "response.completed" | "response.incomplete") {
             return events;
@@ -695,7 +700,10 @@ impl ResponsesTranslator {
                     .to_string();
                 self.error_sent = true;
                 self.terminal = true;
-                events.push(Self::error_event(ErrorCode::Server, message));
+                events.push(Self::error_event(
+                    provider_stream_error_code(event),
+                    message,
+                ));
             }
 
             "response.failed" => {
@@ -1649,6 +1657,35 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Quota);
         assert!(!error.code.retryable());
         assert!(error.message.contains("quota exhausted"));
+        assert!(t.finish().is_empty());
+    }
+
+    #[test]
+    fn top_level_error_classifies_quota_and_ignores_later_output() {
+        let mut t = ResponsesTranslator::new();
+        let events = t.accept(&json!({
+            "type": "error",
+            "code": "insufficient_quota",
+            "message": "quota exhausted"
+        }));
+        let Some(ModelEvent::Error { error, .. }) = events.first() else {
+            panic!("顶层 error 事件应产生错误事件");
+        };
+        assert_eq!(error.code, ErrorCode::Quota);
+        assert!(!error.code.retryable());
+        assert!(error.message.contains("quota exhausted"));
+
+        let later = t.accept(&json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "message",
+                "id": "msg_late",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "late"}]
+            }
+        }));
+        assert!(later.is_empty(), "错误终态后的输出必须忽略：{later:?}");
         assert!(t.finish().is_empty());
     }
 
