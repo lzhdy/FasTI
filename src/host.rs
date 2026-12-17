@@ -18,7 +18,8 @@
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
-//! 历史重放）、`POST /v1/withdraw`（撤回排队）、`POST /v1/cancel`（中止当前运行）。
+//! 历史重放，支持 `after_seq` / `limit` 递增分页）、`POST /v1/withdraw`（撤回排队）、
+//! `POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
 //! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
@@ -317,6 +318,10 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split('?').next().unwrap_or("");
+    let raw_query = raw_path
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or("");
 
     let mut content_length = 0usize;
     for line in lines {
@@ -359,7 +364,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
-            return get_submission_events(&mut sock, &handle, rid).await;
+            return get_submission_events(&mut sock, &handle, rid, raw_query).await;
         }
         if method != "GET" {
             return respond_json(
@@ -539,10 +544,59 @@ async fn get_submission(
     }
 }
 
+/// 事件历史按账本序号递增分页：`after_seq` 为排他下界，`limit` 限制本页可见事件。
+/// 默认 200 条、最大 1000 条；未知查询参数忽略，便于后续兼容扩展。
+#[derive(Debug, PartialEq, Eq)]
+struct EventsQuery {
+    after_seq: u64,
+    limit: usize,
+}
+
+impl EventsQuery {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut after_seq = None;
+        let mut limit = None;
+        for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            match key {
+                "after_seq" => {
+                    if after_seq.is_some() {
+                        return Err("after_seq 不能重复".to_string());
+                    }
+                    let parsed = value
+                        .parse::<u64>()
+                        .map_err(|_| "after_seq 必须是非负账本序号".to_string())?;
+                    after_seq = Some(parsed);
+                }
+                "limit" => {
+                    if limit.is_some() {
+                        return Err("limit 不能重复".to_string());
+                    }
+                    let parsed = value
+                        .parse::<usize>()
+                        .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
+                    if !(1..=1000).contains(&parsed) {
+                        return Err("limit 必须在 1..=1000 之间".to_string());
+                    }
+                    limit = Some(parsed);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            after_seq: after_seq.unwrap_or(0),
+            limit: limit.unwrap_or(200),
+        })
+    }
+}
+
 async fn get_submission_events(
     sock: &mut TcpStream,
     handle: &HostHandle,
     request_id: &str,
+    raw_query: &str,
 ) -> std::io::Result<()> {
     let known = handle
         .state
@@ -552,6 +606,12 @@ async fn get_submission_events(
     if !known {
         return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
     }
+    let query = match EventsQuery::parse(raw_query) {
+        Ok(query) => query,
+        Err(message) => {
+            return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
+        }
+    };
     // 已接收但尚未落账 / 尚未关联 entry_seq 时没有 turn 历史，返回空列表而不是 404：
     // rid 已被宿主接受，只是还没有可重放事实。
     let body = handle
@@ -572,7 +632,45 @@ async fn get_submission_events(
             })
             .to_string()
         });
-    respond_json(sock, 200, "OK", &body).await
+    let Ok(mut page) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return respond_json(
+            sock,
+            500,
+            "Internal Server Error",
+            &error_json("事件快照格式损坏"),
+        )
+        .await;
+    };
+    let Some(all_events) = page
+        .get_mut("events")
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
+    else {
+        return respond_json(
+            sock,
+            500,
+            "Internal Server Error",
+            &error_json("事件快照缺少 events 数组"),
+        )
+        .await;
+    };
+    let mut remaining = all_events.into_iter().filter(|event| {
+        event["seq"]
+            .as_u64()
+            .is_some_and(|seq| seq > query.after_seq)
+    });
+    let visible: Vec<_> = remaining.by_ref().take(query.limit).collect();
+    let has_more = remaining.next().is_some();
+    let next_after_seq = visible
+        .last()
+        .and_then(|event| event["seq"].as_u64())
+        .unwrap_or(query.after_seq);
+    page["events"] = serde_json::Value::Array(visible);
+    page["after_seq"] = serde_json::json!(query.after_seq);
+    page["next_after_seq"] = serde_json::json!(next_after_seq);
+    page["has_more"] = serde_json::json!(has_more);
+    page["limit"] = serde_json::json!(query.limit);
+    respond_json(sock, 200, "OK", &page.to_string()).await
 }
 
 /// POST 接收后、内核落账前的临时状态；驱动投影发布后即被权威结果覆盖。

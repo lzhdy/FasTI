@@ -520,6 +520,99 @@ async fn submission_events_replay_tool_chain_with_call_id() {
 }
 
 #[tokio::test]
+async fn submission_events_page_by_ledger_seq() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(ToolThenTextModel {
+                calls: calls.clone(),
+            }))
+            .tool(Box::new(EchoTool));
+            let port = spawn_agent(agent).await;
+
+            let (status, accepted) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"分页读取","request_id":"page-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={accepted}");
+            wait_status(port, "page-1", "answered").await;
+
+            let (status, full_body) =
+                get_json(port, "/v1/submissions/page-1/events?limit=1000").await;
+            assert_eq!(status, 200, "body={full_body}");
+            let full: serde_json::Value = serde_json::from_str(&full_body).unwrap();
+            let all_seqs: Vec<u64> = full["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .collect();
+            assert!(all_seqs.len() > 2, "工具轮应产生足够事件：{full_body}");
+
+            let mut after_seq = 0;
+            let mut seen_seqs = Vec::new();
+            loop {
+                let (status, body) = get_json(
+                    port,
+                    &format!("/v1/submissions/page-1/events?after_seq={after_seq}&limit=2"),
+                )
+                .await;
+                assert_eq!(status, 200, "body={body}");
+                let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let events = page["events"].as_array().unwrap();
+                assert!(events.len() <= 2, "limit 必须限制本页可见事件：{body}");
+                for event in events {
+                    let seq = event["seq"].as_u64().unwrap();
+                    assert!(seq > after_seq, "只返回游标之后的事件：{body}");
+                    seen_seqs.push(seq);
+                }
+                let expected_next = events
+                    .last()
+                    .map(|event| event["seq"].as_u64().unwrap())
+                    .unwrap_or(after_seq);
+                assert_eq!(page["next_after_seq"], expected_next, "{body}");
+                let has_more = page["has_more"].as_bool().unwrap();
+                if has_more {
+                    assert_eq!(events.len(), 2, "有下一页时本页应填满：{body}");
+                    assert!(expected_next > after_seq);
+                }
+                after_seq = expected_next;
+                if !has_more {
+                    break;
+                }
+            }
+            assert_eq!(seen_seqs, all_seqs, "翻页不得遗漏、重复或乱序");
+
+            let (status, tail_body) = get_json(
+                port,
+                &format!("/v1/submissions/page-1/events?after_seq={after_seq}"),
+            )
+            .await;
+            assert_eq!(status, 200, "body={tail_body}");
+            let tail: serde_json::Value = serde_json::from_str(&tail_body).unwrap();
+            assert_eq!(tail["events"].as_array().unwrap().len(), 0);
+            assert_eq!(tail["has_more"], false);
+            assert_eq!(tail["next_after_seq"], after_seq);
+
+            for query in [
+                "after_seq=nope",
+                "after_seq=-1",
+                "after_seq=1&after_seq=2",
+                "limit=0",
+                "limit=1001",
+                "limit=1&limit=2",
+            ] {
+                let (status, body) =
+                    get_json(port, &format!("/v1/submissions/page-1/events?{query}")).await;
+                assert_eq!(status, 400, "非法查询参数应拒绝：{query}，body={body}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn existing_submission_is_queryable_while_first_run_is_still_blocked() {
     LocalSet::new()
         .run_until(async {
