@@ -755,6 +755,30 @@ fn parse_content_length(value: &str) -> Option<usize> {
     expected
 }
 
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
@@ -809,34 +833,69 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let mut content_length: Option<usize> = None;
     let mut invalid_content_length = false;
     let mut unsupported_transfer_encoding = false;
+    let mut host_count = 0usize;
+    let mut invalid_header_syntax = false;
     let mut expect_continue = false;
     let mut unsupported_expectation = false;
     let mut last_event_id = None;
     for line in lines {
-        if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                match parse_content_length(value) {
-                    Some(length) if content_length.is_some_and(|previous| previous != length) => {
-                        invalid_content_length = true;
-                    }
-                    Some(length) => content_length = Some(length),
-                    None => invalid_content_length = true,
-                }
-            } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                // 当前只支持长度帧；不能忽略 TE 后按 Content-Length 或空体解析。
-                unsupported_transfer_encoding = true;
-            } else if key.eq_ignore_ascii_case("expect") && http_11 {
-                for expectation in value.split(',') {
-                    if expectation.trim().eq_ignore_ascii_case("100-continue") {
-                        expect_continue = true;
-                    } else {
-                        unsupported_expectation = true;
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("last-event-id") {
-                last_event_id = Some(value.trim().to_string());
-            }
+        if line.starts_with([' ', '\t']) {
+            // RFC 9112 §5.2：请求中的 obs-fold 必须拒绝或先替换为 SP；本项目选择拒绝，
+            // 避免把续行忽略后造成上下游对同一组头的不同解释。
+            invalid_header_syntax = true;
+            continue;
         }
+        let Some((key, value)) = line.split_once(':') else {
+            invalid_header_syntax = true;
+            continue;
+        };
+        if !is_http_token(key) {
+            // 特别是 "Host : value"：冒号前空白不能被容忍或静默忽略。
+            invalid_header_syntax = true;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("host") {
+            host_count += 1;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            match parse_content_length(value) {
+                Some(length) if content_length.is_some_and(|previous| previous != length) => {
+                    invalid_content_length = true;
+                }
+                Some(length) => content_length = Some(length),
+                None => invalid_content_length = true,
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            // 当前只支持长度帧；不能忽略 TE 后按 Content-Length 或空体解析。
+            unsupported_transfer_encoding = true;
+        } else if key.eq_ignore_ascii_case("expect") && http_11 {
+            for expectation in value.split(',') {
+                if expectation.trim().eq_ignore_ascii_case("100-continue") {
+                    expect_continue = true;
+                } else {
+                    unsupported_expectation = true;
+                }
+            }
+        } else if key.eq_ignore_ascii_case("last-event-id") {
+            last_event_id = Some(value.trim().to_string());
+        }
+    }
+    if invalid_header_syntax {
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("请求头字段名或折叠行语法非法"),
+        )
+        .await;
+    }
+    if http_11 && host_count != 1 {
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("HTTP/1.1 请求必须且只能包含一个 Host 头"),
+        )
+        .await;
     }
     if unsupported_transfer_encoding {
         return respond_json(

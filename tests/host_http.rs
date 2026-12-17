@@ -527,6 +527,68 @@ async fn unsupported_expectation_gets_417_without_waiting_for_body() {
 }
 
 #[tokio::test]
+async fn http11_requires_exactly_one_host_but_http10_may_omit_it() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let cases = [
+                (
+                    "GET /v1/submissions/no-host HTTP/1.1\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/two-hosts HTTP/1.1\r\nhost: one\r\nHost: two\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 400",
+                ),
+                (
+                    "GET /v1/submissions/http10-without-host HTTP/1.0\r\n\r\n",
+                    "HTTP/1.1 404",
+                ),
+            ];
+
+            for (request, expected) in cases {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回最终响应并关闭")
+                    .expect("读取 Host 校验响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with(expected), "期望 {expected}，实际 {response}");
+            }
+            assert_eq!(calls.get(), 0, "只读请求不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn malformed_header_field_lines_are_rejected() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let requests = [
+                "GET /v1/submissions/space-before-colon HTTP/1.1\r\nhost : local\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/obs-fold HTTP/1.1\r\nhost: local\r\nx-test: one\r\n continued\r\nconnection: close\r\n\r\n",
+            ];
+
+            for request in requests {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回 400 并关闭")
+                    .expect("读取畸形请求头响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            }
+            assert_eq!(calls.get(), 0, "畸形请求头不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn invalid_source_is_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {
@@ -1541,7 +1603,7 @@ async fn incomplete_requests_time_out_even_when_slowly_trickling_bytes() {
             let mut body_sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             body_sock
                 .write_all(
-                    b"POST /v1/turns HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+                    b"POST /v1/turns HTTP/1.1\r\nhost: local\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{",
                 )
                 .await
                 .unwrap();
