@@ -998,9 +998,18 @@ async fn existing_submission_is_visible_and_live_running_while_first_run_blocked
 }
 
 async fn read_sse_until(sock: &mut TcpStream, raw: &mut Vec<u8>, needle: &[u8]) {
+    read_sse_until_within(sock, raw, needle, Duration::from_secs(2)).await;
+}
+
+async fn read_sse_until_within(
+    sock: &mut TcpStream,
+    raw: &mut Vec<u8>,
+    needle: &[u8],
+    wait: Duration,
+) {
     let mut chunk = [0u8; 2048];
     while !raw.windows(needle.len()).any(|window| window == needle) {
-        let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut chunk))
+        let n = tokio::time::timeout(wait, sock.read(&mut chunk))
             .await
             .expect("等待 SSE 数据超时")
             .expect("读取 SSE 失败");
@@ -1157,6 +1166,68 @@ async fn sse_writes_tool_started_while_long_tool_is_still_running() {
                 get_json(port, "/v1/submissions/sse-tool-live/events?after_seq=0").await;
             assert_eq!(status, 200, "{history}");
             assert!(!history.contains("tool_progress"), "进度不得写入账本");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_sends_comment_heartbeat_while_turn_is_still_running() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockNthModel {
+                calls,
+                entered: entered.clone(),
+                release: release.clone(),
+                block_calls: vec![1],
+            }));
+            let port = spawn_agent(agent).await;
+
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"等待心跳","request_id":"sse-heartbeat"}"#,
+            )
+            .await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("模型应进入阻塞");
+
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = "GET /v1/submissions/sse-heartbeat/stream?after_seq=0 HTTP/1.1\r\n\
+                           host: local\r\nconnection: close\r\n\r\n";
+            sock.write_all(request.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            read_sse_until_within(
+                &mut sock,
+                &mut raw,
+                b"\"status\":\"running\"",
+                Duration::from_secs(20),
+            )
+            .await;
+            read_sse_until_within(
+                &mut sock,
+                &mut raw,
+                b": keep-alive\n\n",
+                Duration::from_secs(20),
+            )
+            .await;
+
+            let text = String::from_utf8_lossy(&raw);
+            assert_eq!(text.matches(": keep-alive\n\n").count(), 1, "{text}");
+            assert!(!text.contains("event: heartbeat"), "{text}");
+            assert!(text.ends_with(": keep-alive\n\n"), "{text}");
+
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(20), sock.read_to_end(&mut raw))
+                .await
+                .expect("SSE 应在释放模型后关闭")
+                .expect("读取 SSE 结束失败");
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.contains("event: done"), "{text}");
         })
         .await;
 }

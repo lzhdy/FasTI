@@ -16,8 +16,8 @@
 //! `HostStatusSink` 立即刷新 queued / claimed / running / unanswered，并在当前 turn
 //! 的账本事实落账后增量追加 events；每个 turn 结束后再按完整历史发布最终
 //! answered/done 与 result，驱动收尾只对账本轮脏提交，已闭轮且未变化的快照不重复重建。
-//! GET 仍是轮询只读快照，
-//! 模型逐字增量、工具进度推送与 SSE / WebSocket 仍未接。
+//! GET 仍是轮询只读快照；单 rid SSE 另推送 ledger/status/done、模型文本 / 思考增量
+//! 与工具中途进度。
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -27,7 +27,7 @@
 //! 诚实边界（**未做**）：
 //! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
 //!   步骤 / 工具事实，但不含思考块、多模态与模型逐字增量；运行中只刷新已落账事实，
-//!   尚未发生的助手文本 / 工具结果不会预造。无 SSE 流、TLS、鉴权、多租户与房间 /
+//!   尚未发生的助手文本 / 工具结果不会预造。无 WebSocket、TLS、鉴权、多租户与房间 /
 //!   actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
@@ -39,12 +39,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Notify};
+use tokio::time::MissedTickBehavior;
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowStatus, FlowSubmission, InboxFlow};
@@ -363,6 +364,7 @@ impl LoopSink for HostStatusSink {
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
@@ -1052,6 +1054,13 @@ async fn stream_submission_events(
     sock.write_all(b"retry: 1000\n\n").await?;
     sock.flush().await?;
 
+    // 首拍延后，避免连接刚建立就发送无意义注释；错过的心跳不补发一串。
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSE_HEARTBEAT_INTERVAL,
+        SSE_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
         // watch 可能先于 delta 广播唤醒；处理终态前先排空已排队的文本块，
         // 否则连接可能在发送最后一个 delta 前就 done / close。
@@ -1143,6 +1152,11 @@ async fn stream_submission_events(
             }
             delta = deltas.recv() => (Some(delta), None),
             progress = tool_progress.recv() => (None, Some(progress)),
+            _ = heartbeat.tick() => {
+                sock.write_all(b": keep-alive\n\n").await?;
+                sock.flush().await?;
+                (None, None)
+            }
             read = sock.read(&mut discarded) => {
                 match read {
                     Ok(0) | Err(_) => disconnected = true,
