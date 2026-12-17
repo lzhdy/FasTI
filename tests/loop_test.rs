@@ -3644,3 +3644,84 @@ async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes(
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// 第 `reject_at` 次准入检查（从 1 计数）拒绝，其余放行；用于卡在工具后续步之前。
+struct RejectNthAdmission {
+    reject_at: usize,
+    calls: Cell<usize>,
+}
+
+impl fasthi_loop::ports::Admission for RejectNthAdmission {
+    fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        if n == self.reject_at {
+            Err(format!("第 {n} 步准入拒绝"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_queue() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    // 第一步是工具调用（已开步、工具已执行）；第一次模型调用期间经句柄投递一条 steer。
+    // 第二步准入拒绝：旧的已开步主提交不能悬挂到重开，应在运行期当场结算 blocked；
+    // 第二步才认领、尚未开步的 steer 则整批退回 Queued 且不写 User，可撤回。
+    let path = temp_journal("steer-midblock");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "工具后插话",
+        "s1",
+        vec![Ok(call_reply("c1", "count_lines", r#"{"path":"a.txt"}"#))],
+    );
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .sleeper(Box::new(NoSleep))
+        .admission(Box::new(RejectNthAdmission {
+            reject_at: 2,
+            calls: Cell::new(0),
+        }))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-midblock")
+        .unwrap();
+
+    let main_id = agent.enqueue(Turn::new("主任务").request_id("main"));
+    let outcome = agent.run_pending().await;
+    assert!(
+        matches!(outcome, RunOutcome::Blocked { .. }),
+        "第二步准入拒绝应结束本轮，实际 {outcome:?}"
+    );
+    assert_eq!(model.calls(), 1, "收尾模型请求被准入拦截，不再调用模型");
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    let main = flow.submissions.get(&main_id).expect("主提交存在");
+    assert!(
+        matches!(
+            &main.status,
+            FlowStatus::Settled(SettleOutcome::Unanswered { reason }) if reason == "blocked"
+        ),
+        "已开步主提交应在步前拒绝时当场结算 blocked，实际 {:?}",
+        main.status
+    );
+    assert!(main.entry_seq.is_some(), "主 User 已入账并关联 entry");
+
+    let steer_id = flow.id_for_request("s1").expect("steer 已提交");
+    assert!(
+        matches!(flow.submissions[&steer_id].status, FlowStatus::Queued),
+        "尚未开步的新 steer 应退回 Queued，实际 {:?}",
+        flow.submissions[&steer_id].status
+    );
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string()],
+        "被拦在开步前的 steer 不得写入 User"
+    );
+    assert!(agent.withdraw_queued("s1"), "退回 Queued 的 steer 应可撤回");
+
+    let _ = std::fs::remove_file(&path);
+}

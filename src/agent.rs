@@ -920,20 +920,54 @@ impl Agent {
         }
     }
 
-    /// 步前取消 / 准入拒绝时退回尚未入账的认领批次，并返回给定轮结果。
+    /// 把给定批次中仍处于“已开步认领”的提交按本轮结果批量结算。
     ///
-    /// 持久认领批次（主 turn 与同批外部 steer）由一个 `ReturnClaimed` 事件按各自模式
-    /// 幂等插回 step / turn 队首（对齐 DSH `returnClaims`）；用 `has_unopened_claim`
-    /// 门控，开步后或后续 step 边界 pending 已空时为 no-op。参数 `internal_steps` 只是
-    /// 无提交 id 的内存派生消息，单独退回内存队列，不写收件箱事件。
-    fn return_claimed(
+    /// 已开步意味着 User 可能已入账、工具可能已执行，不能退回重放（对齐 DSH 开步后
+    /// 不 returnClaim、pi placed 提交随 run 结束结算）；未开步（`opened:false`）与已终态
+    /// 者跳过——前者由 [`Self::close_claims_before_step`] 的 `ReturnClaimed` 退回队列。
+    fn settle_opened_claims(&mut self, ids: &[u64], outcome: &RunOutcome) {
+        let settle = Self::settle_outcome(outcome);
+        let events: Vec<Event> = ids
+            .iter()
+            .filter_map(|id| {
+                let sub = self.flow.submissions.get(id)?;
+                matches!(
+                    sub.status,
+                    crate::inbox_flow::FlowStatus::Claimed { opened: true }
+                )
+                .then(|| {
+                    Event::Inbox(InboxEvent::Settled {
+                        id: *id,
+                        outcome: settle.clone(),
+                        entry_seq: sub.entry_seq,
+                    })
+                })
+            })
+            .collect();
+        if !events.is_empty() {
+            self.record_batch(events);
+        }
+    }
+
+    /// 步前取消 / 准入拒绝时闭合认领状态并返回给定轮结果。
+    ///
+    /// - 本步刚认领、**尚未开步**的批次由一个 `ReturnClaimed` 按各自模式幂等插回
+    ///   step / turn 队首（对齐 DSH `returnClaims`），用 `has_unopened_claim` 门控；
+    /// - 更早步骤**已开步**的提交不退回（可能已有工具副作用），由
+    ///   [`Self::settle_opened_claims`] 按本次退出结果当场结算，避免多步 turn 在工具步
+    ///   之间退出时把 `ClaimAfterStep` 悬挂到下次重开才补 `interrupted`；
+    /// - `internal_steps` 只是无提交 id 的内存派生消息，单独退回内存队列，不写收件箱事件。
+    fn close_claims_before_step(
         &mut self,
         internal_steps: Vec<UserInput>,
+        claimed_ids: &[u64],
         outcome: RunOutcome,
     ) -> RunOutcome {
+        // 先退回未开批次：ReturnClaimed 后这些 id 回到 Queued，不会被下面的已开步结算命中。
         if self.flow.has_unopened_claim() {
             self.record(Event::Inbox(InboxEvent::ReturnClaimed));
         }
+        self.settle_opened_claims(claimed_ids, &outcome);
         self.inbox.return_steps_front(internal_steps);
         outcome
     }
@@ -970,7 +1004,7 @@ impl Agent {
             // 持久批次（主输入 + steer）由 ReturnClaimed 按模式退回，内存派生单独退回。
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(internal_steps, outcome);
+                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
             }
             let admission_inputs: Vec<String> = turn_text
                 .iter()
@@ -980,11 +1014,11 @@ impl Agent {
                 .collect();
             if let Err(reason) = self.admission.check(&admission_inputs) {
                 let outcome = RunOutcome::Blocked { reason };
-                return self.return_claimed(internal_steps, outcome);
+                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
             }
             if self.cancel.is_cancelled() {
                 let outcome = self.aborted(String::new());
-                return self.return_claimed(internal_steps, outcome);
+                return self.close_claims_before_step(internal_steps, &claimed_ids, outcome);
             }
 
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。第一步打开 drain
@@ -1004,28 +1038,11 @@ impl Agent {
 
             match exit {
                 StepExit::End(outcome) => {
-                    // 能走到 End 说明已过第一步开步；未开步的取消 / 准入拒绝走
-                    // return_claimed 提前返回，提交保持 Queued，不会到这里结算。
-                    // 同批主输入与全部 steer 用同一轮结果逐条结算，entry_seq 取入账时
-                    // EntryLinked 写进投影的关联（对齐 pi place 后随 run 结束再结算）。
-                    let settle = Self::settle_outcome(&outcome);
-                    let mut settled = Vec::new();
-                    for id in &claimed_ids {
-                        let Some(sub) = self.flow.submissions.get(id) else {
-                            continue;
-                        };
-                        if !matches!(sub.status, crate::inbox_flow::FlowStatus::Claimed { .. }) {
-                            continue;
-                        }
-                        settled.push(Event::Inbox(InboxEvent::Settled {
-                            id: *id,
-                            outcome: settle.clone(),
-                            entry_seq: sub.entry_seq,
-                        }));
-                    }
-                    if !settled.is_empty() {
-                        self.record_batch(settled);
-                    }
+                    // 能走到 End 说明本步已开步；未开步的取消 / 准入拒绝走
+                    // close_claims_before_step 提前返回（未开批次退回 Queued、更早开步
+                    // 批次结算），不会到这里。此处把仍 Claimed 的已开步提交用同一轮结果
+                    // 逐条结算，entry_seq 取 EntryLinked 写进投影的关联（pi place≠settle）。
+                    self.settle_opened_claims(&claimed_ids, &outcome);
                     return outcome;
                 }
                 StepExit::Continue(info) => {
