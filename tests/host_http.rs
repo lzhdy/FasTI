@@ -589,6 +589,33 @@ async fn malformed_header_field_lines_are_rejected() {
 }
 
 #[tokio::test]
+async fn malformed_request_line_is_rejected_instead_of_ignoring_extra_tokens() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let requests = [
+                "GET /v1/submissions/extra HTTP/1.1 ignored\r\nhost: local\r\nconnection: close\r\n\r\n",
+                "POS(T /v1/turns HTTP/1.1\r\nhost: local\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "GET /v1/submissions/missing-version\r\nhost: local\r\nconnection: close\r\n\r\n",
+            ];
+
+            for request in requests {
+                let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                sock.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                    .await
+                    .expect("服务器应返回 400 并关闭")
+                    .expect("读取畸形请求行响应失败");
+                let response = String::from_utf8_lossy(&raw);
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            }
+            assert_eq!(calls.get(), 0, "畸形请求行不得调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn invalid_source_is_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {

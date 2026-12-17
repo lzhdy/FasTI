@@ -823,6 +823,17 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
+    if parts.next().is_some() || !is_http_token(method) || raw_path.is_empty() || version.is_empty()
+    {
+        // RFC 9112 §3：允许按空白分词，但不能静默忽略第四段，也不能接受空方法 / 目标 / 版本。
+        return respond_json(
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("请求行必须恰好包含方法、请求目标和 HTTP 版本"),
+        )
+        .await;
+    }
     let http_11 = version == "HTTP/1.1";
     let path = raw_path.split('?').next().unwrap_or("");
     let raw_query = raw_path
