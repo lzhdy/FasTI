@@ -306,7 +306,7 @@ impl Agent {
     ///
     /// 启动恢复与 [`Agent::run`] 相同，随后直接消费收件箱投影中的 Queued；队列为空时
     /// 返回 [`RunOutcome::Completed`] 且不写任何提交 / 用户事件。已开步却被中断的提交
-    /// 仍按 [`Agent::restore_inbox_once`] 的既有语义补结算、不自动重放（可能已有副作用）。
+    /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
         self.begin_run();

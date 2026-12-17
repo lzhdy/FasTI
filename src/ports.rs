@@ -267,7 +267,7 @@ impl LoopSink for NoLoopSink {}
 ///
 /// 异步端口：真正的摘要通常是一次慢模型请求，内核在 `await` 期间让出执行权，
 /// 取消经 `cancel` 透传（对齐 pi 把压缩放在可等待的准备阶段、整轮携带 abort signal）。
-/// 压缩器只产出 `(截止序号, 摘要)`；何时落 [`Event::Compaction`](crate::Event::Compaction)、
+/// 压缩器只产出 `(截止序号, 摘要)`；何时落 [`Event::Compaction`]、
 /// 压缩返回后如何二次取插话，由 loop 固定，不在本 trait 内决定。
 #[async_trait::async_trait(?Send)]
 pub trait Compactor {

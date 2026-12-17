@@ -1,7 +1,7 @@
 //! 前台装配根：把“通讯录条目 + 模型 id + 凭证 + 传输”拼成可注册的 [`Model`]。
 //!
 //! 这是 pi 各 `providers/*.ts` 里 `createProvider({ baseUrl, auth, api })` 的对应物：
-//! - 线协议 / baseURL / env 候选来自 [`Catalog`]（机械提取自 pi，可审计）；
+//! - 线协议 / baseURL / env 候选来自 [`Catalog`](super::catalog::Catalog)（机械提取自 pi，可审计）；
 //! - 密钥由调用方给定（[`ProviderInfo::resolve_api_key`] 是 env 便利来源；OAuth / 云令牌
 //!   由外层或 [`super::auth`] / [`super::aws_auth`] 提供）；
 //! - 传输 `T` 可注入：生产用 [`super::ReqwestTransport`]，测试用脚本 / 录制传输。

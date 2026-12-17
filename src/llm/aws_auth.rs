@@ -1,7 +1,7 @@
 //! AWS 凭证与 SigV4 签名传输装饰器（Bedrock 等 AWS 协议的发送层）。
 //!
 //! 分层与 [`super::auth`] 一致：协议翻译员只拼请求 JSON，**取凭证与请求签名是传输横切关注点**。
-//! - 凭证来源：静态 AK/SK（[`StaticAwsCredentials`]）或 AWS 默认凭证链
+//! - 凭证来源：静态 AK/SK（[`StaticAwsCredentialProvider`]）或 AWS 默认凭证链
 //!   （[`DefaultChainCredentials`]：环境变量 / profile / SSO / 实例元数据，由官方
 //!   `aws-config` 提供，不手写）；
 //! - [`SigV4Transport`] 在每次发送前取凭证、用官方 `aws-sigv4` 计算 SigV4 头，

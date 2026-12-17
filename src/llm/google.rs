@@ -8,7 +8,7 @@
 //! - 流没有 `[DONE]` 哨兵，靠连接关闭 + 最后一帧 `finishReason` 收尾（由 driver 调 `finish`）。
 //!
 //! 缓存：Google 与 OpenAI 一样由服务端自动缓存，pi 请求侧也不发缓存开关 / 资源名，
-//! 只在 `usageMetadata.cachedContentTokenCount` 读命中量（见 [`parse_usage`]），因此三词
+//! 只在 `usageMetadata.cachedContentTokenCount` 读命中量（见 `parse_usage`），因此三词
 //! 不产生请求字段。Vertex 端点与鉴权见 `google_gateway`，动态令牌端口见 `auth`。
 
 use std::collections::BTreeMap;
