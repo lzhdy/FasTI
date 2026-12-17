@@ -210,21 +210,20 @@ async fn http_model_runs_real_read_file_tool_and_replays_journal() {
 }
 
 /// 第一次返回 HTTP 400 状态与 JSON 错误体，第二次返回正常最终答复。
-struct OverflowTransport {
+struct ErrorThenSuccessTransport {
     calls: AtomicUsize,
     bodies: Rc<RefCell<Vec<String>>>,
+    first_status: u16,
+    first_body: &'static [u8],
 }
 
 #[async_trait::async_trait(?Send)]
-impl HttpTransport for OverflowTransport {
+impl HttpTransport for ErrorThenSuccessTransport {
     async fn send(&self, request: WireRequest) -> Result<WireResponse, ModelError> {
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         self.bodies.borrow_mut().push(request.body);
         let (status, bytes) = if index == 0 {
-            (
-                400,
-                br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length exceeded"}}"#.to_vec(),
-            )
+            (self.first_status, self.first_body.to_vec())
         } else {
             (200, final_text_sse("压缩后回答"))
         };
@@ -269,9 +268,11 @@ impl Compactor for SummaryCompactor {
 #[tokio::test]
 async fn http_context_overflow_compacts_and_retries_once() {
     let bodies = Rc::new(RefCell::new(Vec::new()));
-    let transport = OverflowTransport {
+    let transport = ErrorThenSuccessTransport {
         calls: AtomicUsize::new(0),
         bodies: bodies.clone(),
+        first_status: 400,
+        first_body: br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"maximum context length exceeded"}}"#,
     };
     let compactions = Rc::new(Cell::new(0));
     let journal_path = unique_journal("overflow");
@@ -312,5 +313,50 @@ async fn http_context_overflow_compacts_and_retries_once() {
         "压缩事件必须落账"
     );
 
+    let _ = std::fs::remove_file(journal_path);
+}
+
+#[tokio::test]
+async fn longer_request_too_large_code_does_not_trigger_compaction() {
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let transport = ErrorThenSuccessTransport {
+        calls: AtomicUsize::new(0),
+        bodies: bodies.clone(),
+        first_status: 400,
+        first_body: br#"{"error":{"type":"invalid_request_error","code":"plugin_request_too_large","message":"plugin rejected request"}}"#,
+    };
+    let compactions = Rc::new(Cell::new(0));
+    let journal_path = unique_journal("not-overflow");
+
+    let mut agent = Agent::new(static_model(transport))
+        .compactor(Box::new(SummaryCompactor {
+            calls: compactions.clone(),
+        }))
+        .journal(&journal_path, "not-overflow-e2e")
+        .expect("打开账本");
+
+    let outcome = agent.run("普通输入").await;
+    assert!(
+        matches!(
+            outcome,
+            RunOutcome::Failed {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ),
+        "更长的插件错误码不应被识别为上下文超长：{outcome:?}"
+    );
+    assert_eq!(compactions.get(), 0, "不得触发上下文压缩");
+    assert_eq!(bodies.borrow().len(), 1, "不可重试错误不应自动重发");
+    assert!(
+        !agent
+            .ledger
+            .records()
+            .iter()
+            .any(|record| matches!(record.event, Event::Compaction { .. })),
+        "不得写入压缩事件"
+    );
+
+    drop(agent);
     let _ = std::fs::remove_file(journal_path);
 }
