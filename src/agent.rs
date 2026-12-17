@@ -1178,6 +1178,7 @@ impl Agent {
         let mut started = HashSet::new();
         let mut answered = HashSet::new();
         let mut open_turn: Option<u64> = None;
+        let mut max_turn = 0u64;
 
         for record in self.ledger.records() {
             match &record.event {
@@ -1196,10 +1197,26 @@ impl Agent {
                 Event::ToolResult { call_id, .. } => {
                     answered.insert(call_id.clone());
                 }
-                Event::TurnStarted { turn } => open_turn = Some(*turn),
-                Event::TurnEnded { .. } => open_turn = None,
+                Event::TurnStarted { turn } => {
+                    max_turn = max_turn.max(*turn);
+                    open_turn = Some(*turn);
+                }
+                Event::TurnEnded { turn, .. } => {
+                    max_turn = max_turn.max(*turn);
+                    open_turn = None;
+                }
                 _ => {}
             }
+        }
+
+        // turn 是同一会话日志内的序号，进程重开后不能从 0 重新编号，否则新轮会与
+        // 历史 TurnStarted/TurnEnded 撞号、让按 (turn,step) 的批次投影与恢复配对歧义。
+        // 续到账本已知最大值；重复恢复取 max 不回退，保持幂等。对齐 DSH 创建/恢复
+        // agent 时以 turnBoundaryOf(session).lastTurn 作为起始 turn
+        // （packages/core/agent-loop/src/index.ts:337，新轮 phase.turn+1 见 agent.ts:322，
+        // 参考源码 HEAD d87fa15）。
+        if max_turn > self.turn_no {
+            self.turn_no = max_turn;
         }
 
         for call_id in order {

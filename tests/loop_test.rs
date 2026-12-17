@@ -1548,6 +1548,57 @@ async fn withdraw_after_reopen_without_drive_restores_and_skips() {
 }
 
 #[tokio::test]
+async fn turn_numbers_continue_across_reopen_without_duplicate() {
+    let path = temp_journal("turn-seq");
+
+    {
+        let model = ScriptedModel::new(vec![Ok(final_reply("第一答"))]);
+        let mut first = Agent::new(Box::new(model))
+            .sleeper(Box::new(NoSleep))
+            .journal(&path, "tn-r1")
+            .unwrap();
+        assert_eq!(first.run("第一条").await, RunOutcome::Completed);
+        drop(first);
+    }
+
+    // 重开后续跑：turn 是同一会话日志内的序号，应从历史最大值续号而非归零重复。
+    let model = ScriptedModel::new(vec![Ok(final_reply("第二答"))]);
+    let mut reopened = Agent::new(Box::new(model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "tn-r2")
+        .unwrap();
+    assert_eq!(reopened.run("第二条").await, RunOutcome::Completed);
+
+    let started: Vec<u64> = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match r.event {
+            Event::TurnStarted { turn } => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        vec![1, 2],
+        "重开后 TurnStarted 不得与历史 turn 撞号"
+    );
+
+    let ended: Vec<u64> = reopened
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match r.event {
+            Event::TurnEnded { turn, .. } => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, vec![1, 2], "TurnEnded 应与 TurnStarted 按 turn 配对");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn cancel_after_claim_before_ledger_returns_turn_and_closes_aborted() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不该被调用"))]);
     let token = CancelToken::default();
