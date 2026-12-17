@@ -495,6 +495,11 @@ impl Agent {
         )
     }
 
+    /// 账本是否已因写盘 / flush / fsync 失败而停止接受追加。
+    pub(crate) fn storage_failed(&self) -> bool {
+        self.ledger.is_poisoned()
+    }
+
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
     /// 宿主收尾直接复用，不必再扫描全部控制事件重建同一状态。
     pub(crate) fn inbox_projection(&self) -> &InboxFlow {

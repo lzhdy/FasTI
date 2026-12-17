@@ -374,6 +374,11 @@ impl Ledger {
         Ok(seqs)
     }
 
+    /// 是否已有持久化步骤失败；毒化后本实例不得继续追加，需重开账本。
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
+    }
+
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
     pub fn next_seq(&self) -> u64 {
         self.next_seq

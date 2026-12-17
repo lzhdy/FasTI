@@ -34,6 +34,9 @@
 //! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
 //!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
+//! - 驱动观察到账本毒化后，新提交 / steer 与撤回返回 503；已发布状态 / events / SSE
+//!   读模型和 cancel 仍可用。故障位只在一次驱动结束后更新，检查前进入通道的请求仍可能
+//!   得到 202；没有健康检查、自动重开或宿主自动退出。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
@@ -50,7 +53,7 @@
 //!   无 key 的固定脚本模型示例见 `examples/host_http.rs`。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -470,6 +473,8 @@ pub struct HostHandle {
     cancel: CancelToken,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
+    /// 驱动观察到账本毒化后置位；只拒绝新的持久写入意图，不影响已发布读模型。
+    storage_failed: Arc<AtomicBool>,
     state: StateTable,
     replays: ReplayTable,
     changes: watch::Sender<u64>,
@@ -485,8 +490,10 @@ impl HostHandle {
     /// `http-<Unix 毫秒>-<计数>`，并在宿主状态表中原子预留一个未被已知提交占用的键。
     /// 这避免重启后计数归零 / 时钟回拨复用旧幂等键；不提供多宿主共享账本唯一性。
     ///
-    /// 输入先进入易失通道，见模块文档“诚实边界”。
-    pub fn submit(&self, mut turn: Turn) -> String {
+    /// 输入先进入易失通道，见模块文档“诚实边界”。若宿主已观察到账本毒化，
+    /// 返回 [`std::io::ErrorKind::Other`] 且不登记 accepted、不投递输入；调用方应重启宿主。
+    pub fn submit(&self, mut turn: Turn) -> std::io::Result<String> {
+        self.ensure_storage_writable()?;
         let request_id = match turn.request_id.take() {
             Some(id) => id,
             None => self.generated_id(),
@@ -504,22 +511,36 @@ impl HostHandle {
         // 空闲时 FollowUp 也会在本次 drain 作为新 turn 认领（不另造提交通道 / RPC 枚举）。
         self.bus.send(turn);
         self.wake.notify_one();
-        request_id
+        Ok(request_id)
     }
 
     /// 请求在内核下一个 turn 安全点撤回一条仍在排队的提交，并唤醒空闲驱动。
     ///
     /// 仅投递易失意图（复用 [`WithdrawHandle`]）：HTTP 202 不代表已写 `Withdrawn`，
     /// 消费时已非 Queued（已认领 / 已结算 / 未知 id）均不产生事件；可用 GET 轮询终态。
-    pub fn request_withdraw(&self, request_id: &str) {
+    /// 账本毒化后不再接受撤回意图，因为它已不可能被持久执行。
+    pub fn request_withdraw(&self, request_id: &str) -> std::io::Result<()> {
+        self.ensure_storage_writable()?;
         self.withdrawals.request_queued(request_id);
         self.wake.notify_one();
+        Ok(())
     }
 
     /// 请求在下一个安全点一次性撤回全部仍在排队的提交，并唤醒驱动。
-    pub fn request_withdraw_all(&self) {
+    pub fn request_withdraw_all(&self) -> std::io::Result<()> {
+        self.ensure_storage_writable()?;
         self.withdrawals.request_all_queued();
         self.wake.notify_one();
+        Ok(())
+    }
+
+    fn ensure_storage_writable(&self) -> std::io::Result<()> {
+        if self.storage_failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "账本此前持久化失败，需检查存储并重启宿主",
+            ));
+        }
+        Ok(())
     }
 
     /// 请求协作式中止当前正在执行的 turn（用户停止）。
@@ -581,6 +602,7 @@ impl Host {
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
+        let storage_failed = Arc::new(AtomicBool::new(false));
         let (changes, _) = watch::channel(0);
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
@@ -603,6 +625,7 @@ impl Host {
             cancel: agent.cancellation(),
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
+            storage_failed,
             state: state.clone(),
             replays: replays.clone(),
             changes,
@@ -655,6 +678,7 @@ impl Host {
         // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
         wake.notify_one();
         let driver_wake = wake.clone();
+        let storage_failed = handle.storage_failed.clone();
         tokio::task::spawn_local(async move {
             loop {
                 driver_wake.notified().await;
@@ -662,6 +686,10 @@ impl Host {
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
                 let _outcome = agent.run_pending().await;
+                // 只有账本毒化才关闭新写入；模型 / 取消导致的 Failed 不触发 503。
+                if agent.storage_failed() {
+                    storage_failed.store(true, Ordering::Release);
+                }
                 // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
                 // 崩溃补结算所需的历史也只针对这些 rid 按需构建。
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
@@ -1511,7 +1539,9 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         };
         // all=true 是批量超集；否则要求非空 request_id。
         if parsed.all.unwrap_or(false) {
-            handle.request_withdraw_all();
+            if handle.request_withdraw_all().is_err() {
+                return respond_storage_unavailable(head_request, &mut sock).await;
+            }
             return respond_json(
                 head_request,
                 &mut sock,
@@ -1535,7 +1565,9 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         };
-        handle.request_withdraw(&rid);
+        if handle.request_withdraw(&rid).is_err() {
+            return respond_storage_unavailable(head_request, &mut sock).await;
+        }
         return respond_json(
             head_request,
             &mut sock,
@@ -1662,7 +1694,10 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     }
 
-    let request_id = handle.submit(turn);
+    let request_id = match handle.submit(turn) {
+        Ok(request_id) => request_id,
+        Err(_) => return respond_storage_unavailable(head_request, &mut sock).await,
+    };
     let payload = serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
     respond_json(head_request, &mut sock, 202, "Accepted", &payload).await
 }
@@ -2451,6 +2486,17 @@ fn error_json(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
+async fn respond_storage_unavailable(head: bool, sock: &mut TcpStream) -> std::io::Result<()> {
+    respond_json(
+        head,
+        sock,
+        503,
+        "Service Unavailable",
+        &error_json("账本存储不可写，需检查磁盘并重启宿主"),
+    )
+    .await
+}
+
 async fn respond_json<W>(
     head: bool,
     sock: &mut W,
@@ -2533,6 +2579,17 @@ mod tests {
         ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
             unreachable!("只读发布测试不应调用模型")
         }
+    }
+
+    async fn raw_roundtrip(addr: std::net::SocketAddr, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("测试应能连接宿主");
+        stream.write_all(request).await.expect("测试请求应能写出");
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+            .await
+            .expect("宿主应在测试时限内响应")
+            .expect("测试响应应能读完");
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     fn submitted_pair() -> InboxFlow {
@@ -2767,6 +2824,83 @@ mod tests {
                     .unwrap();
                 let response = String::from_utf8_lossy(&response);
                 assert!(response.starts_with("HTTP/1.1 404"), "实际响应：{response}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn poisoned_ledger_makes_new_writes_503_but_keeps_last_read_model() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut agent = Agent::new(Box::new(UnusedModel));
+                agent
+                    .enqueue(Turn::new("queued").request_id("rid-storage"))
+                    .expect("测试提交应先成功");
+                // 首次驱动在 Claimed 前失败；UnusedModel 若被调用会直接 panic。
+                agent.ledger.fail_next_append_for_test();
+                let host = Host::new(agent).expect("启动投影应合法");
+                let handle = host.handle();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::task::spawn_local(host.serve(listener));
+
+                timeout(Duration::from_secs(2), async {
+                    while !handle.storage_failed.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("驱动应在写盘失败后发布存储故障位");
+
+                let body = r#"{"text":"new"}"#;
+                let request = format!(
+                    "POST /v1/turns HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let response = raw_roundtrip(addr, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "实际响应：{response}"
+                );
+
+                let body = r#"{"request_id":"rid-storage"}"#;
+                let request = format!(
+                    "POST /v1/withdraw HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let response = raw_roundtrip(addr, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "撤回也必须拒绝：{response}"
+                );
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"GET /v1/submissions/rid-storage HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    response.starts_with("HTTP/1.1 200 OK"),
+                    "最后已持久的读模型仍应可查：{response}"
+                );
+                assert!(response.contains("\"status\":\"queued\""), "实际响应：{response}");
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"POST /v1/cancel HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    response.starts_with("HTTP/1.1 202 Accepted"),
+                    "取消信号不应被存储故障位拦截：{response}"
+                );
+
+                let error = handle
+                    .submit(Turn::new("blocked").request_id("must-not-register"))
+                    .expect_err("故障后的直接库提交也必须失败");
+                assert_eq!(error.kind(), std::io::ErrorKind::Other);
+                assert!(!handle.state.lock().expect("状态锁中毒").contains_key("must-not-register"));
             })
             .await;
     }
