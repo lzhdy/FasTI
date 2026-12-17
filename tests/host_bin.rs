@@ -277,20 +277,38 @@ fn request_json(
     (status, json)
 }
 
-fn wait_answered(port: u16, request_id: &str) -> serde_json::Value {
+fn wait_for_status(port: u16, request_id: &str, expected: &str) -> serde_json::Value {
     let path = format!("/v1/submissions/{request_id}");
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = None;
     while Instant::now() < deadline {
         let (status, body) = request_json(port, "GET", &path, None);
         assert_eq!(status, 200, "{body}");
-        if body["status"] == "answered" {
+        if body["status"] == expected {
             return body;
         }
         last = Some(body);
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("等待 answered 超时：{last:?}");
+    panic!("等待 {expected} 超时：{last:?}");
+}
+
+fn wait_answered(port: u16, request_id: &str) -> serde_json::Value {
+    wait_for_status(port, request_id, "answered")
+}
+
+fn wait_model_requests(model: &MockModel, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if model.request_count() == expected {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "等待模型请求数 {expected} 超时，实际 {}",
+        model.request_count()
+    );
 }
 
 #[test]
@@ -361,6 +379,64 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
     restarted.stop();
     drop(host);
     drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
+    let unique = format!(
+        "fasti_host_queued_restart_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+
+    // 模拟上一进程已把 Submitted fsync、但尚未认领就退出的现场。直接写同一公开
+    // JSONL 事件格式，避免依赖“阻塞模型时第二条 POST 尚未落账”的时序。
+    let mut ledger = fasthi_loop::Ledger::open(&journal, "test-seed").unwrap();
+    let mut draft = fasthi_loop::store::NewSubmission::user_text(
+        "queued-restart-second",
+        "must-survive-restart",
+    );
+    draft.input.flow_id = Some(0);
+    ledger.append(fasthi_loop::Event::Inbox(
+        fasthi_loop::inbox_flow::InboxEvent::Submitted { id: 0, draft },
+    ));
+    drop(ledger);
+
+    let model = MockModel::start();
+    let (mut host, port) = HostProcess::start(&journal, model.port);
+
+    // 不发送任何新 POST：新进程启动时应从 JSONL fold 出 Queued 并主动排空。
+    let answered = wait_answered(port, "queued-restart-second");
+    assert_eq!(answered["result"], "restart-ok");
+    assert!(answered["entry_seq"].as_u64().is_some());
+    wait_model_requests(&model, 1);
+
+    let (status, events) = request_json(
+        port,
+        "GET",
+        "/v1/submissions/queued-restart-second/events",
+        None,
+    );
+    assert_eq!(status, 200, "{events}");
+    let user_events: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "user")
+        .collect();
+    assert_eq!(user_events.len(), 1, "启动续跑不得重复写入 User：{events}");
+    assert_eq!(user_events[0]["text"], "must-survive-restart");
+
+    host.stop();
+    drop(host);
     drop(model);
     let _ = std::fs::remove_dir_all(dir);
 }
