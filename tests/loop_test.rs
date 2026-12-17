@@ -2160,3 +2160,82 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    let path = temp_journal("opened-no-link");
+    let old_id: u64;
+
+    // 崩溃窗口：StepOpened 与 User 已落账，但 EntryLinked 尚未追加（两次 fsync 之间），
+    // 也没有 Settled / TurnEnded。恢复不得因缺少关联序号而报错或重放该 User。
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        let id = agent.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), "关联前崩溃");
+        draft.input.flow_id = Some(id);
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        agent.ledger.append(Event::TurnStarted { turn: 1 });
+        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        agent.ledger.append(Event::User("关联前崩溃".to_string()));
+        old_id = id;
+    }
+
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![Ok(final_reply("答新"))])))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "recovery")
+        .unwrap();
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
+
+    let settled: Vec<_> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::Inbox(InboxEvent::Settled {
+                id,
+                outcome,
+                entry_seq,
+            }) if *id == old_id => Some((outcome.clone(), *entry_seq)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled.len(),
+        1,
+        "缺关联的已开步提交也应补一条结算: {settled:?}"
+    );
+    assert!(
+        matches!(&settled[0].0, SettleOutcome::Unanswered { reason } if reason == "interrupted"),
+        "实际结算: {:?}",
+        settled[0].0
+    );
+    assert_eq!(settled[0].1, None, "没有 EntryLinked 时不得编造关联序号");
+
+    let user_texts: Vec<_> = agent
+        .ledger
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            Event::User(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["关联前崩溃", "新任务"],
+        "旧 User 保留且不重复入账"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
