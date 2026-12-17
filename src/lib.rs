@@ -12,6 +12,7 @@
 //! 依赖指向内核；内核不依赖任何具体厂商传输。
 
 pub mod agent;
+pub mod host;
 pub mod inbox;
 pub mod inbox_flow;
 pub mod ledger;
@@ -24,6 +25,7 @@ pub mod tools;
 pub mod types;
 
 pub use agent::{Agent, RunOutcome, SteerHandle, Turn, WithdrawHandle};
+pub use host::{Host, HostHandle};
 pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
 pub use llm::Assembler;
