@@ -258,6 +258,23 @@ fn sse_json_events(raw: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+async fn raw_http_get(port: u16, target: &str, extra_headers: &str) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "GET {target} HTTP/1.1\r\n\
+         host: local\r\n\
+         connection: close\r\n\
+         {extra_headers}\r\n"
+    );
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+        .await
+        .expect("HTTP 响应应结束")
+        .expect("读取 HTTP 响应失败");
+    String::from_utf8(raw).expect("HTTP 响应应为 UTF-8")
+}
+
 async fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!(
@@ -1281,6 +1298,58 @@ async fn sse_sends_comment_heartbeat_while_turn_is_still_running() {
                 .expect("读取 SSE 结束失败");
             let text = String::from_utf8_lossy(&raw);
             assert!(text.contains("event: done"), "{text}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sse_uses_last_event_id_header_when_after_seq_is_absent() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"重连","request_id":"sse-last-event-id"}"#,
+            )
+            .await;
+            assert_eq!(status, 202);
+
+            let first = raw_http_get(
+                port,
+                "/v1/submissions/sse-last-event-id/stream?after_seq=0",
+                "",
+            )
+            .await;
+            assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+            let resume_after = first
+                .lines()
+                .filter_map(|line| line.strip_prefix("id: "))
+                .map(|id| id.parse::<u64>().expect("SSE id 应为账本序号"))
+                .max()
+                .expect("首轮 SSE 应有账本事件 id");
+
+            let reconnected = raw_http_get(
+                port,
+                "/v1/submissions/sse-last-event-id/stream",
+                &format!("last-event-id: {resume_after}\r\n"),
+            )
+            .await;
+            assert!(reconnected.starts_with("HTTP/1.1 200"), "{reconnected}");
+            assert!(
+                !reconnected.contains("event: ledger"),
+                "Last-Event-ID 之后的旧账本事件不应重放：{reconnected}"
+            );
+            assert!(reconnected.contains("event: done"), "{reconnected}");
+
+            let invalid = raw_http_get(
+                port,
+                "/v1/submissions/sse-last-event-id/stream",
+                "Last-Event-ID: not-a-seq\r\n",
+            )
+            .await;
+            assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
+            assert!(invalid.contains("Last-Event-ID"), "{invalid}");
         })
         .await;
 }

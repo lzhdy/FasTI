@@ -21,7 +21,9 @@
 //!
 //! 路由：`POST /v1/turns`（提交 / steer）、`GET /v1/submissions/:request_id`（状态快照）、
 //! `GET /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
-//! 历史重放，支持 `after_seq` / `limit` 递增分页）、`POST /v1/withdraw`（撤回排队）、
+//! 历史重放，支持 `after_seq` / `limit` 递增分页）、
+//! `GET /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
+//! `Last-Event-ID` 作为排他账本游标）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
@@ -743,10 +745,13 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .unwrap_or("");
 
     let mut content_length = 0usize;
+    let mut last_event_id = None;
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("last-event-id") {
+                last_event_id = Some(value.trim().to_string());
             }
         }
     }
@@ -795,7 +800,14 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                     .await;
                 }
             };
-            return stream_submission_events(&mut sock, &handle, &rid, raw_query).await;
+            return stream_submission_events(
+                &mut sock,
+                &handle,
+                &rid,
+                raw_query,
+                last_event_id.as_deref(),
+            )
+            .await;
         }
         let events_path = rest
             .strip_suffix("/events")
@@ -1023,7 +1035,7 @@ struct EventsQuery {
 }
 
 impl EventsQuery {
-    fn parse(raw: &str) -> Result<Self, String> {
+    fn parse(raw: &str, last_event_id: Option<&str>) -> Result<Self, String> {
         let mut after_seq = None;
         let mut limit = None;
         for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
@@ -1055,8 +1067,19 @@ impl EventsQuery {
                 _ => {}
             }
         }
+        let after_seq = match after_seq {
+            Some(seq) => seq,
+            None => last_event_id
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "Last-Event-ID 必须是非负账本序号".to_string())
+                })
+                .transpose()?
+                .unwrap_or(0),
+        };
         Ok(Self {
-            after_seq: after_seq.unwrap_or(0),
+            after_seq,
             limit: limit.unwrap_or(200),
         })
     }
@@ -1076,7 +1099,7 @@ async fn get_submission_events(
     if !known {
         return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
     }
-    let query = match EventsQuery::parse(raw_query) {
+    let query = match EventsQuery::parse(raw_query, None) {
         Ok(query) => query,
         Err(message) => {
             return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
@@ -1104,6 +1127,7 @@ async fn stream_submission_events(
     handle: &HostHandle,
     request_id: &str,
     raw_query: &str,
+    last_event_id: Option<&str>,
 ) -> std::io::Result<()> {
     let known = handle
         .state
@@ -1113,7 +1137,7 @@ async fn stream_submission_events(
     if !known {
         return respond_json(sock, 404, "Not Found", &error_json("未知 request_id")).await;
     }
-    let query = match EventsQuery::parse(raw_query) {
+    let query = match EventsQuery::parse(raw_query, last_event_id) {
         Ok(query) => query,
         Err(message) => {
             return respond_json(sock, 400, "Bad Request", &error_json(&message)).await;
