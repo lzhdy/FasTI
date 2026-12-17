@@ -202,6 +202,7 @@ impl Ledger {
         let lock = Self::acquire_lock(path)?;
         let mut records = Vec::new();
         let mut next_seq = 0u64;
+        let mut previous_seq = None;
 
         if path.exists() {
             let bytes = fs::read(path)?;
@@ -231,7 +232,27 @@ impl Ledger {
                         format!("{} 第 {} 行无法解析：{e}", path.display(), idx + 1),
                     )
                 })?;
-                next_seq = next_seq.max(line.seq + 1);
+                if let Some(previous) = previous_seq {
+                    if line.seq <= previous {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "{} 第 {} 行序号 {} 未严格大于上一行 {previous}",
+                                path.display(),
+                                idx + 1,
+                                line.seq
+                            ),
+                        ));
+                    }
+                }
+                let successor = line.seq.checked_add(1).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{} 第 {} 行序号已达 u64 上限", path.display(), idx + 1),
+                    )
+                })?;
+                previous_seq = Some(line.seq);
+                next_seq = next_seq.max(successor);
                 records.push(Record {
                     seq: line.seq,
                     event: line.event,
@@ -696,6 +717,33 @@ mod tests {
         assert_eq!(reopened.next_seq(), 0);
         drop(reopened);
 
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn reopened_journal_rejects_non_increasing_sequence() {
+        let path = temp_journal("duplicate-seq");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("一".into()));
+            ledger.append(Event::User("二".into()));
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let first: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        second["seq"] = first["seq"].clone();
+        lines[1] = serde_json::to_string(&second).unwrap();
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let error = Ledger::open(&path, "recovery").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("严格大于"), "{error}");
+
+        let _ = fs::remove_file(&path);
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
         let _ = fs::remove_file(lock_path);
