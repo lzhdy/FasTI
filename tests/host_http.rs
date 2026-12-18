@@ -2287,3 +2287,185 @@ async fn submission_index_pages_persisted_ids_and_supports_head_and_validation()
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn global_events_page_across_turns_with_turn_ids_and_validation() {
+    LocalSet::new()
+        .run_until(async {
+            let unique = format!(
+                "fasti_host_global_events_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir(&dir).unwrap();
+            let journal = dir.join("journal.jsonl");
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }))
+            .journal(&journal, "test-global-events")
+            .unwrap();
+            let host = Host::new(agent).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            for rid in ["global-a", "global-b"] {
+                let (status, body) = post_json(
+                    port,
+                    "/v1/turns",
+                    &format!(r#"{{"text":"{rid}","request_id":"{rid}","source":"voice","audience":{{"persona":"{rid}"}}}}"#),
+                )
+                .await;
+                assert_eq!(status, 202, "{body}");
+                wait_status(port, rid, "answered").await;
+            }
+
+            let (status, first_body) = get_json(port, "/v1/events?limit=2").await;
+            assert_eq!(status, 200, "{first_body}");
+            let first: Value = serde_json::from_str(&first_body).unwrap();
+            let first_items = first["events"].as_array().unwrap();
+            assert_eq!(first_items.len(), 2);
+            assert!(first_items.iter().all(|event| event["turn"] == 1));
+            assert_eq!(first["has_more"], true);
+            let first_cursor = first["next_after_seq"].as_u64().unwrap();
+
+            let mut all = first_items.clone();
+            let mut cursor = first_cursor;
+            for _ in 0..20 {
+                let (status, body) = get_json(
+                    port,
+                    &format!("/v1/events?after_seq={cursor}&limit=2"),
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                let page: Value = serde_json::from_str(&body).unwrap();
+                let items = page["events"].as_array().unwrap();
+                assert!(items.len() <= 2);
+                all.extend(items.iter().cloned());
+                cursor = page["next_after_seq"].as_u64().unwrap();
+                if !page["has_more"].as_bool().unwrap() {
+                    break;
+                }
+            }
+
+            let seqs: Vec<u64> = all
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .collect();
+            assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+            let user_turns: Vec<(String, u64)> = all
+                .iter()
+                .filter(|event| event["type"] == "user")
+                .map(|event| {
+                    (
+                        event["text"].as_str().unwrap().to_string(),
+                        event["turn"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert!(user_turns.contains(&("global-a".to_string(), 1)));
+            assert!(user_turns.contains(&("global-b".to_string(), 2)));
+            for event in all.iter().filter(|event| event["type"] == "user") {
+                let rid = event["text"].as_str().unwrap();
+                assert_eq!(event["request_id"], rid, "{event}");
+                assert_eq!(event["source"], "voice", "{event}");
+                assert_eq!(event["mode"], "follow_up", "{event}");
+                assert_eq!(event["audience"]["persona"], rid, "{event}");
+            }
+
+            let (status, empty_body) = get_json(
+                port,
+                &format!("/v1/events?after_seq={cursor}&limit=2"),
+            )
+            .await;
+            assert_eq!(status, 200, "{empty_body}");
+            let empty: Value = serde_json::from_str(&empty_body).unwrap();
+            assert_eq!(empty["events"].as_array().unwrap().len(), 0);
+            assert_eq!(empty["next_after_seq"], cursor);
+            assert_eq!(empty["has_more"], false);
+
+            for target in [
+                "/v1/events?after_seq=-1",
+                "/v1/events?after_seq",
+                "/v1/events?after_seq=1&after_seq=2",
+                "/v1/events?limit=0",
+                "/v1/events?limit=1001",
+                "/v1/events?limit=1&limit=2",
+            ] {
+                let (status, body) = get_json(port, target).await;
+                assert_eq!(status, 400, "{target} 应返回 400：{body}");
+            }
+
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/events?limit=2 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (head_headers, head_body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(head_headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(head_body.is_empty());
+            let content_length = head_headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            assert_eq!(content_length, first_body.len());
+
+            let post = raw_http_request(
+                port,
+                "POST /v1/events HTTP/1.1\r\nhost: local\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(post.starts_with("HTTP/1.1 405 "));
+            assert!(
+                post.lines()
+                    .any(|line| line.eq_ignore_ascii_case("allow: GET, HEAD"))
+            );
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("宿主应及时停止")
+                .expect("serve 任务不应 panic")
+                .expect("serve 不应返回 listener 错误");
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }))
+            .journal(&journal, "test-global-events")
+            .unwrap();
+            let restored_port = spawn_agent(agent).await;
+            let (status, restored_body) = get_json(
+                restored_port,
+                "/v1/events?limit=1000",
+            )
+            .await;
+            assert_eq!(status, 200, "{restored_body}");
+            let restored: Value = serde_json::from_str(&restored_body).unwrap();
+            let restored_users: Vec<&Value> = restored["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["type"] == "user")
+                .collect();
+            assert_eq!(restored_users.len(), 2, "{restored_body}");
+            for event in restored_users {
+                let rid = event["text"].as_str().unwrap();
+                assert_eq!(event["request_id"], rid);
+                assert_eq!(event["source"], "voice");
+                assert_eq!(event["audience"]["persona"], rid);
+                assert!(event["turn"].as_u64().is_some());
+            }
+            assert_eq!(calls.get(), 2, "已完成 turn 不应在重开后重跑");
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .await;
+}

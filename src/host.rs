@@ -20,6 +20,7 @@
 //! 工具调用流与工具执行进度。
 //!
 //! 路由：`GET|HEAD /v1/ready`（仅供就绪探针查看存储写能力）、
+//! `GET|HEAD /v1/events`（跨 turn 可见账本事件的有界内存分页，支持 `after_seq` / `limit`）、
 //! `POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions`（已落账提交的有界状态索引，
 //! 支持 `after_id` / `limit`）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
@@ -74,7 +75,7 @@ use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
-use crate::ledger::{Event, TurnHistory};
+use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 
@@ -82,6 +83,8 @@ use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
 /// request_id → 所属 turn 的结构化事件读模型；同一 turn 的提交共享事件日志。
 type ReplayTable = Arc<Mutex<HashMap<String, ReplaySnapshot>>>;
+/// User 账本序号 → 已关联提交；全局时间线据此标注输入身份，不把共享助手事件硬归给单 rid。
+type EntryTable = Arc<Mutex<HashMap<u64, FlowSubmission>>>;
 /// 本次驱动后仍需对账的提交 id；启动首屏不使用该集合。
 type DirtyTable = Arc<Mutex<HashSet<u64>>>;
 type SharedEvents = Arc<Mutex<Vec<serde_json::Value>>>;
@@ -178,16 +181,7 @@ impl ReplaySnapshot {
         // 不再为每次 GET 解析并过滤整轮 JSON。
         let (visible, next_after_seq, has_more) = {
             let events = self.events.lock().expect("宿主事件锁中毒");
-            let start = first_event_after(&events, query.after_seq);
-            let remaining = events.len() - start;
-            let take = remaining.min(query.limit);
-            let visible = events[start..start + take].to_vec();
-            let has_more = remaining > take;
-            let next_after_seq = visible
-                .last()
-                .and_then(|event| event["seq"].as_u64())
-                .unwrap_or(query.after_seq.unwrap_or(0));
-            (visible, next_after_seq, has_more)
+            select_event_page(&events, query)
         };
         replay_page_json(
             &self.sub.request_id,
@@ -206,6 +200,9 @@ impl ReplaySnapshot {
 struct HostStatusSink {
     state: StateTable,
     replays: ReplayTable,
+    /// 跨 turn 的可见账本事件，供 `/v1/events` 按全局 seq 轮询。
+    global_events: SharedEvents,
+    entries: EntryTable,
     dirty: DirtyTable,
     /// 账本 / 读模型变化的合并通知；SSE 连接收到后自行按 rid 取增量。
     changes: watch::Sender<u64>,
@@ -217,6 +214,8 @@ struct HostStatusSink {
     /// 当前 turn 已认领且尚未清理的提交；含后续步边界加入的 steer。
     active: HashMap<u64, FlowSubmission>,
     live_turn: Option<u64>,
+    /// 最近开始的 turn；崩溃恢复追加尾部事实时没有新的 TurnStarted，仍需标注归属。
+    last_turn: Option<u64>,
     /// 当前 turn 所有活动 rid 共享的可见事件日志。
     live_events: Option<SharedEvents>,
 }
@@ -249,6 +248,7 @@ impl LoopSink for HostStatusSink {
     fn on_inbox_changed(&mut self, flow: &InboxFlow, changed_ids: &[u64]) {
         let mut table = self.state.lock().expect("宿主状态锁中毒");
         let mut replay_table = self.replays.lock().expect("宿主重放锁中毒");
+        let mut entries = self.entries.lock().expect("宿主输入索引锁中毒");
         self.dirty
             .lock()
             .expect("宿主脏 id 锁中毒")
@@ -257,6 +257,9 @@ impl LoopSink for HostStatusSink {
             let Some(sub) = flow.submissions.get(id) else {
                 continue;
             };
+            if let Some(seq) = sub.entry_seq {
+                entries.insert(seq, sub.clone());
+            }
             // events 响应也带提交状态；同步已有快照的元数据，避免收尾仅因
             // 状态滞后而把整段历史判定为“需要重建”。
             if let Some(snapshot) = replay_table.get_mut(&sub.request_id) {
@@ -383,12 +386,25 @@ impl LoopSink for HostStatusSink {
         self.notify_changes();
         if let Event::TurnStarted { turn } = event {
             self.live_turn = Some(*turn);
+            self.last_turn = Some(*turn);
             self.live_events = Some(Arc::new(Mutex::new(Vec::new())));
+        }
+        let visible = replay_event(*seq, event);
+        if let Some(event) = &visible {
+            if let Some(turn) = self.last_turn {
+                let mut global_event = event.clone();
+                if let Some(object) = global_event.as_object_mut() {
+                    object.insert("turn".to_string(), serde_json::json!(turn));
+                }
+                self.global_events
+                    .lock()
+                    .expect("宿主全局事件锁中毒")
+                    .push(global_event);
+            }
         }
         let Some(turn) = self.live_turn else {
             return;
         };
-        let visible = replay_event(*seq, event);
         if let Some(event) = &visible {
             if let Some(events) = &self.live_events {
                 events.lock().expect("宿主事件锁中毒").push(event.clone());
@@ -493,6 +509,8 @@ pub struct HostHandle {
     storage_failed: Arc<AtomicBool>,
     state: StateTable,
     replays: ReplayTable,
+    global_events: SharedEvents,
+    entries: EntryTable,
     changes: watch::Sender<u64>,
     deltas: broadcast::Sender<LiveModelDelta>,
     tool_progress: broadcast::Sender<LiveToolProgress>,
@@ -686,6 +704,26 @@ impl Host {
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
+        let last_turn =
+            agent
+                .ledger
+                .records()
+                .iter()
+                .rev()
+                .find_map(|record| match &record.event {
+                    Event::TurnStarted { turn } => Some(*turn),
+                    _ => None,
+                });
+        let global_events = Arc::new(Mutex::new(global_events_from_records(
+            agent.ledger.records(),
+        )));
+        let entries: EntryTable = Arc::new(Mutex::new(
+            startup_flow
+                .submissions
+                .values()
+                .filter_map(|sub| sub.entry_seq.map(|seq| (seq, sub.clone())))
+                .collect(),
+        ));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         let storage_failed = agent.ledger.storage_failure_flag();
         let (changes, _) = watch::channel(0);
@@ -698,6 +736,8 @@ impl Host {
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
+            global_events: global_events.clone(),
+            entries: entries.clone(),
             dirty: dirty.clone(),
             changes: changes.clone(),
             deltas: deltas.clone(),
@@ -705,6 +745,7 @@ impl Host {
             tool_calls: tool_calls.clone(),
             active: HashMap::new(),
             live_turn: None,
+            last_turn,
             live_events: None,
         }));
         let handle = HostHandle {
@@ -721,6 +762,8 @@ impl Host {
             storage_failed,
             state: state.clone(),
             replays: replays.clone(),
+            global_events,
+            entries,
             changes,
             deltas,
             tool_progress,
@@ -1632,6 +1675,19 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         return respond_json(head_request, &mut sock, status, reason, body).await;
     }
 
+    if path == "/v1/events" {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        return get_global_events(&mut sock, &handle, raw_query, head_request).await;
+    }
+
     if path == "/v1/submissions" {
         if method != "GET" && method != "HEAD" {
             return respond_method_not_allowed(
@@ -2107,6 +2163,53 @@ impl EventsQuery {
         };
         Ok(Self { after_seq, limit })
     }
+}
+
+async fn get_global_events(
+    sock: &mut TcpStream,
+    handle: &HostHandle,
+    raw_query: &str,
+    head: bool,
+) -> std::io::Result<()> {
+    let query = match EventsQuery::parse(raw_query, None) {
+        Ok(query) => query,
+        Err(message) => {
+            return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
+        }
+    };
+    let (mut visible, next_after_seq, has_more) = {
+        let events = handle.global_events.lock().expect("宿主全局事件锁中毒");
+        select_event_page(&events, query)
+    };
+    {
+        let entries = handle.entries.lock().expect("宿主输入索引锁中毒");
+        for event in &mut visible {
+            if event["type"] != "user" {
+                continue;
+            }
+            let Some(seq) = event["seq"].as_u64() else {
+                continue;
+            };
+            let Some(sub) = entries.get(&seq) else {
+                continue;
+            };
+            let Some(object) = event.as_object_mut() else {
+                continue;
+            };
+            object.insert("request_id".to_string(), serde_json::json!(sub.request_id));
+            object.insert(
+                "source".to_string(),
+                serde_json::json!(source_name(sub.draft.source)),
+            );
+            object.insert(
+                "mode".to_string(),
+                serde_json::json!(mode_name(sub.draft.mode)),
+            );
+            object.insert("audience".to_string(), audience_json(&sub.draft.audience));
+        }
+    }
+    let body = global_replay_page_json(visible, query, next_after_seq, has_more);
+    respond_json(head, sock, 200, "OK", &body).await
 }
 
 async fn get_submission_events(
@@ -2611,6 +2714,26 @@ fn publish_submission(
     }
 }
 
+/// 启动时构造跨 turn 时间线。`TurnStarted` 本身与 Inbox 控制事件不进入 UI，
+/// 但它会更新后续可见事件的 turn 归属。
+fn global_events_from_records(records: &[Record]) -> Vec<serde_json::Value> {
+    let mut turn = None;
+    let mut events = Vec::new();
+    for record in records {
+        if let Event::TurnStarted { turn: started } = &record.event {
+            turn = Some(*started);
+        }
+        let Some(mut event) = replay_event(record.seq, &record.event) else {
+            continue;
+        };
+        if let (Some(turn), Some(object)) = (turn, event.as_object_mut()) {
+            object.insert("turn".to_string(), serde_json::json!(turn));
+        }
+        events.push(event);
+    }
+    events
+}
+
 /// 把一条原始账本事实投影成稳定、精简的 UI 事件；不暴露系统上下文、Inbox 控制事件、
 /// 思考签名 / reasoning 或厂商私有 replay 数据。工具链路统一使用 `call_id`。
 fn replay_event(seq: u64, event: &Event) -> Option<serde_json::Value> {
@@ -2680,6 +2803,22 @@ fn empty_replay_page_json(request_id: &str, query: EventsQuery) -> String {
     )
 }
 
+fn select_event_page(
+    events: &[serde_json::Value],
+    query: EventsQuery,
+) -> (Vec<serde_json::Value>, u64, bool) {
+    let start = first_event_after(events, query.after_seq);
+    let remaining = events.len() - start;
+    let take = remaining.min(query.limit);
+    let visible = events[start..start + take].to_vec();
+    let has_more = remaining > take;
+    let next_after_seq = visible
+        .last()
+        .and_then(|event| event["seq"].as_u64())
+        .unwrap_or(query.after_seq.unwrap_or(0));
+    (visible, next_after_seq, has_more)
+}
+
 fn replay_page_json(
     request_id: &str,
     turn: Option<u64>,
@@ -2696,6 +2835,22 @@ fn replay_page_json(
         "source": sub.map(|sub| source_name(sub.draft.source)),
         "mode": sub.map(|sub| mode_name(sub.draft.mode)),
         "audience": sub.map(|sub| audience_json(&sub.draft.audience)),
+        "events": events,
+        "after_seq": query.after_seq.unwrap_or(0),
+        "next_after_seq": next_after_seq,
+        "has_more": has_more,
+        "limit": query.limit,
+    })
+    .to_string()
+}
+
+fn global_replay_page_json(
+    events: Vec<serde_json::Value>,
+    query: EventsQuery,
+    next_after_seq: u64,
+    has_more: bool,
+) -> String {
+    serde_json::json!({
         "events": events,
         "after_seq": query.after_seq.unwrap_or(0),
         "next_after_seq": next_after_seq,
@@ -2954,6 +3109,34 @@ mod tests {
     }
 
     #[test]
+    fn global_event_restore_tracks_turns_and_skips_control_records() {
+        let records = vec![
+            Record {
+                seq: 0,
+                event: Event::TurnStarted { turn: 1 },
+            },
+            Record {
+                seq: 1,
+                event: Event::User("第一轮".into()),
+            },
+            Record {
+                seq: 2,
+                event: Event::TurnStarted { turn: 2 },
+            },
+            Record {
+                seq: 3,
+                event: Event::User("第二轮".into()),
+            },
+        ];
+        let events = global_events_from_records(&records);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[0]["turn"], 1);
+        assert_eq!(events[1]["seq"], 3);
+        assert_eq!(events[1]["turn"], 2);
+    }
+
+    #[test]
     fn default_event_page_includes_seq_zero_but_explicit_zero_cursor_is_exclusive() {
         let flow = submitted_pair();
         let snapshot = ReplaySnapshot {
@@ -3068,6 +3251,8 @@ mod tests {
         let mut sink = HostStatusSink {
             state: state.clone(),
             replays: Arc::new(Mutex::new(HashMap::new())),
+            global_events: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(HashMap::new())),
             dirty: dirty.clone(),
             changes,
             deltas,
@@ -3075,6 +3260,7 @@ mod tests {
             tool_calls,
             active: HashMap::new(),
             live_turn: None,
+            last_turn: None,
             live_events: None,
         };
 
