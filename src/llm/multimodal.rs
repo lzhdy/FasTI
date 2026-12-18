@@ -29,7 +29,9 @@ pub fn openai_chat_content(text: &str, images: &[ImagePart]) -> Value {
 /// OpenAI Responses 的 user `content` 块：`input_text` + `input_image`。
 pub fn responses_content(text: &str, images: &[ImagePart]) -> Vec<Value> {
     let mut content = Vec::with_capacity(images.len() + 1);
-    content.push(json!({"type": "input_text", "text": text}));
+    if !text.is_empty() || images.is_empty() {
+        content.push(json!({"type": "input_text", "text": text}));
+    }
     for image in images {
         content.push(json!({
             "type": "input_image",
@@ -51,7 +53,9 @@ pub fn responses_user_message(text: &str, images: &[ImagePart]) -> Value {
 /// Anthropic Messages 内容块：`text` + base64 `image.source`。
 pub fn anthropic_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(images.len() + 1);
-    blocks.push(json!({"type": "text", "text": text}));
+    if !text.is_empty() || images.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
     for image in images {
         blocks.push(json!({
             "type": "image",
@@ -68,7 +72,9 @@ pub fn anthropic_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
 /// Google Gemini `parts`：`text` + `inlineData`（camelCase 线格式）。
 pub fn google_parts(text: &str, images: &[ImagePart]) -> Vec<Value> {
     let mut parts = Vec::with_capacity(images.len() + 1);
-    parts.push(json!({"text": text}));
+    if !text.is_empty() || images.is_empty() {
+        parts.push(json!({"text": text}));
+    }
     for image in images {
         parts.push(json!({
             "inlineData": {
@@ -115,10 +121,12 @@ fn bedrock_format(mime_type: &str) -> Option<&'static str> {
 
 /// Bedrock Converse `content` 块：`{text}` 与
 /// `{image:{format, source:{bytes}}}`。不在白名单内的 MIME 无法作为 Bedrock 图片枚举，
-/// 跳过该图片而不是臆造格式（当前无外层附件入口，此分支仅在直接构造时可达）。
+/// 跳过该图片而不是臆造格式。
 pub fn bedrock_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(images.len() + 1);
-    blocks.push(json!({"text": text}));
+    if !text.is_empty() || images.is_empty() {
+        blocks.push(json!({"text": text}));
+    }
     for image in images {
         if let Some(format) = bedrock_format(&image.mime_type) {
             blocks.push(json!({
@@ -211,5 +219,28 @@ mod tests {
         // 不支持的格式不生成 image 块。
         let only_unknown = bedrock_blocks("t", &[ImagePart::new("x", "image/bmp")]);
         assert_eq!(only_unknown.len(), 1);
+    }
+
+    #[test]
+    fn image_only_messages_omit_empty_text_blocks() {
+        let image = img();
+        assert_eq!(
+            openai_chat_content("", std::slice::from_ref(&image))[0]["type"],
+            "image_url"
+        );
+        assert_eq!(responses_content("", std::slice::from_ref(&image)).len(), 1);
+        assert_eq!(anthropic_blocks("", std::slice::from_ref(&image)).len(), 1);
+        assert_eq!(google_parts("", std::slice::from_ref(&image)).len(), 1);
+        assert_eq!(
+            interactions_blocks("", std::slice::from_ref(&image)).len(),
+            1
+        );
+        assert_eq!(bedrock_blocks("", std::slice::from_ref(&image)).len(), 1);
+
+        // 无图片的空文本路径保持原有单个文本块，避免把纯文本消息变成空 content。
+        assert_eq!(responses_content("", &[]).len(), 1);
+        assert_eq!(anthropic_blocks("", &[]).len(), 1);
+        assert_eq!(google_parts("", &[]).len(), 1);
+        assert_eq!(bedrock_blocks("", &[]).len(), 1);
     }
 }

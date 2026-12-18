@@ -994,6 +994,7 @@ impl Host {
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
 #[derive(Debug, Deserialize)]
 struct SubmitBody {
+    #[serde(default)]
     text: String,
     /// 与文本同批落账的内联图片，字段沿用账本 `ImagePart`。
     #[serde(default)]
@@ -2031,7 +2032,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     };
 
-    if parsed.text.trim().is_empty() {
+    if parsed.images.is_empty() && parsed.text.trim().is_empty() {
         return respond_json(
             head_request,
             &mut sock,
