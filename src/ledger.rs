@@ -645,7 +645,7 @@ impl Ledger {
         let mut started_calls = HashSet::new();
         let mut answered_calls = HashSet::new();
         let mut tool_scope_closed = false;
-        for record in records {
+        for (index, record) in records.iter().enumerate() {
             match &record.event {
                 Event::TurnStarted { turn } => {
                     if let Some(open) = active_turn {
@@ -740,6 +740,19 @@ impl Ledger {
                 Event::Assistant { calls, stop, .. } if *stop != Stop::Aborted => {
                     for call in calls {
                         *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
+                    }
+                }
+                Event::ModelUsage { assistant_seq, .. } => {
+                    let previous = index.checked_sub(1).and_then(|i| records.get(i));
+                    let valid = previous.is_some_and(|previous| {
+                        previous.seq == *assistant_seq
+                            && matches!(&previous.event, Event::Assistant { .. })
+                    });
+                    if !valid {
+                        return Err(FlowError::UsageBoundary(format!(
+                            "序号 {} 的 ModelUsage 必须紧跟其 assistant_seq={assistant_seq} 的 Assistant，且每个 Assistant 至多一条用量",
+                            record.seq
+                        )));
                     }
                 }
                 Event::ToolStarted { call_id } | Event::ToolResult { call_id, .. } => {
@@ -1232,6 +1245,46 @@ mod tests {
         lock_path.push(".lock");
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn model_usage_must_immediately_follow_its_assistant() {
+        let usage = Usage {
+            input_tokens: 11,
+            output_tokens: 7,
+            ..Usage::default()
+        };
+
+        let mut separated = Ledger::default();
+        let assistant_seq = separated.append(Event::Assistant {
+            text: Some("回答".into()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        separated.append(Event::User("插在中间的记录".into()));
+        separated.append(Event::ModelUsage {
+            assistant_seq,
+            usage: usage.clone(),
+        });
+        let error = separated.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("必须紧跟"), "{error}");
+
+        let mut duplicate = Ledger::default();
+        let assistant_seq = duplicate.append(Event::Assistant {
+            text: Some("回答".into()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        });
+        for _ in 0..2 {
+            duplicate.append(Event::ModelUsage {
+                assistant_seq,
+                usage: usage.clone(),
+            });
+        }
+        let error = duplicate.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("必须紧跟"), "{error}");
     }
 
     #[test]
