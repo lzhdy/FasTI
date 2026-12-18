@@ -1407,6 +1407,9 @@ fn map_audience(value: AudienceWire) -> Result<Audience, String> {
             if persona.trim().is_empty() {
                 return Err("audience.persona 不能为空".to_string());
             }
+            if persona.contains('\0') {
+                return Err("audience.persona 不能包含 NUL".to_string());
+            }
             Audience::Persona(persona)
         }
     })

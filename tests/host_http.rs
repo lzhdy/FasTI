@@ -1047,6 +1047,10 @@ async fn invalid_submit_fields_are_rejected_before_enqueue() {
                     "AudienceWire",
                 ),
                 (r#"{"text":"x","source":"not-a-source"}"#, "source"),
+                (
+                    r#"{"text":"x","audience":{"persona":"alice\u0000"}}"#,
+                    "persona",
+                ),
             ];
             for (request, expected_field) in cases {
                 let (status, body) = post_json(port, "/v1/turns", request).await;
