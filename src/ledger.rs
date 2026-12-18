@@ -635,6 +635,7 @@ impl Ledger {
         let mut entry_owners = HashMap::new();
         let mut user_turns = HashMap::new();
         let mut active_turn = None;
+        let mut active_step = None;
         let mut last_started_turn = None;
         for record in records {
             match &record.event {
@@ -653,6 +654,7 @@ impl Ledger {
                     }
                     last_started_turn = Some(*turn);
                     active_turn = Some(*turn);
+                    active_step = None;
                 }
                 Event::TurnEnded { turn, .. } => match active_turn {
                     None => {
@@ -665,7 +667,41 @@ impl Ledger {
                             "活动 turn {open} 收到 turn {turn} 的结束事件"
                         )));
                     }
-                    Some(_) => active_turn = None,
+                    Some(_) => {
+                        if let Some((step_turn, step)) = active_step {
+                            return Err(FlowError::TurnBoundary(format!(
+                                "turn {turn} 结束时步骤 ({step_turn}, {step}) 尚未结束"
+                            )));
+                        }
+                        active_turn = None;
+                    }
+                },
+                Event::StepStarted { turn, step } => {
+                    if active_turn != Some(*turn) {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "步骤 ({turn}, {step}) 启动时活动 turn 为 {active_turn:?}"
+                        )));
+                    }
+                    if let Some((open_turn, open_step)) = active_step {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "上一步 ({open_turn}, {open_step}) 尚未结束，不能开始步骤 ({turn}, {step})"
+                        )));
+                    }
+                    active_step = Some((*turn, *step));
+                }
+                Event::StepEnded { turn, step } => match active_step {
+                    None => {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "步骤 ({turn}, {step}) 结束时没有活动步骤"
+                        )));
+                    }
+                    Some(open) if open != (*turn, *step) => {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "活动步骤 ({}, {}) 收到结束 ({turn}, {step})",
+                            open.0, open.1
+                        )));
+                    }
+                    Some(_) => active_step = None,
                 },
                 Event::User(_) | Event::UserParts { .. } => {
                     user_seqs.insert(record.seq);
@@ -1766,6 +1802,64 @@ mod tests {
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(
             error.to_string().contains("turn 1 结束时没有活动 turn"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn step_boundaries_require_the_matching_active_turn_and_step() {
+        use crate::inbox_flow::FlowError;
+
+        let mut outside_turn = Ledger::default();
+        outside_turn.append(Event::StepStarted { turn: 1, step: 1 });
+        let error = outside_turn.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("活动 turn 为 None"), "{error}");
+
+        let mut nested = Ledger::default();
+        nested.append(Event::TurnStarted { turn: 1 });
+        nested.append(Event::StepStarted { turn: 1, step: 1 });
+        nested.append(Event::StepStarted { turn: 1, step: 2 });
+        let error = nested.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("上一步 (1, 1) 尚未结束"),
+            "{error}"
+        );
+
+        let mut wrong_end = Ledger::default();
+        wrong_end.append(Event::TurnStarted { turn: 1 });
+        wrong_end.append(Event::StepStarted { turn: 1, step: 1 });
+        wrong_end.append(Event::StepEnded { turn: 1, step: 2 });
+        let error = wrong_end.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("活动步骤 (1, 1)"), "{error}");
+        assert!(error.to_string().contains("收到结束 (1, 2)"), "{error}");
+
+        let mut end_without_start = Ledger::default();
+        end_without_start.append(Event::TurnStarted { turn: 1 });
+        end_without_start.append(Event::StepEnded { turn: 1, step: 1 });
+        let error = end_without_start.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("没有活动步骤"), "{error}");
+    }
+
+    #[test]
+    fn turn_cannot_end_before_its_open_step() {
+        use crate::inbox_flow::FlowError;
+
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Interrupted,
+        });
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("步骤 (1, 1) 尚未结束"),
             "{error}"
         );
     }
