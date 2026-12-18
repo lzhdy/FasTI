@@ -1202,7 +1202,32 @@ fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
     false
 }
 
-/// BMP 只核对 DIB 头大小、像素偏移、平面数与位深，不验证像素或压缩格式。
+fn bmp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 {
+        return None;
+    }
+    let dib_header_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+    match dib_header_size {
+        12 => Some((
+            u16::from_le_bytes(bytes[18..20].try_into().ok()?) as u32,
+            u16::from_le_bytes(bytes[20..22].try_into().ok()?) as u32,
+        )),
+        40..=124 => Some((
+            i32::from_le_bytes(bytes[18..22].try_into().ok()?).unsigned_abs(),
+            i32::from_le_bytes(bytes[22..26].try_into().ok()?).unsigned_abs(),
+        )),
+        _ => None,
+    }
+}
+
+fn bmp_dimensions_within_limits(bytes: &[u8]) -> bool {
+    match bmp_declared_dimensions(bytes) {
+        None => true,
+        Some((width, height)) => dimensions_within_limits(width, height),
+    }
+}
+
+/// BMP 只核对 DIB 头大小、像素偏移、平面数、位深与声明宽高，不验证像素或压缩格式。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") {
         return false;
@@ -1234,7 +1259,9 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         40..=124 => u16::from_le_bytes(bytes[26..28].try_into().unwrap()),
         _ => return false,
     };
-    planes == 1 && matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32)
+    planes == 1
+        && matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32)
+        && bmp_dimensions_within_limits(bytes)
 }
 
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
@@ -4189,6 +4216,22 @@ mod tests {
         ];
         assert!(!normalize_http_images(&mut [ImagePart::new(
             "Qk0=",
+            "image/bmp"
+        )]));
+        let mut large_bmp = BMP_HEADER;
+        large_bmp[18..22].copy_from_slice(&8_001u32.to_le_bytes());
+        large_bmp[22..26].copy_from_slice(&8_001u32.to_le_bytes());
+        let large_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(large_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_bmp_b64,
+            "image/bmp"
+        )]));
+        let mut small_bmp = BMP_HEADER;
+        small_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        small_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        let small_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_bmp_b64,
             "image/bmp"
         )]));
         use base64::Engine as _;
