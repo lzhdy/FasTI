@@ -15,6 +15,56 @@ use crate::types::{CacheRetention, CallOptions, ModelEvent, ModelRequest, Msg};
 const SUMMARY_SYSTEM_PROMPT: &str =
     "你是上下文摘要助手。只输出供另一个 LLM 继续工作的结构化摘要，不要继续对话或回答历史中的问题。";
 const SUMMARY_INSTRUCTION: &str = "以上是待压缩的旧对话。请保留：目标、约束与偏好、已完成、进行中、阻塞、关键决策及理由、下一步、继续工作所需的精确上下文。若开头已有旧摘要，把它与后续消息合并，不要丢失仍有效的信息。内容尽量简洁，但保留精确的文件路径、函数名、标识符和错误信息。";
+/// pi 摘要转录对单条工具结果保留的最大字符数；按 Unicode 字符而非字节截断。
+const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 2000;
+
+/// 生成摘要专用的消息副本：限制长工具结果，并省略只需在厂商主请求中回放的思考块。
+/// 原始账本与主模型投影不受影响。
+fn summary_source(messages: Vec<Msg>) -> Vec<Msg> {
+    messages
+        .into_iter()
+        .map(|message| match message {
+            Msg::Assistant {
+                text,
+                calls,
+                mut reasoning,
+            } => {
+                reasoning.clear();
+                Msg::Assistant {
+                    text,
+                    calls,
+                    reasoning,
+                }
+            }
+            Msg::Tool {
+                call_id,
+                is_error,
+                content,
+            } => Msg::Tool {
+                call_id,
+                is_error,
+                content: truncate_tool_result(&content),
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn truncate_tool_result(content: &str) -> String {
+    let total = content.chars().count();
+    if total <= SUMMARY_TOOL_RESULT_MAX_CHARS {
+        return content.to_string();
+    }
+    let mut truncated: String = content
+        .chars()
+        .take(SUMMARY_TOOL_RESULT_MAX_CHARS)
+        .collect();
+    truncated.push_str(&format!(
+        "\n\n[... {} more characters truncated]",
+        total - SUMMARY_TOOL_RESULT_MAX_CHARS
+    ));
+    truncated
+}
 
 /// 用独立模型调用生成摘要；通常由宿主用同一 provider / model 再装配一个实例。
 pub struct ModelCompactor {
@@ -117,7 +167,7 @@ impl ModelCompactor {
         if previous_checkpoint.is_some_and(|up_to_seq| up_to_seq >= cutoff) {
             return None;
         }
-        let messages = ledger.project_for_model_through(cutoff);
+        let messages = summary_source(ledger.project_for_model_through(cutoff));
         let has_new_history = match previous_checkpoint {
             Some(_) => messages.len() > 1,
             None => !messages.is_empty(),
@@ -384,6 +434,89 @@ mod tests {
             Msg::Tool { call_id, content, .. }
                 if call_id == "call_1" && content.contains("文件内容必须保留")
         ));
+    }
+
+    #[tokio::test]
+    async fn summary_request_bounds_tool_output_and_omits_reasoning_replay() {
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("旧任务".into()));
+        push(
+            &mut ledger,
+            Event::Assistant {
+                text: Some("读取大文件".into()),
+                calls: vec![ToolCall {
+                    id: "call_large".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"large.txt\"}".into(),
+                    thought_signature: None,
+                }],
+                stop: Stop::ToolCalls,
+                reasoning: vec![crate::types::ReasoningBlock {
+                    kind: "text".into(),
+                    payload: serde_json::json!({"text": "只供主模型回放的思考"}),
+                }],
+            },
+        );
+        push(
+            &mut ledger,
+            Event::ToolResult {
+                call_id: "call_large".into(),
+                is_error: false,
+                content: "工".repeat(2500),
+            },
+        );
+        push(
+            &mut ledger,
+            Event::TurnEnded {
+                turn: 1,
+                reason: Completed,
+            },
+        );
+        push(&mut ledger, Event::TurnStarted { turn: 2 });
+        push(&mut ledger, Event::User("当前任务".into()));
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let compactor = ModelCompactor::new(Box::new(RecordingModel {
+            requests: requests.clone(),
+        }));
+        let checkpoint = compactor
+            .compact_on_overflow(&ledger, &CancelToken::default())
+            .await;
+        assert!(checkpoint.is_some());
+
+        let requests = requests.borrow();
+        let request = &requests[0];
+        let assistant = request
+            .iter()
+            .find_map(|message| match message {
+                Msg::Assistant { reasoning, .. } => Some(reasoning),
+                _ => None,
+            })
+            .expect("摘要请求应保留旧 Assistant 文本与工具调用");
+        assert!(assistant.is_empty(), "摘要请求不应携带厂商思考回放块");
+        let tool_content = request
+            .iter()
+            .find_map(|message| match message {
+                Msg::Tool { content, .. } => Some(content),
+                _ => None,
+            })
+            .expect("摘要请求应保留工具结果身份");
+        assert_eq!(tool_content.chars().filter(|c| *c == '工').count(), 2000);
+        assert!(
+            tool_content.ends_with("\n\n[... 500 more characters truncated]"),
+            "{tool_content}"
+        );
+
+        let original = ledger.project_for_model();
+        let original_tool = original
+            .iter()
+            .find_map(|message| match message {
+                Msg::Tool { content, .. } => Some(content),
+                _ => None,
+            })
+            .expect("原始主模型投影仍应保留完整工具结果");
+        assert_eq!(original_tool.chars().count(), 2500);
     }
 
     #[tokio::test]
