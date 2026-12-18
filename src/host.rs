@@ -488,6 +488,8 @@ impl LoopSink for HostStatusSink {
 
 /// 单次请求体上限（字节），同时用于请求头与 `Content-Length` 校验。
 const MAX_BODY: usize = 1024 * 1024;
+/// 单条提交允许的内联图片数量；对齐 DSH 附件默认值 20。
+const MAX_IMAGES_PER_MESSAGE: usize = 20;
 /// 同时处理的 TCP 连接上限（含 SSE）；达到上限后直接关闭新连接。
 const MAX_CONNECTIONS: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -2215,6 +2217,17 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .await;
         }
     };
+
+    if parsed.images.len() > MAX_IMAGES_PER_MESSAGE {
+        return respond_json(
+            head_request,
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json(&format!("images 数量不能超过 {MAX_IMAGES_PER_MESSAGE}")),
+        )
+        .await;
+    }
 
     let mut images: Vec<ImagePart> = parsed.images.into_iter().map(ImagePart::from).collect();
     if !normalize_http_images(&mut images) {

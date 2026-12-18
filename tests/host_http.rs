@@ -1080,6 +1080,25 @@ async fn unknown_image_field_is_rejected_before_enqueue() {
 }
 
 #[tokio::test]
+async fn too_many_images_are_rejected_before_enqueue() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let images = (0..21)
+                .map(|_| r#"{"data_b64":"iVBORw0KGgo=","mime_type":"image/png"}"#)
+                .collect::<Vec<_>>()
+                .join(",");
+            let body = format!(r#"{{"text":"看图","images":[{images}]}}"#);
+            let (status, body) = post_json(port, "/v1/turns", &body).await;
+            assert_eq!(status, 400, "图片数量超限时应在入队前拒绝：{body}");
+            assert!(body.contains("images"), "{body}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(calls.get(), 0, "超限图片提交不得唤醒模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn unknown_withdraw_field_is_rejected_before_command() {
     LocalSet::new()
         .run_until(async {
