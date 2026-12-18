@@ -1329,6 +1329,21 @@ impl Agent {
             ));
         }
 
+        // 同一 Assistant 批次的 call_id 是 ToolStarted / ToolResult 与恢复状态的唯一配对键。
+        // 重复时无法判断结果属于哪一次调用，整批不执行；保留 Assistant 作为故障证据，
+        // 但不挑其中一个调用盲目运行，也不伪造两条同 id 结果。
+        let mut call_ids = HashSet::new();
+        if reply
+            .calls
+            .iter()
+            .any(|call| !call_ids.insert(call.id.as_str()))
+        {
+            return Ok(StepExit::End(RunOutcome::Failed {
+                code: ErrorCode::Server,
+                message: "模型在同一步返回重复的工具调用 call_id，已拒绝执行该批次".to_string(),
+            }));
+        }
+
         // 模型没有调工具：默认停；判官可注入下一步内容，或要求一次性裸续步。
         if reply.calls.is_empty() {
             let decision = self.decider.decide(&reply);

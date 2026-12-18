@@ -2740,6 +2740,50 @@ async fn second_recoverable_length_is_recorded_without_another_compaction_or_ret
 }
 
 #[tokio::test]
+async fn duplicate_tool_call_ids_fail_closed_without_starting_either_call() {
+    let mut duplicate = call_reply("call_same", "count_lines", "{}");
+    duplicate.calls.push(duplicate.calls[0].clone());
+    let model = ScriptedModel::new(vec![
+        Ok(duplicate),
+        Ok(final_reply("重复 id 不应继续模型步")),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone())).tool(Box::new(CountLines));
+
+    let outcome = agent.run("执行两个同 id 工具").await;
+    assert!(
+        matches!(
+            &outcome,
+            RunOutcome::Failed {
+                code: ErrorCode::Server,
+                message,
+                ..
+            } if message.contains("重复的工具调用 call_id")
+        ),
+        "重复 call_id 应失败关闭：{outcome:?}"
+    );
+    assert_eq!(model.calls(), 1, "不得把同 id 批次执行后继续下一步");
+
+    let evs = events(&agent);
+    assert!(
+        !evs.iter()
+            .any(|event| matches!(event, Event::ToolStarted { .. })),
+        "重复 id 的任何一个调用都不得开始"
+    );
+    assert!(
+        !evs.iter()
+            .any(|event| matches!(event, Event::ToolResult { .. })),
+        "不得写入无法唯一配对的 ToolResult"
+    );
+    assert!(evs.iter().any(|event| matches!(
+        event,
+        Event::TurnEnded {
+            reason: TurnEnd::Failed { .. },
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn returned_steps_keep_original_order() {
     let mut inbox = Inbox::default();
     inbox.push_step("a");
