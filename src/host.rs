@@ -539,6 +539,15 @@ pub enum SubmitOutcome {
 }
 
 impl HostHandle {
+    /// 读取已知 request_id 的最后发布快照；不检查停止或账本毒化状态。
+    pub fn existing(&self, request_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .expect("宿主状态锁中毒")
+            .get(request_id)
+            .cloned()
+    }
+
     /// 提交一条输入并唤醒驱动，返回幂等键及“新接收 / 已有快照”。
     ///
     /// 调用方已在 [`Turn::request_id`] 设置键时原样使用；否则生成
@@ -551,13 +560,7 @@ impl HostHandle {
     pub fn submit(&self, mut turn: Turn) -> std::io::Result<SubmitOutcome> {
         // 已知提交是只读幂等回放，不应被新写入门控或停止门控拦住。
         if let Some(request_id) = turn.request_id.as_ref() {
-            if let Some(submission) = self
-                .state
-                .lock()
-                .expect("宿主状态锁中毒")
-                .get(request_id)
-                .cloned()
-            {
+            if let Some(submission) = self.existing(request_id) {
                 return Ok(SubmitOutcome::Existing { submission });
             }
             crate::agent::ensure_valid_new_request_id(request_id)?;
@@ -1003,6 +1006,13 @@ struct SubmitBody {
     /// `follow_up`（默认）/ `steer`。
     #[serde(default)]
     mode: Option<String>,
+}
+
+/// 幂等回放只需要 request_id；其它字段在确认是新提交前不做类型 / 必填校验。
+#[derive(Debug, Deserialize)]
+struct RequestIdOnly {
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1981,6 +1991,29 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     let body = &buf[body_start..body_end];
+    let identity: RequestIdOnly = match serde_json::from_slice(body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&format!("JSON 解析失败：{e}")),
+            )
+            .await;
+        }
+    };
+    if let Some(request_id) = identity
+        .request_id
+        .as_deref()
+        .filter(|request_id| !request_id.trim().is_empty())
+    {
+        if let Some(submission) = handle.existing(request_id) {
+            return respond_json(head_request, &mut sock, 200, "OK", &submission).await;
+        }
+    }
+
     let parsed: SubmitBody = match serde_json::from_slice(body) {
         Ok(parsed) => parsed,
         Err(e) => {

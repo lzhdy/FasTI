@@ -378,6 +378,20 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             assert_eq!(replay["status"], "answered");
             assert_eq!(replay["result"], "ok");
 
+            // 已知键的重试不要求重复首次正文，也不重新校验其它提交字段。
+            for retry_body in [
+                r#"{"request_id":"r1"}"#,
+                r#"{"text":"应忽略","request_id":"r1","source":42,"audience":{"persona":7},"mode":"bad"}"#,
+                r#"{"text":"应忽略","request_id":"r1","source":"bad-source","mode":"bad-mode"}"#,
+            ] {
+                let (status, body) = post_json(port, "/v1/turns", retry_body).await;
+                assert_eq!(status, 200, "已知提交应优先回放：{body}");
+                let replay: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(replay["request_id"], "r1");
+                assert_eq!(replay["status"], "answered");
+                assert_eq!(replay["result"], "ok");
+            }
+
             // 用一个新 request_id 作为驱动同步点，确认重复 r1 没有产生第二次模型调用。
             let (status, body) = post_json(
                 port,
