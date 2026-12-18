@@ -18,7 +18,10 @@
 //! - `FASTI_MODEL_TIMEOUT_SECS`：可选正整数，默认 600；同时作为等待模型响应头和
 //!   响应体相邻数据块的超时。持续有数据的长流不受单一总截止时间限制。
 //! - `FASTI_ENABLE_READ_FILE`：可选 `1/true/0/false`，默认 `0`。设为真值时向模型
-//!   注册 `read_file`。该工具没有目录授权或沙箱；开启前必须信任模型输入与宿主暴露范围。
+//!   注册 `read_file`。
+//! - `FASTI_READ_FILE_ROOT`：可选目录；设置后，已启用的 `read_file` 只能读取规范化
+//!   后位于该目录内的文件，相对路径以该目录为基准，并拒绝越界 `..` / 符号链接。
+//!   未设置时保持进程权限内的无目录限制读取；两种模式都不是完整沙箱。
 //!
 //! 运行：
 //! ```bash
@@ -49,6 +52,7 @@ struct Config {
     desired_max_output: Option<u64>,
     model_timeout: Duration,
     enable_read_file: bool,
+    read_file_root: Option<String>,
 }
 
 impl Config {
@@ -64,6 +68,7 @@ impl Config {
         let model_timeout =
             Duration::from_secs(positive_u64_env("FASTI_MODEL_TIMEOUT_SECS")?.unwrap_or(600));
         let enable_read_file = bool_env("FASTI_ENABLE_READ_FILE")?.unwrap_or(false);
+        let read_file_root = optional_nonempty("FASTI_READ_FILE_ROOT")?;
         Ok(Self {
             api_key,
             model,
@@ -74,6 +79,7 @@ impl Config {
             desired_max_output,
             model_timeout,
             enable_read_file,
+            read_file_root,
         })
     }
 }
@@ -122,12 +128,21 @@ fn parse_bool(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-fn build_tools(enable_read_file: bool) -> Registry {
+fn build_tools(enable_read_file: bool, read_file_root: Option<&str>) -> Result<Registry, String> {
     let mut tools = Registry::new();
     if enable_read_file {
-        tools.register(Box::new(ReadFile));
+        match read_file_root {
+            Some(root) => {
+                let tool = ReadFile::with_root(root)
+                    .map_err(|error| format!("FASTI_READ_FILE_ROOT 不是可访问的目录：{error}"))?;
+                tools.register(Box::new(tool));
+            }
+            None => {
+                tools.register(Box::new(ReadFile));
+            }
+        }
     }
-    tools
+    Ok(tools)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -178,7 +193,10 @@ async fn run() -> Result<(), String> {
         .compactor(Box::new(compactor))
         .context_window(config.context_window)
         .desired_max_output(config.desired_max_output)
-        .tools(build_tools(config.enable_read_file));
+        .tools(build_tools(
+            config.enable_read_file,
+            config.read_file_root.as_deref(),
+        )?);
     let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()
@@ -258,8 +276,44 @@ mod tests {
 
     #[test]
     fn read_file_registration_is_explicitly_opt_in() {
-        assert!(build_tools(false).names().is_empty());
-        assert_eq!(build_tools(true).names(), vec!["read_file"]);
+        assert!(build_tools(false, None).unwrap().names().is_empty());
+        assert_eq!(build_tools(true, None).unwrap().names(), vec!["read_file"]);
+        assert_eq!(
+            build_tools(true, Some(".")).unwrap().names(),
+            vec!["read_file"]
+        );
+        assert!(build_tools(true, Some("relative-path-that-does-not-exist")).is_err());
+    }
+
+    #[test]
+    fn read_file_root_is_enforced_by_host_registration() {
+        let base = std::env::temp_dir().join(format!(
+            "fasti-host-read-root-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("outside.txt"), "outside").unwrap();
+        let tools = build_tools(true, Some(root.to_str().unwrap())).unwrap();
+        let ctx = fasthi_loop::ToolCtx::new(
+            "root-test-call".into(),
+            Default::default(),
+            std::sync::Arc::new(|_progress| {}),
+        );
+        let error = tools
+            .get("read_file")
+            .unwrap()
+            .run(
+                &serde_json::json!({"path": "../outside.txt"}).to_string(),
+                &ctx,
+            )
+            .unwrap_err();
+        assert!(error.contains("超出 read_file 允许目录"), "{error}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

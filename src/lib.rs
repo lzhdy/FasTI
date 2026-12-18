@@ -41,7 +41,7 @@ pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
 pub use store::{Audience, InputSource};
-pub use tools::ReadFile;
+pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
     ModelError, ModelEvent, ModelRequest, Msg, ReasoningBlock, Stop, ThinkingLevel, ToolCall,

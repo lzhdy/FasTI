@@ -1334,7 +1334,13 @@ fn enabled_read_file_runs_through_real_host_model_and_http_events() {
         host_command(),
         &journal,
         model.port,
-        &[("FASTI_ENABLE_READ_FILE", "true")],
+        &[
+            ("FASTI_ENABLE_READ_FILE", "true"),
+            (
+                "FASTI_READ_FILE_ROOT",
+                dir.to_str().expect("临时目录应为 UTF-8"),
+            ),
+        ],
     );
     let body = serde_json::json!({
         "text": "read the file",

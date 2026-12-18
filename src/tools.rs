@@ -1,10 +1,12 @@
 //! 进程内内置工具（002 工具运行时之前的最小真实适配器）。
 //!
 //! 这里的工具直接在宿主进程执行，由 [`crate::ports::InProcessRunner`] 兜底 panic；
-//! 尚无沙箱、路径授权、超时强杀与子进程 / WASM 隔离——那些是问题 002 的工具运行时
-//! 与问题 007④ 的授权代办，不能把当前的直接文件访问当成安全边界。
+//! 可选目录根只做路径包含检查，不是完整沙箱。尚无超时强杀与子进程 / WASM 隔离——
+//! 那些是问题 002 的工具运行时与问题 007④ 的授权代办，不能把当前直接文件访问当成
+//! 对抗并发文件系统篡改的安全边界。
 
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::ports::{Tool, ToolCtx};
 use crate::types::ToolOutput;
@@ -35,40 +37,108 @@ impl Tool for ReadFile {
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        let params: serde_json::Value =
-            serde_json::from_str(arguments).map_err(|e| format!("参数不是合法 JSON：{e}"))?;
-        let path = params
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "缺少字符串参数 path".to_string())?;
-        let offset = positive_u64_param(&params, "offset")?;
-        let limit = positive_u64_param(&params, "limit")?;
-        let ranged = offset.is_some() || limit.is_some();
-        if ctx.is_cancelled() {
-            return Err("读取已取消".into());
-        }
+        run_read_file(arguments, ctx, None)
+    }
+}
 
-        let metadata = std::fs::metadata(path).map_err(|e| format!("无法访问 {path}：{e}"))?;
-        if !metadata.is_file() {
-            return Err(format!("{path} 不是普通文件"));
-        }
-        if !ranged && metadata.len() > MAX_READ_BYTES {
-            return Err(format!(
-                "{path} 大小 {} 字节，超过单次读取上限 {MAX_READ_BYTES} 字节；可用 offset/limit 按行读取",
-                metadata.len()
+/// 将读取限制在一个已规范化目录内的 `read_file`。
+///
+/// 相对路径以该目录为基准，绝对路径也必须落在目录内；每次读取都会重新规范化目标，
+/// 因而能拒绝 `..` 和当时已经存在的符号链接逃逸。检查与打开之间仍存在竞态，不能
+/// 抵御能够并发替换目录项的本机攻击者，也不等同于容器 / WASM 沙箱。
+pub struct RootedReadFile {
+    root: PathBuf,
+}
+
+impl ReadFile {
+    pub fn with_root(root: impl Into<PathBuf>) -> std::io::Result<RootedReadFile> {
+        let root = root.into().canonicalize()?;
+        if !root.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "read_file 根目录不是目录",
             ));
         }
+        Ok(RootedReadFile { root })
+    }
+}
 
-        let file = std::fs::File::open(path).map_err(|e| format!("读取失败 {path}：{e}"))?;
-        if ranged {
-            read_lines_bounded(file, path, offset.unwrap_or(1), limit, ctx)
+impl Tool for RootedReadFile {
+    fn name(&self) -> &str {
+        Tool::name(&ReadFile)
+    }
+
+    fn description(&self) -> &str {
+        Tool::description(&ReadFile)
+    }
+
+    fn json_schema(&self) -> &str {
+        Tool::json_schema(&ReadFile)
+    }
+
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        run_read_file(arguments, ctx, Some(&self.root))
+    }
+}
+
+fn resolve_read_path(path: &str, root: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(root) = root else {
+        return Ok(PathBuf::from(path));
+    };
+    let requested = Path::new(path);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| format!("无法访问 {path}：{error}"))?;
+    if !canonical.starts_with(root) {
+        return Err(format!("{path} 超出 read_file 允许目录"));
+    }
+    Ok(canonical)
+}
+
+fn run_read_file(
+    arguments: &str,
+    ctx: &ToolCtx,
+    root: Option<&Path>,
+) -> Result<ToolOutput, String> {
+    let params: serde_json::Value =
+        serde_json::from_str(arguments).map_err(|e| format!("参数不是合法 JSON：{e}"))?;
+    let path = params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "缺少字符串参数 path".to_string())?;
+    let offset = positive_u64_param(&params, "offset")?;
+    let limit = positive_u64_param(&params, "limit")?;
+    let ranged = offset.is_some() || limit.is_some();
+    if ctx.is_cancelled() {
+        return Err("读取已取消".into());
+    }
+
+    let resolved = resolve_read_path(path, root)?;
+    let metadata = std::fs::metadata(&resolved).map_err(|e| format!("无法访问 {path}：{e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{path} 不是普通文件"));
+    }
+    if !ranged && metadata.len() > MAX_READ_BYTES {
+        return Err(format!(
+            "{path} 大小 {} 字节，超过单次读取上限 {MAX_READ_BYTES} 字节；可用 offset/limit 按行读取",
+            metadata.len()
+        ));
+    }
+
+    let file = std::fs::File::open(&resolved).map_err(|e| format!("读取失败 {path}：{e}"))?;
+    if ranged {
+        read_lines_bounded(file, path, offset.unwrap_or(1), limit, ctx)
+    } else {
+        let output = read_bounded_utf8(file, path)?;
+        if ctx.is_cancelled() {
+            Err("读取已取消".into())
         } else {
-            let output = read_bounded_utf8(file, path)?;
-            if ctx.is_cancelled() {
-                Err("读取已取消".into())
-            } else {
-                Ok(output)
-            }
+            Ok(output)
         }
     }
 }
@@ -361,5 +431,49 @@ mod tests {
         let selected = read_lines_bounded(Cursor::new(contents), "lines.txt", 1, Some(1), &ctx)
             .expect_err("选中的超长行必须失败");
         assert!(selected.contains("选中的内容超过"), "{selected}");
+    }
+
+    #[test]
+    fn rooted_read_allows_inside_and_rejects_traversal_absolute_and_symlink_escapes() {
+        let seq = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("fasti-read-file-root-{}-{seq}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = root.join("inside.txt");
+        let outside = base.join("outside.txt");
+        std::fs::write(&inside, "inside-content").unwrap();
+        std::fs::write(&outside, "outside-content").unwrap();
+        let tool = ReadFile::with_root(&root).unwrap();
+
+        let output = tool
+            .run(
+                &serde_json::json!({"path": "inside.txt"}).to_string(),
+                &tool_ctx(),
+            )
+            .unwrap();
+        assert_eq!(output.content, "inside-content");
+
+        for path in ["../outside.txt", outside.to_str().unwrap()] {
+            let error = tool
+                .run(&serde_json::json!({"path": path}).to_string(), &tool_ctx())
+                .unwrap_err();
+            assert!(error.contains("超出 read_file 允许目录"), "{path}: {error}");
+        }
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = tool
+                .run(
+                    &serde_json::json!({"path": "escape-link"}).to_string(),
+                    &tool_ctx(),
+                )
+                .unwrap_err();
+            assert!(error.contains("超出 read_file 允许目录"), "{error}");
+        }
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
