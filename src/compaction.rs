@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 
 use crate::ledger::{Event, Ledger, Record};
 use crate::ports::{CancelToken, Compactor, Model};
-use crate::types::{CacheRetention, CallOptions, ModelEvent, ModelRequest, Msg};
+use crate::types::{CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg};
 
 const SUMMARY_SYSTEM_PROMPT: &str =
     "你是上下文摘要助手。只输出供另一个 LLM 继续工作的结构化摘要，不要继续对话或回答历史中的问题。";
@@ -192,6 +192,8 @@ impl ModelCompactor {
 
         let mut stream = self.model.stream(&request, cancel).ok()?;
         let mut text_parts = BTreeMap::<u32, String>::new();
+        let mut done_reason = None;
+        let mut saw_tool_call = false;
         while let Some(event) = stream.next().await {
             if cancel.is_cancelled() {
                 return None;
@@ -203,10 +205,21 @@ impl ModelCompactor {
                 ModelEvent::TextEnd { index, content } => {
                     text_parts.insert(index, content);
                 }
+                ModelEvent::ToolCallStart { .. }
+                | ModelEvent::ToolCallDelta { .. }
+                | ModelEvent::ToolCallEnd { .. } => saw_tool_call = true,
                 ModelEvent::Error { .. } => return None,
-                ModelEvent::Done { .. } => break,
+                ModelEvent::Done { reason, .. } => {
+                    done_reason = Some(reason);
+                    break;
+                }
                 _ => {}
             }
+        }
+
+        // 截断、工具调用或缺少权威 Done 的流都可能只有半截摘要；不能用它替换旧历史。
+        if done_reason != Some(DoneReason::Stop) || saw_tool_call {
+            return None;
         }
 
         let summary = text_parts
@@ -277,6 +290,30 @@ mod tests {
                 },
             ];
             Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    struct FixedEventsModel {
+        events: Vec<ModelEvent>,
+    }
+
+    impl Model for FixedEventsModel {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a ModelRequest,
+            _cancel: &'a CancelToken,
+        ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
+            Ok(Box::pin(futures_util::stream::iter(
+                self.events.iter().cloned(),
+            )))
+        }
+    }
+
+    fn done(reason: DoneReason) -> ModelEvent {
+        ModelEvent::Done {
+            reason,
+            usage: None,
+            replay: Vec::new(),
         }
     }
 
@@ -545,6 +582,93 @@ mod tests {
             )),
             "摘要转换不应修改原始主模型投影中的图片"
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_tool_calling_summary_is_not_checkpointed() {
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("旧任务必须保留到摘要成功".into()));
+        push(&mut ledger, old_assistant("旧回答"));
+        push(
+            &mut ledger,
+            Event::TurnEnded {
+                turn: 1,
+                reason: Completed,
+            },
+        );
+        push(&mut ledger, Event::TurnStarted { turn: 2 });
+        push(&mut ledger, Event::User("当前任务".into()));
+
+        let tool_call = ToolCall {
+            id: "summary-tool".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        };
+        let cases = vec![
+            (
+                "length",
+                vec![
+                    ModelEvent::TextEnd {
+                        index: 0,
+                        content: "被截断的摘要".into(),
+                    },
+                    done(DoneReason::Length),
+                ],
+            ),
+            (
+                "tool-use-reason",
+                vec![
+                    ModelEvent::TextEnd {
+                        index: 0,
+                        content: "不应保存".into(),
+                    },
+                    ModelEvent::ToolCallEnd {
+                        index: 1,
+                        call: tool_call.clone(),
+                    },
+                    done(DoneReason::ToolUse),
+                ],
+            ),
+            (
+                "tool-call-with-stop-reason",
+                vec![
+                    ModelEvent::TextEnd {
+                        index: 0,
+                        content: "不应保存".into(),
+                    },
+                    ModelEvent::ToolCallStart {
+                        index: 1,
+                        id: Some(tool_call.id.clone()),
+                        name: Some(tool_call.name.clone()),
+                    },
+                    ModelEvent::ToolCallEnd {
+                        index: 1,
+                        call: tool_call,
+                    },
+                    done(DoneReason::Stop),
+                ],
+            ),
+            (
+                "missing-terminal-event",
+                vec![ModelEvent::TextEnd {
+                    index: 0,
+                    content: "连接提前结束".into(),
+                }],
+            ),
+        ];
+
+        for (name, events) in cases {
+            let compactor = ModelCompactor::new(Box::new(FixedEventsModel { events }));
+            assert_eq!(
+                compactor
+                    .compact_on_overflow(&ledger, &CancelToken::default())
+                    .await,
+                None,
+                "{name} 不得产生可替换旧历史的摘要检查点"
+            );
+        }
     }
 
     #[tokio::test]
