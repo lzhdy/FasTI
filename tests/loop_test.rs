@@ -400,6 +400,46 @@ fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn blank_request_ids_are_generated_and_nonblank_whitespace_is_preserved() {
+    let path = temp_journal("blank-request-id");
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "blank-rid-1")
+        .unwrap();
+
+    let empty = agent.enqueue(Turn::new("空键").request_id("")).unwrap();
+    let empty_again = agent.enqueue(Turn::new("再次空键").request_id("")).unwrap();
+    assert_ne!(empty, empty_again, "重复空键不得被当成同一个幂等请求");
+    drop(agent);
+
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "blank-rid-2")
+        .unwrap();
+    let whitespace = agent
+        .enqueue(Turn::new("重启后空白键").request_id(" \t "))
+        .unwrap();
+    let newline = agent.enqueue(Turn::new("换行键").request_id("\n")).unwrap();
+    let preserved = agent
+        .enqueue(Turn::new("非空但带空格").request_id(" keep "))
+        .unwrap();
+    assert_ne!(whitespace, empty);
+    assert_ne!(newline, whitespace);
+    assert_ne!(preserved, newline);
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert_eq!(flow.submissions.len(), 5);
+    assert!(flow.id_for_request("").is_none());
+    assert!(flow.id_for_request(" \t ").is_none());
+    assert!(flow.id_for_request("\n").is_none());
+    assert_eq!(flow.id_for_request(" keep "), Some(preserved));
+    assert!(flow
+        .submissions
+        .values()
+        .all(|sub| { sub.request_id == " keep " || sub.request_id.starts_with("local-") }));
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![

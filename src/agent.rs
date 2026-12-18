@@ -166,6 +166,7 @@ impl Turn {
         self
     }
 
+    /// 设置调用方幂等键；空或纯空白字符串等价于未设置，非空字符串原样保留。
     pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
         self
@@ -730,6 +731,9 @@ impl Agent {
         request_id: Option<String>,
         mode: QueueMode,
     ) -> std::io::Result<u64> {
+        // HTTP 入口早已把空白键视为缺失；库入口保持同一语义，避免多个调用方
+        // 以 "" 或纯空白作为共享幂等键而互相吞掉新输入。非空键不做 trim。
+        let request_id = request_id.filter(|rid| !rid.trim().is_empty());
         if let Some(rid) = request_id.as_deref() {
             if let Some(existing) = self.flow.id_for_request(rid) {
                 return Ok(existing);
