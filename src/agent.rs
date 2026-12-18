@@ -1806,9 +1806,14 @@ impl Agent {
 
     /// 按压缩策略落一个检查点；策略自身需保证已压缩过的区间不重复落。
     async fn maybe_compact(&mut self) -> std::io::Result<()> {
+        let tool_specs = self.tools.specs();
+        let fixed_context_tokens = crate::compaction::estimate_fixed_context_tokens(
+            self.system_prompt.as_deref(),
+            &tool_specs,
+        );
         let checkpoint = self
             .compactor
-            .maybe_compact(&self.ledger, &self.cancel)
+            .maybe_compact(&self.ledger, fixed_context_tokens, &self.cancel)
             .await;
         if let Some((up_to_seq, summary)) = checkpoint {
             self.record(Event::Compaction { up_to_seq, summary })?;

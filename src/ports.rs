@@ -375,8 +375,14 @@ impl LoopSink for NoLoopSink {}
 /// 压缩返回后如何二次取插话，由 loop 固定，不在本 trait 内决定。
 #[async_trait::async_trait(?Send)]
 pub trait Compactor {
-    /// 步前主动压缩（如达到阈值）。
-    async fn maybe_compact(&self, ledger: &Ledger, cancel: &CancelToken) -> Option<(u64, String)>;
+    /// 步前主动压缩（如达到阈值）。`fixed_context_tokens` 是当前系统提示与工具定义的
+    /// 估算，只应在压缩器没有可信 usage 基线时加入；已有 usage 通常已包含这部分。
+    async fn maybe_compact(
+        &self,
+        ledger: &Ledger,
+        fixed_context_tokens: u64,
+        cancel: &CancelToken,
+    ) -> Option<(u64, String)>;
 
     /// 模型返回“上下文过长”后的反应式压缩。返回新检查点则内核用更小上下文重试一次；
     /// 默认不支持，直接把超长错误结束本轮。
@@ -396,6 +402,7 @@ impl Compactor for NoCompaction {
     async fn maybe_compact(
         &self,
         _ledger: &Ledger,
+        _fixed_context_tokens: u64,
         _cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         None

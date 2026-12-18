@@ -1031,6 +1031,7 @@ impl Compactor for CountCompaction {
     async fn maybe_compact(
         &self,
         _ledger: &Ledger,
+        _fixed_context_tokens: u64,
         _cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         self.0.set(self.0.get() + 1);
@@ -2738,6 +2739,7 @@ impl Compactor for OverflowCompactor {
     async fn maybe_compact(
         &self,
         _ledger: &Ledger,
+        _fixed_context_tokens: u64,
         _cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         None

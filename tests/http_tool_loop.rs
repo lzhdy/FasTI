@@ -263,6 +263,7 @@ impl Compactor for SummaryCompactor {
     async fn maybe_compact(
         &self,
         _ledger: &Ledger,
+        _fixed_context_tokens: u64,
         _cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         None

@@ -10,7 +10,9 @@ use futures_util::StreamExt;
 
 use crate::ledger::{Event, Ledger, Record};
 use crate::ports::{CancelToken, Compactor, Model};
-use crate::types::{CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg, Stop};
+use crate::types::{
+    CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg, Stop, ToolSpec,
+};
 
 const SUMMARY_SYSTEM_PROMPT: &str =
     "你是上下文摘要助手。只输出供另一个 LLM 继续工作的结构化摘要，不要继续对话或回答历史中的问题。";
@@ -23,8 +25,8 @@ pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
 const ESTIMATED_IMAGE_BYTES: u64 = 4800;
 
 /// 估算将进入主模型的消息体量。pi 使用字符数 / 3.5；FasTI 使用 UTF-8 字节数 / 4，
-/// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer；没有可用 usage 时，
-/// 也不含系统提示与工具定义，因此只用于提前压缩启发式判断，溢出仍有反应式压缩兜底。
+/// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer；无可用 usage 时，
+/// 调用方另加系统提示与工具定义，溢出仍有反应式压缩兜底。
 fn estimate_context_tokens(messages: &[Msg]) -> u64 {
     let bytes = messages.iter().fold(0u64, |total, message| {
         total.saturating_add(message_bytes(message))
@@ -34,6 +36,18 @@ fn estimate_context_tokens(messages: &[Msg]) -> u64 {
 
 fn tokens_from_bytes(bytes: u64) -> u64 {
     bytes.saturating_add(3) / 4
+}
+
+/// 无有效 usage 时补算系统提示与工具正文；只是字符启发式，不含协议 JSON 的全部标点。
+pub(crate) fn estimate_fixed_context_tokens(system: Option<&str>, tools: &[ToolSpec]) -> u64 {
+    let bytes = system.map_or(0, |text| text.len() as u64);
+    let bytes = tools.iter().fold(bytes, |total, tool| {
+        total
+            .saturating_add(tool.name.len() as u64)
+            .saturating_add(tool.description.len() as u64)
+            .saturating_add(tool.json_schema.len() as u64)
+    });
+    tokens_from_bytes(bytes)
 }
 
 fn assistant_bytes(
@@ -137,6 +151,12 @@ fn usage_based_context_tokens(ledger: &Ledger) -> Option<u64> {
         return Some(usage_tokens.saturating_add(tokens_from_bytes(trailing_bytes)));
     }
     None
+}
+
+fn projected_context_tokens(ledger: &Ledger, fixed_context_tokens: u64) -> u64 {
+    usage_based_context_tokens(ledger).unwrap_or_else(|| {
+        estimate_context_tokens(&ledger.project_for_model()).saturating_add(fixed_context_tokens)
+    })
 }
 
 /// 生成摘要专用的消息副本：限制长工具结果、省略图片与只需在厂商主请求中回放的思考块。
@@ -288,12 +308,11 @@ impl ModelCompactor {
         self
     }
 
-    fn threshold_exceeded(&self, ledger: &Ledger) -> bool {
+    fn threshold_exceeded(&self, ledger: &Ledger, fixed_context_tokens: u64) -> bool {
         let Some(context_window) = self.context_window else {
             return false;
         };
-        let projected = usage_based_context_tokens(ledger)
-            .unwrap_or_else(|| estimate_context_tokens(&ledger.project_for_model()));
+        let projected = projected_context_tokens(ledger, fixed_context_tokens);
         projected > context_window.saturating_sub(self.reserve_tokens)
     }
 
@@ -376,8 +395,13 @@ impl ModelCompactor {
 
 #[async_trait::async_trait(?Send)]
 impl Compactor for ModelCompactor {
-    async fn maybe_compact(&self, ledger: &Ledger, cancel: &CancelToken) -> Option<(u64, String)> {
-        if !self.threshold_exceeded(ledger) {
+    async fn maybe_compact(
+        &self,
+        ledger: &Ledger,
+        fixed_context_tokens: u64,
+        cancel: &CancelToken,
+    ) -> Option<(u64, String)> {
+        if !self.threshold_exceeded(ledger, fixed_context_tokens) {
             return None;
         }
         self.compact(ledger, cancel).await
@@ -567,12 +591,12 @@ mod tests {
         };
         let cancel = CancelToken::default();
         let below = ModelCompactor::new(model()).with_threshold(Some(100_000), 20);
-        assert_eq!(below.maybe_compact(&ledger, &cancel).await, None);
+        assert_eq!(below.maybe_compact(&ledger, 0, &cancel).await, None);
         assert_eq!(requests.borrow().len(), 0, "未超过阈值不应请求摘要");
 
         let above = ModelCompactor::new(model()).with_threshold(Some(100), 20);
         let (cutoff, summary) = above
-            .maybe_compact(&ledger, &cancel)
+            .maybe_compact(&ledger, 0, &cancel)
             .await
             .expect("超过阈值且存在上一轮安全切点时应生成摘要");
         assert_eq!(summary, "旧历史摘要");
@@ -581,6 +605,65 @@ mod tests {
         let request = format!("{:?}", requests.borrow()[0]);
         assert!(request.contains("待压缩的旧对话"), "{request}");
         assert!(!request.contains("当前任务"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn agent_threshold_includes_large_system_prompt() {
+        use crate::agent::{Agent, Turn};
+
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("旧任务".into()));
+        push(&mut ledger, old_assistant("旧回答"));
+        push(
+            &mut ledger,
+            Event::TurnEnded {
+                turn: 1,
+                reason: Completed,
+            },
+        );
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let model = || {
+            Box::new(RecordingModel {
+                requests: requests.clone(),
+            })
+        };
+        let compactor = ModelCompactor::new(model()).with_threshold(Some(100), 20);
+        let mut agent = Agent::new(model())
+            .system("s".repeat(400))
+            .compactor(Box::new(compactor));
+        agent.ledger = ledger;
+
+        let outcome = agent.run(Turn::new("当前任务")).await;
+        assert!(
+            matches!(outcome, crate::agent::RunOutcome::Completed),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            requests.borrow().len(),
+            2,
+            "大系统提示应触发一次摘要和一次主请求"
+        );
+        assert!(agent
+            .ledger
+            .records()
+            .iter()
+            .any(|record| matches!(record.event, Event::Compaction { .. })));
+    }
+
+    #[test]
+    fn fixed_estimate_counts_system_and_all_tool_definition_text() {
+        let tool = ToolSpec {
+            name: "1234".into(),
+            description: "5678".into(),
+            json_schema: "abcd".into(),
+        };
+        assert_eq!(
+            estimate_fixed_context_tokens(Some("wxyz"), &[tool]),
+            4,
+            "系统提示 4 字节与工具名称 / 描述 / schema 共 12 字节，合计 16 字节估算为 4 token"
+        );
     }
 
     #[test]
@@ -606,6 +689,11 @@ mod tests {
             usage_based_context_tokens(&ledger),
             Some(161),
             "160 usage tokens + 4 字节后续 User 向上估算为 1"
+        );
+        assert_eq!(
+            projected_context_tokens(&ledger, 10_000),
+            161,
+            "有效 usage 已包含系统提示与工具定义，不能再叠加固定开销"
         );
 
         push(
