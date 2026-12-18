@@ -3119,6 +3119,18 @@ fn global_replay_page_json(
     .to_string()
 }
 
+const INPUT_PREVIEW_MAX_CHARS: usize = 160;
+
+fn input_preview(text: &str) -> (String, bool) {
+    let mut chars = text.chars();
+    let mut preview: String = chars.by_ref().take(INPUT_PREVIEW_MAX_CHARS).collect();
+    let truncated = chars.next().is_some();
+    if truncated {
+        preview.push('…');
+    }
+    (preview, truncated)
+}
+
 fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
     let (status, detail) = match &sub.status {
         FlowStatus::Queued => ("queued", None),
@@ -3131,6 +3143,7 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
         }
     };
     let draft = &sub.draft;
+    let (text_preview, text_truncated) = input_preview(&draft.input.text);
     serde_json::json!({
         "id": sub.id,
         "request_id": sub.request_id,
@@ -3141,6 +3154,9 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
         "source": source_name(draft.source),
         "mode": mode_name(draft.mode),
         "audience": audience_json(&draft.audience),
+        "text_preview": text_preview,
+        "text_truncated": text_truncated,
+        "image_count": draft.input.images.len(),
     })
     .to_string()
 }
@@ -3431,6 +3447,30 @@ mod tests {
 
         let reconnect_zero = EventsQuery::parse("", Some("0")).unwrap();
         assert_eq!(seqs(reconnect_zero), vec![1]);
+    }
+
+    #[test]
+    fn submission_json_bounds_text_preview_and_omits_image_bytes() {
+        let exact = "界".repeat(INPUT_PREVIEW_MAX_CHARS);
+        assert_eq!(input_preview(&exact), (exact.clone(), false));
+
+        let flow = submitted_pair();
+        let mut sub = flow.submissions[&2].clone();
+        let long = "界".repeat(INPUT_PREVIEW_MAX_CHARS + 1);
+        sub.draft.input.text = long.clone();
+        sub.draft.input.images.push(crate::types::ImagePart::new(
+            "image-base64-must-not-be-listed",
+            "image/png",
+        ));
+
+        let body = submission_json(&sub, None);
+        let published: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let expected = format!("{exact}…");
+        assert_eq!(published["text_preview"].as_str(), Some(expected.as_str()));
+        assert_eq!(published["text_truncated"], true);
+        assert_eq!(published["image_count"], 1);
+        assert!(!body.contains(&long));
+        assert!(!body.contains("image-base64-must-not-be-listed"));
     }
 
     #[test]

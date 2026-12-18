@@ -2253,6 +2253,9 @@ async fn submission_index_pages_persisted_ids_and_supports_head_and_validation()
             assert_eq!(first_items.len(), 2);
             assert_eq!(first_items[0]["id"], ids[0]);
             assert_eq!(first_items[1]["id"], ids[1]);
+            assert_eq!(first_items[0]["text_preview"], "hello");
+            assert_eq!(first_items[0]["text_truncated"], false);
+            assert_eq!(first_items[0]["image_count"], 0);
             assert_eq!(first["has_more"], true);
             assert_eq!(first["next_after_id"], ids[1]);
             assert!(first_items.iter().all(|item| item.get("result").is_none()));
