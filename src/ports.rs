@@ -84,6 +84,62 @@ pub trait Tool: Send + Sync {
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
     }
+
+    /// 最终文本结果的保留上限；工具可按自身输出格式覆盖。
+    /// 默认对齐 pi durable harness：保留开头 50 KiB、2000 行。
+    fn output_limits(&self) -> ToolOutputLimits {
+        ToolOutputLimits::DEFAULT
+    }
+}
+
+/// 工具最终文本进入账本和后续模型请求前的截断阈值。
+/// 行数按换行分隔的实际行计算，文件末尾换行不额外制造一个空行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolOutputLimits {
+    pub max_bytes: usize,
+    pub max_lines: usize,
+}
+
+impl ToolOutputLimits {
+    pub const DEFAULT: Self = Self {
+        max_bytes: 50 * 1024,
+        max_lines: 2000,
+    };
+}
+
+impl Default for ToolOutputLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// 按完整行保留开头内容；截断提示不计入保留正文阈值。
+/// 在写入 ToolResult 前调用，因此被截掉的原文不会进入 JSONL 或模型历史。
+pub(crate) fn bound_tool_output(content: &str, limits: ToolOutputLimits) -> String {
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.split('\n').count() - usize::from(content.ends_with('\n'))
+    };
+    if content.len() <= limits.max_bytes && line_count <= limits.max_lines {
+        return content.to_string();
+    }
+
+    let mut kept = String::new();
+    for (index, line) in content.split_inclusive('\n').enumerate() {
+        if index >= limits.max_lines || kept.len() + line.len() > limits.max_bytes {
+            break;
+        }
+        kept.push_str(line);
+    }
+    if !kept.is_empty() && !kept.ends_with('\n') {
+        kept.push('\n');
+    }
+    kept.push_str(&format!(
+        "[工具输出已截断：仅保留开头最多 {} 行、{} 字节；被省略的原文未写入账本。]",
+        limits.max_lines, limits.max_bytes
+    ));
+    kept
 }
 
 /// 一批工具的执行模式（对齐 pi `ToolExecutionMode`）。
@@ -662,6 +718,57 @@ pub struct NoHooks;
 
 #[async_trait::async_trait(?Send)]
 impl TurnHooks for NoHooks {}
+
+#[cfg(test)]
+mod tool_output_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_complete_lines_by_count_and_utf8_bytes() {
+        let by_lines = bound_tool_output(
+            "aa\nbb\ncc",
+            ToolOutputLimits {
+                max_bytes: 100,
+                max_lines: 2,
+            },
+        );
+        assert!(by_lines.starts_with("aa\nbb\n"), "{by_lines}");
+        assert!(!by_lines.contains("cc"), "{by_lines}");
+        assert!(by_lines.contains("2 行"), "{by_lines}");
+
+        let by_bytes = bound_tool_output(
+            "aa\nbb\ncc",
+            ToolOutputLimits {
+                max_bytes: 4,
+                max_lines: 10,
+            },
+        );
+        assert!(by_bytes.starts_with("aa\n"), "{by_bytes}");
+        assert!(!by_bytes.contains("bb"), "{by_bytes}");
+
+        let unicode = bound_tool_output(
+            "éé\nnext",
+            ToolOutputLimits {
+                max_bytes: 4,
+                max_lines: 10,
+            },
+        );
+        assert!(unicode.starts_with("[工具输出已截断"), "{unicode}");
+        assert!(!unicode.contains("next"), "{unicode}");
+
+        let trailing_newline = "a\nb\n";
+        assert_eq!(
+            bound_tool_output(
+                trailing_newline,
+                ToolOutputLimits {
+                    max_bytes: 4,
+                    max_lines: 2,
+                },
+            ),
+            trailing_newline
+        );
+    }
+}
 
 #[cfg(test)]
 mod cancel_tests {

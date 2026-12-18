@@ -39,6 +39,15 @@ impl Tool for ReadFile {
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         run_read_file(arguments, ctx, None)
     }
+
+    fn output_limits(&self) -> crate::ports::ToolOutputLimits {
+        crate::ports::ToolOutputLimits {
+            // 本工具已在读取时按 1 MiB 原始文本限流；不额外套用默认 2000 行，
+            // 以免悄悄改变既有 offset/limit 契约。
+            max_bytes: MAX_READ_BYTES as usize,
+            max_lines: usize::MAX,
+        }
+    }
 }
 
 /// 将读取限制在一个已规范化目录内的 `read_file`。
@@ -78,6 +87,10 @@ impl Tool for RootedReadFile {
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         run_read_file(arguments, ctx, Some(&self.root))
+    }
+
+    fn output_limits(&self) -> crate::ports::ToolOutputLimits {
+        Tool::output_limits(&ReadFile)
     }
 }
 

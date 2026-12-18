@@ -551,6 +551,57 @@ async fn tool_call_runs_and_result_goes_back_with_id() {
     }
 }
 
+struct LargeOutputTool;
+
+impl Tool for LargeOutputTool {
+    fn name(&self) -> &str {
+        "large_output"
+    }
+
+    fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        let lines = (0..2500)
+            .map(|line| format!("line-{line:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(ToolOutput::ok(lines))
+    }
+}
+
+#[tokio::test]
+async fn large_custom_tool_output_is_bounded_before_ledger_and_model() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c-large", "large_output", "{}")),
+        Ok(final_reply("已读取摘要")),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(LargeOutputTool))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("跑一个大输出工具").await, RunOutcome::Completed);
+
+    let ledger_content = events(&agent)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .expect("应有工具结果");
+    assert!(ledger_content.contains("line-0000"));
+    assert!(ledger_content.contains("line-1999"));
+    assert!(!ledger_content.contains("line-2000"));
+    assert!(ledger_content.contains("工具输出已截断"));
+
+    let seen = model.seen.borrow();
+    let Some(Msg::Tool { content, .. }) = seen[1].messages.last() else {
+        panic!("第二次请求末尾应是工具结果");
+    };
+    assert_eq!(
+        content, &ledger_content,
+        "模型回灌与账本必须是同一份截断文本"
+    );
+}
+
 #[tokio::test]
 async fn tool_error_is_fed_back_as_error_result_not_crash() {
     let model = ScriptedModel::new(vec![

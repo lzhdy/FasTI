@@ -35,7 +35,8 @@ pub use ports::{
     Admission, AllowAll, BatchDecision, CancelToken, Compactor, Decider, Decision, DefaultDecider,
     HookUpdate, InProcessRunner, LoopEvent, LoopSink, Model, ModelStream, NoCompaction, NoHook,
     NoHooks, NoLoopSink, NoSink, NoSleep, Registry, RequestInfo, Sleeper, StdSleeper, StepInfo,
-    StreamSink, Tool, ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
+    StreamSink, Tool, ToolCtx, ToolExecutionMode, ToolHook, ToolOutputLimits, ToolRunner,
+    TurnHooks,
 };
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,

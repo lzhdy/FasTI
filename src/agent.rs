@@ -15,10 +15,10 @@ use crate::inbox::{Inbox, UserInput};
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
-    Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider, HookUpdate,
-    InProcessRunner, LoopEvent, LoopSink, Model, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink,
-    Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink, ToolCtx, ToolExecutionMode,
-    ToolHook, ToolRunner, TurnHooks,
+    bound_tool_output, Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider,
+    HookUpdate, InProcessRunner, LoopEvent, LoopSink, Model, NoCompaction, NoHook, NoHooks,
+    NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink, ToolCtx,
+    ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
@@ -1481,6 +1481,7 @@ impl Agent {
                     };
                     self.close_tool(
                         &call.id,
+                        &call.name,
                         &output,
                         &mut all_terminate,
                         &mut contexts,
@@ -1527,6 +1528,7 @@ impl Agent {
                     };
                     self.close_tool(
                         &call.id,
+                        &call.name,
                         &output,
                         &mut all_terminate,
                         &mut contexts,
@@ -1609,6 +1611,7 @@ impl Agent {
     fn close_tool(
         &mut self,
         call_id: &str,
+        tool_name: &str,
         output: &ToolOutput,
         all_terminate: &mut bool,
         contexts: &mut Vec<String>,
@@ -1620,12 +1623,18 @@ impl Agent {
         if let Some(context) = output.context.clone() {
             contexts.push(context);
         }
+        let limits = self
+            .tools
+            .get(tool_name)
+            .map(|tool| tool.output_limits())
+            .unwrap_or_default();
+        let content = bound_tool_output(&output.content, limits);
         self.record(Event::ToolResult {
             call_id: call_id.to_string(),
             is_error: output.is_error,
-            content: output.content.clone(),
+            content: content.clone(),
         })?;
-        tool_results.push((call_id.to_string(), output.is_error, output.content.clone()));
+        tool_results.push((call_id.to_string(), output.is_error, content));
         Ok(())
     }
 
