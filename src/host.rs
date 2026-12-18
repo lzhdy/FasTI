@@ -1133,7 +1133,9 @@ fn jpeg_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn jpeg_dimensions_within_limits(bytes: &[u8]) -> bool {
     match jpeg_declared_dimensions(bytes) {
         None => true,
-        Some((width, height)) => dimensions_within_limits(width, height),
+        Some((width, height)) => {
+            width != 0 && height != 0 && dimensions_within_limits(width, height)
+        }
     }
 }
 
@@ -4340,6 +4342,19 @@ mod tests {
             small_jpeg_b64,
             "image/jpeg"
         )]));
+        for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
+            let mut zero_dimension_jpeg = [
+                0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+            ];
+            zero_dimension_jpeg[7..9].copy_from_slice(&zero_dimensions[1].to_be_bytes());
+            zero_dimension_jpeg[9..11].copy_from_slice(&zero_dimensions[0].to_be_bytes());
+            let zero_dimension_b64 =
+                base64::engine::general_purpose::STANDARD.encode(zero_dimension_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                zero_dimension_b64,
+                "image/jpeg"
+            )]));
+        }
         let mut large_jpeg_after_app = Vec::new();
         large_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         large_jpeg_after_app.extend_from_slice(&[0; 6]);
