@@ -374,6 +374,12 @@ impl Agent {
         self
     }
 
+    /// 设置首次模型请求前可用的工具注册表；运行中换工具应走 `TurnHooks` 的更新。
+    pub fn tools(mut self, tools: Registry) -> Self {
+        self.tools = Arc::new(tools);
+        self
+    }
+
     /// 替换工具执行后端（超时 / 子进程 / WASM 隔离，问题 005）。
     pub fn tool_runner(mut self, runner: Box<dyn ToolRunner>) -> Self {
         self.runner = Arc::from(runner);

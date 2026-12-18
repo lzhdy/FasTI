@@ -17,6 +17,8 @@
 //!   未知时关闭 recoverable-length 恢复。
 //! - `FASTI_MODEL_TIMEOUT_SECS`：可选正整数，默认 600；同时作为等待模型响应头和
 //!   响应体相邻数据块的超时。持续有数据的长流不受单一总截止时间限制。
+//! - `FASTI_ENABLE_READ_FILE`：可选 `1/true/0/false`，默认 `0`。设为真值时向模型
+//!   注册 `read_file`。该工具没有目录授权或沙箱；开启前必须信任模型输入与宿主暴露范围。
 //!
 //! 运行：
 //! ```bash
@@ -33,7 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS;
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
-use fasthi_loop::{Agent, Host, ModelCompactor};
+use fasthi_loop::{Agent, Host, ModelCompactor, ReadFile, Registry};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
 
@@ -46,6 +48,7 @@ struct Config {
     context_window: Option<u64>,
     desired_max_output: Option<u64>,
     model_timeout: Duration,
+    enable_read_file: bool,
 }
 
 impl Config {
@@ -60,6 +63,7 @@ impl Config {
         let desired_max_output = positive_u64_env("FASTI_DESIRED_MAX_OUTPUT_TOKENS")?;
         let model_timeout =
             Duration::from_secs(positive_u64_env("FASTI_MODEL_TIMEOUT_SECS")?.unwrap_or(600));
+        let enable_read_file = bool_env("FASTI_ENABLE_READ_FILE")?.unwrap_or(false);
         Ok(Self {
             api_key,
             model,
@@ -69,6 +73,7 @@ impl Config {
             context_window,
             desired_max_output,
             model_timeout,
+            enable_read_file,
         })
     }
 }
@@ -101,6 +106,28 @@ fn positive_u64_env(name: &str) -> Result<Option<u64>, String> {
                 .ok_or_else(|| format!("{name} 必须是大于 0 的整数"))
         })
         .transpose()
+}
+
+fn bool_env(name: &str) -> Result<Option<bool>, String> {
+    optional_nonempty(name)?
+        .map(|raw| parse_bool(name, &raw))
+        .transpose()
+}
+
+fn parse_bool(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(format!("{name} 必须是 1/true/0/false")),
+    }
+}
+
+fn build_tools(enable_read_file: bool) -> Registry {
+    let mut tools = Registry::new();
+    if enable_read_file {
+        tools.register(Box::new(ReadFile));
+    }
+    tools
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -150,7 +177,8 @@ async fn run() -> Result<(), String> {
     let mut agent = Agent::new(model)
         .compactor(Box::new(compactor))
         .context_window(config.context_window)
-        .desired_max_output(config.desired_max_output);
+        .desired_max_output(config.desired_max_output)
+        .tools(build_tools(config.enable_read_file));
     let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()
@@ -222,4 +250,26 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
 #[cfg(not(unix))]
 async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_registration_is_explicitly_opt_in() {
+        assert!(build_tools(false).names().is_empty());
+        assert_eq!(build_tools(true).names(), vec!["read_file"]);
+    }
+
+    #[test]
+    fn boolean_config_accepts_explicit_values_only() {
+        for raw in ["1", " true ", "TRUE"] {
+            assert!(parse_bool("TEST_BOOL", raw).unwrap());
+        }
+        for raw in ["0", " false ", "FALSE"] {
+            assert!(!parse_bool("TEST_BOOL", raw).unwrap());
+        }
+        assert!(parse_bool("TEST_BOOL", "yes").is_err());
+    }
 }
