@@ -8,6 +8,10 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
+
 use crate::ports::{Tool, ToolCtx};
 use crate::types::ToolOutput;
 
@@ -113,13 +117,69 @@ fn resolve_read_path(path: &str, root: Option<&Path>) -> Result<PathBuf, String>
     Ok(canonical)
 }
 
+struct UniqueJsonObject(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for UniqueJsonObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = UniqueJsonObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object without duplicate member names")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut object = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(serde::de::Error::custom(
+                            "read_file 参数不能包含重复的顶层字段",
+                        ));
+                    }
+                    let value = map.next_value::<Value>()?;
+                    object.insert(key, value);
+                }
+                Ok(UniqueJsonObject(object))
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+fn parse_read_params(arguments: &str) -> Result<Value, String> {
+    // 非对象仍走普通 Value 解析，以保留原有“参数必须是 JSON 对象”和语法错误口径。
+    if !arguments.trim_start().starts_with('{') {
+        return serde_json::from_str(arguments)
+            .map_err(|error| format!("参数不是合法 JSON：{error}"));
+    }
+    serde_json::from_str::<UniqueJsonObject>(arguments)
+        .map(|UniqueJsonObject(object)| Value::Object(object))
+        .map_err(|error| {
+            use serde_json::error::Category;
+            match error.classify() {
+                Category::Syntax | Category::Eof => {
+                    format!("参数不是合法 JSON：{error}")
+                }
+                _ => format!("read_file 参数无效：{error}"),
+            }
+        })
+}
+
 fn run_read_file(
     arguments: &str,
     ctx: &ToolCtx,
     root: Option<&Path>,
 ) -> Result<ToolOutput, String> {
-    let params: serde_json::Value =
-        serde_json::from_str(arguments).map_err(|e| format!("参数不是合法 JSON：{e}"))?;
+    let params = parse_read_params(arguments)?;
     let Some(object) = params.as_object() else {
         return Err("read_file 参数必须是 JSON 对象".into());
     };
@@ -369,6 +429,14 @@ mod tests {
 
         let error = ReadFile.run("[]", &tool_ctx()).unwrap_err();
         assert!(error.contains("JSON 对象"), "{error}");
+    }
+
+    #[test]
+    fn read_file_rejects_duplicate_top_level_keys_before_file_access() {
+        let arguments = r#"{"path":"first-path","p\u0061th":"second-path"}"#;
+        let error = ReadFile.run(arguments, &tool_ctx()).unwrap_err();
+        assert!(error.contains("重复"), "{error}");
+        assert!(!error.contains("无法访问"), "必须先拒绝歧义参数：{error}");
     }
 
     #[test]
