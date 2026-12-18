@@ -160,35 +160,38 @@ fn projected_context_tokens(ledger: &Ledger, fixed_context_tokens: u64) -> u64 {
 }
 
 /// 生成摘要专用的消息副本：限制长工具结果、省略图片与只需在厂商主请求中回放的思考块。
+/// 只有图片而没有文本的用户消息直接省略，避免图片被去掉后留下空 User。
 /// 原始账本与主模型投影不受影响。
 fn summary_source(messages: Vec<Msg>) -> Vec<Msg> {
     messages
         .into_iter()
-        .map(|message| match message {
-            // pi 的摘要转录只读取用户文本，不把图片内容重新发给摘要模型。
-            Msg::UserParts { text, .. } => Msg::User(text),
+        .filter_map(|message| match message {
+            // pi 的摘要转录只读取用户文本，不把图片内容重新发给摘要模型；
+            // 没有文本时 serializeConversation 也不会生成 [User] 行。
+            Msg::UserParts { text, .. } if text.is_empty() => None,
+            Msg::UserParts { text, .. } => Some(Msg::User(text)),
             Msg::Assistant {
                 text,
                 calls,
                 mut reasoning,
             } => {
                 reasoning.clear();
-                Msg::Assistant {
+                Some(Msg::Assistant {
                     text,
                     calls,
                     reasoning,
-                }
+                })
             }
             Msg::Tool {
                 call_id,
                 is_error,
                 content,
-            } => Msg::Tool {
+            } => Some(Msg::Tool {
                 call_id,
                 is_error,
                 content: truncate_tool_result(&content),
-            },
-            other => other,
+            }),
+            other => Some(other),
         })
         .collect()
 }
@@ -821,6 +824,13 @@ mod tests {
         );
         push(
             &mut ledger,
+            Event::UserParts {
+                text: String::new(),
+                images: vec![crate::types::ImagePart::new("aW1n", "image/png")],
+            },
+        );
+        push(
+            &mut ledger,
             Event::Assistant {
                 text: Some("读取大文件".into()),
                 calls: vec![ToolCall {
@@ -884,6 +894,12 @@ mod tests {
                 .iter()
                 .any(|message| matches!(message, Msg::UserParts { .. })),
             "摘要请求不应重发图片：{request:?}"
+        );
+        assert!(
+            !request
+                .iter()
+                .any(|message| matches!(message, Msg::User(text) if text.is_empty())),
+            "只有图片、没有正文的旧消息在摘要转录中不应变成空 User：{request:?}"
         );
         let tool_content = request
             .iter()
