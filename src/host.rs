@@ -4165,6 +4165,44 @@ mod tests {
             small_vp8_webp_b64,
             "image/webp"
         )]));
+        let mut small_vp8l_webp = Vec::new();
+        small_vp8l_webp.extend_from_slice(b"RIFF");
+        small_vp8l_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8l_webp.extend_from_slice(b"WEBP");
+        small_vp8l_webp.extend_from_slice(b"VP8L");
+        small_vp8l_webp.resize(30, 0);
+        let small_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8l_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_vp8l_b64,
+            "image/webp"
+        )]));
+        let mut large_vp8l_webp = small_vp8l_webp.clone();
+        let vp8l_bits: u32 = 8_000 | (8_000 << 14);
+        large_vp8l_webp[21..25].copy_from_slice(&vp8l_bits.to_le_bytes());
+        let large_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8l_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_vp8l_b64,
+            "image/webp"
+        )]));
+        let mut small_vp8x_webp = Vec::new();
+        small_vp8x_webp.extend_from_slice(b"RIFF");
+        small_vp8x_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8x_webp.extend_from_slice(b"WEBP");
+        small_vp8x_webp.extend_from_slice(b"VP8X");
+        small_vp8x_webp.resize(30, 0);
+        let small_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8x_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut large_vp8x_webp = small_vp8x_webp.clone();
+        large_vp8x_webp[24..26].copy_from_slice(&8_001u16.to_le_bytes());
+        large_vp8x_webp[27..29].copy_from_slice(&8_001u16.to_le_bytes());
+        let large_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_vp8x_b64,
+            "image/webp"
+        )]));
         let large_jpeg = [
             0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01,
         ];
@@ -4232,6 +4270,28 @@ mod tests {
         let small_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_bmp_b64,
+            "image/bmp"
+        )]));
+        let mut bmp_core = [0u8; 26];
+        bmp_core[0..2].copy_from_slice(b"BM");
+        bmp_core[10..14].copy_from_slice(&26u32.to_le_bytes());
+        bmp_core[14..18].copy_from_slice(&12u32.to_le_bytes());
+        bmp_core[22..24].copy_from_slice(&1u16.to_le_bytes());
+        bmp_core[24..26].copy_from_slice(&24u16.to_le_bytes());
+        let mut large_bmp_core = bmp_core;
+        large_bmp_core[18..20].copy_from_slice(&8_001u16.to_le_bytes());
+        large_bmp_core[20..22].copy_from_slice(&8_001u16.to_le_bytes());
+        let large_bmp_core_b64 = base64::engine::general_purpose::STANDARD.encode(large_bmp_core);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_bmp_core_b64,
+            "image/bmp"
+        )]));
+        let mut small_bmp_core = bmp_core;
+        small_bmp_core[18..20].copy_from_slice(&1u16.to_le_bytes());
+        small_bmp_core[20..22].copy_from_slice(&1u16.to_le_bytes());
+        let small_bmp_core_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp_core);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_bmp_core_b64,
             "image/bmp"
         )]));
         use base64::Engine as _;
