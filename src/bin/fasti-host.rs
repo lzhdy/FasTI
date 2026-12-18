@@ -15,6 +15,8 @@
 //! - `FASTI_DESIRED_MAX_OUTPUT_TOKENS`：可选正整数；正常请求的期望输出上限，仅用于
 //!   判断“输出明显提前撞顶”的 length 是否可压缩重试，不会作为 max_tokens 自动下发。
 //!   未知时关闭 recoverable-length 恢复。
+//! - `FASTI_MODEL_TIMEOUT_SECS`：可选正整数，默认 600；同时作为等待模型响应头和
+//!   响应体相邻数据块的超时。持续有数据的长流不受单一总截止时间限制。
 //!
 //! 运行：
 //! ```bash
@@ -27,7 +29,7 @@
 //! 鉴权与持久调度。自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
 //! 不声称已完成真机模型联调。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS;
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
@@ -43,6 +45,7 @@ struct Config {
     journal: Option<String>,
     context_window: Option<u64>,
     desired_max_output: Option<u64>,
+    model_timeout: Duration,
 }
 
 impl Config {
@@ -55,6 +58,8 @@ impl Config {
         let journal = optional_nonempty("FASTI_JOURNAL")?;
         let context_window = positive_u64_env("FASTI_CONTEXT_WINDOW_TOKENS")?;
         let desired_max_output = positive_u64_env("FASTI_DESIRED_MAX_OUTPUT_TOKENS")?;
+        let model_timeout =
+            Duration::from_secs(positive_u64_env("FASTI_MODEL_TIMEOUT_SECS")?.unwrap_or(600));
         Ok(Self {
             api_key,
             model,
@@ -63,6 +68,7 @@ impl Config {
             journal,
             context_window,
             desired_max_output,
+            model_timeout,
         })
     }
 }
@@ -120,8 +126,10 @@ async fn run() -> Result<(), String> {
         auth_kind: "env_api_key".to_string(),
         source: "fasti-host binary".to_string(),
     };
-    let transport =
-        ReqwestTransport::new().map_err(|e| format!("创建 HTTP 传输失败：{}", e.message))?;
+    let transport = ReqwestTransport::new()
+        .map_err(|e| format!("创建 HTTP 传输失败：{}", e.message))?
+        .with_request_timeout(config.model_timeout)
+        .with_stream_idle_timeout(Some(config.model_timeout));
     let model = build_static(
         StaticBuild::new(&provider, &config.model)
             .api_key(config.api_key.clone())

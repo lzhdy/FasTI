@@ -6,7 +6,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn host_command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_fasti-host"))
@@ -94,6 +94,86 @@ fn invalid_desired_max_output_exits_2_before_serving() {
         "{text}"
     );
     assert!(!text.contains("panicked"), "{text}");
+}
+
+#[test]
+fn invalid_model_timeout_exits_2_before_serving() {
+    for value in ["0", "not-seconds"] {
+        let output = run_with_env(&[
+            ("FASTI_API_KEY", "offline-not-a-real-key"),
+            ("FASTI_MODEL", "offline-test-model"),
+            ("FASTI_ADDR", "127.0.0.1:0"),
+            ("FASTI_MODEL_TIMEOUT_SECS", value),
+        ]);
+        assert_eq!(output.status.code(), Some(2), "stderr={}", stderr(&output));
+        let text = stderr(&output);
+        assert!(
+            text.contains("FASTI_MODEL_TIMEOUT_SECS 必须是大于 0 的整数"),
+            "{text}"
+        );
+        assert!(!text.contains("panicked"), "{text}");
+    }
+}
+
+#[test]
+fn model_timeout_env_bounds_stalled_stream_in_real_host() {
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_port = model_listener.local_addr().unwrap().port();
+    let model_thread = thread::spawn(move || {
+        let (mut stream, _) = model_listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut request = [0u8; 8192];
+        let _ = stream.read(&mut request);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let event = concat!(
+            r#"data: {"id":"chatcmpl-idle-timeout","object":"chat.completion.chunk","created":1,"model":"offline-test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#,
+            "\n\n"
+        );
+        stream
+            .write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes())
+            .unwrap();
+        stream.flush().unwrap();
+        // 保持连接与响应体打开，但不再发送任何字节；1 秒块间 idle 时限应终止本轮。
+        thread::sleep(Duration::from_secs(5));
+    });
+
+    let unique = format!(
+        "fasti_host_model_timeout_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let (mut host, port) = HostProcess::start_with(
+        host_command(),
+        &journal,
+        model_port,
+        &[("FASTI_MODEL_TIMEOUT_SECS", "1")],
+    );
+    let input = serde_json::json!({
+        "text": "stall-after-partial",
+        "request_id": "model-idle-timeout"
+    });
+    let started = Instant::now();
+    let (status, accepted) = request_json(port, "POST", "/v1/turns", Some(&input));
+    assert_eq!(status, 202, "{accepted}");
+    let settled = wait_for_status(port, "model-idle-timeout", "unanswered");
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "应等待 idle 超时，而不是把部分事件当作立即协议失败：{settled}"
+    );
+
+    host.stop();
+    model_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
