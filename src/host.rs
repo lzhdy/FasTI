@@ -476,7 +476,7 @@ pub struct HostHandle {
     cancel: CancelToken,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
-    /// 驱动观察到账本毒化后置位；只拒绝新的持久写入意图，不影响已发布读模型。
+    /// 与账本共享的故障位；追加失败后立即拒绝新的持久写入意图，不影响已发布读模型。
     storage_failed: Arc<AtomicBool>,
     state: StateTable,
     replays: ReplayTable,
@@ -605,7 +605,7 @@ impl Host {
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
-        let storage_failed = Arc::new(AtomicBool::new(false));
+        let storage_failed = agent.ledger.storage_failure_flag();
         let (changes, _) = watch::channel(0);
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
@@ -681,7 +681,7 @@ impl Host {
         // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
         wake.notify_one();
         let driver_wake = wake.clone();
-        let storage_failed = handle.storage_failed.clone();
+        let mut storage_warning_emitted = false;
         tokio::task::spawn_local(async move {
             loop {
                 driver_wake.notified().await;
@@ -691,8 +691,9 @@ impl Host {
                 let _outcome = agent.run_pending().await;
                 // 只有账本毒化才关闭新写入；模型 / 取消导致的 Failed 不触发 503。
                 if let Some(kind) = agent.storage_error_kind() {
-                    // 原子交换同时负责“只告警一次”，避免后续每次驱动重复刷错误。
-                    if !storage_failed.swap(true, Ordering::AcqRel) {
+                    // 故障位已由 Ledger 在失败瞬间置位；这里只负责每宿主一次的告警。
+                    if !storage_warning_emitted {
+                        storage_warning_emitted = true;
                         // 不用 eprintln!：stderr 自身写失败不能把只读宿主带崩。
                         let mut stderr = std::io::stderr().lock();
                         let _ = std::io::Write::write_fmt(
@@ -2921,6 +2922,31 @@ mod tests {
                 assert!(response.contains("allow: GET, HEAD\r\n"), "实际响应：{response}");
             })
             .await;
+    }
+
+    #[test]
+    fn host_inherits_ledger_poison_before_first_driver_pass() {
+        let mut agent = Agent::new(Box::new(UnusedModel));
+        agent.ledger.fail_next_append_for_test();
+        agent
+            .enqueue(Turn::new("failed-before-host"))
+            .expect_err("注入的首次提交必须失败并毒化账本");
+
+        // 模拟写盘已失败、但驱动尚未从 run_pending 返回并观察到错误的窗口。
+        let host = Host::new(agent).expect("失败的提交未发布，启动投影仍应合法");
+        let handle = host.handle();
+        assert!(
+            handle.storage_failed.load(Ordering::Acquire),
+            "Host 应直接继承账本已发生的毒化，而不是等首轮驱动结束"
+        );
+        handle
+            .submit(Turn::new("must-not-register").request_id("early-reject"))
+            .expect_err("驱动首次运行前也必须拒绝新写入");
+        assert!(!handle
+            .state
+            .lock()
+            .expect("状态锁中毒")
+            .contains_key("early-reject"));
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -232,6 +233,8 @@ pub struct Ledger {
     poisoned: Option<String>,
     /// 仅保留错误类别供宿主输出无路径的运维告警；详细原因不直接对外暴露。
     poison_kind: Option<std::io::ErrorKind>,
+    /// 与 HTTP 写入门控共享；首次持久化失败的同一时刻置位，不必等驱动返回。
+    storage_failed: Arc<AtomicBool>,
     #[cfg(test)]
     fail_next_append: Option<std::io::Error>,
     /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存 / 只读账本为 `None`。
@@ -403,6 +406,7 @@ impl Ledger {
             sink,
             poisoned: None,
             poison_kind: None,
+            storage_failed: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             fail_next_append: None,
             _lock: lock,
@@ -434,6 +438,12 @@ impl Ledger {
         Ok(self.try_append_batch(vec![event])?[0])
     }
 
+    fn mark_poisoned(&mut self, error: &std::io::Error) {
+        self.poisoned = Some(error.to_string());
+        self.poison_kind = Some(error.kind());
+        self.storage_failed.store(true, Ordering::Release);
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_append_for_test(&mut self) {
         self.fail_next_append = Some(std::io::Error::other("注入的账本写盘失败"));
@@ -463,8 +473,7 @@ impl Ledger {
         }
         #[cfg(test)]
         if let Some(error) = self.fail_next_append.take() {
-            self.poisoned = Some(error.to_string());
-            self.poison_kind = Some(error.kind());
+            self.mark_poisoned(&error);
             return Err(error);
         }
 
@@ -499,8 +508,7 @@ impl Ledger {
         })();
 
         if let Err(error) = write_result {
-            self.poisoned = Some(error.to_string());
-            self.poison_kind = Some(error.kind());
+            self.mark_poisoned(&error);
             return Err(error);
         }
 
@@ -517,6 +525,11 @@ impl Ledger {
     /// 首次持久化失败的错误类别；毒化后本实例不得继续追加，需重开账本。
     pub(crate) fn poison_kind(&self) -> Option<std::io::ErrorKind> {
         self.poison_kind
+    }
+
+    /// 宿主与账本共享的故障位；失败在 `try_append*` 返回前即可被其他线程看到。
+    pub(crate) fn storage_failure_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.storage_failed)
     }
 
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
