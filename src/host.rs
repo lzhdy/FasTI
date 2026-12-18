@@ -1012,15 +1012,65 @@ struct SubmitBody {
     mode: Option<String>,
 }
 
-/// HTTP 入口只接受标准字母表；允许有/无 `=` 填充，但不接受空白或 URL-safe 变体。
-fn images_have_valid_base64(images: &[ImagePart]) -> bool {
+/// 可由文件头识别的图片 MIME。未知格式不在这里臆测；带参数的声明只比较 `;` 前的主类型。
+fn known_image_mime(mime_type: &str) -> Option<&'static str> {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+/// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
+fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+/// HTTP 入口接受标准 base64；对能识别声明或文件头的常见格式，要求二者一致。
+/// 两边都无法识别的格式保持原有只校验编码的行为，避免误拒 SVG、ICO 等未覆盖类型。
+fn http_images_valid(images: &[ImagePart]) -> bool {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     use base64::Engine as _;
 
     images.iter().all(|image| {
-        !image.data_b64.is_empty()
-            && (STANDARD.decode(&image.data_b64).is_ok()
-                || STANDARD_NO_PAD.decode(&image.data_b64).is_ok())
+        if image.data_b64.is_empty() {
+            return false;
+        }
+        let Ok(bytes) = STANDARD
+            .decode(&image.data_b64)
+            .or_else(|_| STANDARD_NO_PAD.decode(&image.data_b64))
+        else {
+            return false;
+        };
+        match (
+            known_image_mime(&image.mime_type),
+            detected_image_mime(&bytes),
+        ) {
+            (None, None) => true,
+            (Some(declared), Some(detected)) => declared == detected,
+            _ => false,
+        }
     })
 }
 
@@ -2044,13 +2094,13 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     };
 
-    if !images_have_valid_base64(&parsed.images) {
+    if !http_images_valid(&parsed.images) {
         return respond_json(
             head_request,
             &mut sock,
             400,
             "Bad Request",
-            &error_json("images 中的 data_b64 必须是非空的标准 base64"),
+            &error_json("images 的 data_b64 必须是非空标准 base64，且常见图片格式与文件头一致"),
         )
         .await;
     }
@@ -3545,20 +3595,43 @@ mod tests {
     }
 
     #[test]
-    fn http_image_base64_validation_accepts_padding_but_rejects_whitespace_and_url_safe() {
+    fn http_image_validation_checks_base64_and_known_magic_bytes() {
         for data in ["QUJD", "YQ==", "YQ"] {
-            assert!(images_have_valid_base64(&[ImagePart::new(
-                data,
-                "image/png"
-            )]));
+            assert!(http_images_valid(&[ImagePart::new(data, "image/svg+xml")]));
         }
         for data in ["", "not base64!", "QU JD", "QUJD\n", "_-8="] {
-            assert!(!images_have_valid_base64(&[ImagePart::new(
-                data,
-                "image/png"
-            )]));
+            assert!(!http_images_valid(&[ImagePart::new(data, "image/png")]));
         }
-        assert!(images_have_valid_base64(&[]));
+
+        // PNG 签名；只验证文件头，不声称完整解码图片。
+        assert!(http_images_valid(&[ImagePart::new(
+            "iVBORw0KGgo=",
+            "image/png"
+        )]));
+        assert!(http_images_valid(&[ImagePart::new(
+            "iVBORw0KGgo=",
+            "IMAGE/PNG; charset=binary"
+        )]));
+        assert!(!http_images_valid(&[ImagePart::new("QUJD", "image/png")]));
+        assert!(!http_images_valid(&[ImagePart::new(
+            "iVBORw0KGgo=",
+            "image/jpeg"
+        )]));
+        let cases: &[(&str, &[u8])] = &[
+            ("image/jpeg", &[0xff, 0xd8, 0xff]),
+            ("image/gif", b"GIF89a"),
+            ("image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            ("image/bmp", b"BM"),
+        ];
+        for (mime, bytes) in cases {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            assert!(
+                http_images_valid(&[ImagePart::new(data, *mime)]),
+                "{mime} 文件头应通过"
+            );
+        }
+        assert!(http_images_valid(&[]));
     }
 
     #[test]
