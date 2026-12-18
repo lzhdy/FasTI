@@ -172,11 +172,7 @@ impl ReplaySnapshot {
         // 不再为每次 GET 解析并过滤整轮 JSON。
         let (visible, next_after_seq, has_more) = {
             let events = self.events.lock().expect("宿主事件锁中毒");
-            let start = events.partition_point(|event| {
-                event["seq"]
-                    .as_u64()
-                    .is_some_and(|seq| seq <= query.after_seq)
-            });
+            let start = first_event_after(&events, query.after_seq);
             let remaining = events.len() - start;
             let take = remaining.min(query.limit);
             let visible = events[start..start + take].to_vec();
@@ -184,7 +180,7 @@ impl ReplaySnapshot {
             let next_after_seq = visible
                 .last()
                 .and_then(|event| event["seq"].as_u64())
-                .unwrap_or(query.after_seq);
+                .unwrap_or(query.after_seq.unwrap_or(0));
             (visible, next_after_seq, has_more)
         };
         replay_page_json(
@@ -1758,12 +1754,20 @@ async fn get_submission(
     }
 }
 
+fn first_event_after(events: &[serde_json::Value], cursor: Option<u64>) -> usize {
+    events.partition_point(|event| {
+        cursor.is_some_and(|after| event["seq"].as_u64().is_some_and(|seq| seq <= after))
+    })
+}
+
 /// 事件历史按账本序号递增分页：`after_seq` 为排他下界，`limit` 限制本页可见事件。
+/// 未提供 `after_seq` / `Last-Event-ID` 时从第一条开始（本项目序号包含 0）；
+/// 显式 `after_seq=0` 则按排他语义跳过序号 0。
 /// 默认 200 条、最大 1000 条；已知键在 + / 百分号解码后识别且不得重复，
 /// 未知查询参数忽略，便于后续兼容扩展。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EventsQuery {
-    after_seq: u64,
+    after_seq: Option<u64>,
     limit: usize,
 }
 
@@ -1817,15 +1821,14 @@ impl EventsQuery {
             }
         }
         let after_seq = match after_seq {
-            Some(seq) => seq,
+            Some(seq) => Some(seq),
             None => last_event_id
                 .map(|value| {
                     value
                         .parse::<u64>()
                         .map_err(|_| "Last-Event-ID 必须是非负账本序号".to_string())
                 })
-                .transpose()?
-                .unwrap_or(0),
+                .transpose()?,
         };
         Ok(Self {
             after_seq,
@@ -1992,15 +1995,14 @@ async fn stream_submission_events(
         let mut batch = Vec::new();
         if let Some(events) = events {
             let events = events.lock().expect("宿主事件锁中毒");
-            let start = events
-                .partition_point(|event| event["seq"].as_u64().is_some_and(|seq| seq <= cursor));
+            let start = first_event_after(&events, cursor);
             batch.extend(events[start..].iter().cloned());
         }
         if let Some(seq) = batch.last().and_then(|event| event["seq"].as_u64()) {
-            cursor = seq;
+            cursor = Some(seq);
         }
         for event in &batch {
-            let seq = event["seq"].as_u64().unwrap_or(cursor);
+            let seq = event["seq"].as_u64().unwrap_or(cursor.unwrap_or(0));
             let frame = format!("id: {seq}\nevent: ledger\ndata: {event}\n\n");
             write_http_frame(sock, &frame).await?;
         }
@@ -2401,7 +2403,7 @@ fn empty_replay_page_json(request_id: &str, query: EventsQuery) -> String {
         None,
         Vec::new(),
         query,
-        query.after_seq,
+        query.after_seq.unwrap_or(0),
         false,
     )
 }
@@ -2423,7 +2425,7 @@ fn replay_page_json(
         "mode": sub.map(|sub| mode_name(sub.draft.mode)),
         "audience": sub.map(|sub| audience_json(&sub.draft.audience)),
         "events": events,
-        "after_seq": query.after_seq,
+        "after_seq": query.after_seq.unwrap_or(0),
         "next_after_seq": next_after_seq,
         "has_more": has_more,
         "limit": query.limit,
@@ -2646,6 +2648,38 @@ mod tests {
         flow.apply(&InboxEvent::Claimed { ids: vec![1, 2] })
             .expect("测试认领批次应合法");
         flow
+    }
+
+    #[test]
+    fn default_event_page_includes_seq_zero_but_explicit_zero_cursor_is_exclusive() {
+        let flow = submitted_pair();
+        let snapshot = ReplaySnapshot {
+            sub: flow.submissions[&1].clone(),
+            turn: 1,
+            events: Arc::new(Mutex::new(vec![
+                serde_json::json!({ "seq": 0, "kind": "user" }),
+                serde_json::json!({ "seq": 1, "kind": "assistant" }),
+            ])),
+            complete: true,
+        };
+        let seqs = |query| {
+            let page: serde_json::Value = serde_json::from_str(&snapshot.page_json(query)).unwrap();
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let from_beginning = EventsQuery::parse("", None).unwrap();
+        assert_eq!(seqs(from_beginning), vec![0, 1]);
+
+        let explicit_zero = EventsQuery::parse("after_seq=0", None).unwrap();
+        assert_eq!(seqs(explicit_zero), vec![1]);
+
+        let reconnect_zero = EventsQuery::parse("", Some("0")).unwrap();
+        assert_eq!(seqs(reconnect_zero), vec![1]);
     }
 
     #[test]
