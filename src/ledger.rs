@@ -636,6 +636,7 @@ impl Ledger {
         let mut user_turns = HashMap::new();
         let mut active_turn = None;
         let mut active_step = None;
+        let mut last_started_step: Option<u64> = None;
         let mut last_started_turn = None;
         for record in records {
             match &record.event {
@@ -655,6 +656,7 @@ impl Ledger {
                     last_started_turn = Some(*turn);
                     active_turn = Some(*turn);
                     active_step = None;
+                    last_started_step = None;
                 }
                 Event::TurnEnded { turn, .. } => match active_turn {
                     None => {
@@ -687,6 +689,18 @@ impl Ledger {
                             "上一步 ({open_turn}, {open_step}) 尚未结束，不能开始步骤 ({turn}, {step})"
                         )));
                     }
+                    let expected = match last_started_step {
+                        None => 1,
+                        Some(previous) => previous.checked_add(1).ok_or_else(|| {
+                            FlowError::TurnBoundary(format!("turn {turn} 的 step 号已耗尽"))
+                        })?,
+                    };
+                    if *step != expected {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "turn {turn} 的 step 号不连续：应为 {expected}，实际为 {step}"
+                        )));
+                    }
+                    last_started_step = Some(*step);
                     active_step = Some((*turn, *step));
                 }
                 Event::StepEnded { turn, step } => match active_step {
@@ -1842,6 +1856,29 @@ mod tests {
         let error = end_without_start.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("没有活动步骤"), "{error}");
+    }
+
+    #[test]
+    fn step_numbers_are_contiguous_within_a_turn() {
+        use crate::inbox_flow::FlowError;
+
+        let mut skipped = Ledger::default();
+        skipped.append(Event::TurnStarted { turn: 1 });
+        skipped.append(Event::StepStarted { turn: 1, step: 2 });
+        let error = skipped.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("应为 1"), "{error}");
+
+        let mut reused = Ledger::default();
+        reused.append(Event::TurnStarted { turn: 1 });
+        for step in 1..=2 {
+            reused.append(Event::StepStarted { turn: 1, step });
+            reused.append(Event::StepEnded { turn: 1, step });
+        }
+        reused.append(Event::StepStarted { turn: 1, step: 1 });
+        let error = reused.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("应为 3"), "{error}");
     }
 
     #[test]
