@@ -4131,6 +4131,80 @@ impl Model for SteerOnFirstCall {
 }
 
 #[tokio::test]
+async fn steer_during_overflow_compaction_enters_retry_request_without_next_step() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-before-retry");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "压缩期补充",
+        "live-retry",
+        vec![
+            Err(ModelError::new(ErrorCode::ContextTooLong, "context length")),
+            Ok(final_reply("合并回答")),
+        ],
+    );
+    let forced = Rc::new(Cell::new(0u32));
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-before-retry")
+        .unwrap();
+
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "第二次是压缩后的同一步重试");
+    assert_eq!(forced.get(), 1);
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string(), "压缩期补充".to_string()]
+    );
+    let step_count = agent
+        .ledger
+        .records()
+        .iter()
+        .filter(|record| matches!(record.event, Event::StepStarted { .. }))
+        .count();
+    assert_eq!(step_count, 1, "不得为这条 steer 另开下一步");
+
+    let seen = model.inner.seen.borrow();
+    assert!(seen[1]
+        .messages
+        .iter()
+        .any(|message| matches!(message, Msg::Summary(text) if text == "旧对话摘要")));
+    assert!(seen[1].messages.iter().any(|message| match message {
+        Msg::User(text) => text.contains("压缩期补充"),
+        Msg::UserParts { text, .. } => text.contains("压缩期补充"),
+        _ => false,
+    }));
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    let live_id = flow.id_for_request("live-retry").unwrap();
+    for id in [main_id, live_id] {
+        let submission = &flow.submissions[&id];
+        assert!(
+            matches!(
+                submission.status,
+                FlowStatus::Settled(SettleOutcome::Answered)
+            ),
+            "{:?}",
+            submission.status
+        );
+        assert!(submission.entry_seq.is_some());
+        assert_eq!(submission.turn, Some(1));
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn() {
     use fasthi_loop::inbox_flow::FlowStatus;
     use fasthi_loop::store::SettleOutcome;
@@ -4348,6 +4422,61 @@ async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_
         agent.withdraw_queued("s1").unwrap(),
         "退回 Queued 的 steer 应可撤回"
     );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn steer_claimed_before_compaction_retry_is_returned_when_late_admission_blocks() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-retry-blocked");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "压缩期被拒插话",
+        "s1",
+        vec![Err(ModelError::new(
+            ErrorCode::ContextTooLong,
+            "context length",
+        ))],
+    );
+    let forced = Rc::new(Cell::new(0u32));
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep))
+        .admission(Box::new(RejectNthAdmission {
+            reject_at: 2,
+            calls: Cell::new(0),
+        }))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-retry-blocked")
+        .unwrap();
+
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
+    let outcome = agent.run_pending().await;
+    assert!(matches!(outcome, RunOutcome::Blocked { .. }), "{outcome:?}");
+    assert_eq!(model.calls(), 1, "准入拒绝后不得发起压缩重试");
+    assert_eq!(forced.get(), 1);
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(matches!(
+        flow.submissions[&main_id].status,
+        FlowStatus::Settled(SettleOutcome::Unanswered { ref reason }) if reason == "blocked"
+    ));
+    let steer_id = flow.id_for_request("s1").unwrap();
+    assert!(
+        matches!(flow.submissions[&steer_id].status, FlowStatus::Queued),
+        "晚到批次尚未开步，应整批退回，实际 {:?}",
+        flow.submissions[&steer_id].status
+    );
+    assert_eq!(ledger_user_texts(&agent), vec!["主任务".to_string()]);
+    assert!(agent.withdraw_queued("s1").unwrap());
 
     let _ = std::fs::remove_file(&path);
 }

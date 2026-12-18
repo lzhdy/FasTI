@@ -1141,7 +1141,14 @@ impl Agent {
             let mut step_texts = persisted;
             step_texts.extend(internal_steps);
             let exit = self
-                .run_step(turn, step, turn_text, step_texts, &mut bare_continue_used)
+                .run_step(
+                    turn,
+                    step,
+                    turn_text,
+                    step_texts,
+                    &mut bare_continue_used,
+                    claimed_ids,
+                )
                 .await?;
             self.record(Event::StepEnded { turn, step })?;
 
@@ -1187,6 +1194,7 @@ impl Agent {
         turn_text: Option<UserInput>,
         step_texts: Vec<UserInput>,
         bare_continue_used: &mut bool,
+        claimed_ids: &mut Vec<u64>,
     ) -> std::io::Result<StepExit> {
         // 认领的消息只在入账后进入事实源；模型重试发生在调用内部，不会重入这里重复写。
         // 每个 turn 的第一步先落一次运行时上下文（时间 / 目录 / 环境），再落用户消息。
@@ -1215,8 +1223,30 @@ impl Agent {
                 return Ok(StepExit::End(self.aborted(String::new())));
             }
 
-            // 压缩 / 异步准备期间可能又有插队消息：二次取队列（对齐 pi 在
-            // prepareNextTurn 之后再 poll 一次 steering），在本次请求前入账。
+            // 压缩 / 异步准备期间可能又有外部 steer：此时当前 step 已打开，新认领批次
+            // 必须先过准入；拒绝 / 取消只退回这批未开步消息，旧批次仍由轮末结算。
+            let (late_inputs, late_ids) = self.claim_step_steers()?;
+            if self.cancel.is_cancelled() {
+                if !late_ids.is_empty() {
+                    self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
+                }
+                return Ok(StepExit::End(self.aborted(String::new())));
+            }
+            if !late_ids.is_empty() {
+                let admission_inputs: Vec<String> =
+                    late_inputs.iter().map(|input| input.text.clone()).collect();
+                if let Err(reason) = self.admission.check(&admission_inputs) {
+                    self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
+                    return Ok(StepExit::End(RunOutcome::Blocked { reason }));
+                }
+                self.record(Event::Inbox(InboxEvent::StepOpened))?;
+                claimed_ids.extend(late_ids);
+                for input in late_inputs {
+                    self.record_claimed_input(turn, input)?;
+                }
+            }
+
+            // 压缩 / 异步准备期间也可能产生内部派生消息，在本次请求前入账。
             for input in self.inbox.drain_steps() {
                 self.record_user_input(input)?;
             }
