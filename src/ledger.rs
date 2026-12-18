@@ -2051,10 +2051,10 @@ mod tests {
         // 收件箱控制事件不产生给模型的对话消息。
         assert!(reopened.project().is_empty());
 
-        // 重开后续号追加同 request_id 提交，fold 按幂等键去重，不重复入队。
+        // 重开后追加同 id、同 request_id 的重复事件，fold 按幂等重放忽略。
         reopened.append(Event::Inbox(InboxEvent::Submitted {
-            id: 9,
-            draft: NewSubmission::user_text_for_submission(9, "t1", "重复"),
+            id: 1,
+            draft: NewSubmission::user_text_for_submission(1, "t1", "重复"),
         }));
         let flow = reopened.inbox_flow().unwrap();
         assert_eq!(flow.turn, vec![1]);
@@ -2107,6 +2107,32 @@ mod tests {
         let error = reopened.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
         assert!(error.to_string().contains("提交 id 已存在"), "{error}");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn same_request_id_with_a_new_submission_id_is_rejected_during_replay() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        let path = temp_journal("duplicate-request-id");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: NewSubmission::user_text_for_submission(1, "request-a", "第一条"),
+            }));
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 2,
+                draft: NewSubmission::user_text_for_submission(2, "request-a", "换号重试"),
+            }));
+        }
+
+        let reopened = Ledger::open(&path, "recovery").unwrap();
+        let error = reopened.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(2, _)), "{error:?}");
+        assert!(error.to_string().contains("已绑定提交 1"), "{error}");
 
         let _ = fs::remove_file(&path);
     }

@@ -188,7 +188,6 @@ impl InboxFlow {
 
     /// 事件直接影响到的提交 id，供运行期发布读模型时避免扫描全部提交。
     /// `StepOpened` / `ReturnClaimed` 自身不带 id，取应用事件前的 pending 批次。
-    /// 重复 `Submitted` 可能返回不存在的新 id；调用方按投影取不到时跳过即可。
     pub fn affected_ids(&self, event: &InboxEvent) -> Vec<u64> {
         match event {
             InboxEvent::Submitted { id, .. }
@@ -206,8 +205,16 @@ impl InboxFlow {
         draft: NewSubmission,
         created_ts_ms: Option<u64>,
     ) -> Result<(), FlowError> {
-        // 幂等：相同 request_id 的重放 / 重试保留首次提交，不重复入队。
-        if self.id_for_request(&draft.request_id).is_some() {
+        // 幂等：相同 request_id、相同提交 id 的重复事件保留首次内容。
+        // 同一个幂等键若试图绑定新 id，说明准入或日志身份已错位，不能静默
+        // 忽略后让后续 Claimed / Settled 指向一个从未建立的提交。
+        if let Some(existing) = self.id_for_request(&draft.request_id) {
+            if existing != id {
+                return Err(FlowError::Invalid(
+                    id,
+                    format!("request_id 已绑定提交 {existing}，不能重复绑定到 {id}"),
+                ));
+            }
             return Ok(());
         }
         if self.submissions.contains_key(&id) {
@@ -488,7 +495,7 @@ impl InboxFlow {
     }
 
     /// 按调用方幂等键返回首次提交 id（对齐 pi `submissionByRequest`）；
-    /// 重复 `request_id` 的 `Submitted` 事件在 fold 时已被忽略，故恒为首次 id。
+    /// 同 id 的重复 `Submitted` 在 fold 时被忽略，同键绑定不同 id 则拒绝。
     pub fn id_for_request(&self, request_id: &str) -> Option<u64> {
         self.request_ids.get(request_id).copied()
     }
@@ -524,16 +531,24 @@ mod tests {
 
     #[test]
     fn submit_queues_by_mode_and_dedupes_request_id() {
-        let flow = fold([
+        let mut flow = fold([
             input(1, "r1", "后续", QueueMode::FollowUp),
             input(2, "r2", "插队", QueueMode::Steer),
-            input(3, "r1", "重复幂等", QueueMode::Steer),
         ])
         .unwrap();
+
+        flow.apply(&input(1, "r1", "重复幂等", QueueMode::Steer))
+            .unwrap();
+        let error = flow
+            .apply(&input(3, "r1", "换一个提交 id", QueueMode::Steer))
+            .unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(3, _)), "{error:?}");
+        assert!(error.to_string().contains("已绑定提交 1"), "{error}");
 
         assert_eq!(flow.turn, vec![1]);
         assert_eq!(flow.step, vec![2]);
         assert_eq!(flow.submissions.len(), 2);
+        assert!(!flow.submissions.contains_key(&3));
         assert_eq!(flow.submissions[&1].draft.input.text, "后续");
     }
 
@@ -556,10 +571,10 @@ mod tests {
         assert_eq!(restored.id_for_request("missing"), None);
 
         restored
-            .apply(&input(3, "r1", "重复", QueueMode::Steer))
+            .apply(&input(1, "r1", "重复", QueueMode::Steer))
             .unwrap();
         assert_eq!(restored.id_for_request("r1"), Some(1));
-        assert!(!restored.submissions.contains_key(&3));
+        assert_eq!(restored.submissions.len(), 2);
         assert_eq!(restored.step, vec![2]);
     }
 
