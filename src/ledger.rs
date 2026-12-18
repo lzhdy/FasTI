@@ -647,6 +647,7 @@ impl Ledger {
         let mut last_started_step: Option<u64> = None;
         let mut step_lifecycle_seen = false;
         let mut last_started_turn = None;
+        let mut runtime_context_turns = HashSet::new();
         let mut latest_compaction_target = None;
         // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
         // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
@@ -782,6 +783,13 @@ impl Ledger {
                     }
                 }
                 Event::RuntimeContext { turn, .. } => {
+                    // 写侧只在每轮首个主输入前落一次；未配置 runtime_context 时允许缺失。
+                    if !runtime_context_turns.insert(*turn) {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "turn {turn} 出现重复 RuntimeContext，每轮最多一次（序号 {}）",
+                            record.seq
+                        )));
+                    }
                     // 运行时上下文随首个用户输入在步骤内写入，不能在闭步后补写。
                     if step_lifecycle_seen
                         && !matches!(active_step, Some((active_turn, _)) if active_turn == *turn)
@@ -2483,6 +2491,38 @@ mod tests {
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("InjectedContext"), "{error}");
         assert!(error.to_string().contains("活动 turn"), "{error}");
+    }
+
+    #[test]
+    fn runtime_context_is_limited_to_one_per_turn() {
+        let mut two_turns = Ledger::default();
+        for turn in 1..=2 {
+            two_turns.append(Event::TurnStarted { turn });
+            two_turns.append(Event::StepStarted { turn, step: 1 });
+            two_turns.append(Event::RuntimeContext {
+                turn,
+                text: format!("turn {turn} 的运行时上下文"),
+            });
+            two_turns.append(Event::StepEnded { turn, step: 1 });
+            two_turns.append(Event::TurnEnded {
+                turn,
+                reason: TurnEnd::Completed,
+            });
+        }
+        assert!(two_turns.inbox_flow().is_ok());
+
+        let mut duplicate = Ledger::default();
+        duplicate.append(Event::TurnStarted { turn: 1 });
+        duplicate.append(Event::StepStarted { turn: 1, step: 1 });
+        for text in ["第一次上下文", "重复上下文"] {
+            duplicate.append(Event::RuntimeContext {
+                turn: 1,
+                text: text.into(),
+            });
+        }
+        let error = duplicate.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("turn 1 出现重复 RuntimeContext"));
     }
 
     #[test]
