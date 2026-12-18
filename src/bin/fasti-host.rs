@@ -168,11 +168,36 @@ async fn run() -> Result<(), String> {
     }
 
     let local = LocalSet::new();
+    let shutdown_handle = host.handle();
     local
         .run_until(async move {
-            host.serve(listener)
-                .await
-                .map_err(|e| format!("HTTP 宿主结束：{e}"))
+            let serve = host.serve(listener);
+            tokio::pin!(serve);
+            tokio::select! {
+                result = &mut serve => result.map_err(|e| format!("HTTP 宿主结束：{e}")),
+                signal = wait_for_shutdown_signal() => {
+                    signal.map_err(|e| format!("注册退出信号失败：{e}"))?;
+                    shutdown_handle.shutdown();
+                    serve.await.map_err(|e| format!("HTTP 宿主结束：{e}"))
+                }
+            }
         })
         .await
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
 }

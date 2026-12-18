@@ -799,6 +799,16 @@ impl Agent {
         Ok(())
     }
 
+    /// 宿主停止时只排空外部命令通道并落账，不认领、不执行新 turn。
+    ///
+    /// 先完成幂等启动恢复，使重开后尚未驱动的撤回也能作用于投影；顺序与运行期
+    /// turn 安全点一致：先提交新输入，再消费撤回。调用方随后应发布脏提交读模型。
+    pub(crate) fn flush_external_commands_at_shutdown(&mut self) -> std::io::Result<()> {
+        self.recover_once()?;
+        self.flush_steer_requests()?;
+        self.apply_withdraw_requests()
+    }
+
     /// 步边界消费运行中 steer：先落账，再在上一批已开步 / 退回（认领 pending 为空）时
     /// 把当前全部 step 队首认领到本步，返回待入账输入与其提交 id。
     ///

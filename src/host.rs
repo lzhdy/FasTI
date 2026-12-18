@@ -40,6 +40,10 @@
 //!   得到 202。`GET|HEAD /v1/ready` 把该被动故障位暴露为就绪 / 未就绪，200 不是主动磁盘
 //!   写测试；没有独立 liveness、指标、自动重开或宿主自动退出。首次毒化会向 stderr
 //!   输出一条仅含错误类别的告警，日志自身写失败被忽略。
+//! - [`HostHandle::shutdown`] 停止 accept、协作取消当前 turn，并尽力在退出前持久化
+//!   易失提交 / 撤回；驱动与连接排空各有固定的 10 秒上限，超时仍可能丢失未确认响应，
+//!   未闭合轮次由下次重开恢复。`fasti-host` 将 Unix SIGTERM / SIGINT 与非 Unix Ctrl-C
+//!   接到该句柄；停止期间 `/v1/ready` 尚不包含 shutting_down 状态。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
@@ -463,6 +467,10 @@ const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// 单个 HTTP 响应 / SSE 帧写净的最长阻塞时间；超时丢弃连接，避免慢客户端占住任务。
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 优雅停止时等待当前轮协作取消并完成账本收尾的上限；超时放弃等待，由进程退出走崩溃恢复。
+const SHUTDOWN_DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
+/// 当前轮收尾后等待已有 HTTP / SSE 连接自行结束的上限，避免不读响应的客户端拖住退出。
+const SHUTDOWN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
@@ -470,6 +478,7 @@ pub struct HostHandle {
     bus: SteerHandle,
     withdrawals: WithdrawHandle,
     cancel: CancelToken,
+    shutdown: watch::Sender<bool>,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
     /// 与账本共享的故障位；追加失败后立即拒绝新的持久写入意图，不影响已发布读模型。
@@ -553,6 +562,17 @@ impl HostHandle {
         self.cancel.cancel();
     }
 
+    /// 请求宿主停止接受新连接，并协作中止当前 turn。
+    ///
+    /// `Host::serve` 会等待驱动完成取消结算、发布终态，再限时等待已有连接结束。
+    /// 忽略取消的工具或不读响应的慢客户端仍可能在超时后随进程退出被放弃；
+    /// 这不是外部副作用回滚，也不保证所有在途 HTTP 响应都已写出。
+    pub fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+        self.cancel.cancel();
+        self.wake.notify_one();
+    }
+
     /// 显式唤醒一次驱动（撤回 / 取消后或未来外部事件需要补一次排空时使用）。
     pub fn kick(&self) {
         self.wake.notify_one();
@@ -603,6 +623,7 @@ impl Host {
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
         let storage_failed = agent.ledger.storage_failure_flag();
         let (changes, _) = watch::channel(0);
+        let (shutdown, _) = watch::channel(false);
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
         let (tool_calls, _) = broadcast::channel(256);
@@ -622,6 +643,7 @@ impl Host {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),
             cancel: agent.cancellation(),
+            shutdown,
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
             storage_failed,
@@ -651,19 +673,24 @@ impl Host {
         self.handle.clone()
     }
 
-    /// 接受 HTTP 连接并运行单写者驱动，直到 listener accept 出错。
+    /// 接受 HTTP 连接并运行单写者驱动，直到 listener accept 出错或收到 [`HostHandle::shutdown`]。
     ///
     /// 必须在 current-thread runtime 的 `tokio::task::LocalSet` 中调用：内部
     /// `spawn_local` 要求 `Agent` 的 `?Send` 模型留在同一工作线程。
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
-        self.serve_with_semaphore(listener, Arc::new(Semaphore::new(MAX_CONNECTIONS)))
-            .await
+        self.serve_with_semaphore(
+            listener,
+            Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            MAX_CONNECTIONS as u32,
+        )
+        .await
     }
 
     async fn serve_with_semaphore(
         self,
         listener: TcpListener,
         connections: Arc<Semaphore>,
+        connection_limit: u32,
     ) -> std::io::Result<()> {
         let Host {
             mut agent,
@@ -677,10 +704,26 @@ impl Host {
         // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
         wake.notify_one();
         let driver_wake = wake.clone();
+        let mut driver_shutdown = handle.shutdown.subscribe();
         let mut storage_warning_emitted = false;
-        tokio::task::spawn_local(async move {
+        let driver = tokio::task::spawn_local(async move {
             loop {
-                driver_wake.notified().await;
+                if *driver_shutdown.borrow_and_update() {
+                    break;
+                }
+                tokio::select! {
+                    _ = driver_wake.notified() => {}
+                    changed = driver_shutdown.changed() => {
+                        if changed.is_err() || *driver_shutdown.borrow_and_update() {
+                            break;
+                        }
+                    }
+                }
+                // shutdown 与初始 / 提交唤醒可能同时就绪；run_pending 会复位易失取消层，
+                // 因此进入它之前必须再检查一次，不能在停止后又把旧 Queued 全部跑起来。
+                if *driver_shutdown.borrow() {
+                    break;
+                }
                 // 一次排空到无 turn / step。若因取消 / 失败提前结束，不在这里忙等
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
@@ -703,11 +746,33 @@ impl Host {
                 // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
                 // 崩溃补结算所需的历史也只针对这些 rid 按需构建。
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
+                if *driver_shutdown.borrow() {
+                    break;
+                }
+            }
+
+            // 停止后不再调用 run_pending（它会复位易失取消层并可能执行 Queued），
+            // 但已通过 HTTP 进入通道的新提交 / 撤回应尽量在退出前持久化。
+            if *driver_shutdown.borrow() {
+                let _ = agent.flush_external_commands_at_shutdown();
+                publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
             }
         });
 
+        let mut accept_shutdown = handle.shutdown.subscribe();
         loop {
-            let (stream, _peer) = listener.accept().await?;
+            if *accept_shutdown.borrow() {
+                break;
+            }
+            let (stream, _peer) = tokio::select! {
+                changed = accept_shutdown.changed() => {
+                    if changed.is_err() || *accept_shutdown.borrow_and_update() {
+                        break;
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => accepted?,
+            };
             let Ok(permit) = connections.clone().try_acquire_owned() else {
                 // 对齐 Node maxConnections：超载时关闭新连接，而不是继续创建无界任务。
                 drop(stream);
@@ -720,6 +785,46 @@ impl Host {
                 let _ = handle_connection(stream, handle).await;
             });
         }
+
+        // 幂等：即使 accept 因 shutdown watch 关闭而退出，也确保当前运行层被取消。
+        handle.shutdown();
+        match tokio::time::timeout(SHUTDOWN_DRIVER_TIMEOUT, driver).await {
+            Ok(_) => {}
+            Err(_) => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = std::io::Write::write_fmt(
+                    &mut stderr,
+                    format_args!(
+                        "fasti-host: 等待当前轮停止超过 {} 秒；放弃优雅收尾，未闭合事实由下次重开恢复\n",
+                        SHUTDOWN_DRIVER_TIMEOUT.as_secs()
+                    ),
+                );
+                return Ok(());
+            }
+        }
+
+        // accept 已停止，因此拿满全部名额就表示既有连接均已释放。超时后不再等待，
+        // 由 LocalSet / 进程退出关闭剩余 socket；不把它宣称为所有响应均已送达。
+        match tokio::time::timeout(
+            SHUTDOWN_CONNECTIONS_TIMEOUT,
+            connections.acquire_many_owned(connection_limit),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => drop(permit),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = std::io::Write::write_fmt(
+                    &mut stderr,
+                    format_args!(
+                        "fasti-host: 等待现有连接结束超过 {} 秒；关闭剩余连接并退出\n",
+                        SHUTDOWN_CONNECTIONS_TIMEOUT.as_secs()
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2847,7 +2952,11 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let connections = Arc::new(Semaphore::new(2));
-                tokio::task::spawn_local(host.serve_with_semaphore(listener, connections.clone()));
+                tokio::task::spawn_local(host.serve_with_semaphore(
+                    listener,
+                    connections.clone(),
+                    2,
+                ));
 
                 let first = TcpStream::connect(addr).await.unwrap();
                 let _second = TcpStream::connect(addr).await.unwrap();

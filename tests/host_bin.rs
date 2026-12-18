@@ -1098,3 +1098,45 @@ fn killed_in_flight_tool_is_closed_unknown_and_not_replayed() {
     drop(model);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_host_with_success_and_releases_journal_lock() {
+    let unique = format!(
+        "fasti_host_sigterm_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let model_port = free_port();
+    let (mut host, _port) = HostProcess::start(&journal, model_port);
+
+    // SAFETY: host.child 是本测试拥有的运行中子进程，SIGTERM 只发给它的 pid。
+    unsafe {
+        libc::kill(host.child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = host.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            host.stop();
+            panic!("SIGTERM 后宿主未在 10 秒内退出");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "正常 SIGTERM 应走成功退出");
+
+    // 进程已退出后，同一路径必须立即可由新的写宿主打开，证明 OS 排他锁已释放。
+    let reopened = fasthi_loop::Ledger::open(&journal, "after-sigterm");
+    assert!(reopened.is_ok(), "SIGTERM 后账本应可重新打开");
+    drop(reopened);
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}

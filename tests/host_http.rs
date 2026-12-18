@@ -2066,3 +2066,123 @@ async fn incomplete_requests_time_out_even_when_slowly_trickling_bytes() {
         })
         .await;
 }
+
+struct ShutdownAwareModel {
+    entered: Arc<Notify>,
+}
+
+impl Model for ShutdownAwareModel {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.entered.notify_one();
+        Ok(stream::iter(vec![ModelEvent::Start])
+            .chain(stream::once(async move {
+                cancel.cancelled().await;
+                ModelEvent::Error {
+                    term: ErrorTerm::Aborted,
+                    error: ModelError::new(ErrorCode::Aborted, "宿主停止"),
+                }
+            }))
+            .boxed_local())
+    }
+}
+
+#[tokio::test]
+async fn graceful_shutdown_settles_active_turn_and_persists_next_queued_without_running_it() {
+    LocalSet::new()
+        .run_until(async move {
+            let unique = format!(
+                "fasti_host_graceful_shutdown_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir(&dir).unwrap();
+            let journal = dir.join("journal.jsonl");
+            let entered = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(ShutdownAwareModel {
+                entered: entered.clone(),
+            }))
+            .journal(&journal, "test-graceful-shutdown")
+            .unwrap();
+            let host = Host::new(agent).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let body = serde_json::json!({
+                "text": "active",
+                "request_id": "shutdown-active",
+                "source": "user_text",
+                "audience": "all"
+            })
+            .to_string();
+            let (status, _) = post_json(port, "/v1/turns", &body).await;
+            assert_eq!(status, 202);
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("模型应已开始");
+
+            let next_body = serde_json::json!({
+                "text": "still-queued",
+                "request_id": "shutdown-next",
+                "source": "user_text",
+                "audience": "all"
+            })
+            .to_string();
+            let (status, _) = post_json(port, "/v1/turns", &next_body).await;
+            assert_eq!(status, 202);
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("宿主应在取消后及时停止")
+                .expect("serve 任务不应 panic")
+                .expect("serve 不应返回 listener 错误");
+
+            // listener 已随 serve 返回关闭，停止后不能再建立新连接。
+            assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+            let ledger = Ledger::open_readonly(&journal).unwrap();
+            let flow = ledger.inbox_flow().unwrap();
+            let active_id = flow.id_for_request("shutdown-active").unwrap();
+            let next_id = flow.id_for_request("shutdown-next").unwrap();
+            let active_aborted = ledger.records().iter().any(|record| {
+                matches!(
+                    &record.event,
+                    Event::Inbox(inbox_flow::InboxEvent::Settled {
+                        id,
+                        outcome: store::SettleOutcome::Unanswered { reason },
+                        ..
+                    }) if *id == active_id && reason == "aborted"
+                )
+            });
+            assert!(active_aborted, "当前 turn 应完成 aborted 结算");
+            assert_eq!(
+                flow.unsettled(),
+                vec![(next_id, inbox_flow::UnsettledKind::Queued)],
+                "下一条只能持久保留为 Queued，不能在停止后继续执行"
+            );
+            let turn_aborted = ledger.records().iter().any(|record| {
+                matches!(
+                    &record.event,
+                    Event::TurnEnded {
+                        reason: TurnEnd::Aborted { .. },
+                        ..
+                    }
+                )
+            });
+            assert!(turn_aborted, "应先持久写入 TurnEnded::Aborted");
+
+            drop(ledger);
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .await;
+}
