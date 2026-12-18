@@ -4,6 +4,8 @@
 //! 尚无沙箱、路径授权、超时强杀与子进程 / WASM 隔离——那些是问题 002 的工具运行时
 //! 与问题 007④ 的授权代办，不能把当前的直接文件访问当成安全边界。
 
+use std::io::Read;
+
 use crate::ports::{Tool, ToolCtx};
 use crate::types::ToolOutput;
 
@@ -48,7 +50,64 @@ impl Tool for ReadFile {
             ));
         }
 
-        let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败 {path}：{e}"))?;
-        Ok(ToolOutput::ok(text))
+        let file = std::fs::File::open(path).map_err(|e| format!("读取失败 {path}：{e}"))?;
+        read_bounded_utf8(file, path)
+    }
+}
+
+/// 以实际读到的字节为准执行上限，而不是只相信 `metadata.len()`：
+/// 普通文件可能在检查后继续增长，procfs 等文件也可能报告大小 0。
+/// 最多读取上限加一字节用于识别超限，不会把整个大文件读入内存。
+fn read_bounded_utf8(reader: impl Read, path: &str) -> Result<ToolOutput, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取失败 {path}：{e}"))?;
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(format!(
+            "{path} 实际内容超过单次读取上限 {MAX_READ_BYTES} 字节"
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("读取失败 {path}：{e}"))?;
+    Ok(ToolOutput::ok(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::{self, Cursor};
+
+    use super::*;
+
+    struct CountingReader<'a> {
+        inner: Cursor<Vec<u8>>,
+        delivered: &'a Cell<usize>,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.delivered.set(self.delivered.get().saturating_add(n));
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn bounded_read_accepts_exact_limit_and_stops_after_one_extra_byte() {
+        let exact = vec![b'a'; MAX_READ_BYTES as usize];
+        let output = read_bounded_utf8(Cursor::new(exact), "exact.txt").unwrap();
+        assert_eq!(output.content.len(), MAX_READ_BYTES as usize);
+
+        // 模拟 metadata 小、实际内容更大的文件；读取器若绕过 Take 会多交付字节。
+        let delivered = Cell::new(0);
+        let oversized = vec![b'a'; MAX_READ_BYTES as usize + 2];
+        let reader = CountingReader {
+            inner: Cursor::new(oversized),
+            delivered: &delivered,
+        };
+        let error = read_bounded_utf8(reader, "growing.txt").unwrap_err();
+        assert!(error.contains("实际内容超过"), "{error}");
+        assert_eq!(delivered.get(), MAX_READ_BYTES as usize + 1);
     }
 }
