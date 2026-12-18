@@ -1092,6 +1092,25 @@ async fn unknown_withdraw_field_is_rejected_before_command() {
 }
 
 #[tokio::test]
+async fn withdraw_all_and_target_cannot_be_provided_together() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let (status, body) =
+                post_json(port, "/v1/withdraw", r#"{"request_id":"r1","all":true}"#).await;
+            assert_eq!(status, 400, "互斥撤回意图应在命令入队前拒绝：{body}");
+            assert!(body.contains("all 与 request_id"), "{body}");
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(calls.get(), 0, "拒绝的撤回请求不得唤醒模型");
+
+            let (status, body) = post_json(port, "/v1/withdraw", r#"{"all":true}"#).await;
+            assert_eq!(status, 202, "批量撤回仍应被接受：{body}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn unknown_cancel_field_is_rejected_before_signal() {
     LocalSet::new()
         .run_until(async {

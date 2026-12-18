@@ -2039,8 +2039,23 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 .await;
             }
         };
-        // all=true 是批量超集；否则要求非空 request_id。只用 trim 判断是否为空，
-        // 不改写非空键：提交与状态查询都保留首尾空格，撤回必须定位同一身份。
+        // 批量清空与单条撤回是两个互斥意图；只用 trim 判断是否为空，不改写非空键：
+        // 提交与状态查询都保留首尾空格，撤回必须定位同一身份。
+        if parsed.all.unwrap_or(false)
+            && parsed
+                .request_id
+                .as_deref()
+                .is_some_and(|rid| !rid.trim().is_empty())
+        {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json("all 与 request_id 不能同时提供"),
+            )
+            .await;
+        }
         if parsed.all.unwrap_or(false) {
             if let Err(error) = handle.request_withdraw_all() {
                 return respond_withdraw_error(head_request, &mut sock, error).await;
