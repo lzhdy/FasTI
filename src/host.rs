@@ -1050,11 +1050,19 @@ fn known_image_mime(mime_type: &str) -> Option<&'static str> {
     }
 }
 
+/// PNG 只核对签名后的 IHDR chunk 长度与类型，不解码宽高、像素或动画。
+fn looks_like_png(bytes: &[u8]) -> bool {
+    bytes.len() >= 16
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes[8..12] == 13u32.to_be_bytes()
+        && &bytes[12..16] == b"IHDR"
+}
+
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
 fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("image/jpeg")
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    } else if looks_like_png(bytes) {
         Some("image/png")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         Some("image/gif")
@@ -3847,19 +3855,27 @@ mod tests {
             "image/svg+xml; profile=basic"
         )]));
         assert!(normalize_http_images(&mut [ImagePart::new(
-            "iVBORw0KGgo=",
+            "iVBORw0KGgoAAAANSUhEUg==",
             "image/png; name=\"photo.jpg\""
         )]));
         for mime in ["", "   "] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
         }
 
-        // PNG 签名；只验证文件头，不声称完整解码图片。
-        assert!(normalize_http_images(&mut [ImagePart::new(
+        // 仅 PNG 签名、缺 IHDR chunk 的前缀不能通过。
+        assert!(!normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgo=",
             "image/png"
         )]));
-        let mut parameterized_png = [ImagePart::new("iVBORw0KGgo=", "IMAGE/PNG; charset=binary")];
+        // 只验证 IHDR 头部前缀，不声称完整解码图片。
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            "iVBORw0KGgoAAAANSUhEUg==",
+            "image/png"
+        )]));
+        let mut parameterized_png = [ImagePart::new(
+            "iVBORw0KGgoAAAANSUhEUg==",
+            "IMAGE/PNG; charset=binary",
+        )];
         assert!(normalize_http_images(&mut parameterized_png));
         assert_eq!(parameterized_png[0].mime_type, "image/png");
         assert!(!normalize_http_images(&mut [ImagePart::new(

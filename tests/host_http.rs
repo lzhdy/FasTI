@@ -496,7 +496,7 @@ async fn http_image_parts_reach_model_and_ledger() {
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
-                r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"iVBORw0KGgo=","mime_type":"IMAGE/PNG; charset=binary"}]}"#,
+                r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"iVBORw0KGgoAAAANSUhEUg==","mime_type":"IMAGE/PNG; charset=binary"}]}"#,
             )
             .await;
             assert_eq!(status, 202, "body={body}");
@@ -507,7 +507,7 @@ async fn http_image_parts_reach_model_and_ledger() {
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
-                r#"{"request_id":"img-only","images":[{"data_b64":"iVBORw0KGgo=","mime_type":"image/png"}]}"#,
+                r#"{"request_id":"img-only","images":[{"data_b64":"iVBORw0KGgoAAAANSUhEUg==","mime_type":"image/png"}]}"#,
             )
             .await;
             assert_eq!(status, 202, "有图片时应允许省略正文：{body}");
@@ -519,13 +519,13 @@ async fn http_image_parts_reach_model_and_ledger() {
                 message,
                 Msg::UserParts { text, images }
                     if text == "看图"
-                        && images == &vec![ImagePart::new("iVBORw0KGgo=", "image/png")]
+                        && images == &vec![ImagePart::new("iVBORw0KGgoAAAANSUhEUg==", "image/png")]
             )));
             assert!(requests[1].messages.iter().any(|message| matches!(
                 message,
                 Msg::UserParts { text, images }
                     if text.is_empty()
-                        && images == &vec![ImagePart::new("iVBORw0KGgo=", "image/png")]
+                        && images == &vec![ImagePart::new("iVBORw0KGgoAAAANSUhEUg==", "image/png")]
             )));
             drop(requests);
 
@@ -534,13 +534,13 @@ async fn http_image_parts_reach_model_and_ledger() {
                 &record.event,
                 Event::UserParts { text, images }
                     if text == "看图"
-                        && images == &vec![ImagePart::new("iVBORw0KGgo=", "image/png")]
+                        && images == &vec![ImagePart::new("iVBORw0KGgoAAAANSUhEUg==", "image/png")]
             )));
             assert!(ledger.records().iter().any(|record| matches!(
                 &record.event,
                 Event::UserParts { text, images }
                     if text.is_empty()
-                        && images == &vec![ImagePart::new("iVBORw0KGgo=", "image/png")]
+                        && images == &vec![ImagePart::new("iVBORw0KGgoAAAANSUhEUg==", "image/png")]
             )));
             let _ = std::fs::remove_file(journal);
         })
@@ -1069,7 +1069,7 @@ async fn unknown_image_field_is_rejected_before_enqueue() {
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
-                r#"{"text":"看图","images":[{"data_b64":"iVBORw0KGgo=","mime_type":"image/png","width":100}]}"#,
+                r#"{"text":"看图","images":[{"data_b64":"iVBORw0KGgoAAAANSUhEUg==","mime_type":"image/png","width":100}]}"#,
             )
             .await;
             assert_eq!(status, 400, "图片未知字段应在入队前拒绝：{body}");
@@ -1085,7 +1085,7 @@ async fn too_many_images_are_rejected_before_enqueue() {
         .run_until(async {
             let (port, calls) = spawn_host().await;
             let images = (0..21)
-                .map(|_| r#"{"data_b64":"iVBORw0KGgo=","mime_type":"image/png"}"#)
+                .map(|_| r#"{"data_b64":"iVBORw0KGgoAAAANSUhEUg==","mime_type":"image/png"}"#)
                 .collect::<Vec<_>>()
                 .join(",");
             let body = format!(r#"{{"text":"看图","images":[{images}]}}"#);
