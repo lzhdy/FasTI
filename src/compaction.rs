@@ -1,8 +1,8 @@
 //! 使用同一个模型生成摘要的反应式压缩适配器。
 //!
-//! 第一版只在模型明确报告上下文超长后工作：优先摘要当前轮中已经完整结束的较早步骤，
+//! 支持阈值触发与模型报告上下文超长后的反应式压缩：优先摘要当前轮中已经完整结束的较早步骤，
 //! 切点位于上一完整步的 Assistant 之前，保留该 Assistant 的工具调用及后续结果；
-//! 没有安全步骤切点时退回当前 `TurnStarted` 之前。不会为每个步边界额外发起摘要请求。
+//! 没有安全步骤切点时退回当前 `TurnStarted` 之前。阈值未超过时不会额外发起摘要请求。
 
 use std::collections::BTreeMap;
 
@@ -17,6 +17,46 @@ const SUMMARY_SYSTEM_PROMPT: &str =
 const SUMMARY_INSTRUCTION: &str = "以上是待压缩的旧对话。请保留：目标、约束与偏好、已完成、进行中、阻塞、关键决策及理由、下一步、继续工作所需的精确上下文。若开头已有旧摘要，把它与后续消息合并，不要丢失仍有效的信息。内容尽量简洁，但保留精确的文件路径、函数名、标识符和错误信息。";
 /// pi 摘要转录对单条工具结果保留的最大字符数；按 Unicode 字符而非字节截断。
 const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 2000;
+/// pi 默认为输出与压缩预留 16384 tokens；FasTI 暂不开放单独的环境变量。
+pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
+/// pi 对每张图片使用 4800 字符的估算；这里按 UTF-8 字节计数。
+const ESTIMATED_IMAGE_BYTES: u64 = 4800;
+
+/// 估算将进入主模型的消息体量。pi 使用字符数 / 4；FasTI 使用 UTF-8 字节数 / 4，
+/// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer，也不含系统提示与工具定义，
+/// 因此只用于提前压缩启发式判断；模型返回 ContextTooLong 时仍有反应式压缩兜底。
+fn estimate_context_tokens(messages: &[Msg]) -> u64 {
+    let bytes = messages.iter().fold(0u64, |total, message| {
+        let amount = match message {
+            Msg::User(text)
+            | Msg::Tool { content: text, .. }
+            | Msg::Summary(text)
+            | Msg::Context(text) => text.len() as u64,
+            Msg::UserParts { text, images } => {
+                text.len() as u64 + images.len() as u64 * ESTIMATED_IMAGE_BYTES
+            }
+            Msg::Assistant {
+                text,
+                calls,
+                reasoning,
+            } => {
+                let text_bytes = text.as_ref().map_or(0, |text| text.len() as u64);
+                let call_bytes = calls.iter().fold(0u64, |sum, call| {
+                    sum + call.name.len() as u64 + call.arguments.to_string().len() as u64
+                });
+                let reasoning_bytes = reasoning.iter().fold(0u64, |sum, block| {
+                    sum + block
+                        .as_text()
+                        .map_or_else(|| block.payload.to_string().len(), str::len)
+                        as u64
+                });
+                text_bytes + call_bytes + reasoning_bytes
+            }
+        };
+        total.saturating_add(amount)
+    });
+    bytes.saturating_add(3) / 4
+}
 
 /// 生成摘要专用的消息副本：限制长工具结果、省略图片与只需在厂商主请求中回放的思考块。
 /// 原始账本与主模型投影不受影响。
@@ -71,6 +111,8 @@ fn truncate_tool_result(content: &str) -> String {
 /// 用独立模型调用生成摘要；通常由宿主用同一 provider / model 再装配一个实例。
 pub struct ModelCompactor {
     model: Box<dyn Model>,
+    context_window: Option<u64>,
+    reserve_tokens: u64,
 }
 
 /// 选择本次摘要的排他上界（返回值包含在摘要前缀中）。
@@ -151,14 +193,29 @@ fn select_cutoff(records: &[Record]) -> Option<u64> {
 
 impl ModelCompactor {
     pub fn new(model: Box<dyn Model>) -> Self {
-        Self { model }
+        Self {
+            model,
+            context_window: None,
+            reserve_tokens: DEFAULT_COMPACTION_RESERVE_TOKENS,
+        }
     }
 
-    async fn compact_overflow(
-        &self,
-        ledger: &Ledger,
-        cancel: &CancelToken,
-    ) -> Option<(u64, String)> {
+    /// 启用请求前阈值压缩；`None` 表示继续只在 ContextTooLong / 可恢复 length 后压缩。
+    pub fn with_threshold(mut self, context_window: Option<u64>, reserve_tokens: u64) -> Self {
+        self.context_window = context_window.filter(|window| *window > 0);
+        self.reserve_tokens = reserve_tokens;
+        self
+    }
+
+    fn threshold_exceeded(&self, ledger: &Ledger) -> bool {
+        let Some(context_window) = self.context_window else {
+            return false;
+        };
+        let projected = estimate_context_tokens(&ledger.project_for_model());
+        projected > context_window.saturating_sub(self.reserve_tokens)
+    }
+
+    async fn compact(&self, ledger: &Ledger, cancel: &CancelToken) -> Option<(u64, String)> {
         let records = ledger.records();
         let cutoff = select_cutoff(records)?;
 
@@ -237,13 +294,11 @@ impl ModelCompactor {
 
 #[async_trait::async_trait(?Send)]
 impl Compactor for ModelCompactor {
-    async fn maybe_compact(
-        &self,
-        _ledger: &Ledger,
-        _cancel: &CancelToken,
-    ) -> Option<(u64, String)> {
-        // 尚无 token 阈值与主动调度；避免每个步边界都产生一次额外模型调用。
-        None
+    async fn maybe_compact(&self, ledger: &Ledger, cancel: &CancelToken) -> Option<(u64, String)> {
+        if !self.threshold_exceeded(ledger) {
+            return None;
+        }
+        self.compact(ledger, cancel).await
     }
 
     async fn compact_on_overflow(
@@ -251,7 +306,7 @@ impl Compactor for ModelCompactor {
         ledger: &Ledger,
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
-        self.compact_overflow(ledger, cancel).await
+        self.compact(ledger, cancel).await
     }
 }
 
@@ -404,6 +459,46 @@ mod tests {
             !second_request.contains("第三轮当前任务"),
             "{second_request}"
         );
+    }
+
+    #[tokio::test]
+    async fn threshold_compacts_large_projection_only_after_limit_is_exceeded() {
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("旧任务".repeat(2_000)));
+        push(&mut ledger, old_assistant("旧回答"));
+        push(
+            &mut ledger,
+            Event::TurnEnded {
+                turn: 1,
+                reason: Completed,
+            },
+        );
+        push(&mut ledger, Event::TurnStarted { turn: 2 });
+        push(&mut ledger, Event::User("当前任务".into()));
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let model = || {
+            Box::new(RecordingModel {
+                requests: requests.clone(),
+            })
+        };
+        let cancel = CancelToken::default();
+        let below = ModelCompactor::new(model()).with_threshold(Some(100_000), 20);
+        assert_eq!(below.maybe_compact(&ledger, &cancel).await, None);
+        assert_eq!(requests.borrow().len(), 0, "未超过阈值不应请求摘要");
+
+        let above = ModelCompactor::new(model()).with_threshold(Some(100), 20);
+        let (cutoff, summary) = above
+            .maybe_compact(&ledger, &cancel)
+            .await
+            .expect("超过阈值且存在上一轮安全切点时应生成摘要");
+        assert_eq!(summary, "旧历史摘要");
+        assert!(cutoff > 0);
+        assert_eq!(requests.borrow().len(), 1);
+        let request = format!("{:?}", requests.borrow()[0]);
+        assert!(request.contains("待压缩的旧对话"), "{request}");
+        assert!(!request.contains("当前任务"), "{request}");
     }
 
     #[tokio::test]

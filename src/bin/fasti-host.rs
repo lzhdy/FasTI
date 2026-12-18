@@ -9,9 +9,9 @@
 //! - `FASTI_JOURNAL`：可选 JSONL 账本路径；设置后重开可回放事件并恢复 Queued。
 //!   `Ledger::open` 会在 `<账本路径>.lock` 上持有 OS 排他锁，阻止两个写入者同时打开；
 //!   锁文件可保留，`Ledger` 释放或进程退出 / 被 kill 后锁由 OS 释放。
-//! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，才按响应
-//!   usage 识别静默超长 / 零输出 length 截断并触发一次压缩重试。自定义兼容端点的
-//!   模型 id 不足以可靠推断窗口，因此未设置时关闭该判定。
+//! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，启用请求前
+//!   投影估算阈值压缩，并按响应 usage 识别静默超长 / 零输出 length 截断、触发一次压缩重试。
+//!   自定义兼容端点的模型 id 不足以可靠推断窗口，因此未设置时关闭这些窗口相关判定。
 //! - `FASTI_DESIRED_MAX_OUTPUT_TOKENS`：可选正整数；正常请求的期望输出上限，仅用于
 //!   判断“输出明显提前撞顶”的 length 是否可压缩重试，不会作为 max_tokens 自动下发。
 //!   未知时关闭 recoverable-length 恢复。
@@ -29,6 +29,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS;
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
 use fasthi_loop::{Agent, Host, ModelCompactor};
 use tokio::net::TcpListener;
@@ -136,8 +137,10 @@ async fn run() -> Result<(), String> {
     )
     .map_err(|e| format!("装配压缩模型失败：{}", e.message))?;
 
+    let compactor = ModelCompactor::new(compactor_model)
+        .with_threshold(config.context_window, DEFAULT_COMPACTION_RESERVE_TOKENS);
     let mut agent = Agent::new(model)
-        .compactor(Box::new(ModelCompactor::new(compactor_model)))
+        .compactor(Box::new(compactor))
         .context_window(config.context_window)
         .desired_max_output(config.desired_max_output);
     let mut torn_tail_bytes = 0usize;
