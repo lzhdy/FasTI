@@ -1620,14 +1620,14 @@ impl Agent {
         if !output.terminate {
             *all_terminate = false;
         }
-        if let Some(context) = output.context.clone() {
-            contexts.push(context);
-        }
         let limits = self
             .tools
             .get(tool_name)
             .map(|tool| tool.output_limits())
             .unwrap_or_default();
+        if let Some(context) = output.context.as_ref() {
+            contexts.push(bound_tool_output(context, limits));
+        }
         let content = bound_tool_output(&output.content, limits);
         self.record(Event::ToolResult {
             call_id: call_id.to_string(),

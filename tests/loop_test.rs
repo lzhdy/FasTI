@@ -563,12 +563,16 @@ impl Tool for LargeOutputTool {
             .map(|line| format!("line-{line:04}"))
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ToolOutput::ok(lines))
+        let context = (0..2500)
+            .map(|line| format!("context-{line:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(ToolOutput::ok(lines).with_context(context))
     }
 }
 
 #[tokio::test]
-async fn large_custom_tool_output_is_bounded_before_ledger_and_model() {
+async fn large_custom_tool_output_and_context_are_bounded_before_ledger_and_model() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c-large", "large_output", "{}")),
         Ok(final_reply("已读取摘要")),
@@ -593,12 +597,41 @@ async fn large_custom_tool_output_is_bounded_before_ledger_and_model() {
     assert!(ledger_content.contains("工具输出已截断"));
 
     let seen = model.seen.borrow();
-    let Some(Msg::Tool { content, .. }) = seen[1].messages.last() else {
-        panic!("第二次请求末尾应是工具结果");
-    };
+    let model_tool_content = seen[1]
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Msg::Tool { content, .. } => Some(content),
+            _ => None,
+        })
+        .expect("第二次请求应包含工具结果");
     assert_eq!(
-        content, &ledger_content,
+        model_tool_content, &ledger_content,
         "模型回灌与账本必须是同一份截断文本"
+    );
+
+    let ledger_context = events(&agent)
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::User(text) if text.contains("context-") => Some(text),
+            _ => None,
+        })
+        .expect("工具 context 应作为下一步用户输入入账");
+    assert!(ledger_context.contains("context-0000"));
+    assert!(ledger_context.contains("context-1999"));
+    assert!(!ledger_context.contains("context-2000"));
+    assert!(ledger_context.contains("工具输出已截断"));
+
+    let model_context = seen[1].messages.iter().find_map(|message| match message {
+        Msg::User(text) if text.contains("context-") => Some(text),
+        _ => None,
+    });
+    assert_eq!(
+        model_context,
+        Some(&ledger_context),
+        "下一步模型上下文必须与已落账的截断 context 一致"
     );
 }
 
