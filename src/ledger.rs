@@ -509,6 +509,14 @@ impl Ledger {
                 "账本此前写入失败，已停止追加：{reason}"
             )));
         }
+        if events.iter().any(
+            |event| matches!(event, Event::Compaction { summary, .. } if summary.trim().is_empty()),
+        ) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Compaction 摘要不能为空白",
+            ));
+        }
         #[cfg(test)]
         if let Some(error) = self.fail_next_append.take() {
             self.mark_poisoned(&error);
@@ -819,7 +827,13 @@ impl Ledger {
                         )));
                     }
                 }
-                Event::Compaction { up_to_seq, .. } => {
+                Event::Compaction { up_to_seq, summary } => {
+                    if summary.trim().is_empty() {
+                        return Err(FlowError::CompactionBoundary(format!(
+                            "序号 {} 的 Compaction 摘要不能为空白",
+                            record.seq
+                        )));
+                    }
                     let target_index = records[..index]
                         .iter()
                         .position(|target| target.seq == *up_to_seq);
@@ -1481,6 +1495,33 @@ mod tests {
         }
         let error = duplicate.inbox_flow().unwrap_err();
         assert!(error.to_string().contains("必须紧跟"), "{error}");
+    }
+
+    #[test]
+    fn compaction_summary_must_not_be_blank_on_write_or_replay() {
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        let error = ledger
+            .try_append(Event::Compaction {
+                up_to_seq: 0,
+                summary: " \n\t".into(),
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("摘要不能为空白"), "{error}");
+        assert_eq!(ledger.records().len(), 1, "非法检查点不得写入或分配序号");
+
+        let mut records = ledger.records().to_vec();
+        records.push(Record {
+            seq: 1,
+            ts_ms: 0,
+            event: Event::Compaction {
+                up_to_seq: 0,
+                summary: String::new(),
+            },
+        });
+        let error = Ledger::fold_inbox_records(&records).unwrap_err();
+        assert!(error.to_string().contains("摘要不能为空白"), "{error}");
     }
 
     #[test]
