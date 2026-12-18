@@ -2550,6 +2550,23 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     };
 
+    if let Some(request_id) = parsed
+        .request_id
+        .as_deref()
+        .filter(|request_id| !request_id.trim().is_empty())
+    {
+        if request_id.contains('\0') {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json("request_id 不能包含 NUL"),
+            )
+            .await;
+        }
+    }
+
     if parsed.images.len() > MAX_IMAGES_PER_MESSAGE {
         return respond_json(
             head_request,

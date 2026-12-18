@@ -1047,6 +1047,7 @@ async fn invalid_submit_fields_are_rejected_before_enqueue() {
                     "AudienceWire",
                 ),
                 (r#"{"text":"x","source":"not-a-source"}"#, "source"),
+                (r#"{"text":"x","request_id":"r\u0000"}"#, "request_id"),
                 (
                     r#"{"text":"x","audience":{"persona":"alice\u0000"}}"#,
                     "persona",
