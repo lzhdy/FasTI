@@ -444,6 +444,17 @@ impl Ledger {
         self.storage_failed.store(true, Ordering::Release);
     }
 
+    fn allocate_seq(next_seq: &mut u64) -> std::io::Result<u64> {
+        let seq = *next_seq;
+        let Some(following) = seq.checked_add(1) else {
+            return Err(std::io::Error::other(
+                "账本序号空间已耗尽：u64::MAX 不能作为下一条记录序号",
+            ));
+        };
+        *next_seq = following;
+        Ok(seq)
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_append_for_test(&mut self) {
         self.fail_next_append = Some(std::io::Error::other("注入的账本写盘失败"));
@@ -478,11 +489,11 @@ impl Ledger {
         }
 
         let mut seqs = Vec::with_capacity(events.len());
+        let mut next_seq = self.next_seq;
         let write_result: std::io::Result<()> = (|| {
             if let Some(writer) = self.sink.as_mut() {
                 for event in &events {
-                    let seq = self.next_seq;
-                    self.next_seq += 1;
+                    let seq = Self::allocate_seq(&mut next_seq)?;
                     let line: JournalLine<&Event> = JournalLine {
                         v: JOURNAL_VERSION,
                         seq,
@@ -500,12 +511,12 @@ impl Ledger {
                 writer.get_mut().sync_all()?;
             } else {
                 for _ in &events {
-                    seqs.push(self.next_seq);
-                    self.next_seq += 1;
+                    seqs.push(Self::allocate_seq(&mut next_seq)?);
                 }
             }
             Ok(())
         })();
+        self.next_seq = next_seq;
 
         if let Err(error) = write_result {
             self.mark_poisoned(&error);
@@ -1019,6 +1030,43 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("严格大于"), "{error}");
 
+        let _ = fs::remove_file(&path);
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn append_at_sequence_exhaustion_returns_error_without_overflow() {
+        let path = temp_journal("sequence-exhaustion");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("旧记录".into()));
+        }
+        let mut line: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        line["seq"] = serde_json::json!(u64::MAX - 1);
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&line).unwrap()),
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mut ledger = Ledger::open(&path, "recovery").unwrap();
+        assert_eq!(ledger.next_seq(), u64::MAX);
+        let error = ledger
+            .try_append(Event::User("无法分配序号".into()))
+            .unwrap_err();
+        assert!(error.to_string().contains("序号空间已耗尽"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before, "不得写出回绕后的序号");
+
+        drop(ledger);
+        let reopened = Ledger::open(&path, "inspect").unwrap();
+        assert_eq!(reopened.records().len(), 1);
+        assert_eq!(reopened.next_seq(), u64::MAX);
+
+        drop(reopened);
         let _ = fs::remove_file(&path);
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
