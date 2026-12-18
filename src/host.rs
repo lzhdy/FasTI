@@ -4219,6 +4219,28 @@ mod tests {
             small_jpeg_b64,
             "image/jpeg"
         )]));
+        let mut large_jpeg_after_app = Vec::new();
+        large_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
+        large_jpeg_after_app.extend_from_slice(&[0; 6]);
+        large_jpeg_after_app
+            .extend_from_slice(&[0xff, 0xc0, 0x00, 0x08, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01]);
+        let large_jpeg_after_app_b64 =
+            base64::engine::general_purpose::STANDARD.encode(large_jpeg_after_app);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_jpeg_after_app_b64,
+            "image/jpeg"
+        )]));
+        let mut small_jpeg_after_app = Vec::new();
+        small_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
+        small_jpeg_after_app.extend_from_slice(&[0; 6]);
+        small_jpeg_after_app
+            .extend_from_slice(&[0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01]);
+        let small_jpeg_after_app_b64 =
+            base64::engine::general_purpose::STANDARD.encode(small_jpeg_after_app);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_jpeg_after_app_b64,
+            "image/jpeg"
+        )]));
         let mut apng = Vec::new();
         apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         apng.extend_from_slice(&13u32.to_be_bytes());
