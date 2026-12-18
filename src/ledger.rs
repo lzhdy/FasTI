@@ -637,6 +637,7 @@ impl Ledger {
         let mut active_turn = None;
         let mut active_step = None;
         let mut last_started_step: Option<u64> = None;
+        let mut step_lifecycle_seen = false;
         let mut last_started_turn = None;
         // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
         // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
@@ -713,6 +714,7 @@ impl Ledger {
                         )));
                     }
                     last_started_step = Some(*step);
+                    step_lifecycle_seen = true;
                     active_step = Some((*turn, *step));
                     declared_calls.clear();
                     started_calls.clear();
@@ -737,9 +739,19 @@ impl Ledger {
                         tool_scope_closed = true;
                     }
                 },
-                Event::Assistant { calls, stop, .. } if *stop != Stop::Aborted => {
-                    for call in calls {
-                        *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
+                Event::Assistant { calls, stop, .. } => {
+                    // 早期账本没有 step 生命周期；一旦使用 StepStarted，模型消息就
+                    // 必须属于当前活动步骤，不能在 StepEnded / TurnEnded 后补写。
+                    if step_lifecycle_seen && active_step.is_none() {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "序号 {} 的 Assistant 出现在活动步骤之外（active_turn={active_turn:?}）",
+                            record.seq
+                        )));
+                    }
+                    if *stop != Stop::Aborted {
+                        for call in calls {
+                            *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
+                        }
                     }
                 }
                 Event::Compaction { up_to_seq, .. } => {
@@ -2159,6 +2171,43 @@ mod tests {
         let error = reused.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("应为 3"), "{error}");
+    }
+
+    #[test]
+    fn assistant_cannot_appear_after_a_step_has_closed() {
+        let assistant = || Event::Assistant {
+            text: Some("迟到回复".into()),
+            calls: Vec::new(),
+            stop: Stop::Completed,
+            reasoning: Vec::new(),
+        };
+
+        for close_turn in [false, true] {
+            let mut ledger = Ledger::default();
+            ledger.append(Event::TurnStarted { turn: 1 });
+            ledger.append(Event::StepStarted { turn: 1, step: 1 });
+            ledger.append(assistant());
+            ledger.append(Event::StepEnded { turn: 1, step: 1 });
+            if close_turn {
+                ledger.append(Event::TurnEnded {
+                    turn: 1,
+                    reason: TurnEnd::Completed,
+                });
+            }
+            ledger.append(assistant());
+
+            let error = ledger.inbox_flow().unwrap_err();
+            assert!(
+                matches!(error, FlowError::TurnBoundary(_)),
+                "close_turn={close_turn}: {error:?}"
+            );
+            assert!(error.to_string().contains("步骤之外"), "{error}");
+        }
+
+        // 早期没有 StepStarted 的账本不因本检查突然无法读取。
+        let mut legacy = Ledger::default();
+        legacy.append(assistant());
+        assert!(legacy.inbox_flow().is_ok());
     }
 
     #[test]
