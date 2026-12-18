@@ -1,14 +1,14 @@
 //! 使用同一个模型生成摘要的反应式压缩适配器。
 //!
-//! 第一版只在模型明确报告上下文超长后工作：把**当前 TurnStarted 之前**的完整旧轮次
-//! 交给模型摘要，当前轮的 User、助手与工具事实原样保留。这样不会从一轮中间切断
-//! tool call / tool result 配对，也不会为每个步边界额外发起摘要请求。
+//! 第一版只在模型明确报告上下文超长后工作：优先摘要当前轮中已经完整结束的较早步骤，
+//! 切点位于上一完整步的 Assistant 之前，保留该 Assistant 的工具调用及后续结果；
+//! 没有安全步骤切点时退回当前 `TurnStarted` 之前。不会为每个步边界额外发起摘要请求。
 
 use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 
-use crate::ledger::{Event, Ledger};
+use crate::ledger::{Event, Ledger, Record};
 use crate::ports::{CancelToken, Compactor, Model};
 use crate::types::{CacheRetention, CallOptions, ModelEvent, ModelRequest, Msg};
 
@@ -19,6 +19,82 @@ const SUMMARY_INSTRUCTION: &str = "以上是待压缩的旧对话。请保留：
 /// 用独立模型调用生成摘要；通常由宿主用同一 provider / model 再装配一个实例。
 pub struct ModelCompactor {
     model: Box<dyn Model>,
+}
+
+/// 选择本次摘要的排他上界（返回值包含在摘要前缀中）。
+///
+/// 后续步骤优先在上一完整步的首个 Assistant 之前切：该 Assistant 与它的工具结果
+/// 都留在保留尾部，不会出现“工具结果还在、调用已被摘要掉”。若找不到这个安全点，
+/// 退回当前 TurnStarted 之前，至少保留完整当前轮。
+fn select_cutoff(records: &[Record]) -> Option<u64> {
+    let turn_start = records
+        .iter()
+        .rposition(|record| matches!(&record.event, Event::TurnStarted { .. }))?;
+    let turn_cutoff = turn_start
+        .checked_sub(1)
+        .and_then(|index| records.get(index))
+        .map(|record| record.seq);
+
+    let step_start = records.iter().rposition(|record| {
+        matches!(
+            &record.event,
+            Event::StepStarted { .. } | Event::TurnStarted { .. }
+        )
+    })?;
+    if step_start <= turn_start {
+        return turn_cutoff;
+    }
+    let (turn, step) = match &records[step_start].event {
+        Event::StepStarted { turn, step } => (*turn, *step),
+        _ => return turn_cutoff,
+    };
+    if step < 2 {
+        return turn_cutoff;
+    }
+
+    let previous_start = records[turn_start..step_start]
+        .iter()
+        .rposition(|record| {
+            matches!(
+                &record.event,
+                Event::StepStarted {
+                    turn: event_turn,
+                    step: event_step,
+                } if *event_turn == turn && *event_step == step - 1
+            )
+        })
+        .map(|index| turn_start + index);
+    let Some(previous_start) = previous_start else {
+        return turn_cutoff;
+    };
+
+    let previous_end = records[previous_start + 1..step_start]
+        .iter()
+        .position(|record| {
+            matches!(
+                &record.event,
+                Event::StepEnded {
+                    turn: event_turn,
+                    step: event_step,
+                } if *event_turn == turn && *event_step == step - 1
+            )
+        })
+        .map(|index| previous_start + 1 + index);
+    let Some(previous_end) = previous_end else {
+        return turn_cutoff;
+    };
+
+    let assistant = records[previous_start + 1..previous_end]
+        .iter()
+        .position(|record| matches!(&record.event, Event::Assistant { .. }))
+        .map(|index| previous_start + 1 + index);
+    let Some(assistant) = assistant else {
+        return turn_cutoff;
+    };
+    let Some(before_assistant) = assistant.checked_sub(1) else {
+        return turn_cutoff;
+    };
+    Some(records[before_assistant].seq)
 }
 
 impl ModelCompactor {
@@ -32,15 +108,15 @@ impl ModelCompactor {
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         let records = ledger.records();
-        let turn_start = records
-            .iter()
-            .rposition(|record| matches!(record.event, Event::TurnStarted { .. }))?;
-        let cutoff = records.get(turn_start.checked_sub(1)?)?.seq;
+        let cutoff = select_cutoff(records)?;
 
         let previous_checkpoint = records.iter().rev().find_map(|record| match &record.event {
-            Event::Compaction { up_to_seq, .. } if *up_to_seq <= cutoff => Some(*up_to_seq),
+            Event::Compaction { up_to_seq, .. } => Some(*up_to_seq),
             _ => None,
         });
+        if previous_checkpoint.is_some_and(|up_to_seq| up_to_seq >= cutoff) {
+            return None;
+        }
         let messages = ledger.project_for_model_through(cutoff);
         let has_new_history = match previous_checkpoint {
             Some(_) => messages.len() > 1,
@@ -119,7 +195,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::types::{DoneReason, Stop, TurnEnd::Completed};
+    use crate::types::{DoneReason, Stop, ToolCall, TurnEnd::Completed};
 
     struct RecordingModel {
         requests: Rc<RefCell<Vec<Vec<Msg>>>>,
@@ -238,6 +314,76 @@ mod tests {
             !second_request.contains("第三轮当前任务"),
             "{second_request}"
         );
+    }
+
+    #[tokio::test]
+    async fn later_step_cut_keeps_previous_assistant_and_tool_result_together() {
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("当前轮最初的大任务".into()));
+        push(&mut ledger, Event::StepStarted { turn: 1, step: 1 });
+        let assistant_seq = push(
+            &mut ledger,
+            Event::Assistant {
+                text: Some("先读文件".into()),
+                calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"a\"}".into(),
+                    thought_signature: None,
+                }],
+                stop: Stop::ToolCalls,
+                reasoning: Vec::new(),
+            },
+        );
+        push(
+            &mut ledger,
+            Event::ToolStarted {
+                call_id: "call_1".into(),
+            },
+        );
+        push(
+            &mut ledger,
+            Event::ToolResult {
+                call_id: "call_1".into(),
+                is_error: false,
+                content: "文件内容必须保留在调用之后".into(),
+            },
+        );
+        push(&mut ledger, Event::StepEnded { turn: 1, step: 1 });
+        push(&mut ledger, Event::StepStarted { turn: 1, step: 2 });
+        let cutoff = assistant_seq - 1;
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let compactor = ModelCompactor::new(Box::new(RecordingModel {
+            requests: requests.clone(),
+        }));
+        let checkpoint = compactor
+            .compact_on_overflow(&ledger, &CancelToken::default())
+            .await;
+        assert_eq!(checkpoint, Some((cutoff, "旧历史摘要".to_string())));
+        let summary_request = format!("{:?}", requests.borrow()[0]);
+        assert!(summary_request.contains("当前轮最初的大任务"));
+
+        push(
+            &mut ledger,
+            Event::Compaction {
+                up_to_seq: cutoff,
+                summary: "旧历史摘要".into(),
+            },
+        );
+        let projected = ledger.project_for_model();
+        assert_eq!(projected.len(), 3, "应只剩摘要、Assistant 与 Tool 消息");
+        assert!(matches!(&projected[0], Msg::Summary(text) if text == "旧历史摘要"));
+        assert!(matches!(
+            &projected[1],
+            Msg::Assistant { calls, .. } if calls.len() == 1 && calls[0].id == "call_1"
+        ));
+        assert!(matches!(
+            &projected[2],
+            Msg::Tool { call_id, content, .. }
+                if call_id == "call_1" && content.contains("文件内容必须保留")
+        ));
     }
 
     #[tokio::test]
