@@ -251,7 +251,9 @@ impl Tool for LongTool {
 fn sse_json_events(raw: &str) -> Vec<(String, Value)> {
     raw.split("\n\n")
         .filter_map(|frame| {
-            let event = frame.strip_prefix("event: ")?.lines().next()?;
+            let event = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("event: "))?;
             let data = frame.lines().find_map(|line| line.strip_prefix("data: "))?;
             Some((event.to_string(), serde_json::from_str(data).ok()?))
         })
@@ -2466,6 +2468,117 @@ async fn global_events_page_across_turns_with_turn_ids_and_validation() {
             }
             assert_eq!(calls.get(), 2, "已完成 turn 不应在重开后重跑");
             let _ = std::fs::remove_dir_all(dir);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn global_sse_replays_after_last_event_id_streams_live_and_closes_on_shutdown() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let host = Host::new(Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            })))
+            .unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"global-sse-a","request_id":"global-sse-a","source":"voice","audience":{"persona":"global-sse-a"}}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "{body}");
+            wait_status(port, "global-sse-a", "answered").await;
+            let (status, history) = get_json(port, "/v1/events?limit=1000").await;
+            assert_eq!(status, 200, "{history}");
+            let history: Value = serde_json::from_str(&history).unwrap();
+            let user_seq = history["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["type"] == "user" && event["text"] == "global-sse-a")
+                .unwrap()["seq"]
+                .as_u64()
+                .unwrap();
+
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let request = format!(
+                "GET /v1/events/stream?limit=1000 HTTP/1.1\r\n\
+                 host: local\r\nconnection: close\r\nLast-Event-ID: {user_seq}\r\n\r\n"
+            );
+            sock.write_all(request.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            read_sse_until(&mut sock, &mut raw, b"\"type\":\"turn_ended\"").await;
+            let initial = String::from_utf8_lossy(&raw);
+            assert!(initial.starts_with("HTTP/1.1 200 OK"), "{initial}");
+            let initial_body = initial.split_once("\r\n\r\n").unwrap().1;
+            let replayed = sse_json_events(initial_body);
+            assert!(!replayed.is_empty(), "{initial}");
+            assert!(
+                replayed
+                    .iter()
+                    .filter(|(name, _)| name == "ledger")
+                    .all(|(_, data)| data["seq"].as_u64().unwrap() > user_seq),
+                "Last-Event-ID 必须排他：{initial}"
+            );
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"global-sse-b","request_id":"global-sse-b","source":"voice","audience":{"persona":"global-sse-b"}}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "{body}");
+            read_sse_until(&mut sock, &mut raw, b"\"text\":\"global-sse-b\"").await;
+            let all_text = String::from_utf8_lossy(&raw);
+            let events = sse_json_events(all_text.split_once("\r\n\r\n").unwrap().1);
+            let live_user = events.iter().find_map(|(name, data)| {
+                (name == "ledger" && data["type"] == "user" && data["text"] == "global-sse-b")
+                    .then_some(data)
+            });
+            let live_user = live_user.unwrap_or_else(|| panic!("缺少实时 User：{all_text}"));
+            assert_eq!(live_user["request_id"], "global-sse-b");
+            assert_eq!(live_user["source"], "voice");
+            assert_eq!(live_user["audience"]["persona"], "global-sse-b");
+            assert_eq!(live_user["turn"], 2);
+
+            let (status, bad) = get_json(port, "/v1/events/stream?after_seq=nope").await;
+            assert_eq!(status, 400, "{bad}");
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/events/stream HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+            assert!(headers.contains("content-type: text/event-stream"));
+            assert!(body.is_empty());
+            let post = raw_http_request(
+                port,
+                "POST /v1/events/stream HTTP/1.1\r\nhost: local\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(post.starts_with("HTTP/1.1 405 "));
+            assert!(
+                post.lines()
+                    .any(|line| line.eq_ignore_ascii_case("allow: GET, HEAD"))
+            );
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
+                .await
+                .expect("驱动完成收尾后全局 SSE 应关闭")
+                .expect("读取全局 SSE EOF 失败");
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("宿主应及时停止")
+                .expect("serve 任务不应 panic")
+                .expect("serve 不应返回 listener 错误");
         })
         .await;
 }

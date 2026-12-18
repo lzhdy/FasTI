@@ -497,6 +497,8 @@ pub struct HostHandle {
     withdrawals: WithdrawHandle,
     cancel: CancelToken,
     shutdown: watch::Sender<bool>,
+    /// 驱动已完成停止前最后 flush 与读模型发布；全局 SSE 可在追平后关闭。
+    driver_done: watch::Sender<bool>,
     /// 串行化外部命令入队与停止前最后一次 flush，避免成功发送恰好落在 flush 之后。
     command_gate: Arc<Mutex<()>>,
     /// 最后一次 flush 已结束；此后即使允许停止中收尾的撤回也没有消费者。
@@ -728,6 +730,7 @@ impl Host {
         let storage_failed = agent.ledger.storage_failure_flag();
         let (changes, _) = watch::channel(0);
         let (shutdown, _) = watch::channel(false);
+        let (driver_done, _) = watch::channel(false);
         let command_gate = Arc::new(Mutex::new(()));
         let external_commands_closed = Arc::new(AtomicBool::new(false));
         let (deltas, _) = broadcast::channel(256);
@@ -753,6 +756,7 @@ impl Host {
             withdrawals: agent.withdraw_handle(),
             cancel: agent.cancellation(),
             shutdown,
+            driver_done,
             command_gate,
             external_commands_closed,
             wake: wake.clone(),
@@ -907,6 +911,7 @@ impl Host {
         match tokio::time::timeout(SHUTDOWN_DRIVER_TIMEOUT, driver).await {
             Ok(_) => {}
             Err(_) => {
+                handle.driver_done.send_replace(true);
                 let mut stderr = std::io::stderr().lock();
                 let _ = std::io::Write::write_fmt(
                     &mut stderr,
@@ -918,6 +923,7 @@ impl Host {
                 return Ok(());
             }
         }
+        handle.driver_done.send_replace(true);
 
         // accept 已停止，因此拿满全部名额就表示既有连接均已释放。超时后不再等待，
         // 由 LocalSet / 进程退出关闭剩余 socket；不把它宣称为所有响应均已送达。
@@ -1675,6 +1681,26 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         return respond_json(head_request, &mut sock, status, reason, body).await;
     }
 
+    if path == "/v1/events/stream" {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        return stream_global_events(
+            &mut sock,
+            &handle,
+            raw_query,
+            last_event_id.as_deref(),
+            head_request,
+        )
+        .await;
+    }
+
     if path == "/v1/events" {
         if method != "GET" && method != "HEAD" {
             return respond_method_not_allowed(
@@ -2183,33 +2209,147 @@ async fn get_global_events(
     };
     {
         let entries = handle.entries.lock().expect("宿主输入索引锁中毒");
-        for event in &mut visible {
-            if event["type"] != "user" {
-                continue;
-            }
-            let Some(seq) = event["seq"].as_u64() else {
-                continue;
-            };
-            let Some(sub) = entries.get(&seq) else {
-                continue;
-            };
-            let Some(object) = event.as_object_mut() else {
-                continue;
-            };
-            object.insert("request_id".to_string(), serde_json::json!(sub.request_id));
-            object.insert(
-                "source".to_string(),
-                serde_json::json!(source_name(sub.draft.source)),
-            );
-            object.insert(
-                "mode".to_string(),
-                serde_json::json!(mode_name(sub.draft.mode)),
-            );
-            object.insert("audience".to_string(), audience_json(&sub.draft.audience));
-        }
+        annotate_global_user_events(&mut visible, &entries);
     }
     let body = global_replay_page_json(visible, query, next_after_seq, has_more);
     respond_json(head, sock, 200, "OK", &body).await
+}
+
+fn annotate_global_user_events(
+    events: &mut [serde_json::Value],
+    entries: &HashMap<u64, FlowSubmission>,
+) {
+    for event in events {
+        if event["type"] != "user" {
+            continue;
+        }
+        let Some(seq) = event["seq"].as_u64() else {
+            continue;
+        };
+        let Some(sub) = entries.get(&seq) else {
+            continue;
+        };
+        let Some(object) = event.as_object_mut() else {
+            continue;
+        };
+        object.insert("request_id".to_string(), serde_json::json!(sub.request_id));
+        object.insert(
+            "source".to_string(),
+            serde_json::json!(source_name(sub.draft.source)),
+        );
+        object.insert(
+            "mode".to_string(),
+            serde_json::json!(mode_name(sub.draft.mode)),
+        );
+        object.insert("audience".to_string(), audience_json(&sub.draft.audience));
+    }
+}
+
+/// 全局账本事件 SSE：连接建立先补发 `after_seq` / `Last-Event-ID` 之后的事件，
+/// 后续由共享 watch 唤醒。与单 rid 流不同，它不属于某个会结束的 turn，因此平时保持
+/// 打开；宿主驱动完成停止前收尾后，追平当前日志并关闭，客户端可用最后事件 id 重连。
+async fn stream_global_events(
+    sock: &mut TcpStream,
+    handle: &HostHandle,
+    raw_query: &str,
+    last_event_id: Option<&str>,
+    head: bool,
+) -> std::io::Result<()> {
+    let query = match EventsQuery::parse(raw_query, last_event_id) {
+        Ok(query) => query,
+        Err(message) => {
+            return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
+        }
+    };
+    let response_head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         date: {date}\r\n\
+         content-type: text/event-stream; charset=utf-8\r\n\
+         cache-control: no-store\r\n\
+         connection: close\r\n\
+         x-accel-buffering: no\r\n\r\n",
+        date = httpdate::fmt_http_date(SystemTime::now())
+    );
+    if head {
+        write_http_frame(sock, &response_head).await?;
+        let _ = sock.shutdown().await;
+        return Ok(());
+    }
+
+    let mut changes = handle.changes.subscribe();
+    let mut driver_done = handle.driver_done.subscribe();
+    let mut driver_finished = *driver_done.borrow();
+    let mut cursor = query.after_seq;
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSE_HEARTBEAT_INTERVAL,
+        SSE_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    write_http_frame(sock, &response_head).await?;
+    write_http_frame(sock, "retry: 1000\n\n").await?;
+
+    loop {
+        let page_query = EventsQuery {
+            after_seq: cursor,
+            limit: query.limit,
+        };
+        let (mut batch, has_more) = {
+            let events = handle.global_events.lock().expect("宿主全局事件锁中毒");
+            let (batch, _, has_more) = select_event_page(&events, page_query);
+            (batch, has_more)
+        };
+        if !batch.is_empty() {
+            {
+                let entries = handle.entries.lock().expect("宿主输入索引锁中毒");
+                annotate_global_user_events(&mut batch, &entries);
+            }
+            for event in &batch {
+                let seq = event["seq"].as_u64().unwrap_or(cursor.unwrap_or(0));
+                let frame = format!("id: {seq}\nevent: ledger\ndata: {event}\n\n");
+                write_http_frame(sock, &frame).await?;
+            }
+            if let Some(seq) = batch.last().and_then(|event| event["seq"].as_u64()) {
+                cursor = Some(seq);
+            }
+        }
+        // 首屏积压时连续排空，不为每一页等待一次新的账本变化。
+        if has_more {
+            continue;
+        }
+        if driver_finished || *driver_done.borrow() {
+            break;
+        }
+
+        let mut discarded = [0u8; 256];
+        let mut disconnected = false;
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            done = driver_done.changed() => {
+                if done.is_err() || *driver_done.borrow() {
+                    driver_finished = true;
+                }
+            }
+            _ = heartbeat.tick() => {
+                write_http_frame(sock, ": keep-alive\n\n").await?;
+            }
+            read = sock.read(&mut discarded) => {
+                match read {
+                    Ok(0) | Err(_) => disconnected = true,
+                    Ok(_) => {}
+                }
+            }
+        }
+        if disconnected {
+            break;
+        }
+    }
+    let _ = sock.shutdown().await;
+    Ok(())
 }
 
 async fn get_submission_events(
