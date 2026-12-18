@@ -5,7 +5,7 @@
 //! - 相同 request_id 重试不重复调用模型（内核幂等）；
 //! - 非法 source 在入队前被拒为 400，不触发模型。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,39 @@ impl Model for CountModel {
         _cancel: &'a CancelToken,
     ) -> Result<ModelStream<'a>, ModelError> {
         self.calls.set(self.calls.get() + 1);
+        let events = vec![
+            ModelEvent::Start,
+            ModelEvent::TextStart { index: 0 },
+            ModelEvent::TextDelta {
+                index: 0,
+                delta: "ok".to_string(),
+            },
+            ModelEvent::TextEnd {
+                index: 0,
+                content: "ok".to_string(),
+            },
+            ModelEvent::Done {
+                reason: DoneReason::Stop,
+                usage: None,
+                replay: vec![],
+            },
+        ];
+        Ok(stream::iter(events).boxed_local())
+    }
+}
+
+#[derive(Clone)]
+struct CapturingModel {
+    requests: Rc<RefCell<Vec<ModelRequest>>>,
+}
+
+impl Model for CapturingModel {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.requests.borrow_mut().push(request.clone());
         let events = vec![
             ModelEvent::Start,
             ModelEvent::TextStart { index: 0 },
@@ -404,6 +437,59 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             wait_status(port, "r2", "answered").await;
 
             assert_eq!(calls.get(), 2, "重复 request_id 不得触发额外模型调用");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn http_image_parts_reach_model_and_ledger() {
+    LocalSet::new()
+        .run_until(async {
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let journal = std::env::temp_dir().join(format!(
+                "fasthi_http_images_{}_{nanos}.jsonl",
+                std::process::id()
+            ));
+            let agent = Agent::new(Box::new(CapturingModel {
+                requests: requests.clone(),
+            }))
+            .journal(&journal, "http-image-test")
+            .unwrap();
+            let port = spawn_agent(agent).await;
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"QUJD","mime_type":"image/png"}]}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            let snapshot = wait_status(port, "img-1", "answered").await;
+            let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+            assert_eq!(snapshot["image_count"], 1);
+
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].messages.iter().any(|message| matches!(
+                message,
+                Msg::UserParts { text, images }
+                    if text == "看图"
+                        && images == &vec![ImagePart::new("QUJD", "image/png")]
+            )));
+            drop(requests);
+
+            let ledger = Ledger::open_readonly(&journal).unwrap();
+            assert!(ledger.records().iter().any(|record| matches!(
+                &record.event,
+                Event::UserParts { text, images }
+                    if text == "看图"
+                        && images == &vec![ImagePart::new("QUJD", "image/png")]
+            )));
+            let _ = std::fs::remove_file(journal);
         })
         .await;
 }

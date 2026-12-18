@@ -45,6 +45,6 @@ pub use store::{Audience, InputSource};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
-    ModelError, ModelEvent, ModelRequest, Msg, ReasoningBlock, Stop, ThinkingLevel, ToolCall,
-    ToolChoice, ToolOutput, ToolSpec, TurnEnd, Usage,
+    ImagePart, ModelError, ModelEvent, ModelRequest, Msg, ReasoningBlock, Stop, ThinkingLevel,
+    ToolCall, ToolChoice, ToolOutput, ToolSpec, TurnEnd, Usage,
 };

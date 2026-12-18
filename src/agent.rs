@@ -23,7 +23,8 @@ use crate::ports::{
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::types::{
-    CallOptions, CancelSource, ErrorCode, ModelRequest, Stop, ToolCall, ToolOutput, TurnEnd,
+    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, Stop, ToolCall, ToolOutput,
+    TurnEnd,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +131,8 @@ pub struct Agent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub text: String,
+    /// 随同一用户提交落账的内联图片；内核不做 base64 解码、压缩或内容识别。
+    pub images: Vec<ImagePart>,
     pub source: InputSource,
     pub audience: Audience,
     /// 调用方提供的幂等键；同一键重试复用首次提交、不重复执行。`None` 时用内部序号键。
@@ -143,6 +146,7 @@ impl Turn {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            images: Vec::new(),
             source: InputSource::UserText,
             audience: Audience::Default,
             request_id: None,
@@ -158,6 +162,12 @@ impl Turn {
 
     pub fn source(mut self, source: InputSource) -> Self {
         self.source = source;
+        self
+    }
+
+    /// 设置随本轮提交的图片；顺序保留，并与文本一起进入 `UserParts`。
+    pub fn images(mut self, images: Vec<ImagePart>) -> Self {
+        self.images = images;
         self
     }
 
@@ -483,6 +493,7 @@ impl Agent {
             self.begin_run()?;
             self.submit_turn(
                 turn.text,
+                turn.images,
                 turn.source,
                 turn.audience,
                 turn.request_id,
@@ -532,6 +543,7 @@ impl Agent {
         self.recover_once()?;
         self.submit_turn(
             turn.text,
+            turn.images,
             turn.source,
             turn.audience,
             turn.request_id,
@@ -744,6 +756,7 @@ impl Agent {
     fn submit_turn(
         &mut self,
         text: impl Into<String>,
+        images: Vec<ImagePart>,
         source: InputSource,
         audience: Audience,
         request_id: Option<String>,
@@ -772,6 +785,7 @@ impl Agent {
             }
         }
         let mut draft = NewSubmission::user_text_for_submission(id, rid, text);
+        draft.input.images = images;
         draft.source = source;
         draft.audience = audience;
         draft.mode = mode;
@@ -842,6 +856,7 @@ impl Agent {
         for turn in self.steers.take_pending() {
             self.submit_turn(
                 turn.text,
+                turn.images,
                 turn.source,
                 turn.audience,
                 turn.request_id,

@@ -79,7 +79,7 @@ use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
-use crate::types::CancelSource;
+use crate::types::{CancelSource, ImagePart};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
@@ -995,6 +995,9 @@ impl Host {
 #[derive(Debug, Deserialize)]
 struct SubmitBody {
     text: String,
+    /// 与文本同批落账的内联图片，字段沿用账本 `ImagePart`。
+    #[serde(default)]
+    images: Vec<ImagePart>,
     /// `user_text` / `voice` / `scheduled` / `proactive` / `system`。
     #[serde(default)]
     source: Option<String>,
@@ -2039,7 +2042,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .await;
     }
 
-    let mut turn = Turn::new(parsed.text);
+    let mut turn = Turn::new(parsed.text).images(parsed.images);
     if let Some(source) = parsed.source {
         match map_source(&source) {
             Ok(source) => turn = turn.source(source),
