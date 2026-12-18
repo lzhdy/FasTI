@@ -490,6 +490,10 @@ impl LoopSink for HostStatusSink {
 const MAX_BODY: usize = 1024 * 1024;
 /// 单条提交允许的内联图片数量；对齐 DSH 附件默认值 20。
 const MAX_IMAGES_PER_MESSAGE: usize = 20;
+/// 单张图片源图单边像素上限；对齐 DSH 附件默认边长 65,535。
+const MAX_IMAGE_DIMENSION: u32 = 65_535;
+/// 单张图片源图像素总数上限；对齐 DSH 附件默认像素预算 64,000,000。
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// 同时处理的 TCP 连接上限（含 SSE）；达到上限后直接关闭新连接。
 const MAX_CONNECTIONS: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -1050,13 +1054,34 @@ fn known_image_mime(mime_type: &str) -> Option<&'static str> {
     }
 }
 
-/// PNG 核对签名后的 IHDR chunk，并在首个 IDAT 前拒绝 APNG 的 acTL chunk；不解码宽高或像素。
+/// PNG 核对签名后的 IHDR chunk，并在首个 IDAT 前拒绝 APNG 的 acTL chunk；不解码像素。
 fn looks_like_png(bytes: &[u8]) -> bool {
     bytes.len() >= 16
         && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         && bytes[8..12] == 13u32.to_be_bytes()
         && &bytes[12..16] == b"IHDR"
         && !png_has_actl_before_idat(bytes)
+        && png_dimensions_within_limits(bytes)
+}
+
+fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
+    match png_declared_dimensions(bytes) {
+        None => true,
+        Some((width, height)) => {
+            width <= MAX_IMAGE_DIMENSION
+                && height <= MAX_IMAGE_DIMENSION
+                && width as u64 * height as u64 <= MAX_IMAGE_PIXELS
+        }
+    }
 }
 
 fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
@@ -3931,6 +3956,39 @@ mod tests {
         // 只验证 IHDR 头部前缀，不声称完整解码图片。
         assert!(normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgoAAAANSUhEUg==",
+            "image/png"
+        )]));
+        let mut large_edge_png = Vec::new();
+        large_edge_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        large_edge_png.extend_from_slice(&13u32.to_be_bytes());
+        large_edge_png.extend_from_slice(b"IHDR");
+        large_edge_png.extend_from_slice(&65_536u32.to_be_bytes());
+        large_edge_png.extend_from_slice(&1u32.to_be_bytes());
+        let large_edge_b64 = base64::engine::general_purpose::STANDARD.encode(&large_edge_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_edge_b64,
+            "image/png"
+        )]));
+        let mut large_pixels_png = Vec::new();
+        large_pixels_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        large_pixels_png.extend_from_slice(&13u32.to_be_bytes());
+        large_pixels_png.extend_from_slice(b"IHDR");
+        large_pixels_png.extend_from_slice(&8_001u32.to_be_bytes());
+        large_pixels_png.extend_from_slice(&8_001u32.to_be_bytes());
+        let large_pixels_b64 = base64::engine::general_purpose::STANDARD.encode(&large_pixels_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_pixels_b64,
+            "image/png"
+        )]));
+        let mut small_png = Vec::new();
+        small_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        small_png.extend_from_slice(&13u32.to_be_bytes());
+        small_png.extend_from_slice(b"IHDR");
+        small_png.extend_from_slice(&1u32.to_be_bytes());
+        small_png.extend_from_slice(&1u32.to_be_bytes());
+        let small_png_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_png_b64,
             "image/png"
         )]));
         let mut apng = Vec::new();
