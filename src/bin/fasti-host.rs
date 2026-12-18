@@ -130,6 +130,10 @@ async fn run() -> Result<(), String> {
             .map_err(|e| format!("打开 JSONL 账本失败：{e}"))?;
     }
 
+    // 先完成收件箱投影等启动校验，再占用端口或宣称已监听；损坏账本不应让
+    // 运维先看到“已监听”后又立即退出。这里仍不执行会追加恢复事件的 Agent 冷恢复。
+    let host = Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
+
     let listener = TcpListener::bind(&config.addr)
         .await
         .map_err(|e| format!("监听 {} 失败：{e}", config.addr))?;
@@ -144,8 +148,6 @@ async fn run() -> Result<(), String> {
     let local = LocalSet::new();
     local
         .run_until(async move {
-            let host =
-                Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
             host.serve(listener)
                 .await
                 .map_err(|e| format!("HTTP 宿主结束：{e}"))

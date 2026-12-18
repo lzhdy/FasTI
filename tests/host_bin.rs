@@ -80,6 +80,49 @@ fn invalid_journal_exits_2_before_serving() {
 }
 
 #[test]
+fn invalid_inbox_exits_before_listening_log() {
+    let unique = format!(
+        "fasti_host_bad_inbox_startup_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+
+    // JSON、版本与序号都合法，但 Claimed 引用不存在的提交；Ledger 打开本身
+    // 允许完整事件，Host::new 的收件箱 fold 必须拒绝它。
+    let mut ledger = fasthi_loop::Ledger::open(&journal, "test-seed").unwrap();
+    ledger
+        .try_append(fasthi_loop::Event::Inbox(
+            fasthi_loop::inbox_flow::InboxEvent::Claimed { ids: vec![999] },
+        ))
+        .unwrap();
+    drop(ledger);
+
+    let output = run_with_env(&[
+        ("FASTI_API_KEY", "offline-not-a-real-key"),
+        ("FASTI_MODEL", "offline-test-model"),
+        ("FASTI_ADDR", "127.0.0.1:0"),
+        ("FASTI_JOURNAL", journal.to_str().unwrap()),
+    ]);
+    let text = stderr(&output);
+    let code = output.status.code();
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert_eq!(code, Some(2), "stderr={text}");
+    assert!(text.contains("恢复收件箱投影失败"), "{text}");
+    assert!(
+        !text.contains("已监听"),
+        "初始化失败后不得宣称已监听：{text}"
+    );
+    assert!(!text.contains("panicked"), "{text}");
+}
+
+#[test]
 fn second_host_using_same_journal_exits_and_lock_releases_after_stop() {
     let unique = format!(
         "fasti_host_journal_lock_{}_{}",
