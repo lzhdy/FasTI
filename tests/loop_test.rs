@@ -1413,6 +1413,86 @@ async fn bare_continue_is_honored_only_once_even_if_decider_keeps_asking() {
 }
 
 #[tokio::test]
+async fn max_tokens_without_tool_calls_is_visible_but_partial_answer_is_settled() {
+    let truncated = AssistantReply {
+        text: Some("半截回答".into()),
+        calls: Vec::new(),
+        stop: Stop::MaxTokens,
+        reasoning: Vec::new(),
+    };
+    let model = ScriptedModel::new(vec![Ok(truncated)]);
+    let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("说长一点").await, RunOutcome::MaxTokens);
+    assert!(events(&agent).iter().any(|event| matches!(
+        event,
+        Event::TurnEnded {
+            reason: TurnEnd::MaxTokens,
+            ..
+        }
+    )));
+    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    assert!(flow.submissions.values().any(|sub| matches!(
+        sub.status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(fasthi_loop::store::SettleOutcome::Answered)
+    )));
+}
+
+#[tokio::test]
+async fn max_tokens_remains_sticky_after_forced_later_completed_step() {
+    let truncated = AssistantReply {
+        text: Some("前半步".into()),
+        calls: Vec::new(),
+        stop: Stop::MaxTokens,
+        reasoning: Vec::new(),
+    };
+    let model = ScriptedModel::new(vec![Ok(truncated), Ok(final_reply("后半步"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .decider(Box::new(ScriptedDecider::new(vec![
+            Decision::continue_once(),
+        ])))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("继续说完").await, RunOutcome::MaxTokens);
+    assert_eq!(model.calls(), 2);
+    let event_list = events(&agent);
+    let ends = event_list
+        .iter()
+        .filter_map(|event| match event {
+            Event::TurnEnded { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ends, vec![&TurnEnd::MaxTokens]);
+}
+
+#[tokio::test]
+async fn max_tokens_turn_does_not_block_next_queued_submission() {
+    let truncated = AssistantReply {
+        text: Some("第一条被截断".into()),
+        calls: Vec::new(),
+        stop: Stop::MaxTokens,
+        reasoning: Vec::new(),
+    };
+    let model = ScriptedModel::new(vec![Ok(truncated), Ok(final_reply("第二条完成"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    agent.enqueue(Turn::new("第一条")).unwrap();
+    agent.enqueue(Turn::new("第二条")).unwrap();
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "后续 Queued 不应被长度截断阻断");
+    let event_list = events(&agent);
+    let ends = event_list
+        .iter()
+        .filter_map(|event| match event {
+            Event::TurnEnded { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ends, vec![&TurnEnd::MaxTokens, &TurnEnd::Completed]);
+}
+
+#[tokio::test]
 async fn decider_injected_message_enters_next_request() {
     let model = ScriptedModel::new(vec![
         Ok(final_reply("初步回答")),

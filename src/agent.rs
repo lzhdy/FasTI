@@ -29,6 +29,8 @@ use crate::types::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     Completed,
+    /// 至少一步撞到输出长度上限；部分回答与工具闭合事实仍已落账。
+    MaxTokens,
     Failed {
         code: ErrorCode,
         message: String,
@@ -47,6 +49,7 @@ impl From<&RunOutcome> for TurnEnd {
     fn from(outcome: &RunOutcome) -> Self {
         match outcome {
             RunOutcome::Completed => TurnEnd::Completed,
+            RunOutcome::MaxTokens => TurnEnd::MaxTokens,
             RunOutcome::Failed { code, message } => TurnEnd::Failed {
                 code: *code,
                 message: message.clone(),
@@ -541,7 +544,7 @@ impl Agent {
         outcome
     }
 
-    /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮非 Completed。
+    /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮失败 / 中止 / 阻塞。
     async fn drain_turns(&mut self) -> std::io::Result<RunOutcome> {
         let mut outcome = RunOutcome::Completed;
         loop {
@@ -603,7 +606,8 @@ impl Agent {
             self.loop_sink.on_turn_ended(&self.flow, &ids, &history);
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
-            if !matches!(outcome, RunOutcome::Completed) {
+            // MaxTokens 已有回答落账，按 Completed 一样继续处理后续提交，只保留轮原因。
+            if !matches!(outcome, RunOutcome::Completed | RunOutcome::MaxTokens) {
                 // 本 turn 异常退出后不会再回到循环顶部的安全点；退出前先把在途 Turn 意图
                 // 落账为 Queued，再消费撤回，使同窗口“提交后撤回”不会因落账晚于撤回而落空。
                 // 撤回仍只作用于 Queued：步前退回的当前提交可被一并撤回，已结算 turn 不受影响。
@@ -954,7 +958,7 @@ impl Agent {
     /// 运行结果到收件箱结算终态的映射；未产生答复的结束统一记 `unanswered` 短码。
     fn settle_outcome(outcome: &RunOutcome) -> SettleOutcome {
         match outcome {
-            RunOutcome::Completed => SettleOutcome::Answered,
+            RunOutcome::Completed | RunOutcome::MaxTokens => SettleOutcome::Answered,
             RunOutcome::Failed { .. } => SettleOutcome::Unanswered {
                 reason: "failed".into(),
             },
@@ -1073,6 +1077,8 @@ impl Agent {
         let mut external_steps = Some(external_steps);
         // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
         let mut bare_continue_used = false;
+        // DSH 口径：任一已执行步骤撞上限后，后续正常完成不得把轮原因降级为 Completed。
+        let mut max_tokens_seen = false;
 
         loop {
             // 第一步取主输入与 drain 同批 steer；后续步此处为空。
@@ -1125,7 +1131,10 @@ impl Agent {
             self.record(Event::StepEnded { turn, step })?;
 
             match exit {
-                StepExit::End(outcome) => {
+                StepExit::End(mut outcome) => {
+                    if max_tokens_seen && matches!(outcome, RunOutcome::Completed) {
+                        outcome = RunOutcome::MaxTokens;
+                    }
                     // 能走到 End 说明本步已开步；未开步的取消 / 准入拒绝走
                     // close_claims_before_step 提前返回（未开批次退回 Queued、更早开步
                     // 批次结算），不会到这里。此处把仍 Claimed 的已开步提交用同一轮结果
@@ -1134,6 +1143,7 @@ impl Agent {
                     return Ok(outcome);
                 }
                 StepExit::Continue(info) => {
+                    max_tokens_seen |= info.reply.stop == Stop::MaxTokens;
                     // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
                     // 换模型 / 思考档 / 工具集；返回的 notes 先入账，再应用覆盖。
                     if let Some(update) = self.hooks.prepare_next_step(&info).await {
@@ -1308,6 +1318,9 @@ impl Agent {
                 }));
             }
 
+            if reply.stop == Stop::MaxTokens {
+                return Ok(StepExit::End(RunOutcome::MaxTokens));
+            }
             return Ok(StepExit::End(RunOutcome::Completed));
         }
 
@@ -1425,7 +1438,12 @@ impl Agent {
         if let Some(decision) = self.hooks.after_tool_batch(&info).await {
             // 显式结束优先：工具结果已落账，但不再回灌模型。
             if decision.end_turn {
-                return Ok(StepExit::End(RunOutcome::Completed));
+                let outcome = if info.reply.stop == Stop::MaxTokens {
+                    RunOutcome::MaxTokens
+                } else {
+                    RunOutcome::Completed
+                };
+                return Ok(StepExit::End(outcome));
             }
             if !decision.inject_steps.is_empty() {
                 for text in decision.inject_steps {
@@ -1437,7 +1455,12 @@ impl Agent {
 
         // 对齐 pi：一批调用全部要求 terminate 才结束本轮；否则结果回灌，进入下一步。
         if all_terminate {
-            return Ok(StepExit::End(RunOutcome::Completed));
+            let outcome = if info.reply.stop == Stop::MaxTokens {
+                RunOutcome::MaxTokens
+            } else {
+                RunOutcome::Completed
+            };
+            return Ok(StepExit::End(outcome));
         }
 
         Ok(StepExit::Continue(info))

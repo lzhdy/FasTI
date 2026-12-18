@@ -137,6 +137,10 @@ async fn main() -> Result<(), String> {
     println!();
     match outcome {
         RunOutcome::Completed => Ok(()),
+        RunOutcome::MaxTokens => {
+            eprintln!("（回答因输出长度上限截断）");
+            Ok(())
+        }
         RunOutcome::Failed { code, message } => Err(format!("运行失败（{code:?}）：{message}")),
         RunOutcome::Aborted { source, partial } => Err(format!("被中止（{source:?}）：{partial}")),
         RunOutcome::Blocked { reason } => Err(format!("被准入拦截：{reason}")),

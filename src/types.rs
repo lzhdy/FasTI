@@ -335,6 +335,8 @@ pub enum ModelEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnEnd {
     Completed,
+    /// 模型因输出长度上限停止；已有部分回答仍保留，不等同于请求失败。
+    MaxTokens,
     Failed {
         code: ErrorCode,
         message: String,
