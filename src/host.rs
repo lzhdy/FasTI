@@ -1272,9 +1272,12 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         }
         _ => return false,
     };
-    planes == 1
-        && matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32)
-        && bmp_dimensions_within_limits(bytes)
+    let valid_bit_depth = match dib_header_size {
+        12 => matches!(bit_depth, 1 | 4 | 8 | 24),
+        40..=124 => matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32),
+        _ => false,
+    };
+    planes == 1 && valid_bit_depth && bmp_dimensions_within_limits(bytes)
 }
 
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
@@ -4388,6 +4391,18 @@ mod tests {
             small_bmp_core_b64,
             "image/bmp"
         )]));
+        for invalid_bit_depth in [16u16, 32] {
+            let mut invalid_core_bmp = bmp_core;
+            invalid_core_bmp[18..20].copy_from_slice(&1u16.to_le_bytes());
+            invalid_core_bmp[20..22].copy_from_slice(&1u16.to_le_bytes());
+            invalid_core_bmp[24..26].copy_from_slice(&invalid_bit_depth.to_le_bytes());
+            let invalid_core_b64 =
+                base64::engine::general_purpose::STANDARD.encode(invalid_core_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_core_b64,
+                "image/bmp"
+            )]));
+        }
         use base64::Engine as _;
         let rejected_jpeg =
             base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xf7]);
