@@ -233,6 +233,18 @@ impl NewSubmission {
             audience: Audience::Default,
         }
     }
+
+    /// 构造 JSONL 收件箱提交，并把提交 id 同步写入用户输入。
+    /// Agent 后续据此把 User 与 EntryLinked 同批落账；id 必须与 Submitted 相同。
+    pub fn user_text_for_submission(
+        id: u64,
+        request_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        let mut draft = Self::user_text(request_id, text);
+        draft.input.flow_id = Some(id);
+        draft
+    }
 }
 
 /// 事务内可执行的读改写操作。所有变更只在 [`DurableStore::commit`] 成功后生效。

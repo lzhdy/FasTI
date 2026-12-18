@@ -920,6 +920,20 @@ impl Ledger {
                     }
                 }
                 Event::Inbox(event) => {
+                    if let InboxEvent::Submitted { id, draft } = event {
+                        // Agent 从首次提交起就把同一 id 写入 UserInput；开步后
+                        // record_claimed_input 靠它决定是否写 EntryLinked。缺失或
+                        // 错号会让重开后的外部提交退化成无关联的内部 User。
+                        if draft.input.flow_id != Some(*id) {
+                            return Err(FlowError::Invalid(
+                                *id,
+                                format!(
+                                    "Submitted 草稿的 flow_id 必须等于提交 id {id}，实际为 {:?}",
+                                    draft.input.flow_id
+                                ),
+                            ));
+                        }
+                    }
                     let linked = match event {
                         InboxEvent::EntryLinked { id, entry_seq, .. } => Some((*id, *entry_seq)),
                         InboxEvent::Settled {
@@ -2004,9 +2018,9 @@ mod tests {
         let path = temp_journal("inbox");
         {
             let mut ledger = Ledger::open(&path, "writer").unwrap();
-            let mut follow = NewSubmission::user_text("t1", "后续");
+            let mut follow = NewSubmission::user_text_for_submission(1, "t1", "后续");
             follow.mode = QueueMode::FollowUp;
-            let mut steer = NewSubmission::user_text("s1", "插队");
+            let mut steer = NewSubmission::user_text_for_submission(2, "s1", "插队");
             steer.mode = QueueMode::Steer;
 
             ledger.append(Event::Inbox(InboxEvent::Submitted {
@@ -2040,13 +2054,35 @@ mod tests {
         // 重开后续号追加同 request_id 提交，fold 按幂等键去重，不重复入队。
         reopened.append(Event::Inbox(InboxEvent::Submitted {
             id: 9,
-            draft: NewSubmission::user_text("t1", "重复"),
+            draft: NewSubmission::user_text_for_submission(9, "t1", "重复"),
         }));
         let flow = reopened.inbox_flow().unwrap();
         assert_eq!(flow.turn, vec![1]);
         assert_eq!(flow.submissions.len(), 2);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn submitted_draft_must_carry_its_own_flow_id() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        for flow_id in [None, Some(99)] {
+            let mut ledger = Ledger::default();
+            let mut draft = NewSubmission::user_text("request-a", "第一条");
+            draft.input.flow_id = flow_id;
+            ledger.append(Event::Inbox(InboxEvent::Submitted { id: 1, draft }));
+
+            let error = ledger.inbox_flow().unwrap_err();
+            assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+            assert!(error.to_string().contains("flow_id"), "{error}");
+        }
+
+        let mut ledger = Ledger::default();
+        let draft = NewSubmission::user_text_for_submission(1, "request-a", "第一条");
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id: 1, draft }));
+        assert!(ledger.inbox_flow().is_ok());
     }
 
     #[test]
@@ -2059,17 +2095,18 @@ mod tests {
             let mut ledger = Ledger::open(&path, "writer").unwrap();
             ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id: 1,
-                draft: NewSubmission::user_text("request-a", "第一条"),
+                draft: NewSubmission::user_text_for_submission(1, "request-a", "第一条"),
             }));
             ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id: 1,
-                draft: NewSubmission::user_text("request-b", "复用同一提交 id"),
+                draft: NewSubmission::user_text_for_submission(1, "request-b", "复用同一提交 id"),
             }));
         }
 
         let reopened = Ledger::open(&path, "recovery").unwrap();
         let error = reopened.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+        assert!(error.to_string().contains("提交 id 已存在"), "{error}");
 
         let _ = fs::remove_file(&path);
     }
@@ -2083,7 +2120,7 @@ mod tests {
             let mut ledger = Ledger::default();
             ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id: 1,
-                draft: NewSubmission::user_text("request-a", "第一条"),
+                draft: NewSubmission::user_text_for_submission(1, "request-a", "第一条"),
             }));
             ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
             ledger.append(Event::Inbox(InboxEvent::StepOpened));
@@ -2122,7 +2159,7 @@ mod tests {
         for (id, request_id) in [(1, "request-a"), (2, "request-b")] {
             ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id,
-                draft: NewSubmission::user_text(request_id, "只能属于一个提交"),
+                draft: NewSubmission::user_text_for_submission(id, request_id, "只能属于一个提交"),
             }));
         }
         ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1, 2] }));
@@ -2151,7 +2188,7 @@ mod tests {
         for with_images in [false, true] {
             for corrupt in [false, true] {
                 let mut ledger = Ledger::default();
-                let mut draft = NewSubmission::user_text("request-a", "原始提交");
+                let mut draft = NewSubmission::user_text_for_submission(1, "request-a", "原始提交");
                 let images = vec![ImagePart::new("aW1n", "image/png")];
                 if with_images {
                     draft.input.images = images.clone();
@@ -2207,7 +2244,7 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: 1,
-            draft: NewSubmission::user_text("request-a", "第一条"),
+            draft: NewSubmission::user_text_for_submission(1, "request-a", "第一条"),
         }));
         ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
         ledger.append(Event::TurnStarted { turn: 1 });
@@ -2239,7 +2276,7 @@ mod tests {
 
         ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: 1,
-            draft: NewSubmission::user_text("request-a", "新一轮提交"),
+            draft: NewSubmission::user_text_for_submission(1, "request-a", "新一轮提交"),
         }));
         ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
         ledger.append(Event::TurnStarted { turn: 2 });
@@ -2794,7 +2831,7 @@ mod tests {
         {
             let mut ledger = Ledger::open(&path, "writer").unwrap();
             let id = ledger.next_seq();
-            let mut draft = NewSubmission::user_text("t1", "结算前崩溃");
+            let mut draft = NewSubmission::user_text_for_submission(id, "t1", "结算前崩溃");
             draft.mode = QueueMode::FollowUp;
 
             ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));

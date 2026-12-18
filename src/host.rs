@@ -3524,7 +3524,7 @@ mod tests {
             .expect("临时账本应能打开");
         agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: 1,
-            draft: NewSubmission::user_text("rid-1", "hello"),
+            draft: NewSubmission::user_text_for_submission(1, "rid-1", "hello"),
         }));
         agent
             .ledger

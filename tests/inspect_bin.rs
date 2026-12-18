@@ -22,7 +22,11 @@ fn inspect_bin_reads_without_text_and_reports_ignored_torn_tail() {
     writer
         .try_append(Event::Inbox(InboxEvent::Submitted {
             id: 0,
-            draft: NewSubmission::user_text("rid-inspect", "不应出现在检查报告中的正文"),
+            draft: NewSubmission::user_text_for_submission(
+                0,
+                "rid-inspect",
+                "不应出现在检查报告中的正文",
+            ),
         }))
         .unwrap();
 

@@ -748,11 +748,10 @@ impl Agent {
                 suffix += 1;
             }
         }
-        let mut draft = NewSubmission::user_text(rid, text);
+        let mut draft = NewSubmission::user_text_for_submission(id, rid, text);
         draft.source = source;
         draft.audience = audience;
         draft.mode = mode;
-        draft.input.flow_id = Some(id);
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }))?;
         Ok(id)
     }
