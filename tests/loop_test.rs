@@ -3210,6 +3210,13 @@ async fn prepare_next_step_swaps_tools_and_declares_changes() {
         contexts.iter().any(|t| t.contains("下一步启用新工具")),
         "钩子 notes 应作为上下文入账：{contexts:?}"
     );
+
+    // prepare_next_step 在 StepEnded 后、下一 StepStarted 前写 notes；
+    // 同一份真实生产序列必须能通过冷恢复前的收件箱 fold。
+    agent
+        .ledger
+        .inbox_flow()
+        .expect("两步之间的钩子上下文应可重放");
 }
 
 // ---------- 每工具 executionMode 与工具批次后裁决 ----------

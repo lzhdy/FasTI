@@ -772,20 +772,24 @@ impl Ledger {
                         }
                     }
                 }
-                Event::RuntimeContext { turn, .. } | Event::InjectedContext { turn, .. } => {
-                    // 这两类事件没有 step 字段，但正常 Agent 都在已打开步骤内写入。
-                    // 一旦账本出现过现代 step 生命周期，就不允许错 turn 或在闭步后补写；
-                    // 从未使用 StepStarted 的早期账本继续兼容。
+                Event::RuntimeContext { turn, .. } => {
+                    // 运行时上下文随首个用户输入在步骤内写入，不能在闭步后补写。
                     if step_lifecycle_seen
                         && !matches!(active_step, Some((active_turn, _)) if active_turn == *turn)
                     {
-                        let name = if matches!(&record.event, Event::RuntimeContext { .. }) {
-                            "RuntimeContext"
-                        } else {
-                            "InjectedContext"
-                        };
                         return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 {name} 引用 turn {turn}，但当前活动步骤为 {active_step:?}",
+                            "序号 {} 的 RuntimeContext 引用 turn {turn}，但当前活动步骤为 {active_step:?}",
+                            record.seq
+                        )));
+                    }
+                }
+                Event::InjectedContext { turn, .. } => {
+                    // prepare_next_step 在 StepEnded 后、下一 StepStarted 前返回 notes。
+                    // 它是下一步的准备消息，因此允许位于步骤间隙，但不能跨出当前
+                    // 活动 turn；从未使用 StepStarted 的早期账本继续兼容。
+                    if step_lifecycle_seen && active_turn != Some(*turn) {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "序号 {} 的 InjectedContext 引用 turn {turn}，但当前活动 turn 为 {active_turn:?}",
                             record.seq
                         )));
                     }
@@ -2270,6 +2274,10 @@ mod tests {
             removed: Vec::new(),
         });
         valid.append(Event::StepEnded { turn: 1, step: 1 });
+        valid.append(Event::InjectedContext {
+            turn: 1,
+            text: "两步之间的下一步说明".into(),
+        });
         assert!(valid.inbox_flow().is_ok());
 
         let cases = [
@@ -2282,8 +2290,8 @@ mod tests {
             ),
             (
                 Event::InjectedContext {
-                    turn: 1,
-                    text: "闭步后注入".into(),
+                    turn: 2,
+                    text: "错 turn 的步骤间注入".into(),
                 },
                 "InjectedContext",
             ),
@@ -2309,8 +2317,29 @@ mod tests {
             let error = ledger.inbox_flow().unwrap_err();
             assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
             assert!(error.to_string().contains(name), "{error}");
-            assert!(error.to_string().contains("活动步骤"), "{error}");
+            if name == "InjectedContext" {
+                assert!(error.to_string().contains("活动 turn"), "{error}");
+            } else {
+                assert!(error.to_string().contains("活动步骤"), "{error}");
+            }
         }
+
+        let mut after_turn = Ledger::default();
+        after_turn.append(Event::TurnStarted { turn: 1 });
+        after_turn.append(Event::StepStarted { turn: 1, step: 1 });
+        after_turn.append(Event::StepEnded { turn: 1, step: 1 });
+        after_turn.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        after_turn.append(Event::InjectedContext {
+            turn: 1,
+            text: "闭轮后的迟到注入".into(),
+        });
+        let error = after_turn.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("InjectedContext"), "{error}");
+        assert!(error.to_string().contains("活动 turn"), "{error}");
     }
 
     #[test]
