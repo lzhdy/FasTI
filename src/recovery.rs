@@ -270,10 +270,12 @@ async fn consume_once(
     (result, output_started)
 }
 
-/// pi `isContextOverflow` 的静默用量判定：
-/// - 正常结束时，`input + cacheRead` 必须严格大于窗口；
+/// 参考 pi `isContextOverflow` 的静默用量判定，并按 FasTI 的净输入口径补回缓存写：
+/// - 正常结束时，`input + cacheRead + cacheWrite` 必须严格大于窗口；
 /// - `length` 且输出为 0 时，输入达到窗口 99% 即视为 provider 截断输入后没有输出空间。
 ///
+/// pi 只加 `cacheRead`；FasTI 的 Responses 适配同时从 `input_tokens` 扣除
+/// `cache_write_tokens`，因此这里也必须加回，否则会漏判缓存写占比较高的请求。
 /// 用 u128 计算百分比，避免极大 token 数相乘溢出；缺少 usage / 窗口时不猜测。
 fn is_usage_context_overflow(
     reply: &AssistantReply,
@@ -286,7 +288,9 @@ fn is_usage_context_overflow(
     let Some(usage) = usage else {
         return false;
     };
-    let input = u128::from(usage.input_tokens) + u128::from(usage.cache_read_tokens.unwrap_or(0));
+    let input = u128::from(usage.input_tokens)
+        + u128::from(usage.cache_read_tokens.unwrap_or(0))
+        + u128::from(usage.cache_write_tokens.unwrap_or(0));
     let window = u128::from(window);
 
     match reply.stop {
@@ -470,6 +474,19 @@ mod tests {
         assert!(is_usage_context_overflow(
             &normal,
             Some(&over_full),
+            Some(100)
+        ));
+
+        let mut cache_write_over_full = usage(80, 4, Some(10));
+        cache_write_over_full.cache_write_tokens = Some(11);
+        assert!(
+            is_usage_context_overflow(&normal, Some(&cache_write_over_full), Some(100)),
+            "Responses 的 input 已扣除 cache_write，总输入必须把它加回"
+        );
+        cache_write_over_full.cache_write_tokens = Some(10);
+        assert!(!is_usage_context_overflow(
+            &normal,
+            Some(&cache_write_over_full),
             Some(100)
         ));
 
