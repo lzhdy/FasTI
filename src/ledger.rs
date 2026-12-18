@@ -632,6 +632,7 @@ impl Ledger {
     fn fold_inbox_records(records: &[Record]) -> Result<InboxFlow, FlowError> {
         let mut flow = InboxFlow::new();
         let mut user_seqs = HashSet::new();
+        let mut entry_owners = HashMap::new();
         for record in records {
             match &record.event {
                 Event::User(_) | Event::UserParts { .. } => {
@@ -655,6 +656,18 @@ impl Ledger {
                                 id,
                                 format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
                             ));
+                        }
+                        if let Some(owner) = entry_owners.get(&entry_seq) {
+                            if *owner != id {
+                                return Err(FlowError::Invalid(
+                                    id,
+                                    format!(
+                                        "用户条目 {entry_seq} 已关联提交 {owner}，不能重复关联到提交 {id}"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            entry_owners.insert(entry_seq, id);
                         }
                     }
                     flow.apply(event)?;
@@ -1586,6 +1599,33 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn user_entry_cannot_be_linked_to_two_submissions() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        let mut ledger = Ledger::default();
+        for (id, request_id) in [(1, "request-a"), (2, "request-b")] {
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id,
+                draft: NewSubmission::user_text(request_id, "不同提交"),
+            }));
+        }
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1, 2] }));
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        let user_seq = ledger.append(Event::User("只能属于一个提交".into()));
+        for id in [1, 2] {
+            ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+                id,
+                entry_seq: user_seq,
+            }));
+        }
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(2, _)), "{error:?}");
+        assert!(error.to_string().contains("已关联提交 1"), "{error}");
     }
 
     #[test]
