@@ -34,7 +34,7 @@ impl Tool for ReadFile {
         r#"{"type":"object","properties":{"path":{"type":"string","description":"要读取的文件路径"},"offset":{"type":"integer","minimum":1,"description":"起始行号，从 1 开始"},"limit":{"type":"integer","minimum":1,"description":"最多读取的行数"}},"required":["path"],"additionalProperties":false}"#
     }
 
-    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         let params: serde_json::Value =
             serde_json::from_str(arguments).map_err(|e| format!("参数不是合法 JSON：{e}"))?;
         let path = params
@@ -44,6 +44,9 @@ impl Tool for ReadFile {
         let offset = positive_u64_param(&params, "offset")?;
         let limit = positive_u64_param(&params, "limit")?;
         let ranged = offset.is_some() || limit.is_some();
+        if ctx.is_cancelled() {
+            return Err("读取已取消".into());
+        }
 
         let metadata = std::fs::metadata(path).map_err(|e| format!("无法访问 {path}：{e}"))?;
         if !metadata.is_file() {
@@ -58,9 +61,14 @@ impl Tool for ReadFile {
 
         let file = std::fs::File::open(path).map_err(|e| format!("读取失败 {path}：{e}"))?;
         if ranged {
-            read_lines_bounded(file, path, offset.unwrap_or(1), limit)
+            read_lines_bounded(file, path, offset.unwrap_or(1), limit, ctx)
         } else {
-            read_bounded_utf8(file, path)
+            let output = read_bounded_utf8(file, path)?;
+            if ctx.is_cancelled() {
+                Err("读取已取消".into())
+            } else {
+                Ok(output)
+            }
         }
     }
 }
@@ -101,6 +109,7 @@ fn read_lines_bounded(
     path: &str,
     offset: u64,
     limit: Option<u64>,
+    ctx: &ToolCtx,
 ) -> Result<ToolOutput, String> {
     let start = offset - 1;
     let end = limit.map_or(u64::MAX, |lines| start.saturating_add(lines));
@@ -110,6 +119,9 @@ fn read_lines_bounded(
     let mut more = false;
 
     loop {
+        if ctx.is_cancelled() {
+            return Err("读取已取消".into());
+        }
         let read = reader
             .read(&mut buffer)
             .map_err(|e| format!("读取失败 {path}：{e}"))?;
@@ -155,6 +167,9 @@ fn read_lines_bounded(
         }
     }
 
+    if ctx.is_cancelled() {
+        return Err("读取已取消".into());
+    }
     if !more && start > line_index {
         return Err(format!(
             "offset {offset} 超出文件末尾（共 {} 行）",
@@ -180,6 +195,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+
+    use crate::ports::CancelToken;
 
     use super::*;
 
@@ -214,6 +231,21 @@ mod tests {
         }
     }
 
+    struct CancelAfterFirstRead<'a> {
+        inner: Cursor<Vec<u8>>,
+        cancel: &'a CancelToken,
+        reads: &'a Cell<usize>,
+    }
+
+    impl Read for CancelAfterFirstRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.reads.set(self.reads.get() + 1);
+            self.cancel.cancel();
+            Ok(n)
+        }
+    }
+
     #[test]
     fn bounded_read_accepts_exact_limit_and_stops_after_one_extra_byte() {
         let exact = vec![b'a'; MAX_READ_BYTES as usize];
@@ -230,6 +262,35 @@ mod tests {
         let error = read_bounded_utf8(reader, "growing.txt").unwrap_err();
         assert!(error.contains("实际内容超过"), "{error}");
         assert_eq!(delivered.get(), MAX_READ_BYTES as usize + 1);
+    }
+
+    #[test]
+    fn cancelled_read_stops_before_opening_the_file() {
+        let path = temp_text_file(b"one\ntwo\n");
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let ctx = ToolCtx::new("test-call".into(), cancel, Arc::new(|_progress| {}));
+        let arguments = serde_json::json!({"path": path.to_string_lossy()}).to_string();
+
+        let error = ReadFile.run(&arguments, &ctx).unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ranged_read_stops_before_the_next_chunk_after_cancel() {
+        let cancel = CancelToken::default();
+        let reads = Cell::new(0);
+        let reader = CancelAfterFirstRead {
+            inner: Cursor::new(vec![b'x'; 100_000]),
+            cancel: &cancel,
+            reads: &reads,
+        };
+        let ctx = ToolCtx::new("test-call".into(), cancel.clone(), Arc::new(|_progress| {}));
+
+        let error = read_lines_bounded(reader, "large.txt", 2, None, &ctx).unwrap_err();
+        assert!(error.contains("取消"), "{error}");
+        assert_eq!(reads.get(), 1, "取消后不应继续读取下一块");
     }
 
     #[test]
@@ -261,13 +322,16 @@ mod tests {
 
     #[test]
     fn line_selection_handles_eof_and_positive_integer_arguments() {
-        let output = read_lines_bounded(Cursor::new("a\nb"), "lines.txt", 2, None).unwrap();
+        let ctx = tool_ctx();
+        let output = read_lines_bounded(Cursor::new("a\nb"), "lines.txt", 2, None, &ctx).unwrap();
         assert_eq!(output.content, "b");
 
         // 与 pi 的 split("\n") 计数一致：末尾换行后还有一个可定位的空行。
-        let output = read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 3, Some(1)).unwrap();
+        let output =
+            read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 3, Some(1), &ctx).unwrap();
         assert_eq!(output.content, "");
-        let error = read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 4, None).unwrap_err();
+        let error =
+            read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 4, None, &ctx).unwrap_err();
         assert!(
             error.contains("offset 4 超出文件末尾（共 3 行）"),
             "{error}"
@@ -286,14 +350,15 @@ mod tests {
 
     #[test]
     fn line_byte_limit_applies_only_to_selected_content() {
+        let ctx = tool_ctx();
         let mut contents = vec![b'x'; MAX_READ_BYTES as usize + 1];
         contents.extend_from_slice(b"\nsecond");
 
-        let skipped = read_lines_bounded(Cursor::new(contents.clone()), "lines.txt", 2, None)
+        let skipped = read_lines_bounded(Cursor::new(contents.clone()), "lines.txt", 2, None, &ctx)
             .expect("跳过的超长首行不进入输出上限");
         assert_eq!(skipped.content, "second");
 
-        let selected = read_lines_bounded(Cursor::new(contents), "lines.txt", 1, Some(1))
+        let selected = read_lines_bounded(Cursor::new(contents), "lines.txt", 1, Some(1), &ctx)
             .expect_err("选中的超长行必须失败");
         assert!(selected.contains("选中的内容超过"), "{selected}");
     }
