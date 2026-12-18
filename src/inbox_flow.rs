@@ -113,6 +113,7 @@ pub enum FlowError {
     TurnBoundary(String),
     ToolBoundary(String),
     UsageBoundary(String),
+    CompactionBoundary(String),
 }
 
 impl std::fmt::Display for FlowError {
@@ -124,6 +125,7 @@ impl std::fmt::Display for FlowError {
             FlowError::TurnBoundary(msg) => write!(f, "轮次边界非法：{msg}"),
             FlowError::ToolBoundary(msg) => write!(f, "工具调用边界非法：{msg}"),
             FlowError::UsageBoundary(msg) => write!(f, "模型用量关联非法：{msg}"),
+            FlowError::CompactionBoundary(msg) => write!(f, "压缩检查点非法：{msg}"),
         }
     }
 }

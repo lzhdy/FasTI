@@ -742,6 +742,38 @@ impl Ledger {
                         *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
                     }
                 }
+                Event::Compaction { up_to_seq, .. } => {
+                    let target_index = records[..index]
+                        .iter()
+                        .position(|target| target.seq == *up_to_seq);
+                    let Some(target_index) = target_index else {
+                        let message = if *up_to_seq >= record.seq {
+                            format!("up_to_seq={up_to_seq} 必须早于压缩事件 seq={}", record.seq)
+                        } else {
+                            format!("找不到 up_to_seq={up_to_seq} 对应的历史记录")
+                        };
+                        return Err(FlowError::CompactionBoundary(message));
+                    };
+                    // pi 的切点不落在 ToolResult 上。摘要已吞掉调用、却把首个保留的
+                    // 对话消息留成工具结果，会让后续模型请求出现无调用的孤立结果。
+                    let starts_with_orphan_result = records[target_index + 1..]
+                        .iter()
+                        .find_map(|following| match &following.event {
+                            Event::ToolResult { .. } => Some(true),
+                            Event::User(_)
+                            | Event::UserParts { .. }
+                            | Event::Assistant { .. }
+                            | Event::RuntimeContext { .. }
+                            | Event::InjectedContext { .. } => Some(false),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if starts_with_orphan_result {
+                        return Err(FlowError::CompactionBoundary(format!(
+                            "up_to_seq={up_to_seq} 会把首个保留对话消息变成孤立 ToolResult"
+                        )));
+                    }
+                }
                 Event::ModelUsage { assistant_seq, .. } => {
                     let previous = index.checked_sub(1).and_then(|i| records.get(i));
                     let valid = previous.is_some_and(|previous| {
@@ -1285,6 +1317,64 @@ mod tests {
         }
         let error = duplicate.inbox_flow().unwrap_err();
         assert!(error.to_string().contains("必须紧跟"), "{error}");
+    }
+
+    #[test]
+    fn compaction_target_must_reference_an_earlier_record() {
+        let mut missing = Ledger::default();
+        missing.append(Event::TurnStarted { turn: 1 });
+        missing.append(Event::Compaction {
+            up_to_seq: 999,
+            summary: "不存在的前缀".into(),
+        });
+        let error = missing.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("up_to_seq=999"), "{error}");
+
+        let mut self_reference = Ledger::default();
+        self_reference.append(Event::Compaction {
+            up_to_seq: 0,
+            summary: "指向自己".into(),
+        });
+        let error = self_reference.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("必须早于压缩事件"), "{error}");
+    }
+
+    #[test]
+    fn compaction_cutoff_cannot_orphan_tool_results() {
+        let mut valid = Ledger::default();
+        valid.append(Event::TurnStarted { turn: 1 });
+        valid.append(Event::User("旧任务".into()));
+        valid.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        valid.append(Event::TurnStarted { turn: 2 });
+        valid.append(Event::Compaction {
+            up_to_seq: 2,
+            summary: "保留完整旧轮".into(),
+        });
+        valid.inbox_flow().unwrap();
+
+        let mut orphan = Ledger::default();
+        orphan.append(Event::TurnStarted { turn: 1 });
+        orphan.append(Event::StepStarted { turn: 1, step: 1 });
+        let assistant_seq = orphan.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("call-1")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        orphan.append(Event::Compaction {
+            up_to_seq: assistant_seq,
+            summary: "把调用摘要掉，却留下工具结果".into(),
+        });
+        orphan.append(Event::ToolResult {
+            call_id: "call-1".into(),
+            is_error: false,
+            content: "孤立结果".into(),
+        });
+        let error = orphan.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("孤立 ToolResult"), "{error}");
     }
 
     #[test]
