@@ -6,7 +6,7 @@ use fasthi_loop::store::NewSubmission;
 use fasthi_loop::{Event, Ledger};
 
 #[test]
-fn inspect_bin_reads_active_submissions_while_writer_is_open_without_printing_text() {
+fn inspect_bin_reads_without_text_and_reports_ignored_torn_tail() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -40,6 +40,7 @@ fn inspect_bin_reads_active_submissions_while_writer_is_open_without_printing_te
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["records"], 1);
     assert_eq!(report["next_seq"], 1);
+    assert_eq!(report["torn_tail_bytes"], 0);
     assert_eq!(report["submissions_total"], 1);
     assert_eq!(report["settled_total"], 0);
     assert_eq!(report["turn_queue"], serde_json::json!([0]));
@@ -50,6 +51,31 @@ fn inspect_bin_reads_active_submissions_while_writer_is_open_without_printing_te
     ));
 
     drop(writer);
+
+    let torn = b"{\"v\":1,\"seq\":1,\"event\":{\"User\":\"uncommitted";
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, torn).unwrap();
+    drop(file);
+    let before = std::fs::read(&path).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fasti-inspect"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["records"], 1);
+    assert_eq!(report["next_seq"], 1);
+    assert_eq!(report["torn_tail_bytes"], torn.len());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(lock_path);
 }

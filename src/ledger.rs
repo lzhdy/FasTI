@@ -238,6 +238,8 @@ pub struct Ledger {
     _lock: Option<File>,
     /// 只读快照不取得写锁、不修复撕裂尾行，并在任何追加前直接拒绝。
     read_only: bool,
+    /// 打开时发现的末尾无换行字节数；只读模式下即本次快照忽略的字节数。
+    torn_tail_bytes: usize,
     /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
     run_id: String,
 }
@@ -297,6 +299,7 @@ impl Ledger {
         let mut records = Vec::new();
         let mut next_seq = 0u64;
         let mut previous_seq = None;
+        let mut torn_tail_bytes = 0usize;
 
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -308,6 +311,7 @@ impl Ledger {
             // 完成前崩溃。这里先只计算完整前缀；待全部完整行通过解析与序号校验后，
             // 可写打开才按 pi JSONL `readLines` 的口径截掉撕裂尾行。只读打开不修改文件。
             let valid_len = complete_prefix_len(&bytes);
+            torn_tail_bytes = bytes.len() - valid_len;
             let text = std::str::from_utf8(&bytes[..valid_len]).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -403,6 +407,7 @@ impl Ledger {
             fail_next_append: None,
             _lock: lock,
             read_only,
+            torn_tail_bytes,
             run_id,
         };
         ledger.rebuild_turn_index();
@@ -517,6 +522,12 @@ impl Ledger {
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// 打开时末尾无换行、未作为完整记录重放的字节数。
+    /// 可写打开可能已截断并修复该尾行；只读打开则保留原文件且继续忽略它。
+    pub fn torn_tail_bytes(&self) -> usize {
+        self.torn_tail_bytes
     }
 
     pub fn records(&self) -> &[Record] {

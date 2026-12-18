@@ -1,7 +1,7 @@
 //! 只读检查 JSONL 账本：不写文件、不抢写锁，也不打印用户消息正文。
 //!
 //! 用法：`cargo run --offline --bin fasti-inspect -- <账本路径>`
-//! 输出记录数、下一序号、当前队列与未结算提交；完整行损坏或收件箱状态非法时
+//! 输出记录数、下一序号、忽略的撕裂尾行字节数、当前队列与未结算提交；完整行损坏或收件箱状态非法时
 //! 以退出码 2 失败。末尾未换行的撕裂行只在本次内存快照中忽略，文件保持不变。
 
 use std::path::PathBuf;
@@ -52,6 +52,7 @@ fn run() -> Result<(), String> {
     let report = serde_json::json!({
         "records": ledger.records().len(),
         "next_seq": ledger.next_seq(),
+        "torn_tail_bytes": ledger.torn_tail_bytes(),
         "submissions_total": flow.submissions.len(),
         "settled_total": settled_total,
         "turn_queue": flow.turn,
