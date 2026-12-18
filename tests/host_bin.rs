@@ -698,6 +698,89 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
 }
 
 #[test]
+fn active_context_threshold_compacts_before_first_main_model_request() {
+    let unique = format!(
+        "fasti_host_threshold_compaction_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let old_text = format!("需要被压缩的旧历史：{}", "旧任务".repeat(6_000));
+
+    {
+        let mut ledger = fasthi_loop::Ledger::open(&journal, "seed-old-turn").unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::TurnStarted { turn: 1 })
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::User(old_text.clone()))
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::Assistant {
+                text: Some("旧回答".into()),
+                calls: Vec::new(),
+                stop: fasthi_loop::Stop::Completed,
+                reasoning: Vec::new(),
+            })
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::TurnEnded {
+                turn: 1,
+                reason: fasthi_loop::TurnEnd::Completed,
+            })
+            .unwrap();
+    }
+
+    let model = MockModel::start();
+    let (mut host, port) = HostProcess::start_with(
+        host_command(),
+        &journal,
+        model.port,
+        &[("FASTI_CONTEXT_WINDOW_TOKENS", "20000")],
+    );
+    let input = serde_json::json!({
+        "text": "阈值压缩后的当前任务",
+        "request_id": "threshold-compaction"
+    });
+    let (status, accepted) = request_json(port, "POST", "/v1/turns", Some(&input));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(port, "threshold-compaction");
+    assert_eq!(answered["result"], "restart-ok");
+    wait_model_requests(&model, 2);
+
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "应为一次摘要请求加一次主请求");
+    assert!(requests[0].contains("需要被压缩的旧历史"));
+    assert!(!requests[0].contains("阈值压缩后的当前任务"));
+    assert!(requests[1].contains("restart-ok"), "主请求应携带摘要结果");
+    assert!(requests[1].contains("阈值压缩后的当前任务"));
+    assert!(
+        !requests[1].contains("需要被压缩的旧历史"),
+        "主请求投影应已用摘要替换旧 turn：{}",
+        requests[1]
+    );
+
+    host.stop();
+    let reopened = fasthi_loop::Ledger::open(&journal, "verify-compaction").unwrap();
+    let compactions = reopened
+        .records()
+        .iter()
+        .filter(|record| matches!(record.event, fasthi_loop::Event::Compaction { .. }))
+        .count();
+    assert_eq!(compactions, 1, "同一旧区间只应写入一个压缩检查点");
+
+    drop(reopened);
+    drop(host);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
     let unique = format!(
         "fasti_host_queued_restart_{}_{}",
