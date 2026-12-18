@@ -2096,12 +2096,14 @@ fn first_event_after(events: &[serde_json::Value], cursor: Option<u64>) -> usize
 /// 事件历史按账本序号递增分页：`after_seq` 为排他下界，`limit` 限制本页可见事件。
 /// 未提供 `after_seq` / `Last-Event-ID` 时从第一条开始（本项目序号包含 0）；
 /// 显式 `after_seq=0` 则按排他语义跳过序号 0。
-/// 默认 200 条、最大 1000 条；已知键在 + / 百分号解码后识别且不得重复，
-/// 未知查询参数忽略，便于后续兼容扩展。
+/// 默认 200 条、最大 1000 条；`turn` 可选，按轮次过滤后再应用 limit。
+/// 已知键在 + / 百分号解码后识别且不得重复，未知查询参数忽略，便于后续兼容扩展。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EventsQuery {
     after_seq: Option<u64>,
     limit: usize,
+    /// 可选的轮次过滤；`after_seq` 仍是全局账本序号，只返回匹配 turn 的事件。
+    turn: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -2174,9 +2176,55 @@ fn parse_cursor_limit(
     Ok((after, limit.unwrap_or(default_limit)))
 }
 
+fn parse_turn_filter(raw: &str) -> Result<Option<u64>, String> {
+    let mut turn = None;
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (pair, None),
+        };
+        let Ok(key) = decode_form_component(raw_key) else {
+            continue;
+        };
+        if key != "turn" {
+            continue;
+        }
+        let Some(value) = raw_value else {
+            return Err("turn 必须使用 key=value 形式".to_string());
+        };
+        if turn.is_some() {
+            return Err("turn 不能重复".to_string());
+        }
+        let value =
+            decode_form_component(value).map_err(|_| "turn 必须是非负轮次号".to_string())?;
+        let parsed = value
+            .parse::<u64>()
+            .map_err(|_| "turn 必须是非负轮次号".to_string())?;
+        turn = Some(parsed);
+    }
+    Ok(turn)
+}
+
 impl EventsQuery {
     fn parse(raw: &str, last_event_id: Option<&str>) -> Result<Self, String> {
+        Self::parse_inner(raw, last_event_id, false)
+    }
+
+    fn parse_global(raw: &str, last_event_id: Option<&str>) -> Result<Self, String> {
+        Self::parse_inner(raw, last_event_id, true)
+    }
+
+    fn parse_inner(
+        raw: &str,
+        last_event_id: Option<&str>,
+        allow_turn_filter: bool,
+    ) -> Result<Self, String> {
         let (after_seq, limit) = parse_cursor_limit(raw, "after_seq", "账本序号", 200, 1000)?;
+        let turn = if allow_turn_filter {
+            parse_turn_filter(raw)?
+        } else {
+            None
+        };
         let after_seq = match after_seq {
             Some(seq) => Some(seq),
             None => last_event_id
@@ -2187,7 +2235,11 @@ impl EventsQuery {
                 })
                 .transpose()?,
         };
-        Ok(Self { after_seq, limit })
+        Ok(Self {
+            after_seq,
+            limit,
+            turn,
+        })
     }
 }
 
@@ -2197,7 +2249,7 @@ async fn get_global_events(
     raw_query: &str,
     head: bool,
 ) -> std::io::Result<()> {
-    let query = match EventsQuery::parse(raw_query, None) {
+    let query = match EventsQuery::parse_global(raw_query, None) {
         Ok(query) => query,
         Err(message) => {
             return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
@@ -2255,7 +2307,7 @@ async fn stream_global_events(
     last_event_id: Option<&str>,
     head: bool,
 ) -> std::io::Result<()> {
-    let query = match EventsQuery::parse(raw_query, last_event_id) {
+    let query = match EventsQuery::parse_global(raw_query, last_event_id) {
         Ok(query) => query,
         Err(message) => {
             return respond_json(head, sock, 400, "Bad Request", &error_json(&message)).await;
@@ -2293,6 +2345,7 @@ async fn stream_global_events(
         let page_query = EventsQuery {
             after_seq: cursor,
             limit: query.limit,
+            turn: query.turn,
         };
         let (mut batch, has_more) = {
             let events = handle.global_events.lock().expect("宿主全局事件锁中毒");
@@ -2948,10 +3001,21 @@ fn select_event_page(
     query: EventsQuery,
 ) -> (Vec<serde_json::Value>, u64, bool) {
     let start = first_event_after(events, query.after_seq);
-    let remaining = events.len() - start;
-    let take = remaining.min(query.limit);
-    let visible = events[start..start + take].to_vec();
-    let has_more = remaining > take;
+    let mut visible = Vec::with_capacity(query.limit.min(events.len() - start));
+    let mut has_more = false;
+    for event in &events[start..] {
+        if query
+            .turn
+            .is_some_and(|turn| event["turn"].as_u64() != Some(turn))
+        {
+            continue;
+        }
+        if visible.len() == query.limit {
+            has_more = true;
+            break;
+        }
+        visible.push(event.clone());
+    }
     let next_after_seq = visible
         .last()
         .and_then(|event| event["seq"].as_u64())
@@ -2996,6 +3060,7 @@ fn global_replay_page_json(
         "next_after_seq": next_after_seq,
         "has_more": has_more,
         "limit": query.limit,
+        "turn": query.turn,
     })
     .to_string()
 }

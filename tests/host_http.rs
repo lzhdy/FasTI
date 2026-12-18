@@ -2392,6 +2392,47 @@ async fn global_events_page_across_turns_with_turn_ids_and_validation() {
             assert_eq!(empty["next_after_seq"], cursor);
             assert_eq!(empty["has_more"], false);
 
+            let (mut status, mut turn_page_body) =
+                get_json(port, "/v1/events?turn=2&limit=2").await;
+            assert_eq!(status, 200, "{turn_page_body}");
+            let mut turn_page: Value = serde_json::from_str(&turn_page_body).unwrap();
+            let mut turn_events = turn_page["events"].as_array().unwrap().clone();
+            assert_eq!(turn_events.len(), 2, "limit 应只计算匹配 turn 的事件");
+            assert!(turn_events.iter().all(|event| event["turn"] == 2));
+            assert_eq!(turn_page["has_more"], true);
+            let mut turn_cursor = turn_page["next_after_seq"].as_u64().unwrap();
+            for _ in 0..10 {
+                if !turn_page["has_more"].as_bool().unwrap() {
+                    break;
+                }
+                (status, turn_page_body) = get_json(
+                    port,
+                    &format!("/v1/events?turn=2&after_seq={turn_cursor}&limit=2"),
+                )
+                .await;
+                assert_eq!(status, 200, "{turn_page_body}");
+                turn_page = serde_json::from_str(&turn_page_body).unwrap();
+                let items = turn_page["events"].as_array().unwrap();
+                assert!(!items.is_empty(), "has_more 后不应返回空匹配页");
+                assert!(items.iter().all(|event| event["turn"] == 2));
+                turn_events.extend(items.iter().cloned());
+                turn_cursor = turn_page["next_after_seq"].as_u64().unwrap();
+            }
+            assert_eq!(turn_page["has_more"], false);
+            assert!(turn_events.len() > 2);
+            assert!(turn_events.iter().any(|event| {
+                event["type"] == "user" && event["text"] == "global-b"
+            }));
+            assert!(!turn_events.iter().any(|event| {
+                event["type"] == "user" && event["text"] == "global-a"
+            }));
+            let (status, missing_turn_body) = get_json(port, "/v1/events?turn=999").await;
+            assert_eq!(status, 200, "{missing_turn_body}");
+            let missing_turn: Value = serde_json::from_str(&missing_turn_body).unwrap();
+            assert_eq!(missing_turn["turn"], 999);
+            assert!(missing_turn["events"].as_array().unwrap().is_empty());
+            assert_eq!(missing_turn["has_more"], false);
+
             for target in [
                 "/v1/events?after_seq=-1",
                 "/v1/events?after_seq",
@@ -2399,6 +2440,9 @@ async fn global_events_page_across_turns_with_turn_ids_and_validation() {
                 "/v1/events?limit=0",
                 "/v1/events?limit=1001",
                 "/v1/events?limit=1&limit=2",
+                "/v1/events?turn=-1",
+                "/v1/events?turn",
+                "/v1/events?turn=1&turn=2",
             ] {
                 let (status, body) = get_json(port, target).await;
                 assert_eq!(status, 400, "{target} 应返回 400：{body}");
@@ -2568,6 +2612,34 @@ async fn global_sse_replays_after_last_event_id_streams_live_and_closes_on_shutd
                 post.lines()
                     .any(|line| line.eq_ignore_ascii_case("allow: GET, HEAD"))
             );
+
+            let mut filtered = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            filtered
+                .write_all(
+                    b"GET /v1/events/stream?turn=2&after_seq=0&limit=2 HTTP/1.1\r\n\
+                      host: local\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut filtered_raw = Vec::new();
+            read_sse_until(
+                &mut filtered,
+                &mut filtered_raw,
+                b"\"text\":\"global-sse-b\"",
+            )
+            .await;
+            let filtered_text = String::from_utf8_lossy(&filtered_raw);
+            let filtered_events =
+                sse_json_events(filtered_text.split_once("\r\n\r\n").unwrap().1);
+            assert!(!filtered_events.is_empty(), "{filtered_text}");
+            assert!(
+                filtered_events
+                    .iter()
+                    .filter(|(name, _)| name == "ledger")
+                    .all(|(_, data)| data["turn"] == 2),
+                "SSE turn 过滤不能混入第一轮：{filtered_text}"
+            );
+            drop(filtered);
 
             handle.shutdown();
             tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut raw))
