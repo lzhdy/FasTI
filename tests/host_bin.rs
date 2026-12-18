@@ -861,6 +861,104 @@ fn active_context_threshold_compacts_before_first_main_model_request() {
 }
 
 #[test]
+fn persisted_usage_drives_threshold_compaction_after_host_restart() {
+    let unique = format!(
+        "fasti_host_usage_restart_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let old_text = "short-old-turn";
+
+    {
+        let mut ledger = fasthi_loop::Ledger::open(&journal, "seed-usage-turn").unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::TurnStarted { turn: 1 })
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::User(old_text.into()))
+            .unwrap();
+        let assistant_seq = ledger
+            .try_append(fasthi_loop::Event::Assistant {
+                text: Some("old-answer".into()),
+                calls: Vec::new(),
+                stop: fasthi_loop::Stop::Completed,
+                reasoning: Vec::new(),
+            })
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::ModelUsage {
+                assistant_seq,
+                usage: fasthi_loop::Usage {
+                    input_tokens: 10_000,
+                    output_tokens: 20,
+                    ..fasthi_loop::Usage::default()
+                },
+            })
+            .unwrap();
+        ledger
+            .try_append(fasthi_loop::Event::TurnEnded {
+                turn: 1,
+                reason: fasthi_loop::TurnEnd::Completed,
+            })
+            .unwrap();
+    }
+
+    let model = MockModel::start();
+    let (mut host, port) = HostProcess::start_with(
+        host_command(),
+        &journal,
+        model.port,
+        &[("FASTI_CONTEXT_WINDOW_TOKENS", "20000")],
+    );
+    let input = serde_json::json!({
+        "text": "usage-restart-current-task",
+        "request_id": "usage-restart-compaction"
+    });
+    let (status, accepted) = request_json(port, "POST", "/v1/turns", Some(&input));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(port, "usage-restart-compaction");
+    assert_eq!(answered["result"], "restart-ok");
+    wait_model_requests(&model, 2);
+
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "持久 usage 必须在重启后触发一次摘要加一次主请求；若只按短文本字节估算则不会过阈值"
+    );
+    assert!(requests[0].contains(old_text));
+    assert!(!requests[0].contains("usage-restart-current-task"));
+    assert!(requests[1].contains("usage-restart-current-task"));
+    assert!(
+        !requests[1].contains(old_text),
+        "主请求应使用摘要替换旧 turn：{}",
+        requests[1]
+    );
+
+    host.stop();
+    let reopened = fasthi_loop::Ledger::open(&journal, "verify-usage-compaction").unwrap();
+    assert_eq!(
+        reopened
+            .records()
+            .iter()
+            .filter(|record| matches!(record.event, fasthi_loop::Event::Compaction { .. }))
+            .count(),
+        1
+    );
+
+    drop(reopened);
+    drop(host);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn preexisting_durable_queued_submission_runs_on_host_start_without_new_post() {
     let unique = format!(
         "fasti_host_queued_restart_{}_{}",
