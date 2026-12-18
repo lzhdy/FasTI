@@ -43,7 +43,8 @@
 //! - [`HostHandle::shutdown`] 停止 accept、协作取消当前 turn，并尽力在退出前持久化
 //!   易失提交 / 撤回；驱动与连接排空各有固定的 10 秒上限，超时仍可能丢失未确认响应，
 //!   未闭合轮次由下次重开恢复。`fasti-host` 将 Unix SIGTERM / SIGINT 与非 Unix Ctrl-C
-//!   接到该句柄；停止期间 `/v1/ready` 尚不包含 shutting_down 状态。
+//!   接到该句柄；停止期间 `/v1/ready` 返回 503 `shutting_down`，新 turn 提交返回 503，
+//!   状态 / 事件读取和撤回仍可使用。
 //! - 每个连接只处理一个 HTTP/1.1 请求后关闭（无 keep-alive 流水线）；请求体上限 1 MiB，
 //!   同时活动连接上限 64（含 SSE），超限直接关闭且暂不提供配置项。请求只支持
 //!   Content-Length 帧：非法 / 冲突长度返回 400，Transfer-Encoding 返回 501，
@@ -502,6 +503,7 @@ impl HostHandle {
     /// 返回 [`std::io::ErrorKind::Other`] 且不登记 accepted、不投递输入；调用方应重启宿主。
     pub fn submit(&self, mut turn: Turn) -> std::io::Result<String> {
         self.ensure_storage_writable()?;
+        self.ensure_accepting_new_work()?;
         let request_id = match turn.request_id.take() {
             Some(id) => id,
             None => self.generated_id(),
@@ -551,6 +553,16 @@ impl HostHandle {
         Ok(())
     }
 
+    fn ensure_accepting_new_work(&self) -> std::io::Result<()> {
+        if self.is_shutting_down() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "宿主正在停止，不再接受新提交",
+            ));
+        }
+        Ok(())
+    }
+
     /// 请求协作式中止当前正在执行的 turn（用户停止）。
     ///
     /// 直接置位内核“本次运行”取消令牌：模型流 / 步边界 / 退避等待在下个检查点结束当前
@@ -571,6 +583,11 @@ impl HostHandle {
         self.shutdown.send_replace(true);
         self.cancel.cancel();
         self.wake.notify_one();
+    }
+
+    /// 是否已进入停止过程；只读连接可据此报告未就绪，提交入口拒绝新工作。
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     /// 显式唤醒一次驱动（撤回 / 取消后或未来外部事件需要补一次排空时使用）。
@@ -1540,11 +1557,18 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .await;
         }
         let storage_failed = handle.storage_failed.load(Ordering::Acquire);
+        let shutting_down = handle.is_shutting_down();
         let (status, reason, body) = if storage_failed {
             (
                 503,
                 "Service Unavailable",
                 r#"{"status":"not_ready","storage":"poisoned"}"#,
+            )
+        } else if shutting_down {
+            (
+                503,
+                "Service Unavailable",
+                r#"{"status":"not_ready","storage":"writable","reason":"shutting_down"}"#,
             )
         } else {
             (200, "OK", r#"{"status":"ready","storage":"writable"}"#)
@@ -1834,6 +1858,9 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     let request_id = match handle.submit(turn) {
         Ok(request_id) => request_id,
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            return respond_stopping(head_request, &mut sock).await;
+        }
         Err(_) => return respond_storage_unavailable(head_request, &mut sock).await,
     };
     let payload = serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
@@ -2630,6 +2657,17 @@ fn error_json(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
+async fn respond_stopping(head: bool, sock: &mut TcpStream) -> std::io::Result<()> {
+    respond_json(
+        head,
+        sock,
+        503,
+        "Service Unavailable",
+        &error_json("宿主正在停止，不再接受新提交"),
+    )
+    .await
+}
+
 async fn respond_storage_unavailable(head: bool, sock: &mut TcpStream) -> std::io::Result<()> {
     respond_json(
         head,
@@ -3063,6 +3101,67 @@ mod tests {
                     "实际响应：{response}"
                 );
                 assert!(response.contains("allow: GET, HEAD\r\n"), "实际响应：{response}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn shutting_down_rejects_new_turns_and_reports_not_ready() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let host = Host::new(Agent::new(Box::new(UnusedModel))).unwrap();
+                let handle = host.handle();
+                let state = handle.state.clone();
+                handle.shutdown();
+
+                // 模拟 shutdown 前已经建立、停止后才发来请求的连接。这里不经过
+                // serve 的 accept 循环，以便确定性覆盖既有连接上的路由行为。
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::task::spawn_local(async move {
+                    for _ in 0..2 {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let _ = handle_connection(stream, handle.clone()).await;
+                    }
+                });
+
+                let body = r#"{"text":"too-late","request_id":"during-shutdown"}"#;
+                let request = format!(
+                    "POST /v1/turns HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let response = raw_roundtrip(addr, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "停止后新 turn 必须拒绝：{response}"
+                );
+                assert!(response.contains("不再接受新提交"), "{response}");
+                assert!(
+                    !state
+                        .lock()
+                        .expect("状态锁中毒")
+                        .contains_key("during-shutdown"),
+                    "拒绝前不得留下 accepted 快照"
+                );
+
+                let response = raw_roundtrip(
+                    addr,
+                    b"GET /v1/ready HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "停止期间应未就绪：{response}"
+                );
+                assert!(response.contains("\"status\":\"not_ready\""), "{response}");
+                assert!(response.contains("\"storage\":\"writable\""), "{response}");
+                assert!(response.contains("\"reason\":\"shutting_down\""), "{response}");
+
+                tokio::time::timeout(Duration::from_secs(5), server)
+                    .await
+                    .expect("两个连接都应结束")
+                    .unwrap();
             })
             .await;
     }
