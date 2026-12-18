@@ -638,6 +638,13 @@ impl Ledger {
         let mut active_step = None;
         let mut last_started_step: Option<u64> = None;
         let mut last_started_turn = None;
+        // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
+        // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
+        // 但不会执行其中任何一个；因此一旦出现对应工具事件就必须拒绝。
+        let mut declared_calls: HashMap<String, usize> = HashMap::new();
+        let mut started_calls = HashSet::new();
+        let mut answered_calls = HashSet::new();
+        let mut tool_scope_closed = false;
         for record in records {
             match &record.event {
                 Event::TurnStarted { turn } => {
@@ -657,6 +664,10 @@ impl Ledger {
                     active_turn = Some(*turn);
                     active_step = None;
                     last_started_step = None;
+                    declared_calls.clear();
+                    started_calls.clear();
+                    answered_calls.clear();
+                    tool_scope_closed = false;
                 }
                 Event::TurnEnded { turn, .. } => match active_turn {
                     None => {
@@ -676,6 +687,7 @@ impl Ledger {
                             )));
                         }
                         active_turn = None;
+                        tool_scope_closed = true;
                     }
                 },
                 Event::StepStarted { turn, step } => {
@@ -702,6 +714,10 @@ impl Ledger {
                     }
                     last_started_step = Some(*step);
                     active_step = Some((*turn, *step));
+                    declared_calls.clear();
+                    started_calls.clear();
+                    answered_calls.clear();
+                    tool_scope_closed = false;
                 }
                 Event::StepEnded { turn, step } => match active_step {
                     None => {
@@ -715,8 +731,48 @@ impl Ledger {
                             open.0, open.1
                         )));
                     }
-                    Some(_) => active_step = None,
+                    Some(_) => {
+                        active_step = None;
+                        // 保留本步声明与结果集合到下一步开始，以便识别闭步后的迟到事件。
+                        tool_scope_closed = true;
+                    }
                 },
+                Event::Assistant { calls, stop, .. } if *stop != Stop::Aborted => {
+                    for call in calls {
+                        *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
+                    }
+                }
+                Event::ToolStarted { call_id } | Event::ToolResult { call_id, .. } => {
+                    if tool_scope_closed {
+                        return Err(FlowError::ToolBoundary(format!(
+                            "序号 {} 的工具事件 {call_id} 出现在步骤 / 轮次已结束之后",
+                            record.seq
+                        )));
+                    }
+                    if declared_calls.get(call_id) != Some(&1) {
+                        return Err(FlowError::ToolBoundary(format!(
+                            "序号 {} 的工具事件引用了当前步骤未唯一声明的 call_id {call_id}",
+                            record.seq
+                        )));
+                    }
+                    let is_started = matches!(&record.event, Event::ToolStarted { .. });
+                    if is_started {
+                        if answered_calls.contains(call_id) {
+                            return Err(FlowError::ToolBoundary(format!(
+                                "call_id {call_id} 已记录结果，不能再次 ToolStarted"
+                            )));
+                        }
+                        if !started_calls.insert(call_id.clone()) {
+                            return Err(FlowError::ToolBoundary(format!(
+                                "call_id {call_id} 出现重复的 ToolStarted"
+                            )));
+                        }
+                    } else if !answered_calls.insert(call_id.clone()) {
+                        return Err(FlowError::ToolBoundary(format!(
+                            "call_id {call_id} 出现重复的工具结果"
+                        )));
+                    }
+                }
                 Event::User(_) | Event::UserParts { .. } => {
                     user_seqs.insert(record.seq);
                     if let Some(turn) = active_turn {
@@ -1055,6 +1111,15 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ledger_tool_call(id: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "echo".to_string(),
+            arguments: "{}".to_string(),
+            thought_signature: None,
+        }
+    }
 
     #[test]
     fn user_parts_projects_to_message_with_images() {
@@ -1879,6 +1944,118 @@ mod tests {
         let error = reused.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("应为 3"), "{error}");
+    }
+
+    #[test]
+    fn tool_events_must_reference_a_call_declared_in_the_current_step() {
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("call-1")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::ToolStarted {
+            call_id: "unknown-call".to_string(),
+        });
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("未唯一声明"), "{error}");
+    }
+
+    #[test]
+    fn tool_result_cannot_be_repeated_within_one_step() {
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("call-1")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        for _ in 0..2 {
+            ledger.append(Event::ToolResult {
+                call_id: "call-1".to_string(),
+                is_error: true,
+                content: "closed".to_string(),
+            });
+        }
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("重复的工具结果"), "{error}");
+    }
+
+    #[test]
+    fn unstarted_results_and_undispatched_duplicate_calls_remain_valid() {
+        let mut rejected_before_start = Ledger::default();
+        rejected_before_start.append(Event::TurnStarted { turn: 1 });
+        rejected_before_start.append(Event::StepStarted { turn: 1, step: 1 });
+        rejected_before_start.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("call-1")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        rejected_before_start.append(Event::ToolResult {
+            call_id: "call-1".to_string(),
+            is_error: true,
+            content: "工具未启动".to_string(),
+        });
+        rejected_before_start.append(Event::StepEnded { turn: 1, step: 1 });
+        rejected_before_start.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        rejected_before_start.inbox_flow().unwrap();
+
+        let mut duplicate_declaration_without_execution = Ledger::default();
+        duplicate_declaration_without_execution.append(Event::TurnStarted { turn: 1 });
+        duplicate_declaration_without_execution.append(Event::StepStarted { turn: 1, step: 1 });
+        duplicate_declaration_without_execution.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("same"), ledger_tool_call("same")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        duplicate_declaration_without_execution.append(Event::StepEnded { turn: 1, step: 1 });
+        duplicate_declaration_without_execution.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Failed {
+                code: ErrorCode::Server,
+                message: "重复 call_id".to_string(),
+            },
+        });
+        duplicate_declaration_without_execution
+            .inbox_flow()
+            .unwrap();
+    }
+
+    #[test]
+    fn tool_events_cannot_arrive_after_step_has_closed() {
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call("call-1")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        ledger.append(Event::ToolResult {
+            call_id: "call-1".to_string(),
+            is_error: false,
+            content: "done".to_string(),
+        });
+        ledger.append(Event::StepEnded { turn: 1, step: 1 });
+        ledger.append(Event::ToolStarted {
+            call_id: "call-1".to_string(),
+        });
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("步骤 / 轮次已结束"), "{error}");
     }
 
     #[test]
