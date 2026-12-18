@@ -772,6 +772,32 @@ impl Ledger {
                         }
                     }
                 }
+                Event::RuntimeContext { turn, .. } | Event::InjectedContext { turn, .. } => {
+                    // 这两类事件没有 step 字段，但正常 Agent 都在已打开步骤内写入。
+                    // 一旦账本出现过现代 step 生命周期，就不允许错 turn 或在闭步后补写；
+                    // 从未使用 StepStarted 的早期账本继续兼容。
+                    if step_lifecycle_seen
+                        && !matches!(active_step, Some((active_turn, _)) if active_turn == *turn)
+                    {
+                        let name = if matches!(&record.event, Event::RuntimeContext { .. }) {
+                            "RuntimeContext"
+                        } else {
+                            "InjectedContext"
+                        };
+                        return Err(FlowError::TurnBoundary(format!(
+                            "序号 {} 的 {name} 引用 turn {turn}，但当前活动步骤为 {active_step:?}",
+                            record.seq
+                        )));
+                    }
+                }
+                Event::ToolCatalogChanged { turn, step, .. } => {
+                    if step_lifecycle_seen && active_step != Some((*turn, *step)) {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "序号 {} 的 ToolCatalogChanged 引用步骤 ({turn}, {step})，但当前活动步骤为 {active_step:?}",
+                            record.seq
+                        )));
+                    }
+                }
                 Event::Compaction { up_to_seq, .. } => {
                     let target_index = records[..index]
                         .iter()
@@ -2189,6 +2215,93 @@ mod tests {
         let error = reused.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("应为 3"), "{error}");
+    }
+
+    #[test]
+    fn model_context_events_must_belong_to_the_active_step() {
+        use crate::inbox_flow::FlowError;
+
+        let mut legacy = Ledger::default();
+        legacy.append(Event::TurnStarted { turn: 1 });
+        legacy.append(Event::RuntimeContext {
+            turn: 1,
+            text: "早期无 step 账本".into(),
+        });
+        legacy.append(Event::InjectedContext {
+            turn: 1,
+            text: "早期注入".into(),
+        });
+        legacy.append(Event::ToolCatalogChanged {
+            turn: 1,
+            step: 1,
+            added: Vec::new(),
+            removed: vec!["old".into()],
+        });
+        legacy.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        assert!(legacy.inbox_flow().is_ok());
+
+        let mut valid = Ledger::default();
+        valid.append(Event::TurnStarted { turn: 1 });
+        valid.append(Event::StepStarted { turn: 1, step: 1 });
+        valid.append(Event::RuntimeContext {
+            turn: 1,
+            text: "运行时上下文".into(),
+        });
+        valid.append(Event::InjectedContext {
+            turn: 1,
+            text: "钩子注入".into(),
+        });
+        valid.append(Event::ToolCatalogChanged {
+            turn: 1,
+            step: 1,
+            added: vec!["read_file".into()],
+            removed: Vec::new(),
+        });
+        valid.append(Event::StepEnded { turn: 1, step: 1 });
+        assert!(valid.inbox_flow().is_ok());
+
+        let cases = [
+            (
+                Event::RuntimeContext {
+                    turn: 2,
+                    text: "错 turn".into(),
+                },
+                "RuntimeContext",
+            ),
+            (
+                Event::InjectedContext {
+                    turn: 1,
+                    text: "闭步后注入".into(),
+                },
+                "InjectedContext",
+            ),
+            (
+                Event::ToolCatalogChanged {
+                    turn: 1,
+                    step: 2,
+                    added: vec!["other".into()],
+                    removed: Vec::new(),
+                },
+                "ToolCatalogChanged",
+            ),
+        ];
+
+        for (event, name) in cases {
+            let mut ledger = Ledger::default();
+            ledger.append(Event::TurnStarted { turn: 1 });
+            ledger.append(Event::StepStarted { turn: 1, step: 1 });
+            if name == "InjectedContext" {
+                ledger.append(Event::StepEnded { turn: 1, step: 1 });
+            }
+            ledger.append(event);
+            let error = ledger.inbox_flow().unwrap_err();
+            assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(error.to_string().contains("活动步骤"), "{error}");
+        }
     }
 
     #[test]
