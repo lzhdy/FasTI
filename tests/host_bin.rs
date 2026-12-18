@@ -123,6 +123,48 @@ fn invalid_inbox_exits_before_listening_log() {
 }
 
 #[test]
+fn torn_tail_repair_is_reported_on_host_startup() {
+    let unique = format!(
+        "fasti_host_torn_tail_log_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+
+    drop(fasthi_loop::Ledger::open(&journal, "test-seed").unwrap());
+    let complete_len = std::fs::metadata(&journal).unwrap().len();
+    let torn = b"{\"unfinished\":";
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    file.write_all(torn).unwrap();
+    file.flush().unwrap();
+    drop(file);
+
+    let (mut host, _) = HostProcess::start_with_piped_stderr(host_command(), &journal, free_port());
+    let text = host.stop_with_stderr();
+    let repaired_len = std::fs::metadata(&journal).unwrap().len();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(repaired_len, complete_len, "撕裂尾行应已被截断");
+    assert!(
+        text.contains(&format!("账本启动时修复 {} 字节撕裂尾行", torn.len())),
+        "启动日志应报告原始残尾字节数且不依赖残尾内容：{text}"
+    );
+    assert!(
+        !text.contains(journal.to_str().unwrap()),
+        "不得记录路径：{text}"
+    );
+    assert!(!text.contains("panicked"), "{text}");
+}
+
+#[test]
 fn second_host_using_same_journal_exits_and_lock_releases_after_stop() {
     let unique = format!(
         "fasti_host_journal_lock_{}_{}",

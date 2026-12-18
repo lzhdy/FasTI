@@ -120,6 +120,7 @@ async fn run() -> Result<(), String> {
     .map_err(|e| format!("装配模型失败：{}", e.message))?;
 
     let mut agent = Agent::new(model).context_window(config.context_window);
+    let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -128,11 +129,23 @@ async fn run() -> Result<(), String> {
         agent = agent
             .journal(path, format!("host-{stamp}"))
             .map_err(|e| format!("打开 JSONL 账本失败：{e}"))?;
+        torn_tail_bytes = agent.ledger.torn_tail_bytes();
     }
 
     // 先完成收件箱投影等启动校验，再占用端口或宣称已监听；损坏账本不应让
     // 运维先看到“已监听”后又立即退出。这里仍不执行会追加恢复事件的 Agent 冷恢复。
     let host = Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
+
+    if torn_tail_bytes > 0 {
+        // 不输出路径或残尾内容；启动日志写失败不能阻止只读查询与 Queued 恢复。
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_fmt(
+            &mut stderr,
+            format_args!(
+                "fasti-host: 账本启动时修复 {torn_tail_bytes} 字节撕裂尾行（未闭合尾部已截断）；只有完整记录进入投影\n"
+            ),
+        );
+    }
 
     let listener = TcpListener::bind(&config.addr)
         .await
