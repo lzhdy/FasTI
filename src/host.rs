@@ -1455,17 +1455,18 @@ fn valid_mime_quoted_parameter(inner: &str) -> bool {
     let mut escaped = false;
     for byte in inner.bytes() {
         if escaped {
+            if !(byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80) {
+                return false;
+            }
             escaped = false;
             continue;
         }
-        if byte == b'\\' {
-            escaped = true;
-            continue;
+        match byte {
+            b'\\' => escaped = true,
+            b'"' => return false,
+            b'\t' | b' ' | 0x21 | 0x23..=0x5b | 0x5d..=0x7e | 0x80..=0xff => {}
+            _ => return false,
         }
-        if byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80 {
-            continue;
-        }
-        return false;
     }
     !escaped
 }
@@ -4072,12 +4073,18 @@ mod tests {
             "image/svg+xml; charset=basic space",
             "image/svg+xml; charset=",
             "image/svg+xml; name=\"unterminated",
+            "image/svg+xml; name=\"a\"b\"",
+            "image/svg+xml; name=\"a\\\u{1}b\"",
         ] {
             assert!(!normalize_http_images(&mut [ImagePart::new("YQ==", mime)]));
         }
         assert!(normalize_http_images(&mut [ImagePart::new(
             "YQ==",
             "image/svg+xml; profile=basic"
+        )]));
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            "YQ==",
+            "image/svg+xml; name=\"a\\\"b.jpg\""
         )]));
         assert!(normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgoAAAANSUhEUg==",
