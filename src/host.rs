@@ -22,7 +22,7 @@
 //! 路由：`GET|HEAD /v1/ready`（仅供就绪探针查看存储写能力）、
 //! `GET|HEAD /v1/events`（跨 turn 可见账本事件的有界内存分页，支持 `after_seq` / `limit`）、
 //! `POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions`（已落账提交的有界状态索引，
-//! 支持 `after_id` / `limit`）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
+//! 支持 `after_id` / `limit` 与可选 `turn`）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
@@ -2086,6 +2086,12 @@ fn list_submissions_json(state: &HashMap<String, String>, query: SubmissionsQuer
         if query.after_id.is_some_and(|after| id <= after) {
             continue;
         }
+        if query
+            .turn
+            .is_some_and(|turn| value.get("turn").and_then(serde_json::Value::as_u64) != Some(turn))
+        {
+            continue;
+        }
         value
             .as_object_mut()
             .expect("提交状态必须是 JSON 对象")
@@ -2101,6 +2107,7 @@ fn list_submissions_json(state: &HashMap<String, String>, query: SubmissionsQuer
         "submissions": submissions,
         "next_after_id": next_after_id,
         "has_more": has_more,
+        "turn": query.turn,
     })
     .to_string()
 }
@@ -2147,12 +2154,19 @@ struct EventsQuery {
 struct SubmissionsQuery {
     after_id: Option<u64>,
     limit: usize,
+    /// 可选的轮次过滤；缺少 turn 的旧记录 / 未关联提交不匹配任何具体轮次。
+    turn: Option<u64>,
 }
 
 impl SubmissionsQuery {
     fn parse(raw: &str) -> Result<Self, String> {
         let (after_id, limit) = parse_cursor_limit(raw, "after_id", "提交 id", 100, 1000)?;
-        Ok(Self { after_id, limit })
+        let turn = parse_turn_filter(raw)?;
+        Ok(Self {
+            after_id,
+            limit,
+            turn,
+        })
     }
 }
 
@@ -3486,6 +3500,7 @@ mod tests {
             SubmissionsQuery {
                 after_id: None,
                 limit: 100,
+                turn: None,
             },
         );
         let page: serde_json::Value = serde_json::from_str(&body).unwrap();

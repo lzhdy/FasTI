@@ -1364,6 +1364,49 @@ async fn same_turn_steer_shares_event_log_with_main_submission() {
             assert_eq!(main["turn"], steer["turn"]);
             assert_eq!(calls.get(), 2);
 
+            let turn = main["turn"].as_u64().unwrap();
+            let main_id = main["id"].as_u64().unwrap();
+            let steer_id = steer["id"].as_u64().unwrap();
+            assert!(main_id < steer_id);
+            let (status, body) =
+                get_json(port, &format!("/v1/submissions?turn={turn}&limit=1")).await;
+            assert_eq!(status, 200, "{body}");
+            let first: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(first["turn"], turn);
+            assert_eq!(first["submissions"].as_array().unwrap().len(), 1);
+            assert_eq!(first["submissions"][0]["id"], main_id);
+            assert_eq!(first["next_after_id"], main_id);
+            assert_eq!(first["has_more"], true, "limit 只应计算匹配 turn 的提交");
+
+            let (status, body) = get_json(
+                port,
+                &format!("/v1/submissions?turn={turn}&after_id={main_id}&limit=1"),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let second: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(second["submissions"].as_array().unwrap().len(), 1);
+            assert_eq!(second["submissions"][0]["id"], steer_id);
+            assert_eq!(second["next_after_id"], steer_id);
+            assert_eq!(second["has_more"], false);
+
+            let (status, body) = get_json(
+                port,
+                &format!("/v1/submissions?turn={turn}&after_id={steer_id}"),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let empty: Value = serde_json::from_str(&body).unwrap();
+            assert!(empty["submissions"].as_array().unwrap().is_empty());
+            assert_eq!(empty["next_after_id"], steer_id);
+            assert_eq!(empty["has_more"], false);
+
+            let (status, body) = get_json(port, "/v1/submissions?turn=999").await;
+            assert_eq!(status, 200, "{body}");
+            let missing: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(missing["turn"], 999);
+            assert!(missing["submissions"].as_array().unwrap().is_empty());
+
             let mut pages = Vec::new();
             for rid in ["shared-main", "shared-steer"] {
                 let encoded = encode_path_segment(rid);
@@ -2287,11 +2330,24 @@ async fn submission_index_pages_persisted_ids_and_supports_head_and_validation()
             assert_eq!(empty["has_more"], false);
             assert_eq!(empty["next_after_id"], ids[2]);
 
+            let (status, turn_body) = get_json(port, "/v1/submissions?turn=2").await;
+            assert_eq!(status, 200, "{turn_body}");
+            let by_turn: Value = serde_json::from_str(&turn_body).unwrap();
+            assert_eq!(by_turn["turn"], 2);
+            let turn_items = by_turn["submissions"].as_array().unwrap();
+            assert_eq!(turn_items.len(), 1);
+            assert_eq!(turn_items[0]["id"], ids[1]);
+            assert_eq!(turn_items[0]["turn"], 2);
+            assert_eq!(by_turn["has_more"], false);
+
             for target in [
                 "/v1/submissions?after_id=-1",
                 "/v1/submissions?after_id=1.5",
                 "/v1/submissions?after_id",
                 "/v1/submissions?after_id=1&after_id=2",
+                "/v1/submissions?turn=-1",
+                "/v1/submissions?turn",
+                "/v1/submissions?turn=1&turn=2",
                 "/v1/submissions?limit=0",
                 "/v1/submissions?limit=1001",
                 "/v1/submissions?limit=1&limit=2",
