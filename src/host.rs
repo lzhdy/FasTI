@@ -1231,7 +1231,9 @@ fn bmp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn bmp_dimensions_within_limits(bytes: &[u8]) -> bool {
     match bmp_declared_dimensions(bytes) {
         None => true,
-        Some((width, height)) => dimensions_within_limits(width, height),
+        Some((width, height)) => {
+            width != 0 && height != 0 && dimensions_within_limits(width, height)
+        }
     }
 }
 
@@ -4406,6 +4408,17 @@ mod tests {
             negative_width_b64,
             "image/bmp"
         )]));
+        for zero_dimensions in [[0u32, 1u32], [1u32, 0u32]] {
+            let mut zero_dimension_bmp = BMP_HEADER;
+            zero_dimension_bmp[18..22].copy_from_slice(&zero_dimensions[0].to_le_bytes());
+            zero_dimension_bmp[22..26].copy_from_slice(&zero_dimensions[1].to_le_bytes());
+            let zero_dimension_b64 =
+                base64::engine::general_purpose::STANDARD.encode(zero_dimension_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                zero_dimension_b64,
+                "image/bmp"
+            )]));
+        }
         let mut oversized_dib_bmp = BMP_HEADER;
         oversized_dib_bmp[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
         let oversized_dib_b64 = base64::engine::general_purpose::STANDARD.encode(oversized_dib_bmp);
@@ -4443,6 +4456,16 @@ mod tests {
             small_bmp_core_b64,
             "image/bmp"
         )]));
+        for zero_core_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
+            let mut zero_core_bmp = bmp_core;
+            zero_core_bmp[18..20].copy_from_slice(&zero_core_dimensions[0].to_le_bytes());
+            zero_core_bmp[20..22].copy_from_slice(&zero_core_dimensions[1].to_le_bytes());
+            let zero_core_b64 = base64::engine::general_purpose::STANDARD.encode(zero_core_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                zero_core_b64,
+                "image/bmp"
+            )]));
+        }
         for invalid_bit_depth in [16u16, 32] {
             let mut invalid_core_bmp = bmp_core;
             invalid_core_bmp[18..20].copy_from_slice(&1u16.to_le_bytes());
@@ -4462,12 +4485,15 @@ mod tests {
             rejected_jpeg,
             "image/jpeg"
         )]));
+        let mut valid_bmp = BMP_HEADER;
+        valid_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        valid_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
         let cases: &[(&str, &str, &[u8])] = &[
             ("image/jpeg", "image/jpeg", &[0xff, 0xd8, 0xff]),
             ("image/jpg", "image/jpeg", &[0xff, 0xd8, 0xff]),
             ("image/gif", "image/gif", b"GIF89a"),
             ("image/webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("image/bmp", "image/bmp", &BMP_HEADER),
+            ("image/bmp", "image/bmp", &valid_bmp),
         ];
         for (mime, canonical, bytes) in cases {
             use base64::Engine as _;
