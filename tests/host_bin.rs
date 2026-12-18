@@ -369,14 +369,26 @@ impl MockModel {
     }
 
     fn start_with_first_gate(first_gate: Option<Arc<FirstRequestGate>>) -> Self {
-        Self::start_inner(first_gate, false)
+        Self::start_inner(first_gate, false, None)
     }
 
     fn start_tool_first() -> Self {
-        Self::start_inner(None, true)
+        Self::start_inner(None, true, None)
     }
 
-    fn start_inner(first_gate: Option<Arc<FirstRequestGate>>, tool_first: bool) -> Self {
+    fn start_read_file_first(path: &std::path::Path) -> Self {
+        Self::start_inner(
+            None,
+            false,
+            Some(path.to_str().expect("临时文件路径应为 UTF-8").to_owned()),
+        )
+    }
+
+    fn start_inner(
+        first_gate: Option<Arc<FirstRequestGate>>,
+        tool_first: bool,
+        read_file_path: Option<String>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟模型端口");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -405,6 +417,12 @@ impl MockModel {
                     }
                     let _ = if is_first && tool_first {
                         write_tool_call_response(&mut stream)
+                    } else if is_first {
+                        if let Some(path) = &read_file_path {
+                            write_read_file_call_response(&mut stream, path)
+                        } else {
+                            write_model_response(&mut stream)
+                        }
                     } else {
                         write_model_response(&mut stream)
                     };
@@ -493,6 +511,33 @@ fn write_tool_call_response(stream: &mut TcpStream) -> std::io::Result<()> {
         "data: [DONE]\n\n"
     );
     write_sse_response(stream, payload)
+}
+
+fn write_read_file_call_response(stream: &mut TcpStream, path: &str) -> std::io::Result<()> {
+    let arguments = serde_json::json!({ "path": path }).to_string();
+    let first = serde_json::json!({
+        "choices": [{
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": arguments }
+                }]
+            },
+            "finish_reason": null
+        }]
+    });
+    let finish = serde_json::json!({
+        "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+    });
+    let payload = format!(
+        "data: {first}\n\ndata: {finish}\n\ndata: [DONE]\n\n",
+        first = first,
+        finish = finish
+    );
+    write_sse_response(stream, &payload)
 }
 
 fn write_sse_response(stream: &mut TcpStream, payload: &str) -> std::io::Result<()> {
@@ -1263,6 +1308,87 @@ fn killed_running_turn_is_settled_interrupted_without_model_replay() {
     restarted.stop();
     drop(host);
     drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn enabled_read_file_runs_through_real_host_model_and_http_events() {
+    let unique = format!(
+        "fasti_host_read_file_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let input = dir.join("input.txt");
+    let marker = "FASTI_HOST_READ_FILE_CONTENT";
+    std::fs::write(&input, format!("{marker}\n")).unwrap();
+    let model = MockModel::start_read_file_first(&input);
+
+    let (mut host, port) = HostProcess::start_with(
+        host_command(),
+        &journal,
+        model.port,
+        &[("FASTI_ENABLE_READ_FILE", "true")],
+    );
+    let body = serde_json::json!({
+        "text": "read the file",
+        "request_id": "host-read-file"
+    });
+    let (status, accepted) = request_json(port, "POST", "/v1/turns", Some(&body));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(port, "host-read-file");
+    assert_eq!(answered["result"], "restart-ok", "{answered}");
+    wait_model_requests(&model, 2);
+
+    let requests = model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let first_request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    let tools = first_request["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read_file"),
+        "首次模型请求应携带 read_file schema：{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains(marker) && requests[1].contains("\"role\":\"tool\""),
+        "第二次模型请求应收到真实文件工具结果：{}",
+        requests[1]
+    );
+
+    let (status, events) = request_json(
+        port,
+        "GET",
+        "/v1/submissions/host-read-file/events?limit=1000",
+        None,
+    );
+    assert_eq!(status, 200, "{events}");
+    let items = events["events"].as_array().unwrap();
+    let started = items
+        .iter()
+        .any(|event| event["type"] == "tool_started" && event["call_id"] == "call_1");
+    let result = items
+        .iter()
+        .find(|event| event["type"] == "tool_result" && event["call_id"] == "call_1");
+    assert!(started, "HTTP 事件应有工具开始：{events}");
+    let result = result.unwrap_or_else(|| panic!("HTTP 事件应有工具结果：{events}"));
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(marker),
+        "{result}"
+    );
+
+    host.stop();
     drop(model);
     let _ = std::fs::remove_dir_all(dir);
 }
