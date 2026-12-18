@@ -1076,11 +1076,29 @@ fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
     match png_declared_dimensions(bytes) {
         None => true,
-        Some((width, height)) => {
-            width <= MAX_IMAGE_DIMENSION
-                && height <= MAX_IMAGE_DIMENSION
-                && width as u64 * height as u64 <= MAX_IMAGE_PIXELS
-        }
+        Some((width, height)) => dimensions_within_limits(width, height),
+    }
+}
+
+fn dimensions_within_limits(width: u32, height: u32) -> bool {
+    width <= MAX_IMAGE_DIMENSION
+        && height <= MAX_IMAGE_DIMENSION
+        && width as u64 * height as u64 <= MAX_IMAGE_PIXELS
+}
+
+fn gif_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let width = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+    let height = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+    Some((width, height))
+}
+
+fn gif_dimensions_within_limits(bytes: &[u8]) -> bool {
+    match gif_declared_dimensions(bytes) {
+        None => true,
+        Some((width, height)) => dimensions_within_limits(width, height),
     }
 }
 
@@ -1150,7 +1168,9 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/jpeg")
     } else if looks_like_png(bytes) {
         Some("image/png")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    } else if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+        && gif_dimensions_within_limits(bytes)
+    {
         Some("image/gif")
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
@@ -3990,6 +4010,23 @@ mod tests {
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_png_b64,
             "image/png"
+        )]));
+        let mut large_pixels_gif = b"GIF89a".to_vec();
+        large_pixels_gif.extend_from_slice(&8_001u16.to_le_bytes());
+        large_pixels_gif.extend_from_slice(&8_001u16.to_le_bytes());
+        let large_pixels_gif_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&large_pixels_gif);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_pixels_gif_b64,
+            "image/gif"
+        )]));
+        let mut small_gif = b"GIF89a".to_vec();
+        small_gif.extend_from_slice(&1u16.to_le_bytes());
+        small_gif.extend_from_slice(&1u16.to_le_bytes());
+        let small_gif_b64 = base64::engine::general_purpose::STANDARD.encode(&small_gif);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_gif_b64,
+            "image/gif"
         )]));
         let mut apng = Vec::new();
         apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
