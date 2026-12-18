@@ -2016,6 +2016,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
+        if let Err(message) = reject_unknown_query(raw_query, &[]) {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&message),
+            )
+            .await;
+        }
         let parsed: WithdrawBody = match serde_json::from_slice(&buf[body_start..body_end]) {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -2077,6 +2087,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
+        if let Err(message) = reject_unknown_query(raw_query, &[]) {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&message),
+            )
+            .await;
+        }
         let body = &buf[body_start..body_end];
         let parsed: Result<CancelBody, serde_json::Error> = if body.is_empty() {
             Ok(CancelBody {})
@@ -2117,6 +2137,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     if method != "POST" {
         return respond_method_not_allowed(head_request, &mut sock, "POST", "该路径仅支持 POST")
             .await;
+    }
+    if let Err(message) = reject_unknown_query(raw_query, &[]) {
+        return respond_json(
+            head_request,
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json(&message),
+        )
+        .await;
     }
 
     let body = &buf[body_start..body_end];

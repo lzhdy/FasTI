@@ -1148,6 +1148,40 @@ async fn unknown_query_parameter_is_rejected_before_read() {
 }
 
 #[tokio::test]
+async fn unknown_post_query_parameter_is_rejected_before_command() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns?future=1",
+                r#"{"text":"POST 查询参数","request_id":"p1"}"#,
+            )
+            .await;
+            assert_eq!(status, 400, "未知 POST 查询参数应在入队前拒绝：{body}");
+
+            let (status, body) = post_json(port, "/v1/withdraw?future=1", r#"{"all":true}"#).await;
+            assert_eq!(status, 400, "未知撤回查询参数应在命令前拒绝：{body}");
+
+            let (status, body) = post_json(port, "/v1/cancel?future=1", "{}").await;
+            assert_eq!(status, 400, "未知取消查询参数应在信号前拒绝：{body}");
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(calls.get(), 0, "未知 POST 查询参数不得唤醒模型");
+
+            let (status, body) = post_json(port, "/v1/withdraw", r#"{"all":true}"#).await;
+            assert_eq!(status, 202, "无查询参数的批量撤回应被接受：{body}");
+            assert!(body.contains("withdraw_requested"), "{body}");
+
+            let (status, body) = post_json(port, "/v1/cancel", "{}").await;
+            assert_eq!(status, 202, "无查询参数的取消应被接受：{body}");
+            assert!(body.contains("cancel_requested"), "{body}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn nul_request_id_is_400_but_path_lookup_keeps_legacy_encoding() {
     LocalSet::new()
         .run_until(async {
