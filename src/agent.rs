@@ -91,7 +91,10 @@ pub struct Agent {
     runner: Arc<dyn ToolRunner>,
     hooks: Box<dyn TurnHooks>,
     execution_mode: ToolExecutionMode,
+    /// 每次驱动开始时可复位的“本次运行”取消层。
     cancel: CancelToken,
+    /// 宿主 / 外层停止层，位于运行令牌的父链上，不随 `begin_run` 复位。
+    host_cancel: CancelToken,
     /// 运行中跨线程排队撤回意图；只存请求，落账在 turn 安全点由单写者完成。
     withdrawals: WithdrawHandle,
     /// 运行中跨线程 steer 意图；只存输入，落账 / 认领在步安全点由单写者完成。
@@ -270,6 +273,8 @@ impl SteerHandle {
 
 impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
+        let host_cancel = CancelToken::default();
+        let cancel = host_cancel.child();
         Self {
             ledger: Ledger::default(),
             inbox: Inbox::default(),
@@ -287,7 +292,8 @@ impl Agent {
             runner: Arc::new(InProcessRunner),
             hooks: Box::new(NoHooks),
             execution_mode: ToolExecutionMode::default(),
-            cancel: CancelToken::default(),
+            cancel,
+            host_cancel,
             withdrawals: WithdrawHandle::default(),
             steers: SteerHandle::default(),
             call_options: CallOptions::default(),
@@ -388,7 +394,8 @@ impl Agent {
     /// 新的一次 `run` / `run_pending` 复位。运行中“停止当前生成”的易失信号由内核
     /// 每次驱动自建的子层承接（见 [`Agent::cancellation`]），当次结束后可再次驱动。
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
-        self.cancel = token.child();
+        self.host_cancel = token.child();
+        self.cancel = self.host_cancel.child();
         self
     }
 
@@ -611,6 +618,11 @@ impl Agent {
     /// 取得可跨线程触发的取消句柄；在步边界、重试前和退避等待中生效。
     pub fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
+    }
+
+    /// 取得宿主停止使用的持久父层；它比每次驱动的运行层多一层，复位运行取消不会清除它。
+    pub(crate) fn host_cancellation(&self) -> CancelToken {
+        self.host_cancel.clone()
     }
 
     /// 取得运行中可跨线程请求撤回排队消息的命令句柄；撤回在 turn 安全点落账。

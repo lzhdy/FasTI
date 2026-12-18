@@ -79,6 +79,7 @@ use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
+use crate::types::CancelSource;
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
@@ -497,6 +498,8 @@ pub struct HostHandle {
     bus: SteerHandle,
     withdrawals: WithdrawHandle,
     cancel: CancelToken,
+    /// 宿主级停止信号；位于 `cancel` 父链，不会在下次 run_pending 开头复位。
+    shutdown_cancel: CancelToken,
     shutdown: watch::Sender<bool>,
     /// 驱动已完成停止前最后 flush 与读模型发布；全局 SSE 可在追平后关闭。
     driver_done: watch::Sender<bool>,
@@ -658,7 +661,9 @@ impl HostHandle {
     /// 这不是外部副作用回滚，也不保证所有在途 HTTP 响应都已写出。
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
-        self.cancel.cancel();
+        // 不能只取消 `cancel`：驱动可能正处在 shutdown 检查与 begin_run 之间，
+        // 后者会复位运行层。宿主层位于父链，停止后任何后续驱动都仍会在认领前停下。
+        self.shutdown_cancel.cancel_by(CancelSource::Parent);
         self.wake.notify_one();
     }
 
@@ -758,6 +763,7 @@ impl Host {
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
         let (tool_calls, _) = broadcast::channel(256);
+        let shutdown_cancel = agent.host_cancellation();
         let agent = agent.loop_sink(Box::new(HostStatusSink {
             state: state.clone(),
             replays: replays.clone(),
@@ -777,6 +783,7 @@ impl Host {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),
             cancel: agent.cancellation(),
+            shutdown_cancel,
             shutdown,
             driver_done,
             command_gate,
@@ -3888,6 +3895,28 @@ mod tests {
                 assert!(!handle.state.lock().expect("状态锁中毒").contains_key("must-not-register"));
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancel_is_not_cleared_by_next_run_reset() {
+        use crate::RunOutcome;
+
+        let mut agent = Agent::new(Box::new(UnusedModel));
+        agent
+            .enqueue(Turn::new("must-not-run-after-shutdown"))
+            .expect("测试提交应成功");
+        let mut host = Host::new(agent).unwrap();
+        let handle = host.handle();
+
+        // 等价于驱动已通过 shutdown 检查、但尚未进入 run_pending 的窗口。
+        handle.shutdown();
+        let outcome = host.agent.run_pending().await;
+        match outcome {
+            RunOutcome::Aborted { source, .. } => {
+                assert_eq!(source, CancelSource::Parent, "宿主停止应使用持久父层取消")
+            }
+            other => panic!("shutdown 后的 run_pending 不得复位取消并执行模型：{other:?}"),
+        }
     }
 
     #[test]
