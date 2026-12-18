@@ -121,7 +121,7 @@ fn bedrock_format(mime_type: &str) -> Option<&'static str> {
 
 /// Bedrock Converse `content` 块：`{text}` 与
 /// `{image:{format, source:{bytes}}}`。不在白名单内的 MIME 无法作为 Bedrock 图片枚举，
-/// 跳过该图片而不是臆造格式。
+/// 不臆造格式，改为在同一位置给模型一条省略说明。
 pub fn bedrock_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(images.len() + 1);
     if !text.is_empty() || images.is_empty() {
@@ -134,6 +134,13 @@ pub fn bedrock_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
                     "format": format,
                     "source": { "bytes": image.data_b64 },
                 },
+            }));
+        } else {
+            blocks.push(json!({
+                "text": format!(
+                    "An image ({}) cannot be sent to Bedrock Converse and was left out.",
+                    image.mime_type
+                )
             }));
         }
     }
@@ -216,9 +223,20 @@ mod tests {
         );
         assert_eq!(blocks[2]["image"]["format"], "jpeg");
 
-        // 不支持的格式不生成 image 块。
+        // 不支持的格式不生成 image 块，但必须明确告诉模型图片被省略。
         let only_unknown = bedrock_blocks("t", &[ImagePart::new("x", "image/bmp")]);
-        assert_eq!(only_unknown.len(), 1);
+        assert_eq!(only_unknown.len(), 2);
+        assert_eq!(
+            only_unknown[1],
+            json!({"text": "An image (image/bmp) cannot be sent to Bedrock Converse and was left out."})
+        );
+
+        let image_only_unknown = bedrock_blocks("", &[ImagePart::new("x", "image/bmp")]);
+        assert_eq!(image_only_unknown.len(), 1);
+        assert!(image_only_unknown[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("image/bmp"));
     }
 
     #[test]
