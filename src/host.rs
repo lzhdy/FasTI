@@ -996,6 +996,7 @@ impl Host {
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SubmitBody {
     #[serde(default)]
     text: String,
@@ -1089,7 +1090,7 @@ struct RequestIdOnly {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum AudienceWire {
     Flag(String),
     Persona { persona: String },

@@ -415,7 +415,7 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             for retry_body in [
                 r#"{"request_id":"r1"}"#,
                 r#"{"text":"应忽略","request_id":"r1","source":42,"audience":{"persona":7},"mode":"bad"}"#,
-                r#"{"text":"应忽略","request_id":"r1","source":"bad-source","mode":"bad-mode"}"#,
+                r#"{"text":"应忽略","request_id":"r1","source":"bad-source","mode":"bad-mode","future_option":true}"#,
             ] {
                 let (status, body) = post_json(port, "/v1/turns", retry_body).await;
                 assert_eq!(status, 200, "已知提交应优先回放：{body}");
@@ -1032,15 +1032,27 @@ async fn http_version_syntax_and_major_support_are_enforced() {
 }
 
 #[tokio::test]
-async fn invalid_source_is_rejected_before_enqueue() {
+async fn invalid_submit_fields_are_rejected_before_enqueue() {
     LocalSet::new()
         .run_until(async {
             let (port, calls) = spawn_host().await;
 
-            let (status, body) =
-                post_json(port, "/v1/turns", r#"{"text":"x","source":"not-a-source"}"#).await;
-            assert_eq!(status, 400, "body={body}");
-            assert!(body.contains("source"), "错误应指出 source 字段：{body}");
+            let cases = [
+                (r#"{"text":"x","requestId":"typo"}"#, "requestId"),
+                (
+                    r#"{"text":"x","audience":{"persona":"alice","target":"bob"}}"#,
+                    "AudienceWire",
+                ),
+                (r#"{"text":"x","source":"not-a-source"}"#, "source"),
+            ];
+            for (request, expected_field) in cases {
+                let (status, body) = post_json(port, "/v1/turns", request).await;
+                assert_eq!(status, 400, "未知或非法字段应在入队前拒绝：{body}");
+                assert!(
+                    body.contains(expected_field),
+                    "错误应指出字段 {expected_field}：{body}"
+                );
+            }
 
             // 400 发生在入队前，驱动不会被唤醒执行模型；稍等以排除异步误调用。
             tokio::time::sleep(Duration::from_millis(100)).await;
