@@ -120,6 +120,15 @@ fn run_read_file(
 ) -> Result<ToolOutput, String> {
     let params: serde_json::Value =
         serde_json::from_str(arguments).map_err(|e| format!("参数不是合法 JSON：{e}"))?;
+    let Some(object) = params.as_object() else {
+        return Err("read_file 参数必须是 JSON 对象".into());
+    };
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "path" | "offset" | "limit"))
+    {
+        return Err("read_file 包含未知参数；仅支持 path、offset、limit".into());
+    }
     let path = params
         .get("path")
         .and_then(|v| v.as_str())
@@ -345,6 +354,21 @@ mod tests {
         let error = read_bounded_utf8(reader, "growing.txt").unwrap_err();
         assert!(error.contains("实际内容超过"), "{error}");
         assert_eq!(delivered.get(), MAX_READ_BYTES as usize + 1);
+    }
+
+    #[test]
+    fn read_file_rejects_unknown_and_non_object_arguments_before_file_access() {
+        let unknown = serde_json::json!({
+            "path": "this-path-must-not-be-accessed",
+            "limt": 1
+        })
+        .to_string();
+        let error = ReadFile.run(&unknown, &tool_ctx()).unwrap_err();
+        assert!(error.contains("未知参数"), "{error}");
+        assert!(error.contains("path、offset、limit"), "{error}");
+
+        let error = ReadFile.run("[]", &tool_ctx()).unwrap_err();
+        assert!(error.contains("JSON 对象"), "{error}");
     }
 
     #[test]
