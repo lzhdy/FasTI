@@ -218,23 +218,44 @@ impl InboxFlow {
                 "上一批次尚未开步 / 退回 / 结算，不能再次认领".into(),
             ));
         }
+        // 先完整验证再修改：批次中后面的 id 非法时，不能留下前几个已移除的半批。
+        // 同一模式的第 N 个 id 必须仍是该队列第 N 个队首，防止越队或重复 id。
+        let mut step_claimed = 0usize;
+        let mut turn_claimed = 0usize;
+        for id in ids {
+            let sub = self.submissions.get(id).ok_or(FlowError::UnknownId(*id))?;
+            if sub.status != FlowStatus::Queued {
+                return Err(FlowError::Invalid(*id, "只有 Queued 提交能被认领".into()));
+            }
+            let (queue, expected) = match sub.draft.mode {
+                QueueMode::Steer => {
+                    let expected = step_claimed;
+                    step_claimed += 1;
+                    (&self.step, expected)
+                }
+                QueueMode::FollowUp => {
+                    let expected = turn_claimed;
+                    turn_claimed += 1;
+                    (&self.turn, expected)
+                }
+            };
+            if queue.get(expected) != Some(id) {
+                return Err(FlowError::Invalid(
+                    *id,
+                    "认领顺序非法：必须依次取对应队列队首，不能越队或重复认领".into(),
+                ));
+            }
+        }
         for id in ids {
             let sub = self
                 .submissions
                 .get_mut(id)
                 .ok_or(FlowError::UnknownId(*id))?;
-            if sub.status != FlowStatus::Queued {
-                return Err(FlowError::Invalid(*id, "只有 Queued 提交能被认领".into()));
-            }
             let queue = match sub.draft.mode {
                 QueueMode::Steer => &mut self.step,
                 QueueMode::FollowUp => &mut self.turn,
             };
-            let pos = queue
-                .iter()
-                .position(|x| x == id)
-                .ok_or_else(|| FlowError::Invalid(*id, "队列与提交状态不一致".into()))?;
-            queue.remove(pos);
+            queue.remove(0);
             sub.status = FlowStatus::Claimed { opened: false };
         }
         self.pending = ids.to_vec();
@@ -516,6 +537,34 @@ mod tests {
     }
 
     #[test]
+    fn claim_rejects_an_id_that_is_not_at_its_queue_head() {
+        let mut flow = fold([
+            input(1, "t1", "一", QueueMode::FollowUp),
+            input(2, "t2", "二", QueueMode::FollowUp),
+        ])
+        .unwrap();
+
+        let error = flow
+            .apply(&InboxEvent::Claimed { ids: vec![2] })
+            .unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(2, _)), "{error:?}");
+        assert_eq!(flow.turn, vec![1, 2]);
+        assert!(!flow.has_unopened_claim());
+        for id in [1, 2] {
+            assert_eq!(flow.submissions[&id].status, FlowStatus::Queued);
+        }
+
+        // 后续 id 不存在时，整批在修改前拒绝，不能只留下前一个已移除的 id。
+        let error = flow
+            .apply(&InboxEvent::Claimed { ids: vec![1, 99] })
+            .unwrap_err();
+        assert!(matches!(error, FlowError::UnknownId(99)), "{error:?}");
+        assert_eq!(flow.turn, vec![1, 2]);
+        assert!(!flow.has_unopened_claim());
+        assert_eq!(flow.submissions[&1].status, FlowStatus::Queued);
+    }
+
+    #[test]
     fn return_before_open_restores_order_and_allows_reclaim() {
         let mut flow = fold([
             input(1, "t1", "一", QueueMode::FollowUp),
@@ -600,23 +649,21 @@ mod tests {
 
     #[test]
     fn unsettled_distinguishes_queued_from_unopened_claim() {
-        // id1 / id3 仍在队列（含步前退回，投影同为 Queued）；id2 认领后未开步，
-        // 对应崩溃发生在用户条目入账前，可安全退回重排。
+        // id2 / id3 仍在队列；id1 认领后未开步，对应崩溃发生在用户条目入账前，
+        // 可安全退回重排。
         let mut flow = fold([
             input(1, "t1", "一", QueueMode::FollowUp),
             input(2, "t2", "二", QueueMode::FollowUp),
             input(3, "t3", "三", QueueMode::FollowUp),
         ])
         .unwrap();
-        flow.apply(&InboxEvent::Claimed { ids: vec![3] }).unwrap();
-        flow.apply(&InboxEvent::ReturnClaimed).unwrap();
-        flow.apply(&InboxEvent::Claimed { ids: vec![2] }).unwrap();
+        flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
 
         assert_eq!(
             flow.unsettled(),
             vec![
-                (1, UnsettledKind::Queued),
-                (2, UnsettledKind::ClaimBeforeStep),
+                (1, UnsettledKind::ClaimBeforeStep),
+                (2, UnsettledKind::Queued),
                 (3, UnsettledKind::Queued),
             ]
         );
