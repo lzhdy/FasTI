@@ -1062,6 +1062,18 @@ async fn invalid_submit_fields_are_rejected_before_enqueue() {
 }
 
 #[tokio::test]
+async fn unknown_withdraw_field_is_rejected_before_command() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let (status, body) =
+                post_json(port, "/v1/withdraw", r#"{"all":true,"future_option":true}"#).await;
+            assert_eq!(status, 400, "未知撤回字段应在命令入队前拒绝：{body}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn nul_request_id_is_400_but_path_lookup_keeps_legacy_encoding() {
     LocalSet::new()
         .run_until(async {

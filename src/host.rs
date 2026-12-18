@@ -1098,6 +1098,7 @@ enum AudienceWire {
 
 /// `POST /v1/withdraw` 请求体：单条 `request_id` 或 `{"all":true}` 批量清空排队。
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WithdrawBody {
     #[serde(default)]
     request_id: Option<String>,
