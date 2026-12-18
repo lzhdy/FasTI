@@ -22,9 +22,10 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 /// 读取一个 UTF-8 文本文件，可按 1 起始的行号分页。
 ///
 /// 参数：`{"path": "<文件路径>", "offset"?: 1, "limit"?: 100}`。未指定分页参数时
-/// 保持整文件读取与 1 MiB 上限；指定任一分页参数后允许读取更大的文件，但选中的
-/// 原始文本仍不得超过 1 MiB。文件不存在、不是普通文件或参数非法时返回错误结果，
-/// 由内核作为 `is_error` 工具消息回灌给模型自行修正，而不是炸掉循环。
+/// 保持整文件读取与 1 MiB 上限；指定任一分页参数后允许读取更大的文件。分页区间
+/// 达到 1 MiB 时保留此前的完整行并给出下一行 offset；若第一条选中行自身超限则返回
+/// 错误。文件不存在、不是普通文件或参数非法时返回错误结果，由内核作为 `is_error`
+/// 工具消息回灌给模型自行修正，而不是炸掉循环。
 pub struct ReadFile;
 
 impl Tool for ReadFile {
@@ -269,8 +270,42 @@ fn read_lines_bounded(
     let mut output = Vec::new();
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     let mut more = false;
+    let mut continuation_offset = None;
+    let mut current_line_output_start = None;
 
-    loop {
+    // 长行会跨多个读取块。记录当前行开始前的输出长度，超限时撤掉该行已读的
+    // 半截字节，只保留此前完整行；当前行是第一条选中行时仍返回可操作的错误。
+    let mut append_selected = |segment: &[u8],
+                               current_line: u64,
+                               ends_line: bool|
+     -> Result<bool, String> {
+        if current_line < start || current_line >= end {
+            if ends_line {
+                current_line_output_start = None;
+            }
+            return Ok(true);
+        }
+        if current_line_output_start.is_none() {
+            current_line_output_start = Some(output.len());
+        }
+        let line_start = current_line_output_start.unwrap_or(0);
+        if output.len() as u64 + segment.len() as u64 > MAX_READ_BYTES {
+            output.truncate(line_start);
+            if output.is_empty() {
+                return Err(format!(
+                        "{path} 选中的内容超过单次读取上限 {MAX_READ_BYTES} 字节；请减小 limit 或增大 offset"
+                    ));
+            }
+            return Ok(false);
+        }
+        output.extend_from_slice(segment);
+        if ends_line {
+            current_line_output_start = None;
+        }
+        Ok(true)
+    };
+
+    'read: loop {
         if ctx.is_cancelled() {
             return Err("读取已取消".into());
         }
@@ -287,13 +322,10 @@ fn read_lines_bounded(
                 continue;
             }
             let segment = &buffer[line_start..=index];
-            if line_index >= start && line_index < end {
-                if output.len() as u64 + segment.len() as u64 > MAX_READ_BYTES {
-                    return Err(format!(
-                        "{path} 选中的内容超过单次读取上限 {MAX_READ_BYTES} 字节；请减小 limit 或增大 offset"
-                    ));
-                }
-                output.extend_from_slice(segment);
+            if !append_selected(segment, line_index, true)? {
+                more = true;
+                continuation_offset = Some(line_index.saturating_add(1));
+                break 'read;
             }
             line_index = line_index.saturating_add(1);
             line_start = index + 1;
@@ -308,14 +340,13 @@ fn read_lines_bounded(
         if more {
             break;
         }
-        if line_start < read && line_index >= start && line_index < end {
+        if line_start < read {
             let segment = &buffer[line_start..read];
-            if output.len() as u64 + segment.len() as u64 > MAX_READ_BYTES {
-                return Err(format!(
-                    "{path} 选中的内容超过单次读取上限 {MAX_READ_BYTES} 字节；请减小 limit 或增大 offset"
-                ));
+            if !append_selected(segment, line_index, false)? {
+                more = true;
+                continuation_offset = Some(line_index.saturating_add(1));
+                break;
             }
-            output.extend_from_slice(segment);
         }
     }
 
@@ -332,10 +363,16 @@ fn read_lines_bounded(
     let mut text = String::from_utf8(output)
         .map_err(|e| format!("读取失败 {path}：选中的内容不是合法 UTF-8：{e}"))?;
     if more {
-        let next_offset = offset.saturating_add(limit.unwrap_or(0));
-        text.push_str(&format!(
-            "\n[还有更多行；使用 offset={next_offset} 继续读取。]"
-        ));
+        if let Some(next_offset) = continuation_offset {
+            text.push_str(&format!(
+                "\n[已达到单次读取字节上限，仅保留前面的完整行；使用 offset={next_offset} 继续读取。]"
+            ));
+        } else {
+            let next_offset = offset.saturating_add(limit.unwrap_or(0));
+            text.push_str(&format!(
+                "\n[还有更多行；使用 offset={next_offset} 继续读取。]"
+            ));
+        }
     }
     Ok(ToolOutput::ok(text))
 }
@@ -536,6 +573,23 @@ mod tests {
         let selected = read_lines_bounded(Cursor::new(contents), "lines.txt", 1, Some(1), &ctx)
             .expect_err("选中的超长行必须失败");
         assert!(selected.contains("选中的内容超过"), "{selected}");
+
+        let mut two_large_lines = vec![b'a'; 600_000];
+        two_large_lines.push(b'\n');
+        two_large_lines.extend(std::iter::repeat_n(b'b', 600_000));
+        two_large_lines.extend_from_slice(b"\nthird\n");
+        let partial = read_lines_bounded(Cursor::new(two_large_lines), "lines.txt", 1, None, &ctx)
+            .expect("后续行超过字节上限时，应保留此前的完整行");
+        assert!(
+            partial.content.starts_with(&"a".repeat(600_000)),
+            "应保留第一行"
+        );
+        assert!(!partial.content.contains('b'), "不能输出第二行的半截内容");
+        assert!(
+            partial.content.contains("offset=2"),
+            "应从导致超限的第二行继续：{}",
+            &partial.content[partial.content.len().saturating_sub(160)..]
+        );
     }
 
     #[test]
