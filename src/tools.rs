@@ -197,6 +197,9 @@ fn run_read_file(
     if path.trim().is_empty() {
         return Err("path 不能为空".into());
     }
+    if path.contains('\0') {
+        return Err("path 不能包含 NUL".into());
+    }
     let offset = positive_u64_param(&params, "offset")?;
     let limit = positive_u64_param(&params, "limit")?;
     let ranged = offset.is_some() || limit.is_some();
@@ -490,6 +493,17 @@ mod tests {
                 "空白路径不应进入文件系统：{error}"
             );
         }
+    }
+
+    #[test]
+    fn read_file_rejects_nul_path_before_file_access() {
+        let arguments = r#"{"path":"a\u0000.txt"}"#;
+        let error = ReadFile.run(arguments, &tool_ctx()).unwrap_err();
+        assert!(error.contains("NUL"), "{error}");
+        assert!(
+            !error.contains("无法访问"),
+            "含 NUL 的路径不应进入文件系统：{error}"
+        );
     }
 
     #[test]
