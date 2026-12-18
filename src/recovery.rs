@@ -379,6 +379,7 @@ pub async fn complete_with_retry(
                     if let Some(record) = ledger.records().last() {
                         loop_sink.on_loop_event(&LoopEvent::Recorded {
                             seq,
+                            ts_ms: record.ts_ms,
                             event: record.event.clone(),
                         });
                     }

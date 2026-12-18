@@ -2398,6 +2398,16 @@ async fn global_events_page_across_turns_with_turn_ids_and_validation() {
                 .map(|event| event["seq"].as_u64().unwrap())
                 .collect();
             assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+            let live_timestamps: Vec<(u64, u64)> = all
+                .iter()
+                .map(|event| {
+                    (
+                        event["seq"].as_u64().unwrap(),
+                        event["ts_ms"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert!(live_timestamps.iter().all(|(_, ts)| *ts > 0));
             let user_turns: Vec<(String, u64)> = all
                 .iter()
                 .filter(|event| event["type"] == "user")
@@ -2533,6 +2543,14 @@ async fn global_events_page_across_turns_with_turn_ids_and_validation() {
             .await;
             assert_eq!(status, 200, "{restored_body}");
             let restored: Value = serde_json::from_str(&restored_body).unwrap();
+            for event in restored["events"].as_array().unwrap() {
+                let seq = event["seq"].as_u64().unwrap();
+                let expected = live_timestamps
+                    .iter()
+                    .find_map(|(live_seq, ts)| (*live_seq == seq).then_some(*ts))
+                    .unwrap_or_else(|| panic!("重启后出现首次运行未见过的事件 {seq}"));
+                assert_eq!(event["ts_ms"], expected, "seq={seq} 的时间不得在重开后变化");
+            }
             let restored_users: Vec<&Value> = restored["events"]
                 .as_array()
                 .unwrap()

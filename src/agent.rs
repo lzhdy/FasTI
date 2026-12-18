@@ -672,7 +672,9 @@ impl Agent {
         let seqs = self.ledger.try_append_batch(events)?;
         let first = self.ledger.records().len() - seqs.len();
         for (offset, seq) in seqs.iter().copied().enumerate() {
-            let event = self.ledger.records()[first + offset].event.clone();
+            let record = &self.ledger.records()[first + offset];
+            let ts_ms = record.ts_ms;
+            let event = record.event.clone();
             // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
             if let Event::Inbox(inbox_event) = &event {
                 let changed_ids = self.flow.affected_ids(inbox_event);
@@ -682,7 +684,7 @@ impl Agent {
                 self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
             }
             self.loop_sink
-                .on_loop_event(&LoopEvent::Recorded { seq, event });
+                .on_loop_event(&LoopEvent::Recorded { seq, ts_ms, event });
         }
         Ok(seqs)
     }

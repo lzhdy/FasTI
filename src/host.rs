@@ -164,7 +164,7 @@ impl ReplaySnapshot {
         let events = history
             .records
             .iter()
-            .filter_map(|record| replay_event(record.seq, &record.event))
+            .filter_map(|record| replay_event(record.seq, record.ts_ms, &record.event))
             .collect();
         Arc::new(Mutex::new(events))
     }
@@ -382,7 +382,7 @@ impl LoopSink for HostStatusSink {
             }
             _ => {}
         }
-        let LoopEvent::Recorded { seq, event } = event else {
+        let LoopEvent::Recorded { seq, ts_ms, event } = event else {
             return;
         };
         self.notify_changes();
@@ -391,7 +391,7 @@ impl LoopSink for HostStatusSink {
             self.last_turn = Some(*turn);
             self.live_events = Some(Arc::new(Mutex::new(Vec::new())));
         }
-        let visible = replay_event(*seq, event);
+        let visible = replay_event(*seq, *ts_ms, event);
         if let Some(event) = &visible {
             if let Some(turn) = self.last_turn {
                 let mut global_event = event.clone();
@@ -2966,7 +2966,7 @@ fn global_events_from_records(records: &[Record]) -> Vec<serde_json::Value> {
         if let Event::TurnStarted { turn: started } = &record.event {
             turn = Some(*started);
         }
-        let Some(mut event) = replay_event(record.seq, &record.event) else {
+        let Some(mut event) = replay_event(record.seq, record.ts_ms, &record.event) else {
             continue;
         };
         if let (Some(turn), Some(object)) = (turn, event.as_object_mut()) {
@@ -2979,8 +2979,8 @@ fn global_events_from_records(records: &[Record]) -> Vec<serde_json::Value> {
 
 /// 把一条原始账本事实投影成稳定、精简的 UI 事件；不暴露系统上下文、Inbox 控制事件、
 /// 思考签名 / reasoning 或厂商私有 replay 数据。工具链路统一使用 `call_id`。
-fn replay_event(seq: u64, event: &Event) -> Option<serde_json::Value> {
-    Some(match event {
+fn replay_event(seq: u64, ts_ms: u64, event: &Event) -> Option<serde_json::Value> {
+    let mut json = match event {
         Event::User(text) => serde_json::json!({
             "seq": seq, "type": "user", "text": text,
         }),
@@ -3031,7 +3031,11 @@ fn replay_event(seq: u64, event: &Event) -> Option<serde_json::Value> {
             "reason": serde_json::to_value(reason).unwrap_or(serde_json::Value::Null),
         }),
         _ => return None,
-    })
+    };
+    json.as_object_mut()
+        .expect("所有可见账本事件都应是 JSON 对象")
+        .insert("ts_ms".to_string(), serde_json::json!(ts_ms));
+    Some(json)
 }
 
 fn empty_replay_page_json(request_id: &str, query: EventsQuery) -> String {
@@ -3368,26 +3372,32 @@ mod tests {
         let records = vec![
             Record {
                 seq: 0,
+                ts_ms: 1000,
                 event: Event::TurnStarted { turn: 1 },
             },
             Record {
                 seq: 1,
+                ts_ms: 1001,
                 event: Event::User("第一轮".into()),
             },
             Record {
                 seq: 2,
+                ts_ms: 2000,
                 event: Event::TurnStarted { turn: 2 },
             },
             Record {
                 seq: 3,
+                ts_ms: 2001,
                 event: Event::User("第二轮".into()),
             },
         ];
         let events = global_events_from_records(&records);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[0]["ts_ms"], 1001);
         assert_eq!(events[0]["turn"], 1);
         assert_eq!(events[1]["seq"], 3);
+        assert_eq!(events[1]["ts_ms"], 2001);
         assert_eq!(events[1]["turn"], 2);
     }
 

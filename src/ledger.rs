@@ -157,6 +157,8 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub seq: u64,
+    /// 账本信封中的 Unix 毫秒时间；重开时保留原值，不用于排序或证明先后。
+    pub ts_ms: u64,
     pub event: Event,
 }
 
@@ -385,6 +387,7 @@ impl Ledger {
                 next_seq = next_seq.max(successor);
                 records.push(Record {
                     seq: line.seq,
+                    ts_ms: line.ts_ms,
                     event: line.event,
                 });
             }
@@ -513,15 +516,17 @@ impl Ledger {
         }
 
         let mut seqs = Vec::with_capacity(events.len());
+        let mut timestamps = Vec::with_capacity(events.len());
         let mut next_seq = self.next_seq;
         let write_result: std::io::Result<()> = (|| {
             if let Some(writer) = self.sink.as_mut() {
                 for event in &events {
                     let seq = Self::allocate_seq(&mut next_seq)?;
+                    let ts_ms = now_ms();
                     let line: JournalLine<&Event> = JournalLine {
                         v: JOURNAL_VERSION,
                         seq,
-                        ts_ms: now_ms(),
+                        ts_ms,
                         run: self.run_id.clone(),
                         event,
                     };
@@ -530,12 +535,15 @@ impl Ledger {
                     })?;
                     writer.write_all(b"\n")?;
                     seqs.push(seq);
+                    timestamps.push(ts_ms);
                 }
                 writer.flush()?;
                 writer.get_mut().sync_all()?;
             } else {
                 for _ in &events {
-                    seqs.push(Self::allocate_seq(&mut next_seq)?);
+                    let seq = Self::allocate_seq(&mut next_seq)?;
+                    seqs.push(seq);
+                    timestamps.push(now_ms());
                 }
             }
             Ok(())
@@ -548,8 +556,8 @@ impl Ledger {
         }
 
         let first_new_index = self.records.len();
-        for (seq, event) in seqs.iter().copied().zip(events) {
-            self.records.push(Record { seq, event });
+        for ((seq, ts_ms), event) in seqs.iter().copied().zip(timestamps).zip(events) {
+            self.records.push(Record { seq, ts_ms, event });
         }
         for index in first_new_index..self.records.len() {
             self.note_turn_event(index);
@@ -1319,6 +1327,31 @@ mod tests {
         assert_eq!(reopened.next_seq(), 0);
         drop(reopened);
 
+        let mut lock_path = path.into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn record_timestamp_is_retained_by_writable_and_readonly_reopen() {
+        let path = temp_journal("record-timestamp");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::User("时间".into()));
+        }
+        let line: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let expected = line["ts_ms"].as_u64().expect("信封应含 u64 ts_ms");
+        assert!(expected > 0);
+
+        let reopened = Ledger::open(&path, "recovery").unwrap();
+        assert_eq!(reopened.records()[0].ts_ms, expected);
+        drop(reopened);
+        let viewer = Ledger::open_readonly(&path).unwrap();
+        assert_eq!(viewer.records()[0].ts_ms, expected);
+        drop(viewer);
+
+        let _ = fs::remove_file(&path);
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
         let _ = fs::remove_file(lock_path);

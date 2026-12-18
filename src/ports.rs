@@ -244,8 +244,8 @@ pub enum LoopEvent {
     RunStarted,
     /// 一次 `run` 结束，携带最终轮结束原因。
     RunEnded { reason: crate::types::TurnEnd },
-    /// 一条事实已写入账本（含全局序号）。
-    Recorded { seq: u64, event: Event },
+    /// 一条事实已写入账本（含全局序号与信封时间）。
+    Recorded { seq: u64, ts_ms: u64, event: Event },
     /// 模型文本增量（不落账本，仅实时外发；重连后只能由最终 Assistant 事件对齐）。
     ModelTextDelta {
         turn: u64,
