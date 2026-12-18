@@ -633,10 +633,17 @@ impl Ledger {
         let mut flow = InboxFlow::new();
         let mut user_seqs = HashSet::new();
         let mut entry_owners = HashMap::new();
+        let mut user_turns = HashMap::new();
+        let mut active_turn = None;
         for record in records {
             match &record.event {
+                Event::TurnStarted { turn } => active_turn = Some(*turn),
+                Event::TurnEnded { .. } => active_turn = None,
                 Event::User(_) | Event::UserParts { .. } => {
                     user_seqs.insert(record.seq);
+                    if let Some(turn) = active_turn {
+                        user_turns.insert(record.seq, turn);
+                    }
                 }
                 Event::Inbox(event) => {
                     let linked = match event {
@@ -656,6 +663,17 @@ impl Ledger {
                                 id,
                                 format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
                             ));
+                        }
+                        if matches!(event, InboxEvent::EntryLinked { .. }) {
+                            let user_turn = user_turns.get(&entry_seq);
+                            if user_turn != active_turn.as_ref() {
+                                return Err(FlowError::Invalid(
+                                    id,
+                                    format!(
+                                        "用户条目 {entry_seq} 所属 turn {user_turn:?} 与关联时的活动 turn {active_turn:?} 不一致"
+                                    ),
+                                ));
+                            }
                         }
                         if let Some(owner) = entry_owners.get(&entry_seq) {
                             if *owner != id {
@@ -1614,6 +1632,7 @@ mod tests {
             }));
         }
         ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1, 2] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
         ledger.append(Event::Inbox(InboxEvent::StepOpened));
         let user_seq = ledger.append(Event::User("只能属于一个提交".into()));
         for id in [1, 2] {
@@ -1626,6 +1645,37 @@ mod tests {
         let error = ledger.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::Invalid(2, _)), "{error:?}");
         assert!(error.to_string().contains("已关联提交 1"), "{error}");
+    }
+
+    #[test]
+    fn entry_link_must_reference_user_from_same_active_turn() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        let old_user_seq = ledger.append(Event::User("上一轮内部输入".into()));
+        ledger.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+
+        ledger.append(Event::Inbox(InboxEvent::Submitted {
+            id: 1,
+            draft: NewSubmission::user_text("request-a", "新一轮提交"),
+        }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+        ledger.append(Event::TurnStarted { turn: 2 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+            id: 1,
+            entry_seq: old_user_seq,
+        }));
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+        assert!(error.to_string().contains("所属 turn Some(1)"), "{error}");
+        assert!(error.to_string().contains("活动 turn Some(2)"), "{error}");
     }
 
     #[test]
@@ -1643,6 +1693,7 @@ mod tests {
 
             ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
             ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+            ledger.append(Event::TurnStarted { turn: 1 });
             ledger.append(Event::Inbox(InboxEvent::StepOpened));
             user_seq = ledger.append(Event::User("结算前崩溃".to_string()));
             ledger.append(Event::Inbox(InboxEvent::EntryLinked {
