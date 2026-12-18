@@ -110,6 +110,7 @@ pub enum FlowError {
     UnknownId(u64),
     Invalid(u64, String),
     Batch(String),
+    TurnBoundary(String),
 }
 
 impl std::fmt::Display for FlowError {
@@ -118,6 +119,7 @@ impl std::fmt::Display for FlowError {
             FlowError::UnknownId(id) => write!(f, "提交 {id} 不存在"),
             FlowError::Invalid(id, msg) => write!(f, "提交 {id} 状态非法：{msg}"),
             FlowError::Batch(msg) => write!(f, "认领批次非法：{msg}"),
+            FlowError::TurnBoundary(msg) => write!(f, "轮次边界非法：{msg}"),
         }
     }
 }

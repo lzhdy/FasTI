@@ -635,9 +635,25 @@ impl Ledger {
         let mut entry_owners = HashMap::new();
         let mut user_turns = HashMap::new();
         let mut active_turn = None;
+        let mut last_started_turn = None;
         for record in records {
             match &record.event {
-                Event::TurnStarted { turn } => active_turn = Some(*turn),
+                Event::TurnStarted { turn } => {
+                    if let Some(open) = active_turn {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "上一轮 {open} 尚未结束，不能开始 turn {turn}"
+                        )));
+                    }
+                    if let Some(previous) = last_started_turn {
+                        if *turn <= previous {
+                            return Err(FlowError::TurnBoundary(format!(
+                                "turn {turn} 必须大于上一轮 {previous}"
+                            )));
+                        }
+                    }
+                    last_started_turn = Some(*turn);
+                    active_turn = Some(*turn);
+                }
                 Event::TurnEnded { .. } => active_turn = None,
                 Event::User(_) | Event::UserParts { .. } => {
                     user_seqs.insert(record.seq);
@@ -1676,6 +1692,42 @@ mod tests {
         assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
         assert!(error.to_string().contains("所属 turn Some(1)"), "{error}");
         assert!(error.to_string().contains("活动 turn Some(2)"), "{error}");
+    }
+
+    #[test]
+    fn nested_turn_start_is_rejected_before_the_previous_turn_ends() {
+        use crate::inbox_flow::FlowError;
+
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::TurnStarted { turn: 2 });
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("上一轮 1 尚未结束"), "{error}");
+    }
+
+    #[test]
+    fn closed_turn_numbers_must_strictly_increase_but_may_skip() {
+        use crate::inbox_flow::FlowError;
+
+        let mut ledger = Ledger::default();
+        ledger.append(Event::TurnStarted { turn: 4 });
+        ledger.append(Event::TurnEnded {
+            turn: 4,
+            reason: TurnEnd::Completed,
+        });
+        ledger.append(Event::TurnStarted { turn: 9 });
+        ledger.append(Event::TurnEnded {
+            turn: 9,
+            reason: TurnEnd::Completed,
+        });
+        assert!(ledger.inbox_flow().is_ok());
+
+        ledger.append(Event::TurnStarted { turn: 9 });
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("必须大于上一轮 9"), "{error}");
     }
 
     #[test]
