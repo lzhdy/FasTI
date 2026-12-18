@@ -112,6 +112,13 @@ impl RecoveryPolicy for BoundedRetry {
     }
 }
 
+/// 一次成功模型流的聚合结果与用量。用量不进入正式 Assistant 账本事件，
+/// 但恢复层需要它判断 length 是否值得做一次压缩重试。
+pub struct ModelCompletion {
+    pub reply: AssistantReply,
+    pub usage: Option<Usage>,
+}
+
 /// 发起并消费一次模型流；成功返回聚合后的完整回复。
 ///
 /// 每收到一个事件就外发给 `sink` 并喂给聚合器；块间检查取消，取消时返回已聚合的
@@ -133,7 +140,7 @@ async fn consume_once(
     loop_sink: &mut dyn LoopSink,
     turn: u64,
     step: u64,
-) -> (Result<AssistantReply, ModelError>, bool) {
+) -> (Result<ModelCompletion, ModelError>, bool) {
     // 同步配置 / 建连前错误：尚未开始出流，可按策略重试。
     let mut stream = match model.stream(request, cancel) {
         Ok(stream) => stream,
@@ -152,7 +159,13 @@ async fn consume_once(
                 error: error.clone(),
             });
             if cancel.is_cancelled() || term == ErrorTerm::Aborted {
-                return (Ok(assembler.aborted()), output_started);
+                return (
+                    Ok(ModelCompletion {
+                        reply: assembler.aborted(),
+                        usage: None,
+                    }),
+                    output_started,
+                );
             }
             failure = Some(error);
             break;
@@ -214,13 +227,25 @@ async fn consume_once(
             break;
         }
         if cancel.is_cancelled() {
-            return (Ok(assembler.aborted()), output_started);
+            return (
+                Ok(ModelCompletion {
+                    reply: assembler.aborted(),
+                    usage: None,
+                }),
+                output_started,
+            );
         }
     }
 
     // 流被取消但没有错误事件：半截内容仍要保留。
     if cancel.is_cancelled() {
-        return (Ok(assembler.aborted()), output_started);
+        return (
+            Ok(ModelCompletion {
+                reply: assembler.aborted(),
+                usage: None,
+            }),
+            output_started,
+        );
     }
 
     let result = match failure {
@@ -235,7 +260,7 @@ async fn consume_once(
                             "模型返回成功，但 token 用量表明上下文已耗尽或输入被截断",
                         ))
                     } else {
-                        Ok(reply)
+                        Ok(ModelCompletion { reply, usage })
                     }
                 }
                 Err(error) => Err(error),
@@ -271,6 +296,19 @@ fn is_usage_context_overflow(
     }
 }
 
+/// pi `isRecoverableLength`：只有 length 确实早于期望输出上限结束，才值得做一次
+/// 压缩后重试。缺少期望上限或 usage 时不猜测，避免把正常 provider 默认上限误判为异常。
+pub(crate) fn is_recoverable_length(
+    reply: &AssistantReply,
+    usage: Option<&Usage>,
+    desired_max_output: Option<u64>,
+) -> bool {
+    let Some(limit) = desired_max_output.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    reply.stop == Stop::MaxTokens && usage.is_some_and(|usage| usage.output_tokens < limit)
+}
+
 /// 按恢复策略跑完一次模型流式调用（含建立阶段重试）。
 ///
 /// 每次等待前先把 `RetryScheduled` 落账，崩溃后不留内存里的孤儿等待；
@@ -291,7 +329,7 @@ pub async fn complete_with_retry(
     sink: &mut dyn StreamSink,
     loop_sink: &mut dyn LoopSink,
     cancel: &CancelToken,
-) -> Result<AssistantReply, ModelError> {
+) -> Result<ModelCompletion, ModelError> {
     let mut retries_done = 0u32;
 
     loop {
@@ -312,7 +350,7 @@ pub async fn complete_with_retry(
         .await;
 
         match attempt {
-            Ok(reply) => return Ok(reply),
+            Ok(completion) => return Ok(completion),
             // 已开始出流后的错误不自动重发，避免重复文本 / 残缺工具调用。
             Err(error) if output_started => return Err(error),
             Err(error) => match policy.recover(&error, retries_done) {
@@ -457,5 +495,29 @@ mod tests {
 
         assert!(!is_usage_context_overflow(&normal, Some(&over_full), None));
         assert!(!is_usage_context_overflow(&normal, None, Some(100)));
+    }
+
+    #[test]
+    fn recoverable_length_requires_early_output_and_known_positive_limit() {
+        let length = reply(Stop::MaxTokens);
+        let early = usage(10, 99, None);
+        assert!(is_recoverable_length(&length, Some(&early), Some(100)));
+
+        for output in [100, 101] {
+            let reached_limit = usage(10, output, None);
+            assert!(!is_recoverable_length(
+                &length,
+                Some(&reached_limit),
+                Some(100)
+            ));
+        }
+        assert!(!is_recoverable_length(&length, None, Some(100)));
+        assert!(!is_recoverable_length(&length, Some(&early), None));
+        assert!(!is_recoverable_length(&length, Some(&early), Some(0)));
+        assert!(!is_recoverable_length(
+            &reply(Stop::Completed),
+            Some(&early),
+            Some(100)
+        ));
     }
 }

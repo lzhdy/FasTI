@@ -12,6 +12,9 @@
 //! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，才按响应
 //!   usage 识别静默超长 / 零输出 length 截断并触发一次压缩重试。自定义兼容端点的
 //!   模型 id 不足以可靠推断窗口，因此未设置时关闭该判定。
+//! - `FASTI_DESIRED_MAX_OUTPUT_TOKENS`：可选正整数；正常请求的期望输出上限，仅用于
+//!   判断“输出明显提前撞顶”的 length 是否可压缩重试，不会作为 max_tokens 自动下发。
+//!   未知时关闭 recoverable-length 恢复。
 //!
 //! 运行：
 //! ```bash
@@ -38,6 +41,7 @@ struct Config {
     addr: String,
     journal: Option<String>,
     context_window: Option<u64>,
+    desired_max_output: Option<u64>,
 }
 
 impl Config {
@@ -48,14 +52,8 @@ impl Config {
             .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let addr = optional_nonempty("FASTI_ADDR")?.unwrap_or_else(|| "127.0.0.1:8080".to_string());
         let journal = optional_nonempty("FASTI_JOURNAL")?;
-        let context_window = optional_nonempty("FASTI_CONTEXT_WINDOW_TOKENS")?
-            .map(|raw| {
-                raw.parse::<u64>()
-                    .ok()
-                    .filter(|tokens| *tokens > 0)
-                    .ok_or_else(|| "FASTI_CONTEXT_WINDOW_TOKENS 必须是大于 0 的整数".to_string())
-            })
-            .transpose()?;
+        let context_window = positive_u64_env("FASTI_CONTEXT_WINDOW_TOKENS")?;
+        let desired_max_output = positive_u64_env("FASTI_DESIRED_MAX_OUTPUT_TOKENS")?;
         Ok(Self {
             api_key,
             model,
@@ -63,6 +61,7 @@ impl Config {
             addr,
             journal,
             context_window,
+            desired_max_output,
         })
     }
 }
@@ -84,6 +83,17 @@ fn optional_nonempty(name: &str) -> Result<Option<String>, String> {
             Err(format!("环境变量 {name} 不是合法 Unicode 文本"))
         }
     }
+}
+
+fn positive_u64_env(name: &str) -> Result<Option<u64>, String> {
+    optional_nonempty(name)?
+        .map(|raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|tokens| *tokens > 0)
+                .ok_or_else(|| format!("{name} 必须是大于 0 的整数"))
+        })
+        .transpose()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -128,7 +138,8 @@ async fn run() -> Result<(), String> {
 
     let mut agent = Agent::new(model)
         .compactor(Box::new(ModelCompactor::new(compactor_model)))
-        .context_window(config.context_window);
+        .context_window(config.context_window)
+        .desired_max_output(config.desired_max_output);
     let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()

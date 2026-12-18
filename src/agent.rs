@@ -107,6 +107,9 @@ pub struct Agent {
     /// 本次模型的输入上下文窗口（token）。仅在调用方明确知道时启用静默溢出判定；
     /// 不从自定义 OpenAI 兼容端点的模型 id 猜测。
     context_window: Option<u64>,
+    /// 调用方明确知道的正常期望输出上限，仅用于判断 length 是否可恢复；
+    /// 本字段不会被自动改写成请求的 max_tokens。未知时关闭该恢复。
+    desired_max_output: Option<u64>,
     /// 随每次请求下发的系统提示；由外层装配，内核不把它写进对话账本。
     system_prompt: Option<String>,
     /// 每个 turn 首次入账一次的运行时上下文（时间 / 目录 / 环境）。
@@ -301,6 +304,7 @@ impl Agent {
             steers: SteerHandle::default(),
             call_options: CallOptions::default(),
             context_window: None,
+            desired_max_output: None,
             system_prompt: None,
             runtime_context: None,
             announced_tools: None,
@@ -325,6 +329,14 @@ impl Agent {
     /// `None` 保持关闭；传入 0 也视为未提供，避免把所有响应当成溢出。
     pub fn context_window(mut self, tokens: Option<u64>) -> Self {
         self.context_window = tokens.filter(|limit| *limit > 0);
+        self
+    }
+
+    /// 显式设置正常请求的期望输出上限（token），用于 pi 式 recoverable-length 判定。
+    /// 这不是出站请求上限；0 与 `None` 都关闭该恢复。运行中换模的 hook 需自行保证
+    /// 此值仍适用于换模后的模型，当前内核不追踪 Assistant 的 provider/model 身份。
+    pub fn desired_max_output(mut self, tokens: Option<u64>) -> Self {
+        self.desired_max_output = tokens.filter(|limit| *limit > 0);
         self
     }
 
@@ -1242,7 +1254,32 @@ impl Agent {
             )
             .await
             {
-                Ok(reply) => break reply,
+                Ok(completion)
+                    if !overflow_retried
+                        && recovery::is_recoverable_length(
+                            &completion.reply,
+                            completion.usage.as_ref(),
+                            self.desired_max_output,
+                        ) =>
+                {
+                    // pi 只省略失败的 Assistant 上下文并压缩重试一次；这里同样尚未把它
+                    // 写入正式 Assistant 事件。已经外发的易失增量无法撤回，见设计文档边界。
+                    overflow_retried = true;
+                    let checkpoint = self
+                        .compactor
+                        .compact_on_overflow(&self.ledger, &self.cancel)
+                        .await;
+                    if self.cancel.is_cancelled() {
+                        return Ok(StepExit::End(self.aborted(String::new())));
+                    }
+                    if let Some((up_to_seq, summary)) = checkpoint {
+                        self.record(Event::Compaction { up_to_seq, summary })?;
+                        continue;
+                    }
+                    // 没有可用检查点时保留原 length 回复，不把它升级成上下文溢出失败。
+                    break completion.reply;
+                }
+                Ok(completion) => break completion.reply,
                 // 取消不是模型故障：记中止并退出，不写 TurnFailed。
                 Err(error) if error.code == ErrorCode::Aborted => {
                     return Ok(StepExit::End(self.aborted(String::new())));

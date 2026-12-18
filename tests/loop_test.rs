@@ -172,6 +172,23 @@ fn final_reply(text: &str) -> AssistantReply {
     }
 }
 
+fn max_tokens_reply(text: &str) -> AssistantReply {
+    AssistantReply {
+        stop: Stop::MaxTokens,
+        ..final_reply(text)
+    }
+}
+
+fn output_usage(output_tokens: u64) -> Usage {
+    Usage {
+        input_tokens: 10,
+        output_tokens,
+        reasoning_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    }
+}
+
 fn events(agent: &Agent) -> Vec<Event> {
     agent
         .ledger
@@ -2655,6 +2672,70 @@ async fn successful_reply_with_overflow_usage_compacts_and_does_not_record_bogus
     assert!(matches!(
         &seen[1].messages[0],
         Msg::Summary(text) if text == "旧对话摘要"
+    ));
+}
+
+#[tokio::test]
+async fn recoverable_length_compacts_once_and_omits_truncated_attempt_from_ledger() {
+    let model = ScriptedModel::new(vec![
+        Ok(max_tokens_reply("提前撞顶不应入账")),
+        Ok(final_reply("压缩后完整回答")),
+    ])
+    .with_usages(vec![Some(output_usage(4)), Some(output_usage(5))]);
+    let forced = Rc::new(Cell::new(0u32));
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .desired_max_output(Some(100))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("很长的任务").await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2);
+    assert_eq!(forced.get(), 1);
+
+    let evs = events(&agent);
+    assert!(!evs.iter().any(
+        |e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "提前撞顶不应入账")
+    ));
+    assert!(evs.iter().any(
+        |e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "压缩后完整回答")
+    ));
+    assert!(evs.iter().any(|e| matches!(e, Event::Compaction { .. })));
+    let seen = model.seen.borrow();
+    assert!(matches!(
+        &seen[1].messages[0],
+        Msg::Summary(text) if text == "旧对话摘要"
+    ));
+}
+
+#[tokio::test]
+async fn second_recoverable_length_is_recorded_without_another_compaction_or_retry() {
+    let model = ScriptedModel::new(vec![
+        Ok(max_tokens_reply("第一次提前撞顶")),
+        Ok(max_tokens_reply("第二次仍提前撞顶")),
+    ])
+    .with_usages(vec![Some(output_usage(4)), Some(output_usage(5))]);
+    let forced = Rc::new(Cell::new(0u32));
+
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .desired_max_output(Some(100))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep));
+
+    assert_eq!(agent.run("很长的任务").await, RunOutcome::MaxTokens);
+    assert_eq!(model.calls(), 2, "每个 step 只允许一次压缩恢复");
+    assert_eq!(forced.get(), 1);
+
+    let evs = events(&agent);
+    assert!(!evs.iter().any(
+        |e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "第一次提前撞顶")
+    ));
+    assert!(evs.iter().any(
+        |e| matches!(e, Event::Assistant { text: Some(text), stop: Stop::MaxTokens, .. } if text == "第二次仍提前撞顶")
     ));
 }
 
