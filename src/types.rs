@@ -231,14 +231,28 @@ pub struct AssistantReply {
 }
 
 /// 一次模型响应的 token 用量（对齐 DSH `TokenUsage`）。
-/// 只随流出给观察 / 计量口；是否、何时入账由计量与投影层决定，不进对话投影。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Agent 会把正式回复的非零 usage 持久化为独立事件；它不进入对话投影。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
     pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
     pub cache_read_tokens: Option<u64>,
+    #[serde(default)]
     pub cache_write_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// pi `calculateContextTokens` 口径：本次请求的输入 / 输出与缓存读写总量。
+    /// reasoning 通常已包含在 output 中，不重复相加；缺失的缓存项按 0。
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens.unwrap_or(0))
+            .saturating_add(self.cache_write_tokens.unwrap_or(0))
+    }
 }
 
 /// 模型正常收尾的直接原因（对齐 pi `done.reason` 的 `stop/length/toolUse`）。

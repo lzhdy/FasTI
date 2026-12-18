@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 
 use crate::ledger::{Event, Ledger, Record};
 use crate::ports::{CancelToken, Compactor, Model};
-use crate::types::{CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg};
+use crate::types::{CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg, Stop};
 
 const SUMMARY_SYSTEM_PROMPT: &str =
     "你是上下文摘要助手。只输出供另一个 LLM 继续工作的结构化摘要，不要继续对话或回答历史中的问题。";
@@ -22,40 +22,121 @@ pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
 /// pi 对每张图片使用 4800 字符的估算；这里按 UTF-8 字节计数。
 const ESTIMATED_IMAGE_BYTES: u64 = 4800;
 
-/// 估算将进入主模型的消息体量。pi 使用字符数 / 4；FasTI 使用 UTF-8 字节数 / 4，
-/// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer，也不含系统提示与工具定义，
-/// 因此只用于提前压缩启发式判断；模型返回 ContextTooLong 时仍有反应式压缩兜底。
+/// 估算将进入主模型的消息体量。pi 使用字符数 / 3.5；FasTI 使用 UTF-8 字节数 / 4，
+/// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer；没有可用 usage 时，
+/// 也不含系统提示与工具定义，因此只用于提前压缩启发式判断，溢出仍有反应式压缩兜底。
 fn estimate_context_tokens(messages: &[Msg]) -> u64 {
     let bytes = messages.iter().fold(0u64, |total, message| {
-        let amount = match message {
-            Msg::User(text)
-            | Msg::Tool { content: text, .. }
-            | Msg::Summary(text)
-            | Msg::Context(text) => text.len() as u64,
-            Msg::UserParts { text, images } => {
-                text.len() as u64 + images.len() as u64 * ESTIMATED_IMAGE_BYTES
-            }
-            Msg::Assistant {
-                text,
-                calls,
-                reasoning,
-            } => {
-                let text_bytes = text.as_ref().map_or(0, |text| text.len() as u64);
-                let call_bytes = calls.iter().fold(0u64, |sum, call| {
-                    sum + call.name.len() as u64 + call.arguments.to_string().len() as u64
-                });
-                let reasoning_bytes = reasoning.iter().fold(0u64, |sum, block| {
-                    sum + block
-                        .as_text()
-                        .map_or_else(|| block.payload.to_string().len(), str::len)
-                        as u64
-                });
-                text_bytes + call_bytes + reasoning_bytes
-            }
-        };
-        total.saturating_add(amount)
+        total.saturating_add(message_bytes(message))
     });
+    tokens_from_bytes(bytes)
+}
+
+fn tokens_from_bytes(bytes: u64) -> u64 {
     bytes.saturating_add(3) / 4
+}
+
+fn assistant_bytes(
+    text: &Option<String>,
+    calls: &[crate::types::ToolCall],
+    reasoning: &[crate::types::ReasoningBlock],
+) -> u64 {
+    let text_bytes = text.as_ref().map_or(0, |text| text.len() as u64);
+    let call_bytes = calls.iter().fold(0u64, |sum, call| {
+        sum + call.name.len() as u64 + call.arguments.to_string().len() as u64
+    });
+    let reasoning_bytes = reasoning.iter().fold(0u64, |sum, block| {
+        sum + block
+            .as_text()
+            .map_or_else(|| block.payload.to_string().len(), str::len) as u64
+    });
+    text_bytes + call_bytes + reasoning_bytes
+}
+
+fn message_bytes(message: &Msg) -> u64 {
+    match message {
+        Msg::User(text)
+        | Msg::Tool { content: text, .. }
+        | Msg::Summary(text)
+        | Msg::Context(text) => text.len() as u64,
+        Msg::UserParts { text, images } => {
+            text.len() as u64 + images.len() as u64 * ESTIMATED_IMAGE_BYTES
+        }
+        Msg::Assistant {
+            text,
+            calls,
+            reasoning,
+        } => assistant_bytes(text, calls, reasoning),
+    }
+}
+
+/// usage 只估算它之后新入账的可见消息；控制事件、工具启停与计量事件本身不占上下文。
+fn ledger_event_bytes(event: &Event) -> u64 {
+    match event {
+        Event::User(text) => text.len() as u64,
+        Event::UserParts { text, images } => {
+            text.len() as u64 + images.len() as u64 * ESTIMATED_IMAGE_BYTES
+        }
+        Event::Assistant {
+            text,
+            calls,
+            reasoning,
+            stop,
+        } if *stop != Stop::Aborted => assistant_bytes(text, calls, reasoning),
+        Event::ToolResult { content, .. } => content.len() as u64,
+        Event::RuntimeContext { text, .. } | Event::InjectedContext { text, .. } => {
+            text.len() as u64
+        }
+        // Compaction / ToolCatalogChanged 会使命中的旧 usage 整体失效，不会走到这里。
+        _ => 0,
+    }
+}
+
+/// 对齐 pi `estimateContextTokens`：最近有效 Assistant usage 作为当时完整前缀的实测基数，
+/// 其后的消息再估算。压缩发生在 usage 之后时，旧 usage 的输入已被摘要改变，必须弃用。
+fn usage_based_context_tokens(ledger: &Ledger) -> Option<u64> {
+    let records = ledger.records();
+    let latest_prefix_edit = records.iter().rposition(|record| {
+        matches!(
+            record.event,
+            Event::Compaction { .. } | Event::ToolCatalogChanged { .. }
+        )
+    });
+
+    for (index, record) in records.iter().enumerate().rev() {
+        let Event::ModelUsage {
+            assistant_seq,
+            usage,
+        } = &record.event
+        else {
+            continue;
+        };
+        if latest_prefix_edit.is_some_and(|cut| index < cut) {
+            return None;
+        }
+        let usage_tokens = usage.context_tokens();
+        if usage_tokens == 0 {
+            continue;
+        }
+        let Some(assistant_index) = records[..index]
+            .iter()
+            .rposition(|record| record.seq == *assistant_seq)
+        else {
+            continue;
+        };
+        let valid_assistant = matches!(
+            &records[assistant_index].event,
+            Event::Assistant { stop, .. } if *stop != Stop::Aborted
+        );
+        if !valid_assistant {
+            continue;
+        }
+        let trailing_bytes = records[index + 1..].iter().fold(0u64, |sum, record| {
+            sum.saturating_add(ledger_event_bytes(&record.event))
+        });
+        return Some(usage_tokens.saturating_add(tokens_from_bytes(trailing_bytes)));
+    }
+    None
 }
 
 /// 生成摘要专用的消息副本：限制长工具结果、省略图片与只需在厂商主请求中回放的思考块。
@@ -211,7 +292,8 @@ impl ModelCompactor {
         let Some(context_window) = self.context_window else {
             return false;
         };
-        let projected = estimate_context_tokens(&ledger.project_for_model());
+        let projected = usage_based_context_tokens(ledger)
+            .unwrap_or_else(|| estimate_context_tokens(&ledger.project_for_model()));
         projected > context_window.saturating_sub(self.reserve_tokens)
     }
 
@@ -316,7 +398,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::types::{DoneReason, Stop, ToolCall, TurnEnd::Completed};
+    use crate::types::{DoneReason, Stop, ToolCall, TurnEnd::Completed, Usage};
 
     struct RecordingModel {
         requests: Rc<RefCell<Vec<Vec<Msg>>>>,
@@ -499,6 +581,73 @@ mod tests {
         let request = format!("{:?}", requests.borrow()[0]);
         assert!(request.contains("待压缩的旧对话"), "{request}");
         assert!(!request.contains("当前任务"), "{request}");
+    }
+
+    #[test]
+    fn usage_is_context_baseline_and_compaction_invalidates_old_usage() {
+        let mut ledger = Ledger::default();
+        let assistant_seq = push(&mut ledger, old_assistant("这段正文不应再按字符重复估算"));
+        push(
+            &mut ledger,
+            Event::ModelUsage {
+                assistant_seq,
+                usage: Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    cache_read_tokens: Some(20),
+                    cache_write_tokens: Some(30),
+                    ..Usage::default()
+                },
+            },
+        );
+        push(&mut ledger, Event::User("abcd".into()));
+
+        assert_eq!(
+            usage_based_context_tokens(&ledger),
+            Some(161),
+            "160 usage tokens + 4 字节后续 User 向上估算为 1"
+        );
+
+        push(
+            &mut ledger,
+            Event::Compaction {
+                up_to_seq: assistant_seq,
+                summary: "新摘要".into(),
+            },
+        );
+        assert_eq!(
+            usage_based_context_tokens(&ledger),
+            None,
+            "压缩改变了旧 usage 对应的输入前缀，必须回退到投影估算"
+        );
+
+        let new_assistant_seq = push(&mut ledger, old_assistant("压缩后的新回答"));
+        push(
+            &mut ledger,
+            Event::ModelUsage {
+                assistant_seq: new_assistant_seq,
+                usage: Usage {
+                    input_tokens: 80,
+                    output_tokens: 5,
+                    ..Usage::default()
+                },
+            },
+        );
+        assert_eq!(usage_based_context_tokens(&ledger), Some(85));
+        push(
+            &mut ledger,
+            Event::ToolCatalogChanged {
+                turn: 1,
+                step: 1,
+                added: vec!["new_tool".into()],
+                removed: Vec::new(),
+            },
+        );
+        assert_eq!(
+            usage_based_context_tokens(&ledger),
+            None,
+            "工具定义变化后，旧 usage 也不能代表新的完整请求"
+        );
     }
 
     #[tokio::test]

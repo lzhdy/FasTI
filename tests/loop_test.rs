@@ -2703,6 +2703,19 @@ async fn recoverable_length_compacts_once_and_omits_truncated_attempt_from_ledge
         |e| matches!(e, Event::Assistant { text: Some(text), .. } if text == "压缩后完整回答")
     ));
     assert!(evs.iter().any(|e| matches!(e, Event::Compaction { .. })));
+    let usage_events = evs
+        .iter()
+        .filter(|e| matches!(e, Event::ModelUsage { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        usage_events.len(),
+        1,
+        "只有第二次正式入账的回复应持久化 usage，首次截断尝试不入账"
+    );
+    assert!(matches!(
+        usage_events[0],
+        Event::ModelUsage { usage, .. } if usage.output_tokens == 5
+    ));
     let seen = model.seen.borrow();
     assert!(matches!(
         &seen[1].messages[0],

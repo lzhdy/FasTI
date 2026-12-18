@@ -14,7 +14,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::inbox_flow::{fold as fold_inbox, FlowError, InboxEvent, InboxFlow};
-use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd};
+use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd, Usage};
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
 const JOURNAL_VERSION: u32 = 1;
@@ -108,6 +108,9 @@ pub enum Event {
         #[serde(default)]
         reasoning: Vec<ReasoningBlock>,
     },
+    /// 与 Assistant 同批持久化的模型用量；`assistant_seq` 指向对应回复。
+    /// 这是上下文估算 / 计量事实，不进入对话投影，也不对前端历史冒充一条消息。
+    ModelUsage { assistant_seq: u64, usage: Usage },
     /// 工具已开始执行，用于崩溃后区分“结果未知”和“根本没启动”。
     ToolStarted { call_id: String },
     /// 工具结果（含错误结果），必须按 call_id 与调用配对。
@@ -885,6 +888,7 @@ impl Ledger {
             | Event::StepStarted { .. }
             | Event::StepEnded { .. }
             | Event::Compaction { .. }
+            | Event::ModelUsage { .. }
             | Event::Inbox(_) => {}
         }
     }
@@ -984,6 +988,46 @@ mod tests {
 
         let mut lock_path = path.into_os_string();
         lock_path.push(".lock");
+        let _ = fs::remove_file(lock_path);
+    }
+
+    #[test]
+    fn model_usage_survives_reopen_without_entering_message_projection() {
+        let path = temp_journal("model-usage");
+        let mut ledger = Ledger::open(&path, "writer").unwrap();
+        let assistant_seq = ledger
+            .try_append(Event::Assistant {
+                text: Some("回答".into()),
+                calls: Vec::new(),
+                stop: Stop::Completed,
+                reasoning: Vec::new(),
+            })
+            .unwrap();
+        ledger
+            .try_append(Event::ModelUsage {
+                assistant_seq,
+                usage: Usage {
+                    input_tokens: 11,
+                    output_tokens: 7,
+                    ..Usage::default()
+                },
+            })
+            .unwrap();
+        drop(ledger);
+
+        let reopened = Ledger::open(&path, "reader").unwrap();
+        assert!(reopened.records().iter().any(|record| matches!(
+            &record.event,
+            Event::ModelUsage { assistant_seq: actual, usage }
+                if *actual == assistant_seq && usage.input_tokens == 11 && usage.output_tokens == 7
+        )));
+        assert_eq!(reopened.project().len(), 1);
+        assert!(matches!(reopened.project()[0], Msg::Assistant { .. }));
+        drop(reopened);
+
+        let mut lock_path = path.clone().into_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(path);
         let _ = fs::remove_file(lock_path);
     }
 

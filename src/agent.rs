@@ -1203,7 +1203,7 @@ impl Agent {
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。
         let mut overflow_retried = false;
-        let reply = loop {
+        let (reply, usage) = loop {
             // 请求前最后时机：先按最新账本落主动压缩检查点。
             self.maybe_compact().await?;
 
@@ -1277,9 +1277,9 @@ impl Agent {
                         continue;
                     }
                     // 没有可用检查点时保留原 length 回复，不把它升级成上下文溢出失败。
-                    break completion.reply;
+                    break (completion.reply, completion.usage);
                 }
-                Ok(completion) => break completion.reply,
+                Ok(completion) => break (completion.reply, completion.usage),
                 // 取消不是模型故障：记中止并退出，不写 TurnFailed。
                 Err(error) if error.code == ErrorCode::Aborted => {
                     return Ok(StepExit::End(self.aborted(String::new())));
@@ -1315,12 +1315,21 @@ impl Agent {
         };
 
         // 模型这一次开口先完整落账（含中止半截）；投影层负责规整残片调用。
-        self.record(Event::Assistant {
+        // 非零 usage 与 Assistant 同批一次 fsync；旧账本没有该事件时退回逐消息估算。
+        let assistant_seq = self.ledger.next_seq();
+        let mut assistant_events = vec![Event::Assistant {
             text: reply.text.clone(),
             calls: reply.calls.clone(),
             stop: reply.stop,
             reasoning: reply.reasoning.clone(),
-        })?;
+        }];
+        if let Some(usage) = usage.filter(|usage| usage.context_tokens() > 0) {
+            assistant_events.push(Event::ModelUsage {
+                assistant_seq,
+                usage,
+            });
+        }
+        self.record_batch(assistant_events)?;
 
         // 流出阶段被中止：不执行工具，直接结束本轮。
         if reply.stop == Stop::Aborted {

@@ -598,7 +598,9 @@ fn parse_usage(chunk: &Value) -> Option<Usage> {
         .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64));
 
     Some(Usage {
-        input_tokens: input,
+        // OpenAI / DeepSeek 的 prompt_tokens 已包含缓存命中部分；统一存净输入，
+        // 与 Responses / Anthropic 一样由 context_tokens 再加回缓存读，避免重复计数。
+        input_tokens: input.saturating_sub(cache_read.unwrap_or(0)),
         output_tokens: output,
         reasoning_tokens: reasoning,
         cache_read_tokens: cache_read,
@@ -902,13 +904,23 @@ mod tests {
             ModelEvent::Done { reason, usage, .. } => {
                 assert_eq!(*reason, DoneReason::Stop);
                 let u = usage.as_ref().unwrap();
-                assert_eq!(u.input_tokens, 10);
+                assert_eq!(u.input_tokens, 6);
                 assert_eq!(u.output_tokens, 2);
                 assert_eq!(u.reasoning_tokens, Some(1));
                 assert_eq!(u.cache_read_tokens, Some(4));
             }
             other => panic!("期望 Done，实际 {other:?}"),
         }
+
+        let deepseek = parse_usage(&json!({"usage":{
+            "prompt_tokens":12,
+            "completion_tokens":3,
+            "prompt_cache_hit_tokens":5
+        }}))
+        .unwrap();
+        assert_eq!(deepseek.input_tokens, 7);
+        assert_eq!(deepseek.cache_read_tokens, Some(5));
+        assert_eq!(deepseek.context_tokens(), 15);
     }
 
     #[test]
