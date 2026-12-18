@@ -80,6 +80,23 @@ fn invalid_journal_exits_2_before_serving() {
 }
 
 #[test]
+fn invalid_desired_max_output_exits_2_before_serving() {
+    let output = run_with_env(&[
+        ("FASTI_API_KEY", "offline-not-a-real-key"),
+        ("FASTI_MODEL", "offline-test-model"),
+        ("FASTI_ADDR", "127.0.0.1:0"),
+        ("FASTI_DESIRED_MAX_OUTPUT_TOKENS", "0"),
+    ]);
+    assert_eq!(output.status.code(), Some(2), "stderr={}", stderr(&output));
+    let text = stderr(&output);
+    assert!(
+        text.contains("FASTI_DESIRED_MAX_OUTPUT_TOKENS 必须是大于 0 的整数"),
+        "{text}"
+    );
+    assert!(!text.contains("panicked"), "{text}");
+}
+
+#[test]
 fn invalid_inbox_exits_before_listening_log() {
     let unique = format!(
         "fasti_host_bad_inbox_startup_{}_{}",

@@ -94,6 +94,24 @@ fn final_text_sse(text: &str) -> Vec<u8> {
     ])
 }
 
+fn early_length_text_sse(text: &str, completion_tokens: u64) -> Vec<u8> {
+    sse(&[
+        serde_json::json!({
+            "choices": [{
+                "delta": { "role": "assistant", "content": text },
+                "finish_reason": null
+            }]
+        }),
+        serde_json::json!({
+            "choices": [{ "delta": {}, "finish_reason": "length" }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": completion_tokens
+            }
+        }),
+    ])
+}
+
 fn static_model(transport: impl HttpTransport + 'static) -> Box<dyn Model> {
     // 手工构造一个 OpenAI 兼容 provider 目录条目（不读 pi-providers.json）。
     let provider = ProviderInfo {
@@ -313,6 +331,57 @@ async fn http_context_overflow_compacts_and_retries_once() {
         "压缩事件必须落账"
     );
 
+    let _ = std::fs::remove_file(journal_path);
+}
+
+#[tokio::test]
+async fn http_early_length_compacts_and_retries_once() {
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let transport = ScriptTransport {
+        call: AtomicUsize::new(0),
+        bodies: bodies.clone(),
+        first: early_length_text_sse("HTTP 提前撞顶不应入账", 4),
+        second: final_text_sse("HTTP 压缩后完整回答"),
+    };
+    let compactions = Rc::new(Cell::new(0));
+    let journal_path = unique_journal("length-recovery");
+
+    let mut agent = Agent::new(static_model(transport))
+        .desired_max_output(Some(100))
+        .compactor(Box::new(SummaryCompactor {
+            calls: compactions.clone(),
+        }))
+        .journal(&journal_path, "length-recovery-e2e")
+        .expect("打开账本");
+
+    let outcome = agent.run("很长的任务").await;
+    assert_eq!(outcome, RunOutcome::Completed, "实际结果：{outcome:?}");
+    assert_eq!(compactions.get(), 1, "提前 length 后只压缩一次");
+
+    let sent = bodies.borrow();
+    assert_eq!(sent.len(), 2, "提前 length 后应压缩并重发一次");
+    assert!(
+        sent[1].contains("旧对话摘要"),
+        "重试请求应携带摘要：{}",
+        sent[1]
+    );
+    assert!(
+        !sent[1].contains("很长的任务"),
+        "重试请求不应再投影已压缩的原用户输入：{}",
+        sent[1]
+    );
+    drop(sent);
+
+    assert!(agent.ledger.records().iter().any(|record| matches!(
+        &record.event,
+        Event::Assistant { text: Some(text), .. } if text == "HTTP 压缩后完整回答"
+    )));
+    assert!(!agent.ledger.records().iter().any(|record| matches!(
+        &record.event,
+        Event::Assistant { text: Some(text), .. } if text == "HTTP 提前撞顶不应入账"
+    )));
+
+    drop(agent);
     let _ = std::fs::remove_file(journal_path);
 }
 
