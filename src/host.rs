@@ -1086,6 +1086,51 @@ fn dimensions_within_limits(width: u32, height: u32) -> bool {
         && width as u64 * height as u64 <= MAX_IMAGE_PIXELS
 }
 
+fn jpeg_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    bytes.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes(
+        bytes[offset..offset + 2].try_into().ok()?,
+    ))
+}
+
+fn jpeg_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut offset = 2usize;
+    while offset + 9 <= bytes.len() {
+        if bytes[offset] != 0xff {
+            return None;
+        }
+        let marker = bytes[offset + 1];
+        if marker == 0xff {
+            offset += 1;
+            continue;
+        }
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let height = jpeg_u16_be(bytes, offset + 5)?;
+            let width = jpeg_u16_be(bytes, offset + 7)?;
+            return Some((width as u32, height as u32));
+        }
+        let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
+        if segment_len < 2 {
+            return None;
+        }
+        let next = offset
+            .checked_add(2)
+            .and_then(|v| v.checked_add(segment_len))?;
+        if next <= offset || next > bytes.len() {
+            return None;
+        }
+        offset = next;
+    }
+    None
+}
+
+fn jpeg_dimensions_within_limits(bytes: &[u8]) -> bool {
+    match jpeg_declared_dimensions(bytes) {
+        None => true,
+        Some((width, height)) => dimensions_within_limits(width, height),
+    }
+}
+
 fn gif_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 10 {
         return None;
@@ -1194,7 +1239,10 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
 
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
 fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) && !(bytes.len() >= 4 && bytes[3] == 0xf7) {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && !(bytes.len() >= 4 && bytes[3] == 0xf7)
+        && jpeg_dimensions_within_limits(bytes)
+    {
         Some("image/jpeg")
     } else if looks_like_png(bytes) {
         Some("image/png")
@@ -4089,6 +4137,22 @@ mod tests {
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_vp8_webp_b64,
             "image/webp"
+        )]));
+        let large_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01,
+        ];
+        let large_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(large_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_jpeg_b64,
+            "image/jpeg"
+        )]));
+        let small_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01,
+        ];
+        let small_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(small_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_jpeg_b64,
+            "image/jpeg"
         )]));
         let mut apng = Vec::new();
         apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
