@@ -1212,10 +1212,14 @@ fn bmp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             u16::from_le_bytes(bytes[18..20].try_into().ok()?) as u32,
             u16::from_le_bytes(bytes[20..22].try_into().ok()?) as u32,
         )),
-        40..=124 => Some((
-            i32::from_le_bytes(bytes[18..22].try_into().ok()?).unsigned_abs(),
-            i32::from_le_bytes(bytes[22..26].try_into().ok()?).unsigned_abs(),
-        )),
+        40..=124 => {
+            let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+            let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+            if width < 0 {
+                return None;
+            }
+            Some((width as u32, height.unsigned_abs()))
+        }
         _ => None,
     }
 }
@@ -1227,7 +1231,7 @@ fn bmp_dimensions_within_limits(bytes: &[u8]) -> bool {
     }
 }
 
-/// BMP 只核对 DIB 头大小、像素偏移、平面数、位深与声明宽高，不验证像素或压缩格式。
+/// BMP 只核对 DIB 头大小、像素偏移、平面数、位深、非负宽度与声明宽高，不验证像素或压缩格式。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") {
         return false;
@@ -1256,7 +1260,13 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     let planes = match dib_header_size {
         12 => u16::from_le_bytes(bytes[22..24].try_into().unwrap()),
-        40..=124 => u16::from_le_bytes(bytes[26..28].try_into().unwrap()),
+        40..=124 => {
+            let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
+            if width < 0 {
+                return false;
+            }
+            u16::from_le_bytes(bytes[26..28].try_into().unwrap())
+        }
         _ => return false,
     };
     planes == 1
@@ -4292,6 +4302,23 @@ mod tests {
         let small_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_bmp_b64,
+            "image/bmp"
+        )]));
+        let mut negative_width_bmp = BMP_HEADER;
+        negative_width_bmp[18..22].copy_from_slice(&(-1i32).to_le_bytes());
+        negative_width_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        let negative_width_b64 =
+            base64::engine::general_purpose::STANDARD.encode(negative_width_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            negative_width_b64,
+            "image/bmp"
+        )]));
+        let mut top_down_bmp = BMP_HEADER;
+        top_down_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        top_down_bmp[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+        let top_down_b64 = base64::engine::general_purpose::STANDARD.encode(top_down_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            top_down_b64,
             "image/bmp"
         )]));
         let mut bmp_core = [0u8; 26];
