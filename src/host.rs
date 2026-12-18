@@ -1080,7 +1080,9 @@ fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
     match png_declared_dimensions(bytes) {
         None => true,
-        Some((width, height)) => dimensions_within_limits(width, height),
+        Some((width, height)) => {
+            width != 0 && height != 0 && dimensions_within_limits(width, height)
+        }
     }
 }
 
@@ -4214,6 +4216,20 @@ mod tests {
             large_pixels_b64,
             "image/png"
         )]));
+        for zero_dimensions in [[0u32, 1u32], [1u32, 0u32]] {
+            let mut zero_dimension_png = Vec::new();
+            zero_dimension_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            zero_dimension_png.extend_from_slice(&13u32.to_be_bytes());
+            zero_dimension_png.extend_from_slice(b"IHDR");
+            zero_dimension_png.extend_from_slice(&zero_dimensions[0].to_be_bytes());
+            zero_dimension_png.extend_from_slice(&zero_dimensions[1].to_be_bytes());
+            let zero_dimension_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&zero_dimension_png);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                zero_dimension_b64,
+                "image/png"
+            )]));
+        }
         let mut small_png = Vec::new();
         small_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         small_png.extend_from_slice(&13u32.to_be_bytes());
