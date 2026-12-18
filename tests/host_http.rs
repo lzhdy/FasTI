@@ -1119,6 +1119,22 @@ async fn blank_image_mime_type_is_rejected_before_enqueue() {
 }
 
 #[tokio::test]
+async fn non_image_mime_type_is_rejected_before_enqueue() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let body =
+                r#"{"text":"看图","images":[{"data_b64":"QUJD","mime_type":"application/pdf"}]}"#;
+            let (status, body) = post_json(port, "/v1/turns", body).await;
+            assert_eq!(status, 400, "非图片 MIME 应在入队前拒绝：{body}");
+            assert!(body.contains("images"), "{body}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(calls.get(), 0, "被拒绝的图片提交不得唤醒模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn unknown_withdraw_field_is_rejected_before_command() {
     LocalSet::new()
         .run_until(async {

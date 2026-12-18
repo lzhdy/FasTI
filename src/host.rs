@@ -1078,6 +1078,16 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
         if image.data_b64.is_empty() || image.mime_type.trim().is_empty() {
             return false;
         }
+        let mime_base = image
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime_base.starts_with("image/") || mime_base.len() <= "image/".len() {
+            return false;
+        }
         let Ok(bytes) = STANDARD
             .decode(&image.data_b64)
             .or_else(|_| STANDARD_NO_PAD.decode(&image.data_b64))
@@ -3762,6 +3772,9 @@ mod tests {
                 data,
                 "image/png"
             )]));
+        }
+        for mime in ["application/pdf", "image/"] {
+            assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
         }
         for mime in ["", "   "] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
