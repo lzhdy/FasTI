@@ -896,6 +896,32 @@ async fn invalid_source_is_rejected_before_enqueue() {
         .await;
 }
 
+#[tokio::test]
+async fn nul_request_id_is_400_but_path_lookup_keeps_legacy_encoding() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let body = serde_json::json!({
+                "text": "x",
+                "request_id": "bad\0rid",
+            })
+            .to_string();
+
+            let (status, response) = post_json(port, "/v1/turns", &body).await;
+            assert_eq!(status, 400, "body={response}");
+            assert!(
+                response.contains("request_id"),
+                "错误应指出 request_id：{response}"
+            );
+
+            let (status, _) = get_json(port, "/v1/submissions/legacy%00rid").await;
+            assert_eq!(status, 404, "查询旧 NUL 键不应被当成非法路径");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(calls.get(), 0, "400 不得唤醒模型");
+        })
+        .await;
+}
+
 async fn get_json(port: u16, path: &str) -> (u16, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let request = format!("GET {path} HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n");

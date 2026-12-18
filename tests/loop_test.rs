@@ -440,6 +440,44 @@ fn blank_request_ids_are_generated_and_nonblank_whitespace_is_preserved() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn nul_request_id_only_rejects_new_bindings_and_keeps_legacy_idempotency() {
+    use fasthi_loop::store::NewSubmission;
+
+    let path = temp_journal("nul-request-id");
+    let legacy_id;
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "nul-rid-seed")
+            .unwrap();
+        legacy_id = agent.ledger.next_seq();
+        let draft =
+            NewSubmission::user_text_for_submission(legacy_id, "legacy\0request", "旧 NUL 键提交");
+        agent.ledger.append(Event::Inbox(
+            fasthi_loop::inbox_flow::InboxEvent::Submitted {
+                id: legacy_id,
+                draft,
+            },
+        ));
+    }
+
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .journal(&path, "nul-rid-reopen")
+        .unwrap();
+    let error = agent
+        .enqueue(Turn::new("新 NUL 键").request_id("new\0request"))
+        .expect_err("新绑定不得接受 NUL");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+    let reused = agent
+        .enqueue(Turn::new("旧键重试正文以首次为准").request_id("legacy\0request"))
+        .expect("旧账本已有 NUL 键仍须支持幂等重试");
+    assert_eq!(reused, legacy_id);
+    assert_eq!(agent.ledger.inbox_flow().unwrap().submissions.len(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn tool_call_runs_and_result_goes_back_with_id() {
     let model = ScriptedModel::new(vec![

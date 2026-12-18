@@ -173,6 +173,18 @@ impl Turn {
     }
 }
 
+/// 新幂等键的存储可移植性检查。旧账本中的 NUL 键仍允许重放和幂等命中，
+/// 因此只在未命中已有提交、即将分配新提交 id 前调用。
+pub(crate) fn ensure_valid_new_request_id(request_id: &str) -> std::io::Result<()> {
+    if request_id.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request_id 不能包含 NUL",
+        ));
+    }
+    Ok(())
+}
+
 impl From<String> for Turn {
     fn from(text: String) -> Self {
         Turn::new(text)
@@ -744,6 +756,7 @@ impl Agent {
             if let Some(existing) = self.flow.id_for_request(rid) {
                 return Ok(existing);
             }
+            ensure_valid_new_request_id(rid)?;
         }
 
         let id = self.ledger.next_seq();

@@ -560,6 +560,7 @@ impl HostHandle {
             {
                 return Ok(SubmitOutcome::Existing { submission });
             }
+            crate::agent::ensure_valid_new_request_id(request_id)?;
         }
         // 先做无锁快速检查：停止开始后的新请求不必等待最后一次磁盘 flush。
         self.ensure_storage_writable()?;
@@ -2060,6 +2061,11 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
 
     let outcome = match handle.submit(turn) {
         Ok(outcome) => outcome,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            let body =
+                r#"{"error":{"code":"invalid_request","message":"request_id 不能包含 NUL"}}"#;
+            return respond_json(head_request, &mut sock, 400, "Bad Request", body).await;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
             return respond_stopping(head_request, &mut sock).await;
         }
