@@ -596,16 +596,22 @@ fn parse_usage(chunk: &Value) -> Option<Usage> {
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
         .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64));
+    let cache_write = u
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64);
 
     Some(Usage {
-        // OpenAI / DeepSeek 的 prompt_tokens 已包含缓存命中部分；统一存净输入，
-        // 与 Responses / Anthropic 一样由 context_tokens 再加回缓存读，避免重复计数。
-        input_tokens: input.saturating_sub(cache_read.unwrap_or(0)),
+        // prompt_tokens 已包含缓存读 / 写；统一存净输入，再由 context_tokens
+        // 加回，避免重复计数。OpenAI 兼容厂商的字段位置并不完全相同：
+        // DeepSeek 使用 prompt_cache_hit_tokens，OpenRouter 等可在
+        // prompt_tokens_details.cache_write_tokens 给出独立写入量。
+        input_tokens: input
+            .saturating_sub(cache_read.unwrap_or(0))
+            .saturating_sub(cache_write.unwrap_or(0)),
         output_tokens: output,
         reasoning_tokens: reasoning,
         cache_read_tokens: cache_read,
-        // OpenAI 兼容线没有通用的“缓存写入量”字段；不臆造。
-        cache_write_tokens: None,
+        cache_write_tokens: cache_write,
     })
 }
 
@@ -921,6 +927,17 @@ mod tests {
         assert_eq!(deepseek.input_tokens, 7);
         assert_eq!(deepseek.cache_read_tokens, Some(5));
         assert_eq!(deepseek.context_tokens(), 15);
+
+        let cache_write = parse_usage(&json!({"usage":{
+            "prompt_tokens":12,
+            "completion_tokens":2,
+            "prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":3}
+        }}))
+        .unwrap();
+        assert_eq!(cache_write.input_tokens, 5);
+        assert_eq!(cache_write.cache_read_tokens, Some(4));
+        assert_eq!(cache_write.cache_write_tokens, Some(3));
+        assert_eq!(cache_write.context_tokens(), 14);
     }
 
     #[test]
