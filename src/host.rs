@@ -494,6 +494,10 @@ const MAX_IMAGES_PER_MESSAGE: usize = 20;
 const MAX_IMAGE_DIMENSION: u32 = 65_535;
 /// 单张图片源图像素总数上限；对齐 DSH 附件默认像素预算 64,000,000。
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// 单张解码图片字节上限；对齐 DSH 附件默认 50 MiB。
+const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+/// 单条提交内联图片解码字节聚合上限；对齐 DSH 附件默认 200 MiB。
+const MAX_MESSAGE_IMAGE_BYTES: usize = 200 * 1024 * 1024;
 /// 同时处理的 TCP 连接上限（含 SSE）；达到上限后直接关闭新连接。
 const MAX_CONNECTIONS: usize = 64;
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -1319,10 +1323,15 @@ fn decode_canonical_base64(data: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn image_bytes_within_limits(bytes_len: usize, aggregate_len: usize) -> bool {
+    bytes_len <= MAX_IMAGE_BYTES && aggregate_len <= MAX_MESSAGE_IMAGE_BYTES
+}
+
 /// HTTP 入口接受标准 base64；对能识别声明或文件头的常见格式，要求二者一致。
 /// 校验通过后，可识别格式统一写回规范 MIME（小写、去参数、`jpg` 归一为 `jpeg`），
 /// 避免只用于比较的归一化没有进入账本和模型出站请求。未知格式保持原字符串。
 fn normalize_http_images(images: &mut [ImagePart]) -> bool {
+    let mut aggregate_bytes: usize = 0;
     for image in images {
         if image.data_b64.is_empty() || image.mime_type.trim().is_empty() {
             return false;
@@ -1341,6 +1350,13 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
         let Some(bytes) = decode_canonical_base64(&image.data_b64) else {
             return false;
         };
+        let Some(next_aggregate) = aggregate_bytes.checked_add(bytes.len()) else {
+            return false;
+        };
+        if !image_bytes_within_limits(bytes.len(), next_aggregate) {
+            return false;
+        }
+        aggregate_bytes = next_aggregate;
         match (
             known_image_mime(&image.mime_type),
             detected_image_mime(&bytes),
@@ -4107,6 +4123,14 @@ mod tests {
 
     #[test]
     fn http_image_validation_checks_base64_and_known_magic_bytes() {
+        assert!(image_bytes_within_limits(0, 0));
+        assert!(image_bytes_within_limits(
+            MAX_IMAGE_BYTES,
+            MAX_MESSAGE_IMAGE_BYTES
+        ));
+        assert!(!image_bytes_within_limits(MAX_IMAGE_BYTES + 1, 0));
+        assert!(!image_bytes_within_limits(0, MAX_MESSAGE_IMAGE_BYTES + 1));
+
         for data in ["QUJD", "YQ=="] {
             assert!(normalize_http_images(&mut [ImagePart::new(
                 data,
