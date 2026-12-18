@@ -734,6 +734,24 @@ impl Ledger {
                         )));
                     }
                     Some(_) => {
+                        // 正常 Agent 会在 StepEnded 前为每个合法声明写入结果，包括未知工具、
+                        // 步前拒绝、取消和残参。空 id 与同批重复 id 是拒绝执行整批的故障证据，
+                        // 本来就没有可唯一闭合的结果，继续豁免。
+                        let missing = declared_calls
+                            .iter()
+                            .filter(|(id, count)| {
+                                **count == 1
+                                    && !id.trim().is_empty()
+                                    && !answered_calls.contains(*id)
+                            })
+                            .map(|(id, _)| id.as_str())
+                            .min();
+                        if let Some(call_id) = missing {
+                            return Err(FlowError::ToolBoundary(format!(
+                                "步骤 ({turn}, {step}) 的工具调用 {call_id} 在闭步前尚未收到 ToolResult（序号 {}）",
+                                record.seq
+                            )));
+                        }
                         active_step = None;
                         // 保留本步声明与结果集合到下一步开始，以便识别闭步后的迟到事件。
                         tool_scope_closed = true;
@@ -2253,7 +2271,45 @@ mod tests {
     }
 
     #[test]
-    fn unstarted_results_and_undispatched_duplicate_calls_remain_valid() {
+    fn every_valid_declared_call_has_a_result_before_step_closes() {
+        for close_all in [false, true] {
+            let mut ledger = Ledger::default();
+            ledger.append(Event::TurnStarted { turn: 1 });
+            ledger.append(Event::StepStarted { turn: 1, step: 1 });
+            ledger.append(Event::Assistant {
+                text: None,
+                calls: vec![ledger_tool_call("call-1"), ledger_tool_call("call-2")],
+                stop: Stop::ToolCalls,
+                reasoning: Vec::new(),
+            });
+            ledger.append(Event::ToolResult {
+                call_id: "call-1".to_string(),
+                is_error: false,
+                content: "done".to_string(),
+            });
+            if close_all {
+                ledger.append(Event::ToolResult {
+                    call_id: "call-2".to_string(),
+                    is_error: true,
+                    content: "failed".to_string(),
+                });
+            }
+            ledger.append(Event::StepEnded { turn: 1, step: 1 });
+
+            let result = ledger.inbox_flow();
+            if close_all {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, FlowError::ToolBoundary(_)), "{error:?}");
+                assert!(error.to_string().contains("call-2"), "{error}");
+                assert!(error.to_string().contains("尚未收到 ToolResult"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn unstarted_results_and_undispatched_invalid_calls_remain_valid() {
         let mut rejected_before_start = Ledger::default();
         rejected_before_start.append(Event::TurnStarted { turn: 1 });
         rejected_before_start.append(Event::StepStarted { turn: 1, step: 1 });
@@ -2295,6 +2351,25 @@ mod tests {
         duplicate_declaration_without_execution
             .inbox_flow()
             .unwrap();
+
+        let mut blank_declarations_without_execution = Ledger::default();
+        blank_declarations_without_execution.append(Event::TurnStarted { turn: 1 });
+        blank_declarations_without_execution.append(Event::StepStarted { turn: 1, step: 1 });
+        blank_declarations_without_execution.append(Event::Assistant {
+            text: None,
+            calls: vec![ledger_tool_call(""), ledger_tool_call(" \t")],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        blank_declarations_without_execution.append(Event::StepEnded { turn: 1, step: 1 });
+        blank_declarations_without_execution.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Failed {
+                code: ErrorCode::Server,
+                message: "空白 call_id".to_string(),
+            },
+        });
+        blank_declarations_without_execution.inbox_flow().unwrap();
     }
 
     #[test]
