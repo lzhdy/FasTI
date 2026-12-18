@@ -1085,7 +1085,10 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        if !mime_base.starts_with("image/") || mime_base.len() <= "image/".len() {
+        let Some(("image", subtype)) = mime_base.split_once('/') else {
+            return false;
+        };
+        if !is_http_token(subtype) {
             return false;
         }
         let Ok(bytes) = STANDARD
@@ -3775,6 +3778,9 @@ mod tests {
         }
         for mime in ["application/pdf", "image/"] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
+        }
+        for mime in ["image/png space", "image/a,b", "image/é"] {
+            assert!(!normalize_http_images(&mut [ImagePart::new("YQ==", mime)]));
         }
         for mime in ["", "   "] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
