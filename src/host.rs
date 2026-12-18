@@ -1058,6 +1058,41 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && &bytes[12..16] == b"IHDR"
 }
 
+/// BMP 只核对 DIB 头大小、像素偏移、平面数与位深，不验证像素或压缩格式。
+fn looks_like_bmp(bytes: &[u8]) -> bool {
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
+        return false;
+    }
+    let file_size = u32::from_le_bytes(bytes[2..6].try_into().unwrap());
+    let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap());
+    let dib_header_size = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    if file_size != 0 && file_size < 26 {
+        return false;
+    }
+    if pixel_offset < 14 + dib_header_size {
+        return false;
+    }
+    if file_size != 0 && pixel_offset >= file_size {
+        return false;
+    }
+    let bit_depth = match dib_header_size {
+        12 => u16::from_le_bytes(bytes[24..26].try_into().unwrap()),
+        40..=124 => {
+            if bytes.len() < 30 {
+                return false;
+            }
+            u16::from_le_bytes(bytes[28..30].try_into().unwrap())
+        }
+        _ => return false,
+    };
+    let planes = match dib_header_size {
+        12 => u16::from_le_bytes(bytes[22..24].try_into().unwrap()),
+        40..=124 => u16::from_le_bytes(bytes[26..28].try_into().unwrap()),
+        _ => return false,
+    };
+    planes == 1 && matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32)
+}
+
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
 fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -1068,7 +1103,7 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
-    } else if bytes.starts_with(b"BM") {
+    } else if looks_like_bmp(bytes) {
         Some("image/bmp")
     } else {
         None
@@ -3886,12 +3921,20 @@ mod tests {
             "iVBORw0KGgo=",
             "image/jpeg"
         )]));
+        const BMP_HEADER: [u8; 30] = [
+            b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 0, 24, 0,
+        ];
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            "Qk0=",
+            "image/bmp"
+        )]));
         let cases: &[(&str, &str, &[u8])] = &[
             ("image/jpeg", "image/jpeg", &[0xff, 0xd8, 0xff]),
             ("image/jpg", "image/jpeg", &[0xff, 0xd8, 0xff]),
             ("image/gif", "image/gif", b"GIF89a"),
             ("image/webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("image/bmp", "image/bmp", b"BM"),
+            ("image/bmp", "image/bmp", &BMP_HEADER),
         ];
         for (mime, canonical, bytes) in cases {
             use base64::Engine as _;
