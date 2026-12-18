@@ -1095,7 +1095,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
 
 /// 只识别常见文件签名，不验证完整图片结构、像素或动画策略。
 fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) && !(bytes.len() >= 4 && bytes[3] == 0xf7) {
         Some("image/jpeg")
     } else if looks_like_png(bytes) {
         Some("image/png")
@@ -3928,6 +3928,13 @@ mod tests {
         assert!(!normalize_http_images(&mut [ImagePart::new(
             "Qk0=",
             "image/bmp"
+        )]));
+        use base64::Engine as _;
+        let rejected_jpeg =
+            base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xf7]);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            rejected_jpeg,
+            "image/jpeg"
         )]));
         let cases: &[(&str, &str, &[u8])] = &[
             ("image/jpeg", "image/jpeg", &[0xff, 0xd8, 0xff]),
