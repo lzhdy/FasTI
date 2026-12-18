@@ -1092,6 +1092,21 @@ async fn unknown_withdraw_field_is_rejected_before_command() {
 }
 
 #[tokio::test]
+async fn unknown_cancel_field_is_rejected_before_signal() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let (status, body) = post_json(port, "/v1/cancel", r#"{"request_id":"k1"}"#).await;
+            assert_eq!(status, 400, "未知取消字段应在置取消信号前拒绝：{body}");
+
+            let (status, body) = post_json(port, "/v1/cancel", "{}").await;
+            assert_eq!(status, 202, "空取消体应被接受：{body}");
+            assert!(body.contains("cancel_requested"), "{body}");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn nul_request_id_is_400_but_path_lookup_keeps_legacy_encoding() {
     LocalSet::new()
         .run_until(async {

@@ -1120,6 +1120,11 @@ struct WithdrawBody {
     all: Option<bool>,
 }
 
+/// `POST /v1/cancel` 无业务参数；空体或空对象合法，未来参数必须先进入协议字段。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelBody {}
+
 fn map_source(value: &str) -> Result<InputSource, String> {
     Ok(match value {
         "user_text" => InputSource::UserText,
@@ -2052,7 +2057,22 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        // 取消无请求参数；忽略可能存在的 body，不因此拒绝停止请求。
+        let body = &buf[body_start..body_end];
+        let parsed: Result<CancelBody, serde_json::Error> = if body.is_empty() {
+            Ok(CancelBody {})
+        } else {
+            serde_json::from_slice(body)
+        };
+        if let Err(e) = parsed {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&format!("JSON 解析失败：{e}")),
+            )
+            .await;
+        }
         handle.cancel_current();
         return respond_json(
             head_request,
