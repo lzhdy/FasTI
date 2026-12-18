@@ -1075,7 +1075,7 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
     use base64::Engine as _;
 
     for image in images {
-        if image.data_b64.is_empty() {
+        if image.data_b64.is_empty() || image.mime_type.trim().is_empty() {
             return false;
         }
         let Ok(bytes) = STANDARD
@@ -3762,6 +3762,9 @@ mod tests {
                 data,
                 "image/png"
             )]));
+        }
+        for mime in ["", "   "] {
+            assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
         }
 
         // PNG 签名；只验证文件头，不声称完整解码图片。
