@@ -602,6 +602,84 @@ async fn recovery_closes_dangling_calls_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn recovery_does_not_let_answered_call_id_from_closed_step_hide_new_pending_call() {
+    let mut agent = Agent::new(Box::new(AlwaysFail));
+    let call = || ToolCall {
+        id: "shared-call-id".into(),
+        name: "count_lines".into(),
+        arguments: "{}".into(),
+        thought_signature: None,
+    };
+    agent.ledger.append(Event::TurnStarted { turn: 1 });
+
+    // 第一轮和第二轮第一步都完整闭合，并复用同一个调用 ID。
+    for turn in 1..=2 {
+        if turn == 2 {
+            agent.ledger.append(Event::TurnStarted { turn: 2 });
+        }
+        agent.ledger.append(Event::StepStarted { turn, step: 1 });
+        agent.ledger.append(Event::Assistant {
+            text: None,
+            calls: vec![call()],
+            stop: Stop::ToolCalls,
+            reasoning: Vec::new(),
+        });
+        agent.ledger.append(Event::ToolStarted {
+            call_id: "shared-call-id".into(),
+        });
+        agent.ledger.append(Event::ToolResult {
+            call_id: "shared-call-id".into(),
+            is_error: false,
+            content: "已有结果".into(),
+        });
+        agent.ledger.append(Event::StepEnded { turn, step: 1 });
+        if turn == 1 {
+            agent.ledger.append(Event::TurnEnded {
+                turn: 1,
+                reason: TurnEnd::Completed,
+            });
+        }
+    }
+
+    // 第二轮第二步崩溃在工具启动后；不能因为前两个 Step 已有同 ID 结果而跳过。
+    agent.ledger.append(Event::StepStarted { turn: 2, step: 2 });
+    agent.ledger.append(Event::Assistant {
+        text: None,
+        calls: vec![call()],
+        stop: Stop::ToolCalls,
+        reasoning: Vec::new(),
+    });
+    agent.ledger.append(Event::ToolStarted {
+        call_id: "shared-call-id".into(),
+    });
+
+    agent.recover_open_calls().unwrap();
+    let recovery_results: Vec<(String, String)> = events(&agent)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ToolResult {
+                call_id, content, ..
+            } if content.starts_with("[TOOL_") => Some((call_id, content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recovery_results.len(), 1, "只应补当前未闭 step 的调用");
+    assert_eq!(recovery_results[0].0, "shared-call-id");
+    assert!(
+        recovery_results[0].1.contains("TOOL_OUTCOME_UNKNOWN"),
+        "当前调用已有 ToolStarted，应判为结果未知：{:?}",
+        recovery_results[0].1
+    );
+
+    agent.recover_open_calls().unwrap();
+    let repeated = events(&agent)
+        .into_iter()
+        .filter(|event| matches!(event, Event::ToolResult { content, .. } if content.starts_with("[TOOL_")))
+        .count();
+    assert_eq!(repeated, 1, "重复恢复必须幂等");
+}
+
+#[tokio::test]
 async fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
     let mut agent = Agent::new(Box::new(AlwaysFail));
     agent.ledger.append(Event::TurnStarted { turn: 1 });

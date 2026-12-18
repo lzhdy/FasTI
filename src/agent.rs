@@ -1670,27 +1670,38 @@ impl Agent {
                         }
                     }
                 }
-                Event::ToolStarted { call_id } => {
+                Event::ToolStarted { call_id } if order.contains(call_id) => {
                     started.insert(call_id.clone());
                 }
-                Event::ToolResult { call_id, .. } => {
+                Event::ToolResult { call_id, .. } if order.contains(call_id) => {
                     answered.insert(call_id.clone());
                 }
                 Event::TurnStarted { turn } => {
                     max_turn = max_turn.max(*turn);
                     open_turn = Some(*turn);
                     open_step = None;
+                    order.clear();
+                    started.clear();
+                    answered.clear();
                 }
                 Event::StepStarted { turn, step } if open_turn == Some(*turn) => {
                     open_step = Some((*turn, *step));
                 }
                 Event::StepEnded { turn, step } if open_step == Some((*turn, *step)) => {
                     open_step = None;
+                    // 已闭合 step 的调用不再参与尾部恢复；否则跨 step 复用的
+                    // call_id 会让 answered 集合误吞当前未闭合调用。
+                    order.clear();
+                    started.clear();
+                    answered.clear();
                 }
                 Event::TurnEnded { turn, .. } => {
                     max_turn = max_turn.max(*turn);
                     open_turn = None;
                     open_step = None;
+                    order.clear();
+                    started.clear();
+                    answered.clear();
                 }
                 _ => {}
             }
