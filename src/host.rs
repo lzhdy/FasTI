@@ -1242,7 +1242,10 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     if file_size != 0 && file_size < 26 {
         return false;
     }
-    if pixel_offset < 14 + dib_header_size {
+    let Some(dib_header_end) = dib_header_size.checked_add(14) else {
+        return false;
+    };
+    if pixel_offset < dib_header_end {
         return false;
     }
     if file_size != 0 && pixel_offset >= file_size {
@@ -4346,6 +4349,13 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(negative_width_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             negative_width_b64,
+            "image/bmp"
+        )]));
+        let mut oversized_dib_bmp = BMP_HEADER;
+        oversized_dib_bmp[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
+        let oversized_dib_b64 = base64::engine::general_purpose::STANDARD.encode(oversized_dib_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            oversized_dib_b64,
             "image/bmp"
         )]));
         let mut top_down_bmp = BMP_HEADER;
