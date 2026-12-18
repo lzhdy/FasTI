@@ -875,6 +875,15 @@ impl Ledger {
                     }
                 }
                 Event::User(_) | Event::UserParts { .. } => {
+                    // 主输入、steer 和步骤附加消息都在已打开步骤内入账。没有 step
+                    // 字段的 User/UserParts 借此避免在闭步后被补进旧 turn；早期
+                    // 完全没有 StepStarted 的账本仍按原格式重放。
+                    if step_lifecycle_seen && active_step.is_none() {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "序号 {} 的 User/UserParts 出现在活动步骤之外（active_turn={active_turn:?}）",
+                            record.seq
+                        )));
+                    }
                     user_events.insert(record.seq, &record.event);
                     if let Some(turn) = active_turn {
                         user_turns.insert(record.seq, turn);
@@ -2301,6 +2310,39 @@ mod tests {
             assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
             assert!(error.to_string().contains(name), "{error}");
             assert!(error.to_string().contains("活动步骤"), "{error}");
+        }
+    }
+
+    #[test]
+    fn user_entries_cannot_be_appended_outside_an_active_step() {
+        use crate::inbox_flow::FlowError;
+
+        let cases = [
+            Event::User("迟到文本".into()),
+            Event::UserParts {
+                text: "迟到图片输入".into(),
+                images: vec![ImagePart::new("QUJD", "image/png")],
+            },
+        ];
+        for close_turn in [false, true] {
+            for event in cases.clone() {
+                let mut ledger = Ledger::default();
+                ledger.append(Event::TurnStarted { turn: 1 });
+                ledger.append(Event::StepStarted { turn: 1, step: 1 });
+                ledger.append(Event::StepEnded { turn: 1, step: 1 });
+                if close_turn {
+                    ledger.append(Event::TurnEnded {
+                        turn: 1,
+                        reason: TurnEnd::Completed,
+                    });
+                }
+                ledger.append(event);
+
+                let error = ledger.inbox_flow().unwrap_err();
+                assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+                assert!(error.to_string().contains("User/UserParts"), "{error}");
+                assert!(error.to_string().contains("活动步骤之外"), "{error}");
+            }
         }
     }
 
