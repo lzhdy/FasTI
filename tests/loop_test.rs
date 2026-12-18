@@ -4480,3 +4480,96 @@ async fn steer_claimed_before_compaction_retry_is_returned_when_late_admission_b
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// 在指定 steer 的 Claimed 已落账、StepOpened 尚未写入时触发取消。
+struct CancelOnLateSteerClaim {
+    cancel: CancelToken,
+    fired: bool,
+}
+
+impl fasthi_loop::ports::LoopSink for CancelOnLateSteerClaim {
+    fn on_inbox_changed(
+        &mut self,
+        flow: &fasthi_loop::inbox_flow::InboxFlow,
+        _changed_ids: &[u64],
+    ) {
+        if self.fired {
+            return;
+        }
+        let claimed = flow.submissions.values().any(|submission| {
+            submission.request_id == "s1"
+                && matches!(
+                    submission.status,
+                    fasthi_loop::inbox_flow::FlowStatus::Claimed { opened: false }
+                )
+        });
+        if claimed {
+            self.fired = true;
+            self.cancel.cancel();
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_steer_claimed_then_cancelled_before_open_is_returned_to_queue() {
+    use fasthi_loop::inbox_flow::FlowStatus;
+    use fasthi_loop::store::SettleOutcome;
+
+    let path = temp_journal("steer-retry-cancelled");
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "压缩期取消插话",
+        "s1",
+        vec![
+            Err(ModelError::new(ErrorCode::ContextTooLong, "context length")),
+            Ok(final_reply("取消后不应发起重试")),
+        ],
+    );
+    let forced = Rc::new(Cell::new(0u32));
+    let cancel = CancelToken::default();
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .cancel_token(cancel.clone())
+        .loop_sink(Box::new(CancelOnLateSteerClaim {
+            cancel,
+            fired: false,
+        }))
+        .compactor(Box::new(OverflowCompactor {
+            forced: forced.clone(),
+        }))
+        .sleeper(Box::new(NoSleep))
+        .steer_bus(handle)
+        .journal(path.clone(), "steer-retry-cancelled")
+        .unwrap();
+
+    let main_id = agent
+        .enqueue(Turn::new("主任务").request_id("main"))
+        .unwrap();
+    let outcome = agent.run_pending().await;
+    assert!(
+        matches!(outcome, RunOutcome::Aborted { .. }),
+        "晚到认领后取消应结束本轮，实际 {outcome:?}"
+    );
+    assert_eq!(model.calls(), 1, "取消后不得发起压缩重试");
+    assert_eq!(forced.get(), 1);
+
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(matches!(
+        flow.submissions[&main_id].status,
+        FlowStatus::Settled(SettleOutcome::Unanswered { ref reason }) if reason == "aborted"
+    ));
+    let steer_id = flow.id_for_request("s1").unwrap();
+    assert!(
+        matches!(flow.submissions[&steer_id].status, FlowStatus::Queued),
+        "新认领但未开步的 steer 应退回 Queued，实际 {:?}",
+        flow.submissions[&steer_id].status
+    );
+    assert_eq!(
+        ledger_user_texts(&agent),
+        vec!["主任务".to_string()],
+        "退回的 steer 不得写 User 或进入重试请求"
+    );
+    assert!(agent.withdraw_queued("s1").unwrap());
+
+    let _ = std::fs::remove_file(&path);
+}
