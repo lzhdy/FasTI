@@ -286,7 +286,15 @@ impl LoopSink for HostStatusSink {
                     | FlowStatus::Settled(SettleOutcome::Unanswered { .. })
             );
             if publish {
-                table.insert(sub.request_id.clone(), submission_json(sub, None));
+                let known_turn = sub.turn.or_else(|| {
+                    replay_table
+                        .get(&sub.request_id)
+                        .map(|snapshot| snapshot.turn)
+                });
+                table.insert(
+                    sub.request_id.clone(),
+                    submission_json_with_turn(sub, None, known_turn),
+                );
             }
         }
         self.notify_changes();
@@ -2948,7 +2956,11 @@ fn publish_submission(
     } else {
         None
     };
-    table.insert(sub.request_id.clone(), submission_json(sub, result));
+    let turn = sub.turn.or_else(|| history.map(|history| history.turn));
+    table.insert(
+        sub.request_id.clone(),
+        submission_json_with_turn(sub, result, turn),
+    );
     // events 与最终 result 不同：中止 / 失败轮也可重放已落账的部分工具链路，
     // 便于工作三屏排查；尚未关联 entry_seq 的提交继续沿用上一次空快照。
     if let Some(history) = history {
@@ -3145,7 +3157,11 @@ fn input_preview(text: &str) -> (String, bool) {
     (preview, truncated)
 }
 
-fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
+fn submission_json_with_turn(
+    sub: &FlowSubmission,
+    result: Option<&str>,
+    turn: Option<u64>,
+) -> String {
     let (status, detail) = match &sub.status {
         FlowStatus::Queued => ("queued", None),
         FlowStatus::Claimed { opened: false } => ("claimed", None),
@@ -3164,7 +3180,7 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
         "status": status,
         "detail": detail,
         "entry_seq": sub.entry_seq,
-        "turn": sub.turn,
+        "turn": turn,
         "created_ts_ms": sub.created_ts_ms,
         "result": result,
         "source": source_name(draft.source),
@@ -3480,7 +3496,7 @@ mod tests {
         ));
         sub.created_ts_ms = Some(1_700_000_000_123);
 
-        let body = submission_json(&sub, None);
+        let body = submission_json_with_turn(&sub, None, sub.turn);
         let published: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(published["created_ts_ms"].as_u64(), Some(1_700_000_000_123));
         let expected = format!("{exact}…");
@@ -3489,6 +3505,87 @@ mod tests {
         assert_eq!(published["image_count"], 1);
         assert!(!body.contains(&long));
         assert!(!body.contains("image-base64-must-not-be-listed"));
+    }
+
+    #[test]
+    fn legacy_submission_turn_is_inferred_from_linked_user_history() {
+        let unique = format!(
+            "fasti-legacy-turn-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("journal.jsonl");
+        let mut lock_path = journal.clone().into_os_string();
+        lock_path.push(".lock");
+
+        {
+            let mut agent = Agent::new(Box::new(UnusedModel))
+                .journal(&journal, "legacy-writer")
+                .unwrap();
+            agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: NewSubmission::user_text_for_submission(1, "legacy-rid", "旧输入"),
+            }));
+            agent
+                .ledger
+                .append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+            agent.ledger.append(Event::TurnStarted { turn: 7 });
+            agent.ledger.append(Event::StepStarted { turn: 7, step: 1 });
+            agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            let user_seq = agent.ledger.append(Event::User("旧输入".into()));
+            agent.ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+                id: 1,
+                entry_seq: user_seq,
+                turn: None,
+            }));
+            agent.ledger.append(Event::StepEnded { turn: 7, step: 1 });
+            agent.ledger.append(Event::TurnEnded {
+                turn: 7,
+                reason: crate::types::TurnEnd::Interrupted,
+            });
+            agent.ledger.append(Event::Inbox(InboxEvent::Settled {
+                id: 1,
+                outcome: SettleOutcome::Unanswered {
+                    reason: "interrupted".into(),
+                },
+                entry_seq: Some(user_seq),
+            }));
+        }
+
+        let agent = Agent::new(Box::new(UnusedModel))
+            .journal(&journal, "legacy-recovery")
+            .unwrap();
+        let flow = agent.ledger.inbox_flow().unwrap();
+        let state = StateTable::default();
+        let replays = ReplayTable::default();
+        publish_flow(&state, &replays, &flow, &agent);
+
+        let table = state.lock().unwrap();
+        let status: serde_json::Value =
+            serde_json::from_str(table.get("legacy-rid").unwrap()).unwrap();
+        assert_eq!(status["turn"], 7, "旧提交应从关联 User 推断所属轮次");
+
+        let page = list_submissions_json(
+            &table,
+            SubmissionsQuery {
+                after_id: None,
+                limit: 100,
+                turn: Some(7),
+            },
+        );
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        let submissions = page["submissions"].as_array().unwrap();
+        assert_eq!(submissions.len(), 1, "{page}");
+        assert_eq!(submissions[0]["request_id"], "legacy-rid");
+
+        let _ = std::fs::remove_file(&journal);
+        let _ = std::fs::remove_file(lock_path);
+        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]
