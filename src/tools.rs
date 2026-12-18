@@ -194,6 +194,9 @@ fn run_read_file(
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "缺少字符串参数 path".to_string())?;
+    if path.trim().is_empty() {
+        return Err("path 不能为空".into());
+    }
     let offset = positive_u64_param(&params, "offset")?;
     let limit = positive_u64_param(&params, "limit")?;
     let ranged = offset.is_some() || limit.is_some();
@@ -474,6 +477,19 @@ mod tests {
         let error = ReadFile.run(arguments, &tool_ctx()).unwrap_err();
         assert!(error.contains("重复"), "{error}");
         assert!(!error.contains("无法访问"), "必须先拒绝歧义参数：{error}");
+    }
+
+    #[test]
+    fn read_file_rejects_blank_path_before_file_access() {
+        for path in ["", "   "] {
+            let arguments = serde_json::json!({"path": path}).to_string();
+            let error = ReadFile.run(&arguments, &tool_ctx()).unwrap_err();
+            assert!(error.contains("path 不能为空"), "{error}");
+            assert!(
+                !error.contains("无法访问"),
+                "空白路径不应进入文件系统：{error}"
+            );
+        }
     }
 
     #[test]
