@@ -106,6 +106,10 @@ pub fn interactions_blocks(text: &str, images: &[ImagePart]) -> Vec<Value> {
 /// Bedrock Converse 支持的图片格式枚举（pi `createImageBlock`）。
 fn bedrock_format(mime_type: &str) -> Option<&'static str> {
     let subtype = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
         .rsplit('/')
         .next()
         .unwrap_or("")
@@ -237,6 +241,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("image/bmp"));
+
+        let parameterized =
+            bedrock_blocks("", &[ImagePart::new("AA", "image/jpeg; charset=binary")]);
+        assert_eq!(parameterized[0]["image"]["format"], "jpeg");
     }
 
     #[test]
