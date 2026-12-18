@@ -11,10 +11,13 @@ use crate::types::ToolOutput;
 
 /// 单次读入的最大字节数，避免误读超大文件把上下文撑爆（1 MiB）。
 const MAX_READ_BYTES: u64 = 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 8 * 1024;
 
-/// 读取一个 UTF-8 文本文件的全文。
+/// 读取一个 UTF-8 文本文件，可按 1 起始的行号分页。
 ///
-/// 参数：`{"path": "<文件路径>"}`。文件不存在、过大或不是普通文件时返回错误结果，
+/// 参数：`{"path": "<文件路径>", "offset"?: 1, "limit"?: 100}`。未指定分页参数时
+/// 保持整文件读取与 1 MiB 上限；指定任一分页参数后允许读取更大的文件，但选中的
+/// 原始文本仍不得超过 1 MiB。文件不存在、不是普通文件或参数非法时返回错误结果，
 /// 由内核作为 `is_error` 工具消息回灌给模型自行修正，而不是炸掉循环。
 pub struct ReadFile;
 
@@ -24,11 +27,11 @@ impl Tool for ReadFile {
     }
 
     fn description(&self) -> &str {
-        "读取本地文本文件全文（UTF-8）。参数 path 为文件路径。"
+        "读取本地 UTF-8 文本文件。参数 path 为文件路径；offset 为从 1 开始的行号，limit 为最多读取行数，大文件可据此分页。"
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"path":{"type":"string","description":"要读取的文件路径"}},"required":["path"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"要读取的文件路径"},"offset":{"type":"integer","minimum":1,"description":"起始行号，从 1 开始"},"limit":{"type":"integer","minimum":1,"description":"最多读取的行数"}},"required":["path"],"additionalProperties":false}"#
     }
 
     fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
@@ -38,21 +41,39 @@ impl Tool for ReadFile {
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "缺少字符串参数 path".to_string())?;
+        let offset = positive_u64_param(&params, "offset")?;
+        let limit = positive_u64_param(&params, "limit")?;
+        let ranged = offset.is_some() || limit.is_some();
 
         let metadata = std::fs::metadata(path).map_err(|e| format!("无法访问 {path}：{e}"))?;
         if !metadata.is_file() {
             return Err(format!("{path} 不是普通文件"));
         }
-        if metadata.len() > MAX_READ_BYTES {
+        if !ranged && metadata.len() > MAX_READ_BYTES {
             return Err(format!(
-                "{path} 大小 {} 字节，超过单次读取上限 {MAX_READ_BYTES} 字节",
+                "{path} 大小 {} 字节，超过单次读取上限 {MAX_READ_BYTES} 字节；可用 offset/limit 按行读取",
                 metadata.len()
             ));
         }
 
         let file = std::fs::File::open(path).map_err(|e| format!("读取失败 {path}：{e}"))?;
-        read_bounded_utf8(file, path)
+        if ranged {
+            read_lines_bounded(file, path, offset.unwrap_or(1), limit)
+        } else {
+            read_bounded_utf8(file, path)
+        }
     }
+}
+
+fn positive_u64_param(params: &serde_json::Value, name: &str) -> Result<Option<u64>, String> {
+    let Some(value) = params.get(name) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .filter(|number| *number > 0)
+        .map(Some)
+        .ok_or_else(|| format!("{name} 必须是正整数"))
 }
 
 /// 以实际读到的字节为准执行上限，而不是只相信 `metadata.len()`：
@@ -73,12 +94,112 @@ fn read_bounded_utf8(reader: impl Read, path: &str) -> Result<ToolOutput, String
     Ok(ToolOutput::ok(text))
 }
 
+/// 按行选择区间，跳过区间外的内容时不分配整行。换行符保留在输出中；
+/// 因此与全文读取一样，`\r\n` 和文件末尾换行不会被悄悄规范化。
+fn read_lines_bounded(
+    mut reader: impl Read,
+    path: &str,
+    offset: u64,
+    limit: Option<u64>,
+) -> Result<ToolOutput, String> {
+    let start = offset - 1;
+    let end = limit.map_or(u64::MAX, |lines| start.saturating_add(lines));
+    let mut line_index = 0_u64;
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    let mut more = false;
+
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("读取失败 {path}：{e}"))?;
+        if read == 0 {
+            break;
+        }
+
+        let mut line_start = 0;
+        for (index, byte) in buffer[..read].iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            let segment = &buffer[line_start..=index];
+            if line_index >= start && line_index < end {
+                if output.len() as u64 + segment.len() as u64 > MAX_READ_BYTES {
+                    return Err(format!(
+                        "{path} 选中的内容超过单次读取上限 {MAX_READ_BYTES} 字节；请减小 limit 或增大 offset"
+                    ));
+                }
+                output.extend_from_slice(segment);
+            }
+            line_index = line_index.saturating_add(1);
+            line_start = index + 1;
+
+            // 第 end-1 行已以换行结束，后面至少还有 pi 所定义的末尾空行或下一行。
+            if limit.is_some() && line_index >= end {
+                more = true;
+                break;
+            }
+        }
+
+        if more {
+            break;
+        }
+        if line_start < read && line_index >= start && line_index < end {
+            let segment = &buffer[line_start..read];
+            if output.len() as u64 + segment.len() as u64 > MAX_READ_BYTES {
+                return Err(format!(
+                    "{path} 选中的内容超过单次读取上限 {MAX_READ_BYTES} 字节；请减小 limit 或增大 offset"
+                ));
+            }
+            output.extend_from_slice(segment);
+        }
+    }
+
+    if !more && start > line_index {
+        return Err(format!(
+            "offset {offset} 超出文件末尾（共 {} 行）",
+            line_index.saturating_add(1)
+        ));
+    }
+
+    let mut text = String::from_utf8(output)
+        .map_err(|e| format!("读取失败 {path}：选中的内容不是合法 UTF-8：{e}"))?;
+    if more {
+        let next_offset = offset.saturating_add(limit.unwrap_or(0));
+        text.push_str(&format!(
+            "\n[还有更多行；使用 offset={next_offset} 继续读取。]"
+        ));
+    }
+    Ok(ToolOutput::ok(text))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::io::{self, Cursor};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     use super::*;
+
+    static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_text_file(contents: &[u8]) -> PathBuf {
+        let seq = NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("fasti-read-file-{}-{seq}.txt", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn tool_ctx() -> ToolCtx {
+        ToolCtx::new(
+            "test-call".into(),
+            Default::default(),
+            Arc::new(|_progress| {}),
+        )
+    }
 
     struct CountingReader<'a> {
         inner: Cursor<Vec<u8>>,
@@ -109,5 +230,71 @@ mod tests {
         let error = read_bounded_utf8(reader, "growing.txt").unwrap_err();
         assert!(error.contains("实际内容超过"), "{error}");
         assert_eq!(delivered.get(), MAX_READ_BYTES as usize + 1);
+    }
+
+    #[test]
+    fn read_file_paginates_a_large_file_by_one_based_line_offset() {
+        let contents = (1..=100_000)
+            .map(|line| format!("line-{line:06}\n"))
+            .collect::<String>();
+        assert!(contents.len() as u64 > MAX_READ_BYTES);
+        let path = temp_text_file(contents.as_bytes());
+        let arguments = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "offset": 2,
+            "limit": 2
+        })
+        .to_string();
+
+        let output = ReadFile.run(&arguments, &tool_ctx()).unwrap();
+        assert!(
+            output.content.starts_with("line-000002\nline-000003\n"),
+            "{}",
+            output.content
+        );
+        assert!(!output.content.contains("line-000001"));
+        assert!(!output.content.contains("line-000004"));
+        assert!(output.content.contains("offset=4"), "{}", output.content);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn line_selection_handles_eof_and_positive_integer_arguments() {
+        let output = read_lines_bounded(Cursor::new("a\nb"), "lines.txt", 2, None).unwrap();
+        assert_eq!(output.content, "b");
+
+        // 与 pi 的 split("\n") 计数一致：末尾换行后还有一个可定位的空行。
+        let output = read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 3, Some(1)).unwrap();
+        assert_eq!(output.content, "");
+        let error = read_lines_bounded(Cursor::new("a\nb\n"), "lines.txt", 4, None).unwrap_err();
+        assert!(
+            error.contains("offset 4 超出文件末尾（共 3 行）"),
+            "{error}"
+        );
+
+        let params = serde_json::json!({"offset": 0, "limit": -1});
+        assert!(positive_u64_param(&params, "offset").is_err());
+        assert!(positive_u64_param(&params, "limit").is_err());
+        let params = serde_json::json!({"offset": "2", "limit": 1.5});
+        assert!(positive_u64_param(&params, "offset").is_err());
+        assert!(positive_u64_param(&params, "limit").is_err());
+        let params = serde_json::json!({"offset": 2});
+        assert_eq!(positive_u64_param(&params, "offset").unwrap(), Some(2));
+        assert_eq!(positive_u64_param(&params, "limit").unwrap(), None);
+    }
+
+    #[test]
+    fn line_byte_limit_applies_only_to_selected_content() {
+        let mut contents = vec![b'x'; MAX_READ_BYTES as usize + 1];
+        contents.extend_from_slice(b"\nsecond");
+
+        let skipped = read_lines_bounded(Cursor::new(contents.clone()), "lines.txt", 2, None)
+            .expect("跳过的超长首行不进入输出上限");
+        assert_eq!(skipped.content, "second");
+
+        let selected = read_lines_bounded(Cursor::new(contents), "lines.txt", 1, Some(1))
+            .expect_err("选中的超长行必须失败");
+        assert!(selected.contains("选中的内容超过"), "{selected}");
     }
 }
