@@ -1078,17 +1078,15 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
         if image.data_b64.is_empty() || image.mime_type.trim().is_empty() {
             return false;
         }
-        let mime_base = image
+        let (base, parameters) = image
             .mime_type
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+            .split_once(';')
+            .unwrap_or((&image.mime_type, ""));
+        let mime_base = base.trim().to_ascii_lowercase();
         let Some(("image", subtype)) = mime_base.split_once('/') else {
             return false;
         };
-        if !is_http_token(subtype) {
+        if !is_http_token(subtype) || !valid_mime_parameters(parameters) {
             return false;
         }
         let Ok(bytes) = STANDARD
@@ -1218,6 +1216,59 @@ fn is_http_token(value: &str) -> bool {
                         | b'~'
                 )
         })
+}
+
+fn valid_mime_quoted_parameter(inner: &str) -> bool {
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80 {
+            continue;
+        }
+        return false;
+    }
+    !escaped
+}
+
+/// RFC 9110：参数名为 token；参数值为 token 或合法 quoted-string。这里只做语法校验，
+/// 不解码 quoted-string，也不解释参数语义。
+fn valid_mime_parameters(parameters: &str) -> bool {
+    if parameters.is_empty() {
+        return true;
+    }
+    for part in parameters.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = part.split_once('=') else {
+            return false;
+        };
+        if !is_http_token(name.trim_start()) {
+            return false;
+        }
+        if value.is_empty() {
+            return false;
+        }
+        if let Some(quoted) = value.strip_prefix('"') {
+            if quoted.len() < 2 || !quoted.ends_with('"') {
+                return false;
+            }
+            if !valid_mime_quoted_parameter(&quoted[..quoted.len() - 1]) {
+                return false;
+            }
+        } else if !is_http_token(value) {
+            return false;
+        }
+    }
+    true
 }
 
 /// RFC 9110 §5.5：field-value 只允许 SP / HTAB、VCHAR 与 obs-text。
@@ -3782,6 +3833,23 @@ mod tests {
         for mime in ["image/png space", "image/a,b", "image/é"] {
             assert!(!normalize_http_images(&mut [ImagePart::new("YQ==", mime)]));
         }
+        for mime in [
+            "image/svg+xml; charset",
+            "image/svg+xml; =basic",
+            "image/svg+xml; charset=basic space",
+            "image/svg+xml; charset=",
+            "image/svg+xml; name=\"unterminated",
+        ] {
+            assert!(!normalize_http_images(&mut [ImagePart::new("YQ==", mime)]));
+        }
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            "YQ==",
+            "image/svg+xml; profile=basic"
+        )]));
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            "iVBORw0KGgo=",
+            "image/png; name=\"photo.jpg\""
+        )]));
         for mime in ["", "   "] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
         }
