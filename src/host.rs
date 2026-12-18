@@ -3150,6 +3150,7 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
         "status": status,
         "detail": detail,
         "entry_seq": sub.entry_seq,
+        "turn": sub.turn,
         "created_ts_ms": sub.created_ts_ms,
         "result": result,
         "source": source_name(draft.source),

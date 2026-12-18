@@ -1007,7 +1007,7 @@ impl Agent {
     /// 带 `flow_id`（外部 turn / steer 提交）时，把 User 事件与 `EntryLinked` 合并为
     /// 同一持久批次（一次 fsync，对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次
     /// 追加之间、只留下没有 entry_seq 的 User 的窗口；内部派生 step 无提交 id，只写 User。
-    fn record_claimed_input(&mut self, input: UserInput) -> std::io::Result<u64> {
+    fn record_claimed_input(&mut self, turn: u64, input: UserInput) -> std::io::Result<u64> {
         match input.flow_id {
             Some(id) => {
                 let user_seq = self.ledger.next_seq();
@@ -1016,6 +1016,7 @@ impl Agent {
                     Event::Inbox(InboxEvent::EntryLinked {
                         id,
                         entry_seq: user_seq,
+                        turn: Some(turn),
                     }),
                 ])?;
                 debug_assert_eq!(seqs.first().copied(), Some(user_seq));
@@ -1196,11 +1197,11 @@ impl Agent {
                     text: context,
                 })?;
             }
-            self.record_claimed_input(input)?;
+            self.record_claimed_input(turn, input)?;
         }
         for input in step_texts {
             // 外部 steer 带 flow_id，走 User+EntryLinked 同批；内部派生为单条 User。
-            self.record_claimed_input(input)?;
+            self.record_claimed_input(turn, input)?;
         }
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。

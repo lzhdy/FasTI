@@ -3448,7 +3448,7 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
         .records()
         .iter()
         .filter_map(|r| match &r.event {
-            Event::Inbox(InboxEvent::EntryLinked { id, entry_seq }) if *id == sub.id => {
+            Event::Inbox(InboxEvent::EntryLinked { id, entry_seq, .. }) if *id == sub.id => {
                 Some((r.seq, *entry_seq))
             }
             _ => None,
@@ -3771,6 +3771,7 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
         agent.ledger.append(Event::Inbox(InboxEvent::EntryLinked {
             id,
             entry_seq: user_seq,
+            turn: None,
         }));
         old_id = id;
         old_user_seq = user_seq;

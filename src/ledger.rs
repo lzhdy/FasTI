@@ -913,7 +913,7 @@ impl Ledger {
                 }
                 Event::Inbox(event) => {
                     let linked = match event {
-                        InboxEvent::EntryLinked { id, entry_seq } => Some((*id, *entry_seq)),
+                        InboxEvent::EntryLinked { id, entry_seq, .. } => Some((*id, *entry_seq)),
                         InboxEvent::Settled {
                             id,
                             entry_seq: Some(entry_seq),
@@ -930,6 +930,20 @@ impl Ledger {
                                 format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
                             ));
                         };
+                        if let InboxEvent::EntryLinked {
+                            turn: Some(declared_turn),
+                            ..
+                        } = event
+                        {
+                            if Some(*declared_turn) != active_turn {
+                                return Err(FlowError::Invalid(
+                                    id,
+                                    format!(
+                                        "EntryLinked 声明 turn {declared_turn}，但活动 turn 为 {active_turn:?}"
+                                    ),
+                                ));
+                            }
+                        }
                         if matches!(event, InboxEvent::EntryLinked { .. }) {
                             let user_turn = user_turns.get(&entry_seq);
                             if user_turn != active_turn.as_ref() {
@@ -2075,6 +2089,7 @@ mod tests {
                 ledger.append(Event::Inbox(InboxEvent::EntryLinked {
                     id: 1,
                     entry_seq: 999,
+                    turn: None,
                 }));
             }
 
@@ -2110,6 +2125,7 @@ mod tests {
             ledger.append(Event::Inbox(InboxEvent::EntryLinked {
                 id,
                 entry_seq: user_seq,
+                turn: None,
             }));
         }
 
@@ -2160,6 +2176,7 @@ mod tests {
                 ledger.append(Event::Inbox(InboxEvent::EntryLinked {
                     id: 1,
                     entry_seq: user_seq,
+                    turn: None,
                 }));
 
                 let result = ledger.inbox_flow();
@@ -2172,6 +2189,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn entry_link_declared_turn_must_match_active_turn() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        let mut ledger = Ledger::default();
+        ledger.append(Event::Inbox(InboxEvent::Submitted {
+            id: 1,
+            draft: NewSubmission::user_text("request-a", "第一条"),
+        }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        let user_seq = ledger.append(Event::User("第一条".into()));
+        ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+            id: 1,
+            entry_seq: user_seq,
+            turn: Some(2),
+        }));
+
+        let error = ledger.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+        assert!(error.to_string().contains("声明 turn 2"), "{error}");
     }
 
     #[test]
@@ -2197,6 +2239,7 @@ mod tests {
         ledger.append(Event::Inbox(InboxEvent::EntryLinked {
             id: 1,
             entry_seq: old_user_seq,
+            turn: None,
         }));
 
         let error = ledger.inbox_flow().unwrap_err();
@@ -2722,6 +2765,7 @@ mod tests {
             ledger.append(Event::Inbox(InboxEvent::EntryLinked {
                 id,
                 entry_seq: user_seq,
+                turn: None,
             }));
             // 故意不写 Settled：模拟 User 与关联已 fsync、结算前进程崩溃。
         }

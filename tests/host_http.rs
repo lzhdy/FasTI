@@ -1360,6 +1360,8 @@ async fn same_turn_steer_shares_event_log_with_main_submission() {
             assert_eq!(steer["audience"]["persona"], "p1");
             assert_eq!(steer["result"], "tool done");
             assert_ne!(main["entry_seq"], steer["entry_seq"]);
+            assert!(main["turn"].as_u64().is_some_and(|turn| turn > 0));
+            assert_eq!(main["turn"], steer["turn"]);
             assert_eq!(calls.get(), 2);
 
             let mut pages = Vec::new();
@@ -1376,6 +1378,7 @@ async fn same_turn_steer_shares_event_log_with_main_submission() {
                 pages.push(page);
             }
             assert_eq!(pages[0]["turn"], pages[1]["turn"], "steer 应与主输入同轮");
+            assert_eq!(pages[0]["turn"], main["turn"]);
             assert_eq!(pages[0]["events"], pages[1]["events"]);
             let user_texts: Vec<_> = pages[0]["events"]
                 .as_array()

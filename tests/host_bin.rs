@@ -738,6 +738,8 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
         .as_u64()
         .expect("已持久化提交应返回创建时间");
     assert!(created_ts_ms > 0);
+    let turn = live["turn"].as_u64().expect("已关联提交应返回所属 turn");
+    assert!(turn > 0);
 
     // 已完成并 fsync 的 turn 后终止进程，再用同一 JSONL 启动全新进程。
     host.stop();
@@ -759,6 +761,7 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
     assert_eq!(restored["result"], "restart-ok");
     assert_eq!(restored["audience"], "all");
     assert_eq!(restored["created_ts_ms"].as_u64(), Some(created_ts_ms));
+    assert_eq!(restored["turn"].as_u64(), Some(turn));
 
     let (status, events) = request_json(
         second_port,

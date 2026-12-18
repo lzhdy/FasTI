@@ -31,7 +31,12 @@ pub enum InboxEvent {
     ReturnClaimed,
     /// 首条用户条目已写入对话账本，立即关联其序号（不必等到结算）。
     /// 对齐 pi：输入入账拿到 `entry.id` 后，placed 提交即挂上该关联。
-    EntryLinked { id: u64, entry_seq: u64 },
+    EntryLinked {
+        id: u64,
+        entry_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
+    },
     /// 认领提交结算，并可关联入账的用户条目序号。
     Settled {
         id: u64,
@@ -67,6 +72,9 @@ pub struct FlowSubmission {
     /// 首次 `Submitted` 所在账本记录的墙钟毫秒；纯事件内存 fold 没有信封时间。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_ts_ms: Option<u64>,
+    /// 首次 EntryLinked 声明的所属轮次；旧记录或缺关联时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 /// 折叠得到的收件箱当前态。
@@ -164,7 +172,11 @@ impl InboxFlow {
             InboxEvent::Claimed { ids } => self.claim(ids),
             InboxEvent::StepOpened => self.open_step(),
             InboxEvent::ReturnClaimed => self.return_claimed(),
-            InboxEvent::EntryLinked { id, entry_seq } => self.link_entry(*id, *entry_seq),
+            InboxEvent::EntryLinked {
+                id,
+                entry_seq,
+                turn,
+            } => self.link_entry(*id, *entry_seq, *turn),
             InboxEvent::Settled {
                 id,
                 outcome,
@@ -219,6 +231,7 @@ impl InboxFlow {
                 status: FlowStatus::Queued,
                 entry_seq: None,
                 created_ts_ms,
+                turn: None,
             },
         );
         Ok(())
@@ -324,7 +337,7 @@ impl InboxFlow {
 
     /// 首条用户条目入账后立即关联账本序号。只允许在开步后调用：
     /// 未开步认领的不变量是“User 尚未入账”，提前关联会破坏该恢复假设。
-    fn link_entry(&mut self, id: u64, entry_seq: u64) -> Result<(), FlowError> {
+    fn link_entry(&mut self, id: u64, entry_seq: u64, turn: Option<u64>) -> Result<(), FlowError> {
         let sub = self
             .submissions
             .get_mut(&id)
@@ -348,8 +361,20 @@ impl InboxFlow {
                     format!("入账序号冲突：已关联 {existing}，又收到 {entry_seq}"),
                 ));
             }
-        } else {
+        }
+        if let (Some(existing), Some(declared)) = (sub.turn, turn) {
+            if existing != declared {
+                return Err(FlowError::Invalid(
+                    id,
+                    format!("所属 turn 冲突：已关联 {existing}，又收到 {declared}"),
+                ));
+            }
+        }
+        if sub.entry_seq.is_none() {
             sub.entry_seq = Some(entry_seq);
+        }
+        if sub.turn.is_none() {
+            sub.turn = turn;
         }
         Ok(())
     }
@@ -718,14 +743,16 @@ mod tests {
         assert!(flow
             .apply(&InboxEvent::EntryLinked {
                 id: 1,
-                entry_seq: 5
+                entry_seq: 5,
+                turn: Some(1)
             })
             .is_err());
         flow.apply(&InboxEvent::Claimed { ids: vec![1] }).unwrap();
         assert!(flow
             .apply(&InboxEvent::EntryLinked {
                 id: 1,
-                entry_seq: 5
+                entry_seq: 5,
+                turn: Some(1)
             })
             .is_err());
 
@@ -733,20 +760,31 @@ mod tests {
         flow.apply(&InboxEvent::EntryLinked {
             id: 1,
             entry_seq: 5,
+            turn: Some(1),
         })
         .unwrap();
         assert_eq!(flow.submissions[&1].entry_seq, Some(5));
+        assert_eq!(flow.submissions[&1].turn, Some(1));
+        assert!(flow
+            .apply(&InboxEvent::EntryLinked {
+                id: 1,
+                entry_seq: 5,
+                turn: Some(2),
+            })
+            .is_err());
 
         // 相同序号重放幂等；不同序号冲突 fail-closed。
         flow.apply(&InboxEvent::EntryLinked {
             id: 1,
             entry_seq: 5,
+            turn: Some(1),
         })
         .unwrap();
         assert!(flow
             .apply(&InboxEvent::EntryLinked {
                 id: 1,
-                entry_seq: 6
+                entry_seq: 6,
+                turn: Some(1)
             })
             .is_err());
 
@@ -767,6 +805,7 @@ mod tests {
             .apply(&InboxEvent::EntryLinked {
                 id: 2,
                 entry_seq: 7,
+                turn: Some(1),
             })
             .unwrap();
         assert!(flow2
