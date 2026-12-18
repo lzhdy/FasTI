@@ -20,7 +20,8 @@
 //! 工具调用流与工具执行进度。
 //!
 //! 路由：`GET|HEAD /v1/ready`（仅供就绪探针查看存储写能力）、
-//! `POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
+//! `POST /v1/turns`（提交 / steer）、`GET|HEAD /v1/submissions`（已落账提交的有界状态索引，
+//! 支持 `after_id` / `limit`）、`GET|HEAD /v1/submissions/:request_id`（状态快照）、
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
@@ -1576,6 +1577,36 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         return respond_json(head_request, &mut sock, status, reason, body).await;
     }
 
+    if path == "/v1/submissions" {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        let query = match SubmissionsQuery::parse(raw_query) {
+            Ok(query) => query,
+            Err(message) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&message),
+                )
+                .await;
+            }
+        };
+        let body = {
+            let state = handle.state.lock().expect("宿主状态锁中毒");
+            list_submissions_json(&state, query)
+        };
+        return respond_json(head_request, &mut sock, 200, "OK", &body).await;
+    }
+
     if let Some(rest) = path.strip_prefix("/v1/submissions/") {
         let stream_path = rest
             .strip_suffix("/stream")
@@ -1867,6 +1898,39 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     respond_json(head_request, &mut sock, 202, "Accepted", &payload).await
 }
 
+/// 从已发布状态表生成提交索引。只纳入已分配内部提交 id 的记录；POST 刚接收、
+/// 尚未落账的 accepted 快照没有稳定 id，混入会在落账换号后造成漏页 / 重复。
+/// 列表不返回完整 result，避免一页状态索引被长回复放大；正文仍走单 rid 详情 / events。
+fn list_submissions_json(state: &HashMap<String, String>, query: SubmissionsQuery) -> String {
+    let mut items = Vec::new();
+    for body in state.values() {
+        let mut value =
+            serde_json::from_str::<serde_json::Value>(body).expect("宿主提交状态必须是合法 JSON");
+        let Some(id) = value.get("id").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        if query.after_id.is_some_and(|after| id <= after) {
+            continue;
+        }
+        value
+            .as_object_mut()
+            .expect("提交状态必须是 JSON 对象")
+            .remove("result");
+        items.push((id, value));
+    }
+    items.sort_unstable_by_key(|(id, _)| *id);
+    let has_more = items.len() > query.limit;
+    items.truncate(query.limit);
+    let next_after_id = items.last().map(|(id, _)| *id).or(query.after_id);
+    let submissions: Vec<serde_json::Value> = items.into_iter().map(|(_, value)| value).collect();
+    serde_json::json!({
+        "submissions": submissions,
+        "next_after_id": next_after_id,
+        "has_more": has_more,
+    })
+    .to_string()
+}
+
 async fn get_submission(
     sock: &mut TcpStream,
     handle: &HostHandle,
@@ -1903,55 +1967,79 @@ struct EventsQuery {
     limit: usize,
 }
 
+#[derive(Clone, Copy)]
+struct SubmissionsQuery {
+    after_id: Option<u64>,
+    limit: usize,
+}
+
+impl SubmissionsQuery {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let (after_id, limit) = parse_cursor_limit(raw, "after_id", "提交 id", 100, 1000)?;
+        Ok(Self { after_id, limit })
+    }
+}
+
+/// 解析单游标与 limit。未知参数沿用 events 端点的兼容策略忽略；已知参数必须
+/// 使用 key=value、不可重复，值经 form-urlencoded 解码后再按 u64 / usize 解析。
+fn parse_cursor_limit(
+    raw: &str,
+    cursor_key: &str,
+    cursor_description: &str,
+    default_limit: usize,
+    max_limit: usize,
+) -> Result<(Option<u64>, usize), String> {
+    let mut after = None;
+    let mut limit = None;
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_key, raw_value) = match pair.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (pair, None),
+        };
+        // 查询采用 WHATWG form-urlencoded 的 + / percent 解码；无法形成 UTF-8
+        // 的未知键按未知参数忽略，已知键的非法值在下面返回 400。
+        let Ok(key) = decode_form_component(raw_key) else {
+            continue;
+        };
+        let Some(value) = raw_value else {
+            if key == cursor_key || key == "limit" {
+                return Err(format!("{key} 必须使用 key=value 形式"));
+            }
+            continue;
+        };
+        if key == cursor_key {
+            if after.is_some() {
+                return Err(format!("{cursor_key} 不能重复"));
+            }
+            let value = decode_form_component(value)
+                .map_err(|_| format!("{cursor_key} 必须是非负{cursor_description}"))?;
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|_| format!("{cursor_key} 必须是非负{cursor_description}"))?;
+            after = Some(parsed);
+            continue;
+        }
+        if key == "limit" {
+            if limit.is_some() {
+                return Err("limit 不能重复".to_string());
+            }
+            let value = decode_form_component(value)
+                .map_err(|_| format!("limit 必须是 1..={max_limit} 的整数"))?;
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| format!("limit 必须是 1..={max_limit} 的整数"))?;
+            if !(1..=max_limit).contains(&parsed) {
+                return Err(format!("limit 必须在 1..={max_limit} 之间"));
+            }
+            limit = Some(parsed);
+        }
+    }
+    Ok((after, limit.unwrap_or(default_limit)))
+}
+
 impl EventsQuery {
     fn parse(raw: &str, last_event_id: Option<&str>) -> Result<Self, String> {
-        let mut after_seq = None;
-        let mut limit = None;
-        for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
-            let (raw_key, raw_value) = match pair.split_once('=') {
-                Some((key, value)) => (key, Some(value)),
-                None => (pair, None),
-            };
-            // 查询采用 WHATWG form-urlencoded 的 + / percent 解码；无法形成 UTF-8
-            // 的未知键按未知参数忽略，已知键的非法值在下面返回 400。
-            let Ok(key) = decode_form_component(raw_key) else {
-                continue;
-            };
-            let Some(value) = raw_value else {
-                if key == "after_seq" || key == "limit" {
-                    return Err(format!("{key} 必须使用 key=value 形式"));
-                }
-                continue;
-            };
-            match key.as_str() {
-                "after_seq" => {
-                    if after_seq.is_some() {
-                        return Err("after_seq 不能重复".to_string());
-                    }
-                    let value = decode_form_component(value)
-                        .map_err(|_| "after_seq 必须是非负账本序号".to_string())?;
-                    let parsed = value
-                        .parse::<u64>()
-                        .map_err(|_| "after_seq 必须是非负账本序号".to_string())?;
-                    after_seq = Some(parsed);
-                }
-                "limit" => {
-                    if limit.is_some() {
-                        return Err("limit 不能重复".to_string());
-                    }
-                    let value = decode_form_component(value)
-                        .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
-                    let parsed = value
-                        .parse::<usize>()
-                        .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
-                    if !(1..=1000).contains(&parsed) {
-                        return Err("limit 必须在 1..=1000 之间".to_string());
-                    }
-                    limit = Some(parsed);
-                }
-                _ => {}
-            }
-        }
+        let (after_seq, limit) = parse_cursor_limit(raw, "after_seq", "账本序号", 200, 1000)?;
         let after_seq = match after_seq {
             Some(seq) => Some(seq),
             None => last_event_id
@@ -1962,10 +2050,7 @@ impl EventsQuery {
                 })
                 .transpose()?,
         };
-        Ok(Self {
-            after_seq,
-            limit: limit.unwrap_or(200),
-        })
+        Ok(Self { after_seq, limit })
     }
 }
 
@@ -2578,6 +2663,7 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
     };
     let draft = &sub.draft;
     serde_json::json!({
+        "id": sub.id,
         "request_id": sub.request_id,
         "status": status,
         "detail": detail,
@@ -2823,6 +2909,23 @@ mod tests {
 
         let reconnect_zero = EventsQuery::parse("", Some("0")).unwrap();
         assert_eq!(seqs(reconnect_zero), vec![1]);
+    }
+
+    #[test]
+    fn submission_index_excludes_unpersisted_accepted() {
+        let mut state = HashMap::new();
+        state.insert("pending".to_string(), accepted_json("pending"));
+        let body = list_submissions_json(
+            &state,
+            SubmissionsQuery {
+                after_id: None,
+                limit: 100,
+            },
+        );
+        let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(page["submissions"].as_array().unwrap().len(), 0);
+        assert!(page["next_after_id"].is_null());
+        assert_eq!(page["has_more"], false);
     }
 
     #[test]

@@ -2186,3 +2186,104 @@ async fn graceful_shutdown_settles_active_turn_and_persists_next_queued_without_
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn submission_index_pages_persisted_ids_and_supports_head_and_validation() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _) = spawn_host().await;
+            let mut ids = Vec::new();
+            for rid in ["index-a", "index-b", "index-c"] {
+                let (status, _) = post_json(
+                    port,
+                    "/v1/turns",
+                    &format!(r#"{{"text":"hello","request_id":"{rid}"}}"#),
+                )
+                .await;
+                assert_eq!(status, 202);
+                let body = wait_status(port, rid, "answered").await;
+                let snapshot: Value = serde_json::from_str(&body).unwrap();
+                ids.push(snapshot["id"].as_u64().unwrap());
+            }
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+
+            let (status, first_body) = get_json(port, "/v1/submissions?limit=2").await;
+            assert_eq!(status, 200);
+            let first: Value = serde_json::from_str(&first_body).unwrap();
+            let first_items = first["submissions"].as_array().unwrap();
+            assert_eq!(first_items.len(), 2);
+            assert_eq!(first_items[0]["id"], ids[0]);
+            assert_eq!(first_items[1]["id"], ids[1]);
+            assert_eq!(first["has_more"], true);
+            assert_eq!(first["next_after_id"], ids[1]);
+            assert!(first_items.iter().all(|item| item.get("result").is_none()));
+
+            let (status, second_body) = get_json(
+                port,
+                &format!("/v1/submissions?after_id={}&limit=2", ids[1]),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let second: Value = serde_json::from_str(&second_body).unwrap();
+            let second_items = second["submissions"].as_array().unwrap();
+            assert_eq!(second_items.len(), 1);
+            assert_eq!(second_items[0]["id"], ids[2]);
+            assert_eq!(second["has_more"], false);
+            assert_eq!(second["next_after_id"], ids[2]);
+
+            let (status, empty_body) = get_json(
+                port,
+                &format!("/v1/submissions?after_id={}", ids[2]),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let empty: Value = serde_json::from_str(&empty_body).unwrap();
+            assert_eq!(empty["submissions"].as_array().unwrap().len(), 0);
+            assert_eq!(empty["has_more"], false);
+            assert_eq!(empty["next_after_id"], ids[2]);
+
+            for target in [
+                "/v1/submissions?after_id=-1",
+                "/v1/submissions?after_id=1.5",
+                "/v1/submissions?after_id",
+                "/v1/submissions?after_id=1&after_id=2",
+                "/v1/submissions?limit=0",
+                "/v1/submissions?limit=1001",
+                "/v1/submissions?limit=1&limit=2",
+            ] {
+                let (status, body) = get_json(port, target).await;
+                assert_eq!(status, 400, "{target} 应返回 400：{body}");
+            }
+
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/submissions?limit=2 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (head_headers, head_body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(head_headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(head_body.is_empty());
+            let content_length = head_headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            assert_eq!(content_length, first_body.len());
+
+            let post = raw_http_request(
+                port,
+                "POST /v1/submissions HTTP/1.1\r\nhost: local\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(post.starts_with("HTTP/1.1 405 "));
+            assert!(
+                post.lines()
+                    .any(|line| line.eq_ignore_ascii_case("allow: GET, HEAD")),
+                "405 应声明 Allow: GET, HEAD"
+            );
+        })
+        .await;
+}
