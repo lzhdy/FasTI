@@ -2150,6 +2150,24 @@ async fn graceful_shutdown_settles_active_turn_and_persists_next_queued_without_
             let (status, _) = post_json(port, "/v1/turns", &next_body).await;
             assert_eq!(status, 202);
 
+            // 排队请求没有终态；它的 SSE 必须在宿主完成停止收尾后 EOF，而不是等到连接超时。
+            let mut queued_sse = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            queued_sse
+                .write_all(
+                    b"GET /v1/submissions/shutdown-next/stream?after_seq=0 HTTP/1.1\r\n\
+                      host: local\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut queued_stream = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                read_sse_until(&mut queued_sse, &mut queued_stream, b"event: status"),
+            )
+            .await
+            .expect("应先收到排队提交的状态帧");
+
             handle.shutdown();
             tokio::time::timeout(Duration::from_secs(5), server)
                 .await
@@ -2159,6 +2177,17 @@ async fn graceful_shutdown_settles_active_turn_and_persists_next_queued_without_
 
             // listener 已随 serve 返回关闭，停止后不能再建立新连接。
             assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+            let mut tail = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), queued_sse.read_to_end(&mut tail))
+                .await
+                .expect("driver_done 后非终态 SSE 应及时 EOF")
+                .expect("读取停止后的 SSE EOF 不应失败");
+            queued_stream.extend_from_slice(&tail);
+            assert!(
+                !String::from_utf8_lossy(&queued_stream).contains("event: done"),
+                "Queued 未被结算，停止 EOF 不得伪造终态 done"
+            );
 
             let ledger = Ledger::open_readonly(&journal).unwrap();
             let flow = ledger.inbox_flow().unwrap();

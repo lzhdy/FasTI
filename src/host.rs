@@ -2517,6 +2517,8 @@ async fn stream_submission_events(
         return Ok(());
     }
     let mut changes = handle.changes.subscribe();
+    let mut driver_done = handle.driver_done.subscribe();
+    let mut driver_finished = *driver_done.borrow();
     let mut deltas = handle.deltas.subscribe();
     let mut tool_progress = handle.tool_progress.subscribe();
     let mut tool_calls = handle.tool_calls.subscribe();
@@ -2624,6 +2626,11 @@ async fn stream_submission_events(
             write_http_frame(sock, &frame).await?;
             break;
         }
+        // 排队 / 未结算请求没有终态，不能等一个不会到来的 done。驱动已完成停止前
+        // 最后一次发布后关闭连接；客户端可按 retry 重连，并用 Last-Event-ID 续读。
+        if driver_finished || *driver_done.borrow() {
+            break;
+        }
 
         let mut discarded = [0u8; 256];
         let mut disconnected = false;
@@ -2631,6 +2638,12 @@ async fn stream_submission_events(
             changed = changes.changed() => {
                 if changed.is_err() {
                     break;
+                }
+                (None, None, None)
+            }
+            done = driver_done.changed() => {
+                if done.is_err() || *driver_done.borrow() {
+                    driver_finished = true;
                 }
                 (None, None, None)
             }
