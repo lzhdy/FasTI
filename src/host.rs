@@ -1306,13 +1306,23 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// 只接受可解码后再按标准编码回写仍逐字相同的 canonical base64。
+fn decode_canonical_base64(data: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let bytes = STANDARD.decode(data).ok()?;
+    if STANDARD.encode(&bytes) == data {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 /// HTTP 入口接受标准 base64；对能识别声明或文件头的常见格式，要求二者一致。
 /// 校验通过后，可识别格式统一写回规范 MIME（小写、去参数、`jpg` 归一为 `jpeg`），
 /// 避免只用于比较的归一化没有进入账本和模型出站请求。未知格式保持原字符串。
 fn normalize_http_images(images: &mut [ImagePart]) -> bool {
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-    use base64::Engine as _;
-
     for image in images {
         if image.data_b64.is_empty() || image.mime_type.trim().is_empty() {
             return false;
@@ -1328,10 +1338,7 @@ fn normalize_http_images(images: &mut [ImagePart]) -> bool {
         if !is_http_token(subtype) || !valid_mime_parameters(parameters) {
             return false;
         }
-        let Ok(bytes) = STANDARD
-            .decode(&image.data_b64)
-            .or_else(|_| STANDARD_NO_PAD.decode(&image.data_b64))
-        else {
+        let Some(bytes) = decode_canonical_base64(&image.data_b64) else {
             return false;
         };
         match (
@@ -4100,13 +4107,13 @@ mod tests {
 
     #[test]
     fn http_image_validation_checks_base64_and_known_magic_bytes() {
-        for data in ["QUJD", "YQ==", "YQ"] {
+        for data in ["QUJD", "YQ=="] {
             assert!(normalize_http_images(&mut [ImagePart::new(
                 data,
                 "image/svg+xml"
             )]));
         }
-        for data in ["", "not base64!", "QU JD", "QUJD\n", "_-8="] {
+        for data in ["", "not base64!", "QU JD", "QUJD\n", "_-8=", "YQ"] {
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 data,
                 "image/png"
