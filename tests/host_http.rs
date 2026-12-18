@@ -362,17 +362,23 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             assert_eq!(status, 202, "body={body}");
             assert!(body.contains("r1"), "响应应回显 request_id：{body}");
             wait_calls(&calls, 1).await;
+            let first = wait_status(port, "r1", "answered").await;
+            assert!(first.contains("\"result\":\"ok\""), "{first}");
 
-            // 相同 request_id 重试：幂等去重，不再次调用模型。
-            let (status, _) = post_json(
+            // 相同 request_id 的已完成重试：直接回放既有状态与结果，不再入队。
+            let (status, body) = post_json(
                 port,
                 "/v1/turns",
                 r#"{"text":"你好（重试）","request_id":"r1"}"#,
             )
             .await;
-            assert_eq!(status, 202);
+            assert_eq!(status, 200, "已知提交应返回当前快照：{body}");
+            let replay: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(replay["request_id"], "r1");
+            assert_eq!(replay["status"], "answered");
+            assert_eq!(replay["result"], "ok");
 
-            // 用一个新 request_id 作为驱动同步点：它被处理时，更早的重复 r1 必已 flush 去重。
+            // 用一个新 request_id 作为驱动同步点，确认重复 r1 没有产生第二次模型调用。
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
@@ -381,6 +387,7 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
             .await;
             assert_eq!(status, 202, "body={body}");
             wait_calls(&calls, 2).await;
+            wait_status(port, "r2", "answered").await;
 
             assert_eq!(calls.get(), 2, "重复 request_id 不得触发额外模型调用");
         })
@@ -972,10 +979,11 @@ async fn get_submission_reports_progress_and_unknown_is_404() {
                 "{answered}"
             );
 
-            // 完成后重复 POST 同一 rid：幂等不重跑，GET 状态不得回退为 accepted。
-            let (status, _) =
+            // 完成后重复 POST 同一 rid：直接返回 answered 快照，GET 状态不得回退为 accepted。
+            let (status, replay) =
                 post_json(port, "/v1/turns", r#"{"text":"重试","request_id":"g1"}"#).await;
-            assert_eq!(status, 202);
+            assert_eq!(status, 200, "{replay}");
+            assert!(replay.contains("\"status\":\"answered\""), "{replay}");
             let again = wait_status(port, "g1", "answered").await;
             assert!(again.contains("\"status\":\"answered\""), "{again}");
             assert_eq!(calls.get(), 1);

@@ -34,9 +34,10 @@
 //!   步骤 / 工具事实，但不含思考块、多模态与模型逐字增量；运行中只刷新已落账事实，
 //!   尚未发生的助手文本 / 工具结果不会预造。无 WebSocket、TLS、鉴权、多租户与房间 /
 //!   actor 分流；cancel / withdraw 均为进程内易失意图，不跨重启。
-//! - 响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
+//! - 新输入的响应 `202 accepted` 只表示输入进入**进程内易失意图通道并已唤醒驱动**，不代表已
 //!   落账；驱动安全点才 `Submitted`，落账前崩溃等同该请求从未提交（与 [`SteerHandle`]
-//!   既有边界一致）。已落账提交的幂等由内核 `request_id` 保证。
+//!   既有边界一致）。已知 request_id 不再入队，`200 OK` 直接返回当前提交快照（成功终态含
+//!   result）；重启恢复的是已落账状态，毒化 / 停止期也只回放最后已发布快照。
 //! - Ledger 捕获写入失败后立即点亮共享故障位，新提交 / steer 与撤回返回 503；已发布状态 / events / SSE
 //!   读模型和 cancel 仍可用。底层错误发生到置位之间仍有极短窗口，检查前进入通道的请求仍可能
 //!   得到 202。`GET|HEAD /v1/ready` 把该被动故障位暴露为就绪 / 未就绪，200 不是主动磁盘
@@ -519,16 +520,36 @@ pub struct HostHandle {
     tool_calls: broadcast::Sender<LiveToolCall>,
 }
 
+/// 一次 POST 的接收结果：新输入进入易失命令通道；已知 request_id 直接回放当前快照。
+#[derive(Debug)]
+pub enum SubmitOutcome {
+    Accepted { request_id: String },
+    Existing { submission: String },
+}
+
 impl HostHandle {
-    /// 提交一条输入并唤醒驱动，返回其幂等 `request_id`。
+    /// 提交一条输入并唤醒驱动，返回幂等键及“新接收 / 已有快照”。
     ///
     /// 调用方已在 [`Turn::request_id`] 设置键时原样使用；否则生成
     /// `http-<Unix 毫秒>-<计数>`，并在宿主状态表中原子预留一个未被已知提交占用的键。
     /// 这避免重启后计数归零 / 时钟回拨复用旧幂等键；不提供多宿主共享账本唯一性。
     ///
-    /// 输入先进入易失通道，见模块文档“诚实边界”。若宿主已观察到账本毒化，
-    /// 返回 [`std::io::ErrorKind::Other`] 且不登记 accepted、不投递输入；调用方应重启宿主。
-    pub fn submit(&self, mut turn: Turn) -> std::io::Result<String> {
+    /// 已知键不重复发送到驱动，也不比较或覆盖首次正文；在存储毒化 / 停止期间仍可
+    /// 只读回放最后发布的状态。新输入先进入易失通道，见模块文档“诚实边界”。
+    /// 若宿主已观察到账本毒化，新写入返回 [`std::io::ErrorKind::Other`]。
+    pub fn submit(&self, mut turn: Turn) -> std::io::Result<SubmitOutcome> {
+        // 已知提交是只读幂等回放，不应被新写入门控或停止门控拦住。
+        if let Some(request_id) = turn.request_id.as_ref() {
+            if let Some(submission) = self
+                .state
+                .lock()
+                .expect("宿主状态锁中毒")
+                .get(request_id)
+                .cloned()
+            {
+                return Ok(SubmitOutcome::Existing { submission });
+            }
+        }
         // 先做无锁快速检查：停止开始后的新请求不必等待最后一次磁盘 flush。
         self.ensure_storage_writable()?;
         self.ensure_accepting_new_work()?;
@@ -545,9 +566,10 @@ impl HostHandle {
         // 已存在的键（可能已被内核结算）不回退为 accepted，驱动投影随后权威覆盖。
         {
             let mut table = self.state.lock().expect("宿主状态锁中毒");
-            table
-                .entry(request_id.clone())
-                .or_insert_with(|| accepted_json(&request_id));
+            if let Some(submission) = table.get(&request_id).cloned() {
+                return Ok(SubmitOutcome::Existing { submission });
+            }
+            table.insert(request_id.clone(), accepted_json(&request_id));
         }
         // FollowUp 与 Steer 都经同一跨线程 Turn 通道：flush 时按 Turn.mode 落账，
         // 空闲时 FollowUp 也会在本次 drain 作为新 turn 认领（不另造提交通道 / RPC 枚举）。
@@ -558,7 +580,7 @@ impl HostHandle {
         }
         self.bus.send(turn);
         self.wake.notify_one();
-        Ok(request_id)
+        Ok(SubmitOutcome::Accepted { request_id })
     }
 
     /// 请求在内核下一个 turn 安全点撤回一条仍在排队的提交，并唤醒空闲驱动。
@@ -2024,15 +2046,23 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     }
 
-    let request_id = match handle.submit(turn) {
-        Ok(request_id) => request_id,
+    let outcome = match handle.submit(turn) {
+        Ok(outcome) => outcome,
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
             return respond_stopping(head_request, &mut sock).await;
         }
         Err(_) => return respond_storage_unavailable(head_request, &mut sock).await,
     };
-    let payload = serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
-    respond_json(head_request, &mut sock, 202, "Accepted", &payload).await
+    match outcome {
+        SubmitOutcome::Existing { submission } => {
+            respond_json(head_request, &mut sock, 200, "OK", &submission).await
+        }
+        SubmitOutcome::Accepted { request_id } => {
+            let payload =
+                serde_json::json!({ "request_id": request_id, "status": "accepted" }).to_string();
+            respond_json(head_request, &mut sock, 202, "Accepted", &payload).await
+        }
+    }
 }
 
 /// 从已发布状态表生成提交索引。只纳入已分配内部提交 id 的记录；POST 刚接收、
@@ -3829,6 +3859,18 @@ mod tests {
                 );
                 assert!(response.contains("\"status\":\"queued\""), "实际响应：{response}");
 
+                let body = r#"{"text":"retry","request_id":"rid-storage"}"#;
+                let request = format!(
+                    "POST /v1/turns HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let response = raw_roundtrip(addr, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 200 OK"),
+                    "已知提交的幂等回放不应被存储故障拦截：{response}"
+                );
+                assert!(response.contains("\"status\":\"queued\""), "实际响应：{response}");
+
                 let response = raw_roundtrip(
                     addr,
                     b"POST /v1/cancel HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -3864,7 +3906,10 @@ mod tests {
         assert!(handle.command_gate.try_lock().is_err());
         handle.shutdown();
         barriers.1.wait();
-        assert_eq!(worker.join().unwrap().unwrap(), "racing-submit".to_string());
+        match worker.join().unwrap().unwrap() {
+            SubmitOutcome::Accepted { request_id } => assert_eq!(request_id, "racing-submit"),
+            SubmitOutcome::Existing { .. } => panic!("新 request_id 不应命中已有提交"),
+        }
 
         drain_external_commands_at_shutdown(&mut host.agent, &handle).expect("停止前 flush 应成功");
         assert!(

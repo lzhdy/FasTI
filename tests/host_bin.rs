@@ -658,9 +658,11 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
         .iter()
         .any(|event| event["type"] == "assistant" && event["text"] == "restart-ok"));
 
-    // 同 rid 重试不得重跑；再提交一条新消息，最终应恰好只有两次模型请求。
-    let (status, _) = request_json(second_port, "POST", "/v1/turns", Some(&first_body));
-    assert_eq!(status, 202);
+    // 同 rid 重试不得重跑；重启后也直接回放已持久化的结果。
+    let (status, replayed) = request_json(second_port, "POST", "/v1/turns", Some(&first_body));
+    assert_eq!(status, 200, "{replayed}");
+    assert_eq!(replayed["status"], "answered");
+    assert_eq!(replayed["result"], "restart-ok");
     let second_body = serde_json::json!({
         "text": "second-process",
         "request_id": "restart-second"
