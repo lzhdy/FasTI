@@ -1050,12 +1050,38 @@ fn known_image_mime(mime_type: &str) -> Option<&'static str> {
     }
 }
 
-/// PNG 只核对签名后的 IHDR chunk 长度与类型，不解码宽高、像素或动画。
+/// PNG 核对签名后的 IHDR chunk，并在首个 IDAT 前拒绝 APNG 的 acTL chunk；不解码宽高或像素。
 fn looks_like_png(bytes: &[u8]) -> bool {
     bytes.len() >= 16
         && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         && bytes[8..12] == 13u32.to_be_bytes()
         && &bytes[12..16] == b"IHDR"
+        && !png_has_actl_before_idat(bytes)
+}
+
+fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
+    let mut offset = 33;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" {
+            return false;
+        }
+        let Some(next) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len)) else {
+            return false;
+        };
+        let Some(next) = next.checked_add(4) else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    false
 }
 
 /// BMP 只核对 DIB 头大小、像素偏移、平面数与位深，不验证像素或压缩格式。
@@ -3905,6 +3931,21 @@ mod tests {
         // 只验证 IHDR 头部前缀，不声称完整解码图片。
         assert!(normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgoAAAANSUhEUg==",
+            "image/png"
+        )]));
+        let mut apng = Vec::new();
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        apng.extend_from_slice(&13u32.to_be_bytes());
+        apng.extend_from_slice(b"IHDR");
+        apng.extend_from_slice(&[0; 13]);
+        apng.extend_from_slice(&[0; 4]);
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&[0; 8]);
+        apng.extend_from_slice(&[0; 4]);
+        let apng_b64 = base64::engine::general_purpose::STANDARD.encode(&apng);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            apng_b64,
             "image/png"
         )]));
         let mut parameterized_png = [ImagePart::new(
