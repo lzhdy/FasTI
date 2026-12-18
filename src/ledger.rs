@@ -631,7 +631,7 @@ impl Ledger {
 
     fn fold_inbox_records(records: &[Record]) -> Result<InboxFlow, FlowError> {
         let mut flow = InboxFlow::new();
-        let mut user_seqs = HashSet::new();
+        let mut user_events: HashMap<u64, &Event> = HashMap::new();
         let mut entry_owners = HashMap::new();
         let mut user_turns = HashMap::new();
         let mut active_turn = None;
@@ -819,7 +819,7 @@ impl Ledger {
                     }
                 }
                 Event::User(_) | Event::UserParts { .. } => {
-                    user_seqs.insert(record.seq);
+                    user_events.insert(record.seq, &record.event);
                     if let Some(turn) = active_turn {
                         user_turns.insert(record.seq, turn);
                     }
@@ -837,12 +837,12 @@ impl Ledger {
                     if let Some((id, entry_seq)) = linked {
                         // User 与 EntryLinked 同批且 User 在前；恢复补结算也只能引用
                         // 已存在的 User。缺失通常意味着错行、损坏或旧实现关联错位。
-                        if !user_seqs.contains(&entry_seq) {
+                        let Some(user_event) = user_events.get(&entry_seq) else {
                             return Err(FlowError::Invalid(
                                 id,
                                 format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
                             ));
-                        }
+                        };
                         if matches!(event, InboxEvent::EntryLinked { .. }) {
                             let user_turn = user_turns.get(&entry_seq);
                             if user_turn != active_turn.as_ref() {
@@ -865,6 +865,22 @@ impl Ledger {
                             }
                         } else {
                             entry_owners.insert(entry_seq, id);
+                        }
+                        if let Some(submission) = flow.submissions.get(&id) {
+                            let input = &submission.draft.input;
+                            let matches = match (*user_event, input.images.is_empty()) {
+                                (Event::User(text), true) => text == &input.text,
+                                (Event::UserParts { text, images }, false) => {
+                                    text == &input.text && images == &input.images
+                                }
+                                _ => false,
+                            };
+                            if !matches {
+                                return Err(FlowError::Invalid(
+                                    id,
+                                    format!("用户条目 {entry_seq} 与提交草稿的文本或图片不一致"),
+                                ));
+                            }
                         }
                     }
                     flow.apply(event)?;
@@ -1914,7 +1930,7 @@ mod tests {
         for (id, request_id) in [(1, "request-a"), (2, "request-b")] {
             ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id,
-                draft: NewSubmission::user_text(request_id, "不同提交"),
+                draft: NewSubmission::user_text(request_id, "只能属于一个提交"),
             }));
         }
         ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1, 2] }));
@@ -1931,6 +1947,62 @@ mod tests {
         let error = ledger.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::Invalid(2, _)), "{error:?}");
         assert!(error.to_string().contains("已关联提交 1"), "{error}");
+    }
+
+    #[test]
+    fn linked_user_must_match_submission_draft_text_and_images() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+        use crate::types::ImagePart;
+
+        for with_images in [false, true] {
+            for corrupt in [false, true] {
+                let mut ledger = Ledger::default();
+                let mut draft = NewSubmission::user_text("request-a", "原始提交");
+                let images = vec![ImagePart::new("aW1n", "image/png")];
+                if with_images {
+                    draft.input.images = images.clone();
+                }
+                ledger.append(Event::Inbox(InboxEvent::Submitted { id: 1, draft }));
+                ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+                ledger.append(Event::TurnStarted { turn: 1 });
+                ledger.append(Event::Inbox(InboxEvent::StepOpened));
+
+                let text = if corrupt {
+                    "被替换的用户内容"
+                } else {
+                    "原始提交"
+                };
+                let actual_images = if corrupt && with_images {
+                    vec![ImagePart::new("b3RoZXI=", "image/jpeg")]
+                } else if with_images {
+                    images.clone()
+                } else {
+                    Vec::new()
+                };
+                let user_seq = if actual_images.is_empty() {
+                    ledger.append(Event::User(text.into()))
+                } else {
+                    ledger.append(Event::UserParts {
+                        text: text.into(),
+                        images: actual_images,
+                    })
+                };
+                ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+                    id: 1,
+                    entry_seq: user_seq,
+                }));
+
+                let result = ledger.inbox_flow();
+                if corrupt {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+                    assert!(error.to_string().contains("文本或图片"), "{error}");
+                } else {
+                    assert!(result.is_ok(), "with_images={with_images}: {result:?}");
+                }
+            }
+        }
     }
 
     #[test]
