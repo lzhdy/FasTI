@@ -18,12 +18,14 @@ const SUMMARY_INSTRUCTION: &str = "以上是待压缩的旧对话。请保留：
 /// pi 摘要转录对单条工具结果保留的最大字符数；按 Unicode 字符而非字节截断。
 const SUMMARY_TOOL_RESULT_MAX_CHARS: usize = 2000;
 
-/// 生成摘要专用的消息副本：限制长工具结果，并省略只需在厂商主请求中回放的思考块。
+/// 生成摘要专用的消息副本：限制长工具结果、省略图片与只需在厂商主请求中回放的思考块。
 /// 原始账本与主模型投影不受影响。
 fn summary_source(messages: Vec<Msg>) -> Vec<Msg> {
     messages
         .into_iter()
         .map(|message| match message {
+            // pi 的摘要转录只读取用户文本，不把图片内容重新发给摘要模型。
+            Msg::UserParts { text, .. } => Msg::User(text),
             Msg::Assistant {
                 text,
                 calls,
@@ -437,10 +439,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn summary_request_bounds_tool_output_and_omits_reasoning_replay() {
+    async fn summary_request_bounds_tool_output_and_omits_reasoning_and_images() {
         let mut ledger = Ledger::default();
         push(&mut ledger, Event::TurnStarted { turn: 1 });
-        push(&mut ledger, Event::User("旧任务".into()));
+        push(
+            &mut ledger,
+            Event::UserParts {
+                text: "旧任务".into(),
+                images: vec![crate::types::ImagePart::new("ZmFrZQ==", "image/png")],
+            },
+        );
         push(
             &mut ledger,
             Event::Assistant {
@@ -495,6 +503,18 @@ mod tests {
             })
             .expect("摘要请求应保留旧 Assistant 文本与工具调用");
         assert!(assistant.is_empty(), "摘要请求不应携带厂商思考回放块");
+        assert!(
+            request
+                .iter()
+                .any(|message| { matches!(message, Msg::User(text) if text == "旧任务") }),
+            "图片所在 UserParts 应只保留文本：{request:?}"
+        );
+        assert!(
+            !request
+                .iter()
+                .any(|message| matches!(message, Msg::UserParts { .. })),
+            "摘要请求不应重发图片：{request:?}"
+        );
         let tool_content = request
             .iter()
             .find_map(|message| match message {
@@ -517,6 +537,14 @@ mod tests {
             })
             .expect("原始主模型投影仍应保留完整工具结果");
         assert_eq!(original_tool.chars().count(), 2500);
+        assert!(
+            original.iter().any(|message| matches!(
+                message,
+                Msg::UserParts { text, images }
+                    if text == "旧任务" && images.len() == 1
+            )),
+            "摘要转换不应修改原始主模型投影中的图片"
+        );
     }
 
     #[tokio::test]
