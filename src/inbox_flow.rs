@@ -67,13 +67,41 @@ pub struct FlowSubmission {
 }
 
 /// 折叠得到的收件箱当前态。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct InboxFlow {
     pub step: Vec<u64>,
     pub turn: Vec<u64>,
     pub submissions: HashMap<u64, FlowSubmission>,
+    /// request_id → 首次提交 id 的派生索引；不写入序列化快照，反序列化时重建。
+    #[serde(skip)]
+    request_ids: HashMap<String, u64>,
     /// 最近一个尚未 [`InboxEvent::StepOpened`] 的认领批次，保持认领顺序。
     pending: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+struct InboxFlowWire {
+    step: Vec<u64>,
+    turn: Vec<u64>,
+    submissions: HashMap<u64, FlowSubmission>,
+    #[serde(default)]
+    pending: Vec<u64>,
+}
+
+impl<'de> Deserialize<'de> for InboxFlow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = InboxFlowWire::deserialize(deserializer)?;
+        Ok(Self {
+            request_ids: Self::build_request_ids(&wire.submissions),
+            step: wire.step,
+            turn: wire.turn,
+            submissions: wire.submissions,
+            pending: wire.pending,
+        })
+    }
 }
 
 /// 非法状态流转（未知 id、重复结算、开步后退回等）。重放遇到即 fail-closed。
@@ -146,11 +174,7 @@ impl InboxFlow {
 
     fn submit(&mut self, id: u64, draft: NewSubmission) -> Result<(), FlowError> {
         // 幂等：相同 request_id 的重放 / 重试保留首次提交，不重复入队。
-        if self
-            .submissions
-            .values()
-            .any(|s| s.request_id == draft.request_id)
-        {
+        if self.id_for_request(&draft.request_id).is_some() {
             return Ok(());
         }
         let queue = match draft.mode {
@@ -158,6 +182,7 @@ impl InboxFlow {
             QueueMode::FollowUp => &mut self.turn,
         };
         queue.push(id);
+        self.request_ids.insert(draft.request_id.clone(), id);
         self.submissions.insert(
             id,
             FlowSubmission {
@@ -169,6 +194,13 @@ impl InboxFlow {
             },
         );
         Ok(())
+    }
+
+    fn build_request_ids(submissions: &HashMap<u64, FlowSubmission>) -> HashMap<String, u64> {
+        submissions
+            .values()
+            .map(|submission| (submission.request_id.clone(), submission.id))
+            .collect()
     }
 
     fn claim(&mut self, ids: &[u64]) -> Result<(), FlowError> {
@@ -384,10 +416,7 @@ impl InboxFlow {
     /// 按调用方幂等键返回首次提交 id（对齐 pi `submissionByRequest`）；
     /// 重复 `request_id` 的 `Submitted` 事件在 fold 时已被忽略，故恒为首次 id。
     pub fn id_for_request(&self, request_id: &str) -> Option<u64> {
-        self.submissions
-            .values()
-            .find(|s| s.request_id == request_id)
-            .map(|s| s.id)
+        self.request_ids.get(request_id).copied()
     }
 }
 
@@ -432,6 +461,32 @@ mod tests {
         assert_eq!(flow.step, vec![2]);
         assert_eq!(flow.submissions.len(), 2);
         assert_eq!(flow.submissions[&1].draft.input.text, "后续");
+    }
+
+    #[test]
+    fn request_index_is_rebuilt_when_deserializing_flow() {
+        let flow = fold([
+            input(1, "r1", "一", QueueMode::FollowUp),
+            input(2, "r2", "二", QueueMode::Steer),
+        ])
+        .unwrap();
+        let encoded = serde_json::to_value(&flow).unwrap();
+        assert!(
+            encoded.get("request_ids").is_none(),
+            "派生索引不应进入快照格式"
+        );
+
+        let mut restored: InboxFlow = serde_json::from_value(encoded).unwrap();
+        assert_eq!(restored.id_for_request("r1"), Some(1));
+        assert_eq!(restored.id_for_request("r2"), Some(2));
+        assert_eq!(restored.id_for_request("missing"), None);
+
+        restored
+            .apply(&input(3, "r1", "重复", QueueMode::Steer))
+            .unwrap();
+        assert_eq!(restored.id_for_request("r1"), Some(1));
+        assert!(!restored.submissions.contains_key(&3));
+        assert_eq!(restored.step, vec![2]);
     }
 
     #[test]

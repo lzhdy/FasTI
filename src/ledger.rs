@@ -564,7 +564,8 @@ impl Ledger {
     ///
     /// 只取 [`Event::Inbox`]，对话与工具事件不影响收件箱；非法状态流转由 fold
     /// 返回 [`FlowError`]，重放 fail-closed。当前为全量重放，含历史运行已结算
-    /// 提交；按 turn / 崩溃边界截断、开步后中断批恢复尚未实现。
+    /// 提交；按 turn / 崩溃边界截断与真正检查点 resume 尚未实现。开步后未结算
+    /// 提交由 Agent 启动恢复补 `interrupted`，这不等于从模型 / 工具检查点续跑。
     pub fn inbox_flow(&self) -> Result<InboxFlow, FlowError> {
         Self::fold_inbox_records(&self.records)
     }
