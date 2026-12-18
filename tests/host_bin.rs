@@ -1103,6 +1103,80 @@ fn killed_in_flight_tool_is_closed_unknown_and_not_replayed() {
 
 #[cfg(unix)]
 #[test]
+fn sigterm_during_model_request_settles_aborted_and_does_not_replay_after_restart() {
+    let unique = format!(
+        "fasti_host_sigterm_running_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let (model, gate) = MockModel::start_blocking_first();
+    let (mut host, first_port) = HostProcess::start(&journal, model.port);
+
+    let first_body = serde_json::json!({
+        "text": "sigterm-during-model",
+        "request_id": "sigterm-running"
+    });
+    let (status, accepted) = request_json(first_port, "POST", "/v1/turns", Some(&first_body));
+    assert_eq!(status, 202, "{accepted}");
+    gate.wait_until_entered();
+    let running = wait_for_status(first_port, "sigterm-running", "running");
+    assert!(running["entry_seq"].as_u64().is_some(), "{running}");
+
+    // 模型服务暂不返回；优雅停止必须由取消链路结束请求并完成轮末结算。
+    // SAFETY: host.child 是本测试拥有的运行中子进程，SIGTERM 只发给它的 pid。
+    unsafe {
+        libc::kill(host.child.id() as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exit_status = loop {
+        if let Some(status) = host.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            gate.release();
+            host.stop();
+            panic!("模型在途时 SIGTERM 未使宿主在 15 秒内退出");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(exit_status.code(), Some(0), "优雅停止应成功退出");
+    gate.release();
+
+    let (mut restarted, second_port) = HostProcess::start(&journal, model.port);
+    let old = wait_for_status(second_port, "sigterm-running", "unanswered");
+    assert_eq!(old["detail"], "aborted", "{old}");
+    assert!(old["result"].is_null(), "{old}");
+
+    // 用新请求作为重启后的驱动同步点：总模型请求数应为旧 1 次 + 新 1 次。
+    let new_body = serde_json::json!({
+        "text": "after-sigterm",
+        "request_id": "after-sigterm"
+    });
+    let (status, accepted) = request_json(second_port, "POST", "/v1/turns", Some(&new_body));
+    assert_eq!(status, 202, "{accepted}");
+    let answered = wait_answered(second_port, "after-sigterm");
+    assert_eq!(answered["result"], "restart-ok", "{answered}");
+    assert_eq!(
+        model.request_count(),
+        2,
+        "SIGTERM 已中止的旧请求不得在重启后重放"
+    );
+
+    restarted.stop();
+    drop(host);
+    drop(restarted);
+    drop(model);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn sigterm_stops_host_with_success_and_releases_journal_lock() {
     let unique = format!(
         "fasti_host_sigterm_{}_{}",
