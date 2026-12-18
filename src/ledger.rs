@@ -647,6 +647,7 @@ impl Ledger {
         let mut last_started_step: Option<u64> = None;
         let mut step_lifecycle_seen = false;
         let mut last_started_turn = None;
+        let mut latest_compaction_target = None;
         // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
         // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
         // 但不会执行其中任何一个；因此一旦出现对应工具事件就必须拒绝。
@@ -841,6 +842,15 @@ impl Ledger {
                             "up_to_seq={up_to_seq} 会把首个保留对话消息变成孤立 ToolResult"
                         )));
                     }
+                    if let Some(previous) = latest_compaction_target {
+                        if *up_to_seq <= previous {
+                            return Err(FlowError::CompactionBoundary(format!(
+                                "序号 {} 的检查点 up_to_seq={up_to_seq} 必须晚于上一检查点 {previous}",
+                                record.seq
+                            )));
+                        }
+                    }
+                    latest_compaction_target = Some(*up_to_seq);
                 }
                 Event::ModelUsage { assistant_seq, .. } => {
                     let previous = index.checked_sub(1).and_then(|i| records.get(i));
@@ -1493,6 +1503,63 @@ mod tests {
         });
         let error = orphan.inbox_flow().unwrap_err();
         assert!(error.to_string().contains("孤立 ToolResult"), "{error}");
+    }
+
+    #[test]
+    fn compaction_checkpoints_must_advance() {
+        let mut advancing = Ledger::default();
+        for (turn, text) in [(1, "第一轮"), (2, "第二轮")] {
+            advancing.append(Event::TurnStarted { turn });
+            advancing.append(Event::User(text.into()));
+            advancing.append(Event::TurnEnded {
+                turn,
+                reason: TurnEnd::Completed,
+            });
+            let target = advancing.records().len() as u64 - 1;
+            advancing.append(Event::Compaction {
+                up_to_seq: target,
+                summary: format!("压缩第 {turn} 轮"),
+            });
+        }
+        advancing.inbox_flow().unwrap();
+
+        let mut repeated = Ledger::default();
+        repeated.append(Event::TurnStarted { turn: 1 });
+        repeated.append(Event::User("旧任务".into()));
+        repeated.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        repeated.append(Event::Compaction {
+            up_to_seq: 2,
+            summary: "第一次".into(),
+        });
+        repeated.append(Event::Compaction {
+            up_to_seq: 2,
+            summary: "重复同一前缀".into(),
+        });
+        let error = repeated.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("必须晚于上一检查点"), "{error}");
+
+        let mut regressing = Ledger::default();
+        for turn in [1, 2] {
+            regressing.append(Event::TurnStarted { turn });
+            regressing.append(Event::User(format!("第 {turn} 轮")));
+            regressing.append(Event::TurnEnded {
+                turn,
+                reason: TurnEnd::Completed,
+            });
+        }
+        regressing.append(Event::Compaction {
+            up_to_seq: 5,
+            summary: "较新的检查点".into(),
+        });
+        regressing.append(Event::Compaction {
+            up_to_seq: 2,
+            summary: "倒退的检查点".into(),
+        });
+        let error = regressing.inbox_flow().unwrap_err();
+        assert!(error.to_string().contains("必须晚于上一检查点"), "{error}");
     }
 
     #[test]
