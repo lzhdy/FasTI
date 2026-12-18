@@ -275,6 +275,21 @@ impl Ledger {
         Ok(file)
     }
 
+    #[cfg(unix)]
+    fn sync_journal_directory(path: &Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync_journal_directory(_path: &Path) -> std::io::Result<()> {
+        // Windows 目录句柄不能按普通文件直接 fsync；该平台尚未做实机验证。
+        Ok(())
+    }
+
     /// 打开（或创建）一个 JSONL 账本并取得同路径 `.lock` 的 OS 排他锁，
     /// 然后把已有行全部读回，再以追加方式打开。锁随返回的 `Ledger` 释放。
     ///
@@ -387,6 +402,12 @@ impl Ledger {
                 trunc.set_len(valid_len as u64)?;
                 trunc.sync_all()?;
             }
+        }
+
+        if !read_only {
+            // 文件 sync_all 不保证新建文件的目录项已持久。每次可写打开都补一次，
+            // 既覆盖本次创建，也会重试上次打开后未完成的目录项刷盘；只读快照不写目录。
+            Self::sync_journal_directory(path)?;
         }
 
         let sink = if read_only {
