@@ -224,7 +224,8 @@ impl ModelCompactor {
 
         let summary = text_parts
             .into_values()
-            .collect::<String>()
+            .collect::<Vec<_>>()
+            .join("\n")
             .trim()
             .to_string();
         if summary.is_empty() {
@@ -582,6 +583,42 @@ mod tests {
             )),
             "摘要转换不应修改原始主模型投影中的图片"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_joins_multiple_text_blocks_with_newline() {
+        let mut ledger = Ledger::default();
+        push(&mut ledger, Event::TurnStarted { turn: 1 });
+        push(&mut ledger, Event::User("旧任务".into()));
+        push(&mut ledger, old_assistant("旧回答"));
+        push(
+            &mut ledger,
+            Event::TurnEnded {
+                turn: 1,
+                reason: Completed,
+            },
+        );
+        push(&mut ledger, Event::TurnStarted { turn: 2 });
+        push(&mut ledger, Event::User("当前任务".into()));
+
+        let compactor = ModelCompactor::new(Box::new(FixedEventsModel {
+            events: vec![
+                ModelEvent::TextEnd {
+                    index: 0,
+                    content: "## 目标".into(),
+                },
+                ModelEvent::TextEnd {
+                    index: 1,
+                    content: "## 下一步".into(),
+                },
+                done(DoneReason::Stop),
+            ],
+        }));
+        let (_, summary) = compactor
+            .compact_on_overflow(&ledger, &CancelToken::default())
+            .await
+            .expect("干净 Stop 的多文本块应形成摘要");
+        assert_eq!(summary, "## 目标\n## 下一步");
     }
 
     #[tokio::test]
