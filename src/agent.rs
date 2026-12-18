@@ -679,7 +679,7 @@ impl Agent {
             if let Event::Inbox(inbox_event) = &event {
                 let changed_ids = self.flow.affected_ids(inbox_event);
                 self.flow
-                    .apply(inbox_event)
+                    .apply_at(inbox_event, Some(ts_ms))
                     .expect("收件箱事件违反状态机：内存投影与账本不一致");
                 self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
             }

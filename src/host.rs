@@ -3150,6 +3150,7 @@ fn submission_json(sub: &FlowSubmission, result: Option<&str>) -> String {
         "status": status,
         "detail": detail,
         "entry_seq": sub.entry_seq,
+        "created_ts_ms": sub.created_ts_ms,
         "result": result,
         "source": source_name(draft.source),
         "mode": mode_name(draft.mode),
@@ -3462,9 +3463,11 @@ mod tests {
             "image-base64-must-not-be-listed",
             "image/png",
         ));
+        sub.created_ts_ms = Some(1_700_000_000_123);
 
         let body = submission_json(&sub, None);
         let published: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(published["created_ts_ms"].as_u64(), Some(1_700_000_000_123));
         let expected = format!("{exact}…");
         assert_eq!(published["text_preview"].as_str(), Some(expected.as_str()));
         assert_eq!(published["text_truncated"], true);

@@ -64,6 +64,9 @@ pub struct FlowSubmission {
     pub status: FlowStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_seq: Option<u64>,
+    /// 首次 `Submitted` 所在账本记录的墙钟毫秒；纯事件内存 fold 没有信封时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ts_ms: Option<u64>,
 }
 
 /// 折叠得到的收件箱当前态。
@@ -149,10 +152,15 @@ impl InboxFlow {
         ids
     }
 
-    /// 应用一个事件，原地更新投影。
+    /// 应用一个不带账本信封的事件，原地更新投影。
     pub fn apply(&mut self, event: &InboxEvent) -> Result<(), FlowError> {
+        self.apply_at(event, None)
+    }
+
+    /// 应用事件并保留 `Submitted` 信封的创建时间；其他事件不使用该时间。
+    pub fn apply_at(&mut self, event: &InboxEvent, ts_ms: Option<u64>) -> Result<(), FlowError> {
         match event {
-            InboxEvent::Submitted { id, draft } => self.submit(*id, draft.clone()),
+            InboxEvent::Submitted { id, draft } => self.submit(*id, draft.clone(), ts_ms),
             InboxEvent::Claimed { ids } => self.claim(ids),
             InboxEvent::StepOpened => self.open_step(),
             InboxEvent::ReturnClaimed => self.return_claimed(),
@@ -180,7 +188,12 @@ impl InboxFlow {
         }
     }
 
-    fn submit(&mut self, id: u64, draft: NewSubmission) -> Result<(), FlowError> {
+    fn submit(
+        &mut self,
+        id: u64,
+        draft: NewSubmission,
+        created_ts_ms: Option<u64>,
+    ) -> Result<(), FlowError> {
         // 幂等：相同 request_id 的重放 / 重试保留首次提交，不重复入队。
         if self.id_for_request(&draft.request_id).is_some() {
             return Ok(());
@@ -205,6 +218,7 @@ impl InboxFlow {
                 draft,
                 status: FlowStatus::Queued,
                 entry_seq: None,
+                created_ts_ms,
             },
         );
         Ok(())

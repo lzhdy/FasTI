@@ -970,7 +970,7 @@ impl Ledger {
                             }
                         }
                     }
-                    flow.apply(event)?;
+                    flow.apply_at(event, Some(record.ts_ms))?;
                 }
                 _ => {}
             }

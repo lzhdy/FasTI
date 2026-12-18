@@ -732,8 +732,25 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
     assert_eq!(answered["result"], "restart-ok");
     assert_eq!(model.request_count(), 1);
 
+    let (status, live) = request_json(first_port, "GET", "/v1/submissions/restart-first", None);
+    assert_eq!(status, 200, "{live}");
+    let created_ts_ms = live["created_ts_ms"]
+        .as_u64()
+        .expect("已持久化提交应返回创建时间");
+    assert!(created_ts_ms > 0);
+
     // 已完成并 fsync 的 turn 后终止进程，再用同一 JSONL 启动全新进程。
     host.stop();
+    let submitted_seq = answered["id"].as_u64().expect("提交应有内部 id");
+    let viewer = fasthi_loop::Ledger::open_readonly(&journal).unwrap();
+    let submitted = viewer
+        .records()
+        .iter()
+        .find(|record| record.seq == submitted_seq)
+        .expect("提交 id 应对应 Submitted 账本记录");
+    assert_eq!(submitted.ts_ms, created_ts_ms);
+    drop(viewer);
+
     let (mut restarted, second_port) = HostProcess::start(&journal, model.port);
     let (status, restored) =
         request_json(second_port, "GET", "/v1/submissions/restart-first", None);
@@ -741,6 +758,7 @@ fn completed_journal_survives_process_restart_and_request_retry_does_not_rerun()
     assert_eq!(restored["status"], "answered");
     assert_eq!(restored["result"], "restart-ok");
     assert_eq!(restored["audience"], "all");
+    assert_eq!(restored["created_ts_ms"].as_u64(), Some(created_ts_ms));
 
     let (status, events) = request_json(
         second_port,
