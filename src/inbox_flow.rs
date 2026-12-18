@@ -177,6 +177,12 @@ impl InboxFlow {
         if self.id_for_request(&draft.request_id).is_some() {
             return Ok(());
         }
+        if self.submissions.contains_key(&id) {
+            return Err(FlowError::Invalid(
+                id,
+                "提交 id 已存在，不能由不同 request_id 重复创建".into(),
+            ));
+        }
         let queue = match draft.mode {
             QueueMode::Steer => &mut self.step,
             QueueMode::FollowUp => &mut self.turn,

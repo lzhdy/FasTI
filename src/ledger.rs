@@ -1416,6 +1416,31 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_submission_id_with_new_request_is_rejected_during_replay() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::NewSubmission;
+
+        let path = temp_journal("duplicate-submission-id");
+        {
+            let mut ledger = Ledger::open(&path, "writer").unwrap();
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: NewSubmission::user_text("request-a", "第一条"),
+            }));
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: NewSubmission::user_text("request-b", "复用同一提交 id"),
+            }));
+        }
+
+        let reopened = Ledger::open(&path, "recovery").unwrap();
+        let error = reopened.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn entry_link_before_settle_survives_reopen_for_crash_classification() {
         use crate::inbox_flow::{InboxEvent, UnsettledKind};
         use crate::store::{NewSubmission, QueueMode};
