@@ -654,7 +654,19 @@ impl Ledger {
                     last_started_turn = Some(*turn);
                     active_turn = Some(*turn);
                 }
-                Event::TurnEnded { .. } => active_turn = None,
+                Event::TurnEnded { turn, .. } => match active_turn {
+                    None => {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "turn {turn} 结束时没有活动 turn"
+                        )));
+                    }
+                    Some(open) if open != *turn => {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "活动 turn {open} 收到 turn {turn} 的结束事件"
+                        )));
+                    }
+                    Some(_) => active_turn = None,
+                },
                 Event::User(_) | Event::UserParts { .. } => {
                     user_seqs.insert(record.seq);
                     if let Some(turn) = active_turn {
@@ -1728,6 +1740,34 @@ mod tests {
         let error = ledger.inbox_flow().unwrap_err();
         assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
         assert!(error.to_string().contains("必须大于上一轮 9"), "{error}");
+    }
+
+    #[test]
+    fn turn_end_requires_the_matching_active_turn() {
+        use crate::inbox_flow::FlowError;
+
+        let mut mismatched = Ledger::default();
+        mismatched.append(Event::TurnStarted { turn: 1 });
+        mismatched.append(Event::TurnEnded {
+            turn: 2,
+            reason: TurnEnd::Interrupted,
+        });
+        let error = mismatched.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(error.to_string().contains("活动 turn 1"), "{error}");
+        assert!(error.to_string().contains("收到 turn 2"), "{error}");
+
+        let mut without_start = Ledger::default();
+        without_start.append(Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Completed,
+        });
+        let error = without_start.inbox_flow().unwrap_err();
+        assert!(matches!(error, FlowError::TurnBoundary(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("turn 1 结束时没有活动 turn"),
+            "{error}"
+        );
     }
 
     #[test]
