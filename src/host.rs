@@ -1099,7 +1099,8 @@ fn jpeg_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
     ))
 }
 
-fn jpeg_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
+fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
     while offset + 9 <= bytes.len() {
         if bytes[offset] != 0xff {
@@ -1111,9 +1112,13 @@ fn jpeg_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             continue;
         }
         if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let component_count = *bytes.get(offset + 9)?;
+            if component_count == 0 {
+                return Some(None);
+            }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
-            return Some((width as u32, height as u32));
+            return Some(Some((width as u32, height as u32)));
         }
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
         if segment_len < 2 {
@@ -1131,9 +1136,10 @@ fn jpeg_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn jpeg_dimensions_within_limits(bytes: &[u8]) -> bool {
-    match jpeg_declared_dimensions(bytes) {
+    match jpeg_sof_header(bytes) {
         None => true,
-        Some((width, height)) => {
+        Some(None) => false,
+        Some(Some((width, height))) => {
             width != 0 && height != 0 && dimensions_within_limits(width, height)
         }
     }
@@ -4355,6 +4361,15 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let zero_components_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+        ];
+        let zero_components_b64 =
+            base64::engine::general_purpose::STANDARD.encode(zero_components_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            zero_components_b64,
+            "image/jpeg"
+        )]));
         let mut large_jpeg_after_app = Vec::new();
         large_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         large_jpeg_after_app.extend_from_slice(&[0; 6]);
