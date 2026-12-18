@@ -2358,6 +2358,35 @@ async fn sse_sends_comment_heartbeat_while_turn_is_still_running() {
 }
 
 #[tokio::test]
+async fn duplicate_last_event_id_header_is_rejected() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let response = raw_http_request(
+                port,
+                "GET /v1/events HTTP/1.1\r\n\
+                 host: local\r\n\
+                 connection: close\r\n\
+                 last-event-id: 1\r\n\
+                 Last-Event-ID: 2\r\n\r\n",
+            )
+            .await;
+            assert!(
+                response.starts_with("HTTP/1.1 400"),
+                "重复 Last-Event-ID 应在路由前拒绝：{response}"
+            );
+            assert!(response.contains("Last-Event-ID"), "{response}");
+
+            let single = raw_http_get(port, "/v1/events?after_seq=0", "last-event-id: 0\r\n").await;
+            assert!(
+                single.starts_with("HTTP/1.1 200"),
+                "单个 Last-Event-ID 不应被误判为重复：{single}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sse_uses_last_event_id_header_when_after_seq_is_absent() {
     LocalSet::new()
         .run_until(async {

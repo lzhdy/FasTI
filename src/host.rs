@@ -1591,6 +1591,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     let mut invalid_header_syntax = false;
     let mut expect_continue = false;
     let mut unsupported_expectation = false;
+    let mut invalid_last_event_id = false;
     let mut last_event_id = None;
     for line in lines {
         if line.starts_with([' ', '\t']) {
@@ -1637,6 +1638,9 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 }
             }
         } else if key.eq_ignore_ascii_case("last-event-id") {
+            if last_event_id.is_some() {
+                invalid_last_event_id = true;
+            }
             last_event_id = Some(value.trim().to_string());
         }
     }
@@ -1647,6 +1651,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             400,
             "Bad Request",
             &error_json("请求头字段名、字段值或折叠行语法非法"),
+        )
+        .await;
+    }
+    if invalid_last_event_id {
+        return respond_json(
+            head_request,
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("Last-Event-ID 字段不能重复"),
         )
         .await;
     }
