@@ -13,7 +13,7 @@ use fs2::FileExt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::inbox_flow::{fold as fold_inbox, FlowError, InboxEvent, InboxFlow};
+use crate::inbox_flow::{FlowError, InboxEvent, InboxFlow};
 use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd, Usage};
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
@@ -630,10 +630,39 @@ impl Ledger {
     }
 
     fn fold_inbox_records(records: &[Record]) -> Result<InboxFlow, FlowError> {
-        fold_inbox(records.iter().filter_map(|r| match &r.event {
-            Event::Inbox(event) => Some(event.clone()),
-            _ => None,
-        }))
+        let mut flow = InboxFlow::new();
+        let mut user_seqs = HashSet::new();
+        for record in records {
+            match &record.event {
+                Event::User(_) | Event::UserParts { .. } => {
+                    user_seqs.insert(record.seq);
+                }
+                Event::Inbox(event) => {
+                    let linked = match event {
+                        InboxEvent::EntryLinked { id, entry_seq } => Some((*id, *entry_seq)),
+                        InboxEvent::Settled {
+                            id,
+                            entry_seq: Some(entry_seq),
+                            ..
+                        } => Some((*id, *entry_seq)),
+                        _ => None,
+                    };
+                    if let Some((id, entry_seq)) = linked {
+                        // User 与 EntryLinked 同批且 User 在前；恢复补结算也只能引用
+                        // 已存在的 User。缺失通常意味着错行、损坏或旧实现关联错位。
+                        if !user_seqs.contains(&entry_seq) {
+                            return Err(FlowError::Invalid(
+                                id,
+                                format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
+                            ));
+                        }
+                    }
+                    flow.apply(event)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(flow)
     }
 
     /// 建立“用户入账序号 → 其所属 turn 最后一条非空助手文本”的只读映射。
@@ -1519,6 +1548,44 @@ mod tests {
         assert!(matches!(error, FlowError::Invalid(1, _)), "{error:?}");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entry_links_and_settlements_reject_missing_user_entries() {
+        use crate::inbox_flow::{FlowError, InboxEvent};
+        use crate::store::{NewSubmission, SettleOutcome};
+
+        for settle_only in [false, true] {
+            let mut ledger = Ledger::default();
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
+                id: 1,
+                draft: NewSubmission::user_text("request-a", "第一条"),
+            }));
+            ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+            ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            if settle_only {
+                ledger.append(Event::Inbox(InboxEvent::Settled {
+                    id: 1,
+                    outcome: SettleOutcome::Done,
+                    entry_seq: Some(999),
+                }));
+            } else {
+                ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+                    id: 1,
+                    entry_seq: 999,
+                }));
+            }
+
+            let error = ledger.inbox_flow().unwrap_err();
+            assert!(
+                matches!(error, FlowError::Invalid(1, _)),
+                "settle_only={settle_only}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("不存在或不是 User/UserParts"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
