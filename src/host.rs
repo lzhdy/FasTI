@@ -1803,6 +1803,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
+        if let Err(message) = reject_unknown_query(raw_query, &[]) {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&message),
+            )
+            .await;
+        }
         let storage_failed = handle.storage_failed.load(Ordering::Acquire);
         let shutting_down = handle.is_shutting_down();
         let (status, reason, body) = if storage_failed {
@@ -1983,6 +1993,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 .await;
             }
         };
+        if let Err(message) = reject_unknown_query(raw_query, &[]) {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&message),
+            )
+            .await;
+        }
         return get_submission(&mut sock, &handle, &rid, head_request).await;
     }
 
@@ -2323,8 +2343,21 @@ struct SubmissionsQuery {
     turn: Option<u64>,
 }
 
+/// 封闭当前路由的查询参数表；未列入协议的拼写错误在读取状态 / 事件前返回 400。
+fn reject_unknown_query(raw: &str, allowed: &[&str]) -> Result<(), String> {
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
+        let key = decode_form_component(raw_key).map_err(|_| "查询参数名非法".to_string())?;
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("未知查询参数：{key}"));
+        }
+    }
+    Ok(())
+}
+
 impl SubmissionsQuery {
     fn parse(raw: &str) -> Result<Self, String> {
+        reject_unknown_query(raw, &["after_id", "limit", "turn"])?;
         let (after_id, limit) = parse_cursor_limit(raw, "after_id", "提交 id", 100, 1000)?;
         let turn = parse_turn_filter(raw)?;
         Ok(Self {
@@ -2435,6 +2468,12 @@ impl EventsQuery {
         last_event_id: Option<&str>,
         allow_turn_filter: bool,
     ) -> Result<Self, String> {
+        let allowed = if allow_turn_filter {
+            &["after_seq", "limit", "turn"][..]
+        } else {
+            &["after_seq", "limit"][..]
+        };
+        reject_unknown_query(raw, allowed)?;
         let (after_seq, limit) = parse_cursor_limit(raw, "after_seq", "账本序号", 200, 1000)?;
         let turn = if allow_turn_filter {
             parse_turn_filter(raw)?

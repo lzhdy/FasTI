@@ -850,12 +850,12 @@ async fn request_target_forms_are_validated_and_absolute_form_is_normalized() {
                     None,
                 ),
                 (
-                    "GET /v1/submissions/valid%20id?x=1 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+                    "GET /v1/submissions/valid%20id HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
                     "HTTP/1.1 404",
                     Some("未知 request_id"),
                 ),
                 (
-                    "GET http://example.com/v1/submissions/absolute-rid?x=1 HTTP/1.1\r\nhost: different.example\r\nconnection: close\r\n\r\n",
+                    "GET http://example.com/v1/submissions/absolute-rid HTTP/1.1\r\nhost: different.example\r\nconnection: close\r\n\r\n",
                     "HTTP/1.1 404",
                     Some("未知 request_id"),
                 ),
@@ -1102,6 +1102,47 @@ async fn unknown_cancel_field_is_rejected_before_signal() {
             let (status, body) = post_json(port, "/v1/cancel", "{}").await;
             assert_eq!(status, 202, "空取消体应被接受：{body}");
             assert!(body.contains("cancel_requested"), "{body}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn unknown_query_parameter_is_rejected_before_read() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _calls) = spawn_host().await;
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"查询参数","request_id":"q1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            wait_status(port, "q1", "answered").await;
+
+            for target in [
+                "/v1/ready?future=1",
+                "/v1/events?future=1",
+                "/v1/events/stream?future=1",
+                "/v1/submissions?future=1",
+                "/v1/submissions/q1?future=1",
+                "/v1/submissions/q1/events?future=1",
+                "/v1/submissions/q1/stream?future=1",
+            ] {
+                let (status, body) = get_json(port, target).await;
+                assert_eq!(status, 400, "未知查询参数应拒绝：{target}，body={body}");
+            }
+
+            for target in [
+                "/v1/ready",
+                "/v1/events?limit=1",
+                "/v1/submissions?limit=1",
+                "/v1/submissions/q1",
+                "/v1/submissions/q1/events?limit=1",
+            ] {
+                let (status, body) = get_json(port, target).await;
+                assert_eq!(status, 200, "已知查询参数应通过：{target}，body={body}");
+            }
         })
         .await;
 }
