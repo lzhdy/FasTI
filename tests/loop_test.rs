@@ -2797,41 +2797,43 @@ async fn duplicate_tool_call_ids_fail_closed_without_starting_either_call() {
 }
 
 #[tokio::test]
-async fn empty_tool_call_id_fails_closed_without_starting_the_call() {
-    let model = ScriptedModel::new(vec![
-        Ok(call_reply("", "count_lines", "{}")),
-        Ok(final_reply("空 id 不应继续模型步")),
-    ]);
-    let mut agent = Agent::new(Box::new(model.clone())).tool(Box::new(CountLines));
+async fn blank_tool_call_id_fails_closed_without_starting_the_call() {
+    for call_id in ["", " \t\n"] {
+        let model = ScriptedModel::new(vec![
+            Ok(call_reply(call_id, "count_lines", "{}")),
+            Ok(final_reply("空白 id 不应继续模型步")),
+        ]);
+        let mut agent = Agent::new(Box::new(model.clone())).tool(Box::new(CountLines));
 
-    let outcome = agent.run("执行一个空 id 工具").await;
-    assert!(
-        matches!(
-            &outcome,
-            RunOutcome::Failed {
-                code: ErrorCode::Server,
-                message,
+        let outcome = agent.run("执行一个空白 id 工具").await;
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    code: ErrorCode::Server,
+                    message,
+                    ..
+                } if message.contains("空的工具调用 call_id")
+            ),
+            "call_id={call_id:?} 应失败关闭：{outcome:?}"
+        );
+        assert_eq!(model.calls(), 1, "不得执行后继续下一步");
+
+        let evs = events(&agent);
+        assert!(!evs
+            .iter()
+            .any(|event| matches!(event, Event::ToolStarted { .. })));
+        assert!(!evs
+            .iter()
+            .any(|event| matches!(event, Event::ToolResult { .. })));
+        assert!(evs.iter().any(|event| matches!(
+            event,
+            Event::TurnEnded {
+                reason: TurnEnd::Failed { .. },
                 ..
-            } if message.contains("空的工具调用 call_id")
-        ),
-        "空 call_id 应失败关闭：{outcome:?}"
-    );
-    assert_eq!(model.calls(), 1, "不得执行后继续下一步");
-
-    let evs = events(&agent);
-    assert!(!evs
-        .iter()
-        .any(|event| matches!(event, Event::ToolStarted { .. })));
-    assert!(!evs
-        .iter()
-        .any(|event| matches!(event, Event::ToolResult { .. })));
-    assert!(evs.iter().any(|event| matches!(
-        event,
-        Event::TurnEnded {
-            reason: TurnEnd::Failed { .. },
-            ..
-        }
-    )));
+            }
+        )));
+    }
 }
 
 #[tokio::test]
