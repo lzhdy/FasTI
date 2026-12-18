@@ -1002,7 +1002,7 @@ struct SubmitBody {
     text: String,
     /// 与文本同批落账的内联图片，字段沿用账本 `ImagePart`。
     #[serde(default)]
-    images: Vec<ImagePart>,
+    images: Vec<HttpImagePart>,
     /// `user_text` / `voice` / `scheduled` / `proactive` / `system`。
     #[serde(default)]
     source: Option<String>,
@@ -1014,6 +1014,20 @@ struct SubmitBody {
     /// `follow_up`（默认）/ `steer`。
     #[serde(default)]
     mode: Option<String>,
+}
+
+/// HTTP 图片元素只接受内联 base64 与 MIME；附件元数据等未来字段应显式进协议后再放开。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpImagePart {
+    data_b64: String,
+    mime_type: String,
+}
+
+impl From<HttpImagePart> for ImagePart {
+    fn from(value: HttpImagePart) -> Self {
+        ImagePart::new(value.data_b64, value.mime_type)
+    }
 }
 
 /// 可由文件头识别的图片 MIME。未知格式不在这里臆测；带参数的声明只比较 `;` 前的主类型。
@@ -2089,7 +2103,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     }
 
-    let mut parsed: SubmitBody = match serde_json::from_slice(body) {
+    let parsed: SubmitBody = match serde_json::from_slice(body) {
         Ok(parsed) => parsed,
         Err(e) => {
             return respond_json(
@@ -2103,7 +2117,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     };
 
-    if !normalize_http_images(&mut parsed.images) {
+    let mut images: Vec<ImagePart> = parsed.images.into_iter().map(ImagePart::from).collect();
+    if !normalize_http_images(&mut images) {
         return respond_json(
             head_request,
             &mut sock,
@@ -2114,7 +2129,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .await;
     }
 
-    if parsed.images.is_empty() && parsed.text.trim().is_empty() {
+    if images.is_empty() && parsed.text.trim().is_empty() {
         return respond_json(
             head_request,
             &mut sock,
@@ -2125,7 +2140,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         .await;
     }
 
-    let mut turn = Turn::new(parsed.text).images(parsed.images);
+    let mut turn = Turn::new(parsed.text).images(images);
     if let Some(source) = parsed.source {
         match map_source(&source) {
             Ok(source) => turn = turn.source(source),
