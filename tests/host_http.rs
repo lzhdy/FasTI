@@ -753,6 +753,9 @@ async fn host_authority_value_syntax_is_validated() {
                 "[::1",
                 "::1",
                 "example.com:8080:9090",
+                "example.com:65536",
+                "[::1]:65536",
+                "example.com:999999999999999999999",
             ];
 
             for host in invalid_hosts {

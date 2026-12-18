@@ -1636,7 +1636,8 @@ fn is_ipv_future(literal: &str) -> bool {
 }
 
 /// RFC 3986 §3.2.2 的 uri-host，外加可选的 `:port`。HTTP 的 authority 不允许
-/// userinfo；本服务也不把 Host 当作 DNS 名称解析或转发地址。
+/// userinfo；本服务也不把 Host 当作 DNS 名称解析或转发地址。TCP 端口仍是
+/// 16 位端口号，非空端口必须能解析为 `u16`。
 fn is_valid_host_authority(value: &str) -> bool {
     let value = value.trim_matches([' ', '\t']);
     let (valid_host, port) = if let Some(rest) = value.strip_prefix('[') {
@@ -1671,7 +1672,7 @@ fn is_valid_host_authority(value: &str) -> bool {
         (is_reg_name(host), port)
     };
 
-    valid_host && port.is_none_or(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+    valid_host && port.is_none_or(|port| port.is_empty() || port.parse::<u16>().is_ok())
 }
 
 #[derive(Debug)]
