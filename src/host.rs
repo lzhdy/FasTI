@@ -1048,12 +1048,13 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// HTTP 入口接受标准 base64；对能识别声明或文件头的常见格式，要求二者一致。
-/// 两边都无法识别的格式保持原有只校验编码的行为，避免误拒 SVG、ICO 等未覆盖类型。
-fn http_images_valid(images: &[ImagePart]) -> bool {
+/// 校验通过后，可识别格式统一写回规范 MIME（小写、去参数、`jpg` 归一为 `jpeg`），
+/// 避免只用于比较的归一化没有进入账本和模型出站请求。未知格式保持原字符串。
+fn normalize_http_images(images: &mut [ImagePart]) -> bool {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     use base64::Engine as _;
 
-    images.iter().all(|image| {
+    for image in images {
         if image.data_b64.is_empty() {
             return false;
         }
@@ -1067,11 +1068,14 @@ fn http_images_valid(images: &[ImagePart]) -> bool {
             known_image_mime(&image.mime_type),
             detected_image_mime(&bytes),
         ) {
-            (None, None) => true,
-            (Some(declared), Some(detected)) => declared == detected,
-            _ => false,
+            (None, None) => {}
+            (Some(declared), Some(detected)) if declared == detected => {
+                image.mime_type = detected.to_owned();
+            }
+            _ => return false,
         }
-    })
+    }
+    true
 }
 
 /// 幂等回放只需要 request_id；其它字段在确认是新提交前不做类型 / 必填校验。
@@ -2080,7 +2084,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     }
 
-    let parsed: SubmitBody = match serde_json::from_slice(body) {
+    let mut parsed: SubmitBody = match serde_json::from_slice(body) {
         Ok(parsed) => parsed,
         Err(e) => {
             return respond_json(
@@ -2094,7 +2098,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         }
     };
 
-    if !http_images_valid(&parsed.images) {
+    if !normalize_http_images(&mut parsed.images) {
         return respond_json(
             head_request,
             &mut sock,
@@ -3597,41 +3601,49 @@ mod tests {
     #[test]
     fn http_image_validation_checks_base64_and_known_magic_bytes() {
         for data in ["QUJD", "YQ==", "YQ"] {
-            assert!(http_images_valid(&[ImagePart::new(data, "image/svg+xml")]));
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                data,
+                "image/svg+xml"
+            )]));
         }
         for data in ["", "not base64!", "QU JD", "QUJD\n", "_-8="] {
-            assert!(!http_images_valid(&[ImagePart::new(data, "image/png")]));
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                data,
+                "image/png"
+            )]));
         }
 
         // PNG 签名；只验证文件头，不声称完整解码图片。
-        assert!(http_images_valid(&[ImagePart::new(
+        assert!(normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgo=",
             "image/png"
         )]));
-        assert!(http_images_valid(&[ImagePart::new(
-            "iVBORw0KGgo=",
-            "IMAGE/PNG; charset=binary"
+        let mut parameterized_png = [ImagePart::new("iVBORw0KGgo=", "IMAGE/PNG; charset=binary")];
+        assert!(normalize_http_images(&mut parameterized_png));
+        assert_eq!(parameterized_png[0].mime_type, "image/png");
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            "QUJD",
+            "image/png"
         )]));
-        assert!(!http_images_valid(&[ImagePart::new("QUJD", "image/png")]));
-        assert!(!http_images_valid(&[ImagePart::new(
+        assert!(!normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgo=",
             "image/jpeg"
         )]));
-        let cases: &[(&str, &[u8])] = &[
-            ("image/jpeg", &[0xff, 0xd8, 0xff]),
-            ("image/gif", b"GIF89a"),
-            ("image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("image/bmp", b"BM"),
+        let cases: &[(&str, &str, &[u8])] = &[
+            ("image/jpeg", "image/jpeg", &[0xff, 0xd8, 0xff]),
+            ("image/jpg", "image/jpeg", &[0xff, 0xd8, 0xff]),
+            ("image/gif", "image/gif", b"GIF89a"),
+            ("image/webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            ("image/bmp", "image/bmp", b"BM"),
         ];
-        for (mime, bytes) in cases {
+        for (mime, canonical, bytes) in cases {
             use base64::Engine as _;
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            assert!(
-                http_images_valid(&[ImagePart::new(data, *mime)]),
-                "{mime} 文件头应通过"
-            );
+            let mut images = [ImagePart::new(data, *mime)];
+            assert!(normalize_http_images(&mut images), "{mime} 文件头应通过");
+            assert_eq!(images[0].mime_type, *canonical);
         }
-        assert!(http_images_valid(&[]));
+        assert!(normalize_http_images(&mut []));
     }
 
     #[test]

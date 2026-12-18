@@ -475,7 +475,7 @@ async fn http_image_parts_reach_model_and_ledger() {
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
-                r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"iVBORw0KGgo=","mime_type":"image/png"}]}"#,
+                r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"iVBORw0KGgo=","mime_type":"IMAGE/PNG; charset=binary"}]}"#,
             )
             .await;
             assert_eq!(status, 202, "body={body}");
