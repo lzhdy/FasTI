@@ -481,8 +481,14 @@ pub struct HostHandle {
     withdrawals: WithdrawHandle,
     cancel: CancelToken,
     shutdown: watch::Sender<bool>,
+    /// 串行化外部命令入队与停止前最后一次 flush，避免成功发送恰好落在 flush 之后。
+    command_gate: Arc<Mutex<()>>,
+    /// 最后一次 flush 已结束；此后即使允许停止中收尾的撤回也没有消费者。
+    external_commands_closed: Arc<AtomicBool>,
     wake: Arc<Notify>,
     seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    submit_send_barriers: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
     /// 与账本共享的故障位；追加失败后立即拒绝新的持久写入意图，不影响已发布读模型。
     storage_failed: Arc<AtomicBool>,
     state: StateTable,
@@ -503,6 +509,11 @@ impl HostHandle {
     /// 输入先进入易失通道，见模块文档“诚实边界”。若宿主已观察到账本毒化，
     /// 返回 [`std::io::ErrorKind::Other`] 且不登记 accepted、不投递输入；调用方应重启宿主。
     pub fn submit(&self, mut turn: Turn) -> std::io::Result<String> {
+        // 先做无锁快速检查：停止开始后的新请求不必等待最后一次磁盘 flush。
+        self.ensure_storage_writable()?;
+        self.ensure_accepting_new_work()?;
+        let _command_guard = self.command_gate.lock().expect("宿主命令锁中毒");
+        // 锁内复查才是与最后 flush 线性化的权威判断。
         self.ensure_storage_writable()?;
         self.ensure_accepting_new_work()?;
         let request_id = match turn.request_id.take() {
@@ -520,6 +531,11 @@ impl HostHandle {
         }
         // FollowUp 与 Steer 都经同一跨线程 Turn 通道：flush 时按 Turn.mode 落账，
         // 空闲时 FollowUp 也会在本次 drain 作为新 turn 认领（不另造提交通道 / RPC 枚举）。
+        #[cfg(test)]
+        if let Some(barriers) = &self.submit_send_barriers {
+            barriers.0.wait();
+            barriers.1.wait();
+        }
         self.bus.send(turn);
         self.wake.notify_one();
         Ok(request_id)
@@ -532,6 +548,10 @@ impl HostHandle {
     /// 账本毒化后不再接受撤回意图，因为它已不可能被持久执行。
     pub fn request_withdraw(&self, request_id: &str) -> std::io::Result<()> {
         self.ensure_storage_writable()?;
+        self.ensure_external_commands_open()?;
+        let _command_guard = self.command_gate.lock().expect("宿主命令锁中毒");
+        self.ensure_storage_writable()?;
+        self.ensure_external_commands_open()?;
         self.withdrawals.request_queued(request_id);
         self.wake.notify_one();
         Ok(())
@@ -540,6 +560,10 @@ impl HostHandle {
     /// 请求在下一个安全点一次性撤回全部仍在排队的提交，并唤醒驱动。
     pub fn request_withdraw_all(&self) -> std::io::Result<()> {
         self.ensure_storage_writable()?;
+        self.ensure_external_commands_open()?;
+        let _command_guard = self.command_gate.lock().expect("宿主命令锁中毒");
+        self.ensure_storage_writable()?;
+        self.ensure_external_commands_open()?;
         self.withdrawals.request_all_queued();
         self.wake.notify_one();
         Ok(())
@@ -559,6 +583,16 @@ impl HostHandle {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "宿主正在停止，不再接受新提交",
+            ));
+        }
+        self.ensure_external_commands_open()
+    }
+
+    fn ensure_external_commands_open(&self) -> std::io::Result<()> {
+        if self.external_commands_closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "宿主停止收尾已结束，不再接受撤回",
             ));
         }
         Ok(())
@@ -628,6 +662,20 @@ pub struct Host {
     handle: HostHandle,
 }
 
+/// 与所有 HostHandle 命令入队共用同一把锁：拿到锁时，此前成功返回的提交 / 撤回
+/// 都已进入通道；flush 后置 closed，之后的撤回会得到 Interrupted，而不是静默丢失。
+fn drain_external_commands_at_shutdown(
+    agent: &mut Agent,
+    handle: &HostHandle,
+) -> std::io::Result<()> {
+    let _command_guard = handle.command_gate.lock().expect("宿主命令锁中毒");
+    let result = agent.flush_external_commands_at_shutdown();
+    handle
+        .external_commands_closed
+        .store(true, Ordering::Release);
+    result
+}
+
 impl Host {
     /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主。
     ///
@@ -642,6 +690,8 @@ impl Host {
         let storage_failed = agent.ledger.storage_failure_flag();
         let (changes, _) = watch::channel(0);
         let (shutdown, _) = watch::channel(false);
+        let command_gate = Arc::new(Mutex::new(()));
+        let external_commands_closed = Arc::new(AtomicBool::new(false));
         let (deltas, _) = broadcast::channel(256);
         let (tool_progress, _) = broadcast::channel(256);
         let (tool_calls, _) = broadcast::channel(256);
@@ -662,8 +712,12 @@ impl Host {
             withdrawals: agent.withdraw_handle(),
             cancel: agent.cancellation(),
             shutdown,
+            command_gate,
+            external_commands_closed,
             wake: wake.clone(),
             seq: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            submit_send_barriers: None,
             storage_failed,
             state: state.clone(),
             replays: replays.clone(),
@@ -723,6 +777,7 @@ impl Host {
         wake.notify_one();
         let driver_wake = wake.clone();
         let mut driver_shutdown = handle.shutdown.subscribe();
+        let driver_handle = handle.clone();
         let mut storage_warning_emitted = false;
         let driver = tokio::task::spawn_local(async move {
             loop {
@@ -772,7 +827,7 @@ impl Host {
             // 停止后不再调用 run_pending（它会复位易失取消层并可能执行 Queued），
             // 但已通过 HTTP 进入通道的新提交 / 撤回应尽量在退出前持久化。
             if *driver_shutdown.borrow() {
-                let _ = agent.flush_external_commands_at_shutdown();
+                let _ = drain_external_commands_at_shutdown(&mut agent, &driver_handle);
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
             }
         });
@@ -1732,8 +1787,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         };
         // all=true 是批量超集；否则要求非空 request_id。
         if parsed.all.unwrap_or(false) {
-            if handle.request_withdraw_all().is_err() {
-                return respond_storage_unavailable(head_request, &mut sock).await;
+            if let Err(error) = handle.request_withdraw_all() {
+                return respond_withdraw_error(head_request, &mut sock, error).await;
             }
             return respond_json(
                 head_request,
@@ -1758,8 +1813,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         };
-        if handle.request_withdraw(&rid).is_err() {
-            return respond_storage_unavailable(head_request, &mut sock).await;
+        if let Err(error) = handle.request_withdraw(&rid) {
+            return respond_withdraw_error(head_request, &mut sock, error).await;
         }
         return respond_json(
             head_request,
@@ -2754,6 +2809,25 @@ async fn respond_stopping(head: bool, sock: &mut TcpStream) -> std::io::Result<(
     .await
 }
 
+async fn respond_withdraw_error(
+    head: bool,
+    sock: &mut TcpStream,
+    error: std::io::Error,
+) -> std::io::Result<()> {
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        respond_json(
+            head,
+            sock,
+            503,
+            "Service Unavailable",
+            &error_json("宿主停止收尾已结束，不再接受撤回"),
+        )
+        .await
+    } else {
+        respond_storage_unavailable(head, sock).await
+    }
+}
+
 async fn respond_storage_unavailable(head: bool, sock: &mut TcpStream) -> std::io::Result<()> {
     respond_json(
         head,
@@ -3381,6 +3455,42 @@ mod tests {
                 assert!(!handle.state.lock().expect("状态锁中毒").contains_key("must-not-register"));
             })
             .await;
+    }
+
+    #[test]
+    fn shutdown_drain_waits_for_in_flight_submit_and_closes_withdrawals() {
+        let mut host = Host::new(Agent::new(Box::new(UnusedModel))).unwrap();
+        let mut handle = host.handle();
+        let barriers = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        handle.submit_send_barriers = Some(barriers.clone());
+        let sender = handle.clone();
+        let worker = std::thread::spawn(move || {
+            sender.submit(Turn::new("racing").request_id("racing-submit"))
+        });
+
+        barriers.0.wait();
+        // 测试屏障位于“检查 shutdown 之后、bus.send 之前”；此时提交仍持有命令锁。
+        assert!(handle.command_gate.try_lock().is_err());
+        handle.shutdown();
+        barriers.1.wait();
+        assert_eq!(worker.join().unwrap().unwrap(), "racing-submit".to_string());
+
+        drain_external_commands_at_shutdown(&mut host.agent, &handle).expect("停止前 flush 应成功");
+        assert!(
+            host.agent
+                .inbox_projection()
+                .id_for_request("racing-submit")
+                .is_some(),
+            "与 shutdown 交叉但已返回 202 的提交必须进入最后一次 flush"
+        );
+
+        for result in [
+            handle.request_withdraw("racing-submit"),
+            handle.request_withdraw_all(),
+        ] {
+            let error = result.expect_err("最终 flush 后不应再接受无消费者的撤回");
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        }
     }
 
     #[test]
