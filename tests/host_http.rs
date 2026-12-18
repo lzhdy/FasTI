@@ -464,6 +464,17 @@ async fn http_image_parts_reach_model_and_ledger() {
             let (status, body) = post_json(
                 port,
                 "/v1/turns",
+                r#"{"request_id":"bad-image","text":"看图","images":[{"data_b64":"not base64!","mime_type":"image/png"}]}"#,
+            )
+            .await;
+            assert_eq!(status, 400, "非法 base64 应在入队前拒绝：{body}");
+            let (status, _) = get_json(port, "/v1/submissions/bad-image").await;
+            assert_eq!(status, 404, "被拒绝的图片提交不应留下 accepted 状态");
+            assert!(requests.borrow().is_empty(), "被拒绝的提交不应调用模型");
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
                 r#"{"request_id":"img-1","text":"看图","images":[{"data_b64":"QUJD","mime_type":"image/png"}]}"#,
             )
             .await;

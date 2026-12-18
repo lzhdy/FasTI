@@ -1012,6 +1012,18 @@ struct SubmitBody {
     mode: Option<String>,
 }
 
+/// HTTP 入口只接受标准字母表；允许有/无 `=` 填充，但不接受空白或 URL-safe 变体。
+fn images_have_valid_base64(images: &[ImagePart]) -> bool {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    use base64::Engine as _;
+
+    images.iter().all(|image| {
+        !image.data_b64.is_empty()
+            && (STANDARD.decode(&image.data_b64).is_ok()
+                || STANDARD_NO_PAD.decode(&image.data_b64).is_ok())
+    })
+}
+
 /// 幂等回放只需要 request_id；其它字段在确认是新提交前不做类型 / 必填校验。
 #[derive(Debug, Deserialize)]
 struct RequestIdOnly {
@@ -2031,6 +2043,17 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .await;
         }
     };
+
+    if !images_have_valid_base64(&parsed.images) {
+        return respond_json(
+            head_request,
+            &mut sock,
+            400,
+            "Bad Request",
+            &error_json("images 中的 data_b64 必须是非空的标准 base64"),
+        )
+        .await;
+    }
 
     if parsed.images.is_empty() && parsed.text.trim().is_empty() {
         return respond_json(
@@ -3519,6 +3542,23 @@ mod tests {
 
         let reconnect_zero = EventsQuery::parse("", Some("0")).unwrap();
         assert_eq!(seqs(reconnect_zero), vec![1]);
+    }
+
+    #[test]
+    fn http_image_base64_validation_accepts_padding_but_rejects_whitespace_and_url_safe() {
+        for data in ["QUJD", "YQ==", "YQ"] {
+            assert!(images_have_valid_base64(&[ImagePart::new(
+                data,
+                "image/png"
+            )]));
+        }
+        for data in ["", "not base64!", "QU JD", "QUJD\n", "_-8="] {
+            assert!(!images_have_valid_base64(&[ImagePart::new(
+                data,
+                "image/png"
+            )]));
+        }
+        assert!(images_have_valid_base64(&[]));
     }
 
     #[test]
