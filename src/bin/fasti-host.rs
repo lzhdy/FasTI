@@ -27,7 +27,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
-use fasthi_loop::{Agent, Host};
+use fasthi_loop::{Agent, Host, ModelCompactor};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
 
@@ -113,13 +113,22 @@ async fn run() -> Result<(), String> {
         ReqwestTransport::new().map_err(|e| format!("创建 HTTP 传输失败：{}", e.message))?;
     let model = build_static(
         StaticBuild::new(&provider, &config.model)
+            .api_key(config.api_key.clone())
+            .protocol(Protocol::OpenAiCompletions),
+        transport.clone(),
+    )
+    .map_err(|e| format!("装配模型失败：{}", e.message))?;
+    let compactor_model = build_static(
+        StaticBuild::new(&provider, &config.model)
             .api_key(config.api_key)
             .protocol(Protocol::OpenAiCompletions),
         transport,
     )
-    .map_err(|e| format!("装配模型失败：{}", e.message))?;
+    .map_err(|e| format!("装配压缩模型失败：{}", e.message))?;
 
-    let mut agent = Agent::new(model).context_window(config.context_window);
+    let mut agent = Agent::new(model)
+        .compactor(Box::new(ModelCompactor::new(compactor_model)))
+        .context_window(config.context_window);
     let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()

@@ -15,6 +15,7 @@ use super::transport::{
 };
 
 /// reqwest 客户端传输。连接池 / TLS 后端由内部 [`reqwest::Client`] 持有，可跨请求复用。
+#[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
 }

@@ -753,18 +753,30 @@ impl Ledger {
 
     /// 由账本投影出当前上下文。若存在压缩检查点，最早的那个生效区间用摘要替代。
     pub fn project(&self) -> Vec<Msg> {
-        self.project_inner(false)
+        self.project_inner(false, None)
     }
 
     /// 构造发给模型的历史。中止回复仍由 `project()` 保留给界面 / 账本读模型，
     /// 但整个 Assistant 不进入后续请求，避免半截 reasoning / 文本破坏厂商前缀配对。
     pub fn project_for_model(&self) -> Vec<Msg> {
-        self.project_inner(true)
+        self.project_inner(true, None)
     }
 
-    fn project_inner(&self, skip_aborted_assistant: bool) -> Vec<Msg> {
+    /// 只投影 `up_to_seq`（含）之前的记录，并应用当前账本中覆盖该前缀的最新压缩检查点。
+    /// 检查点事件本身可能晚于 `up_to_seq` 落账，因此选择检查点时不要求其事件序号也不超过前缀。
+    /// 供压缩器选择“当前轮之前”的摘要素材；不是跨轮 HTTP 分页接口。
+    pub(crate) fn project_for_model_through(&self, up_to_seq: u64) -> Vec<Msg> {
+        self.project_inner(true, Some(up_to_seq))
+    }
+
+    fn project_inner(&self, skip_aborted_assistant: bool, end_seq: Option<u64>) -> Vec<Msg> {
         let checkpoint = self.records.iter().rev().find_map(|r| match &r.event {
-            Event::Compaction { up_to_seq, summary } => Some((*up_to_seq, summary.clone())),
+            Event::Compaction { up_to_seq, summary }
+                if end_seq.is_none_or(|end| *up_to_seq <= end) =>
+            {
+                Some((*up_to_seq, summary.clone()))
+            }
+            Event::Compaction { .. } => None,
             _ => None,
         });
 
@@ -773,6 +785,7 @@ impl Ledger {
         let hidden_calls: HashSet<&str> = self
             .records
             .iter()
+            .filter(|r| end_seq.is_none_or(|end| r.seq <= end))
             .filter_map(|r| match &r.event {
                 Event::Assistant {
                     calls,
@@ -788,13 +801,16 @@ impl Ledger {
         if let Some((up_to_seq, summary)) = checkpoint {
             out.push(Msg::Summary(summary));
             for r in &self.records {
-                if r.seq <= up_to_seq {
+                if end_seq.is_some_and(|end| r.seq > end) || r.seq <= up_to_seq {
                     continue;
                 }
                 Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
             }
         } else {
             for r in &self.records {
+                if end_seq.is_some_and(|end| r.seq > end) {
+                    continue;
+                }
                 Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
             }
         }

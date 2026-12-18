@@ -317,6 +317,72 @@ async fn http_context_overflow_compacts_and_retries_once() {
 }
 
 #[tokio::test]
+async fn model_compactor_summarizes_previous_turn_and_retries_without_old_user() {
+    let journal_path = unique_journal("production-compactor");
+    {
+        let mut ledger = Ledger::open(&journal_path, "seed").expect("创建种子账本");
+        ledger.try_append(Event::TurnStarted { turn: 1 }).unwrap();
+        ledger
+            .try_append(Event::User("需要被摘要的旧任务".into()))
+            .unwrap();
+        ledger
+            .try_append(Event::Assistant {
+                text: Some("旧回答".into()),
+                calls: Vec::new(),
+                stop: Stop::Completed,
+                reasoning: Vec::new(),
+            })
+            .unwrap();
+        ledger
+            .try_append(Event::TurnEnded {
+                turn: 1,
+                reason: TurnEnd::Completed,
+            })
+            .unwrap();
+    }
+
+    let main_bodies = Rc::new(RefCell::new(Vec::new()));
+    let main_transport = ErrorThenSuccessTransport {
+        calls: AtomicUsize::new(0),
+        bodies: main_bodies.clone(),
+        first_status: 400,
+        first_body: br#"{"error":{"code":"context_length_exceeded","message":"context too long"}}"#,
+    };
+    let summary_bodies = Rc::new(RefCell::new(Vec::new()));
+    let summary_transport = ScriptTransport {
+        call: AtomicUsize::new(0),
+        bodies: summary_bodies.clone(),
+        first: final_text_sse("生产摘要内容"),
+        second: final_text_sse("生产摘要内容"),
+    };
+    let compactor = ModelCompactor::new(static_model(summary_transport));
+
+    let mut agent = Agent::new(static_model(main_transport))
+        .compactor(Box::new(compactor))
+        .journal(&journal_path, "production-compactor")
+        .expect("重开账本");
+    let outcome = agent.run("当前轮必须保留").await;
+    assert_eq!(outcome, RunOutcome::Completed, "实际结果：{outcome:?}");
+
+    assert_eq!(main_bodies.borrow().len(), 2);
+    assert_eq!(summary_bodies.borrow().len(), 1, "应真实请求一次摘要模型");
+    assert!(summary_bodies.borrow()[0].contains("需要被摘要的旧任务"));
+    assert!(!summary_bodies.borrow()[0].contains("当前轮必须保留"));
+
+    let retried = &main_bodies.borrow()[1];
+    assert!(retried.contains("生产摘要内容"), "{retried}");
+    assert!(retried.contains("当前轮必须保留"), "{retried}");
+    assert!(!retried.contains("需要被摘要的旧任务"), "{retried}");
+    assert!(agent.ledger.records().iter().any(|record| matches!(
+        &record.event,
+        Event::Compaction { summary, .. } if summary == "生产摘要内容"
+    )));
+
+    drop(agent);
+    let _ = std::fs::remove_file(journal_path);
+}
+
+#[tokio::test]
 async fn longer_request_too_large_code_does_not_trigger_compaction() {
     let bodies = Rc::new(RefCell::new(Vec::new()));
     let transport = ErrorThenSuccessTransport {
