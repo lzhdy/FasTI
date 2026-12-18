@@ -1471,13 +1471,37 @@ fn valid_mime_quoted_parameter(inner: &str) -> bool {
     !escaped
 }
 
+fn split_mime_parameters(parameters: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (index, byte) in parameters.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_quote => escaped = true,
+            b'"' => in_quote = !in_quote,
+            b';' if !in_quote => {
+                parts.push(&parameters[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&parameters[start..]);
+    parts
+}
+
 /// RFC 9110：参数名为 token；参数值为 token 或合法 quoted-string。这里只做语法校验，
 /// 不解码 quoted-string，也不解释参数语义。
 fn valid_mime_parameters(parameters: &str) -> bool {
     if parameters.is_empty() {
         return true;
     }
-    for part in parameters.split(';') {
+    for part in split_mime_parameters(parameters) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -4085,6 +4109,10 @@ mod tests {
         assert!(normalize_http_images(&mut [ImagePart::new(
             "YQ==",
             "image/svg+xml; name=\"a\\\"b.jpg\""
+        )]));
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            "YQ==",
+            "image/svg+xml; name=\"a;b\""
         )]));
         assert!(normalize_http_images(&mut [ImagePart::new(
             "iVBORw0KGgoAAAANSUhEUg==",
