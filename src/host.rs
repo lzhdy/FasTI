@@ -572,19 +572,22 @@ impl HostHandle {
         // 锁内复查才是与最后 flush 线性化的权威判断。
         self.ensure_storage_writable()?;
         self.ensure_accepting_new_work()?;
-        let request_id = match turn.request_id.take() {
-            Some(id) => id,
-            None => self.generated_id(),
+        let (request_id, generated) = match turn.request_id.take() {
+            Some(id) => (id, false),
+            // 生成时已在状态表原子预留，不能再把这条新记录当成既有提交回放。
+            None => (self.generated_id(), true),
         };
         turn.request_id = Some(request_id.clone());
         // 先在状态表登记“宿主已接收、尚未落账”，使 POST 后立即 GET 不必等驱动；
         // 已存在的键（可能已被内核结算）不回退为 accepted，驱动投影随后权威覆盖。
         {
             let mut table = self.state.lock().expect("宿主状态锁中毒");
-            if let Some(submission) = table.get(&request_id).cloned() {
-                return Ok(SubmitOutcome::Existing { submission });
+            if !generated {
+                if let Some(submission) = table.get(&request_id).cloned() {
+                    return Ok(SubmitOutcome::Existing { submission });
+                }
+                table.insert(request_id.clone(), accepted_json(&request_id));
             }
-            table.insert(request_id.clone(), accepted_json(&request_id));
         }
         // FollowUp 与 Steer 都经同一跨线程 Turn 通道：flush 时按 Turn.mode 落账，
         // 空闲时 FollowUp 也会在本次 drain 作为新 turn 认领（不另造提交通道 / RPC 枚举）。

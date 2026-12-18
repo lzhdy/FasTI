@@ -442,6 +442,27 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
 }
 
 #[tokio::test]
+async fn automatic_request_id_new_submission_returns_202_and_runs() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, calls) = spawn_host().await;
+            let (status, body) = post_json(port, "/v1/turns", r#"{"text":"auto-rid"}"#).await;
+            assert_eq!(status, 202, "新提交应返回 202：{body}");
+            let accepted: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let rid = accepted["request_id"]
+                .as_str()
+                .expect("响应应带 request_id");
+            assert_eq!(accepted["status"], "accepted");
+
+            wait_calls(&calls, 1).await;
+            let state = wait_status(port, rid, "answered").await;
+            assert!(state.contains("\"result\":\"ok\""), "{state}");
+            assert_eq!(calls.get(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn http_image_parts_reach_model_and_ledger() {
     LocalSet::new()
         .run_until(async {
