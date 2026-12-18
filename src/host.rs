@@ -1102,6 +1102,36 @@ fn gif_dimensions_within_limits(bytes: &[u8]) -> bool {
     }
 }
 
+fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
+    bytes[offset] as u32 + ((bytes[offset + 1] as u32) << 8) + ((bytes[offset + 2] as u32) << 16)
+}
+
+fn webp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 {
+        return None;
+    }
+    let chunk = &bytes[12..16];
+    if chunk == b"VP8 " {
+        let width = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as u32 & 0x3fff;
+        let height = u16::from_le_bytes(bytes[28..30].try_into().ok()?) as u32 & 0x3fff;
+        Some((width, height))
+    } else if chunk == b"VP8L" {
+        let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+        Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+    } else if chunk == b"VP8X" {
+        Some((webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1))
+    } else {
+        None
+    }
+}
+
+fn webp_dimensions_within_limits(bytes: &[u8]) -> bool {
+    match webp_declared_dimensions(bytes) {
+        None => true,
+        Some((width, height)) => dimensions_within_limits(width, height),
+    }
+}
+
 fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
     let mut offset = 33;
     while offset + 8 <= bytes.len() {
@@ -1172,7 +1202,11 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         && gif_dimensions_within_limits(bytes)
     {
         Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    } else if bytes.len() >= 12
+        && &bytes[..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && webp_dimensions_within_limits(bytes)
+    {
         Some("image/webp")
     } else if looks_like_bmp(bytes) {
         Some("image/bmp")
@@ -4027,6 +4061,34 @@ mod tests {
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_gif_b64,
             "image/gif"
+        )]));
+        let mut large_vp8_webp = Vec::new();
+        large_vp8_webp.extend_from_slice(b"RIFF");
+        large_vp8_webp.extend_from_slice(&26u32.to_le_bytes());
+        large_vp8_webp.extend_from_slice(b"WEBP");
+        large_vp8_webp.extend_from_slice(b"VP8 ");
+        large_vp8_webp.extend_from_slice(&22u32.to_le_bytes());
+        large_vp8_webp.resize(30, 0);
+        large_vp8_webp[26..28].copy_from_slice(&8_001u16.to_le_bytes());
+        large_vp8_webp[28..30].copy_from_slice(&8_001u16.to_le_bytes());
+        let large_vp8_webp_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            large_vp8_webp_b64,
+            "image/webp"
+        )]));
+        let mut small_vp8_webp = Vec::new();
+        small_vp8_webp.extend_from_slice(b"RIFF");
+        small_vp8_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8_webp.extend_from_slice(b"WEBP");
+        small_vp8_webp.extend_from_slice(b"VP8 ");
+        small_vp8_webp.extend_from_slice(&22u32.to_le_bytes());
+        small_vp8_webp.resize(30, 0);
+        small_vp8_webp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        small_vp8_webp[28..30].copy_from_slice(&1u16.to_le_bytes());
+        let small_vp8_webp_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            small_vp8_webp_b64,
+            "image/webp"
         )]));
         let mut apng = Vec::new();
         apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
