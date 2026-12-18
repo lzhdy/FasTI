@@ -1116,6 +1116,14 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             if component_count == 0 {
                 return Some(None);
             }
+            let Some(expected_segment_len) = 8usize.checked_add(component_count as usize * 3)
+            else {
+                return Some(None);
+            };
+            let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
+            if segment_len != expected_segment_len {
+                return Some(None);
+            }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
             return Some(Some((width as u32, height as u32)));
@@ -4333,7 +4341,8 @@ mod tests {
             "image/webp"
         )]));
         let large_jpeg = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01, 0x01, 0x11,
+            0x00,
         ];
         let large_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(large_jpeg);
         assert!(!normalize_http_images(&mut [ImagePart::new(
@@ -4341,7 +4350,8 @@ mod tests {
             "image/jpeg"
         )]));
         let small_jpeg = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00,
         ];
         let small_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(small_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
@@ -4350,7 +4360,8 @@ mod tests {
         )]));
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
             let mut zero_dimension_jpeg = [
-                0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11,
+                0x00,
             ];
             zero_dimension_jpeg[7..9].copy_from_slice(&zero_dimensions[1].to_be_bytes());
             zero_dimension_jpeg[9..11].copy_from_slice(&zero_dimensions[0].to_be_bytes());
@@ -4370,11 +4381,22 @@ mod tests {
             zero_components_b64,
             "image/jpeg"
         )]));
+        let mismatched_segment_len_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00,
+        ];
+        let mismatched_segment_len_b64 =
+            base64::engine::general_purpose::STANDARD.encode(mismatched_segment_len_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            mismatched_segment_len_b64,
+            "image/jpeg"
+        )]));
         let mut large_jpeg_after_app = Vec::new();
         large_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         large_jpeg_after_app.extend_from_slice(&[0; 6]);
-        large_jpeg_after_app
-            .extend_from_slice(&[0xff, 0xc0, 0x00, 0x08, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01]);
+        large_jpeg_after_app.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x0b, 0x01, 0x1f, 0x41, 0x1f, 0x41, 0x01, 0x01, 0x11, 0x00,
+        ]);
         let large_jpeg_after_app_b64 =
             base64::engine::general_purpose::STANDARD.encode(large_jpeg_after_app);
         assert!(!normalize_http_images(&mut [ImagePart::new(
@@ -4384,8 +4406,9 @@ mod tests {
         let mut small_jpeg_after_app = Vec::new();
         small_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         small_jpeg_after_app.extend_from_slice(&[0; 6]);
-        small_jpeg_after_app
-            .extend_from_slice(&[0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01]);
+        small_jpeg_after_app.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        ]);
         let small_jpeg_after_app_b64 =
             base64::engine::general_purpose::STANDARD.encode(small_jpeg_after_app);
         assert!(normalize_http_images(&mut [ImagePart::new(
