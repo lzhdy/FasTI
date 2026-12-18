@@ -1062,18 +1062,23 @@ async fn withdraw_while_first_turn_running_settles_queued_followup_without_model
                 .await
                 .expect("第一次模型调用应进入阻塞");
 
-            // r2 在 r1 运行期间提交（follow-up），随后立即请求撤回。
-            let (status, _) =
-                post_json(port, "/v1/turns", r#"{"text":"第二轮","request_id":"r2"}"#).await;
+            // r2 在 r1 运行期间提交（follow-up），随后立即请求撤回。request_id 的
+            // 首尾空格是身份的一部分，撤回时不能 trim 成另一个键。
+            let (status, _) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"第二轮","request_id":" r2 "}"#,
+            )
+            .await;
             assert_eq!(status, 202);
-            let (status, body) = post_json(port, "/v1/withdraw", r#"{"request_id":"r2"}"#).await;
+            let (status, body) = post_json(port, "/v1/withdraw", r#"{"request_id":" r2 "}"#).await;
             assert_eq!(status, 202, "body={body}");
 
             // 释放 r1；drain 安全点先落账 r2、再消费撤回，r2 不得触发第二次模型调用。
             release.notify_one();
             let r1 = wait_status(port, "r1", "answered").await;
             assert!(r1.contains("\"status\":\"answered\""), "{r1}");
-            let r2 = wait_status(port, "r2", "unanswered").await;
+            let r2 = wait_status(port, " r2 ", "unanswered").await;
             assert!(r2.contains("aborted"), "撤回原因应落账：{r2}");
             assert!(
                 r2.contains("\"result\":null"),
@@ -1081,9 +1086,11 @@ async fn withdraw_while_first_turn_running_settles_queued_followup_without_model
             );
             assert_eq!(calls.get(), 1, "被撤回的排队 follow-up 不应调用模型");
 
-            // 既无 request_id 也未 all=true：参数错误，且不影响已结束状态。
-            let (status, _) = post_json(port, "/v1/withdraw", r#"{}"#).await;
-            assert_eq!(status, 400);
+            // 既无 request_id、给纯空白键，也未 all=true：参数错误，且不影响已结束状态。
+            for body in [r#"{}"#, r#"{"request_id":"  "}"#] {
+                let (status, _) = post_json(port, "/v1/withdraw", body).await;
+                assert_eq!(status, 400, "body={body}");
+            }
         })
         .await;
 }

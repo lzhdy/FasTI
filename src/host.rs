@@ -1904,7 +1904,8 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 .await;
             }
         };
-        // all=true 是批量超集；否则要求非空 request_id。
+        // all=true 是批量超集；否则要求非空 request_id。只用 trim 判断是否为空，
+        // 不改写非空键：提交与状态查询都保留首尾空格，撤回必须定位同一身份。
         if parsed.all.unwrap_or(false) {
             if let Err(error) = handle.request_withdraw_all() {
                 return respond_withdraw_error(head_request, &mut sock, error).await;
@@ -1918,11 +1919,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        let Some(rid) = parsed
-            .request_id
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(rid) = parsed.request_id.filter(|s| !s.trim().is_empty()) else {
             return respond_json(
                 head_request,
                 &mut sock,
