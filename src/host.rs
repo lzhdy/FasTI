@@ -1590,6 +1590,14 @@ fn png_text_name_valid(name: &[u8]) -> bool {
     true
 }
 
+fn png_language_tag_valid(tag: &[u8]) -> bool {
+    if tag.is_empty() {
+        return true;
+    }
+    tag.split(|&byte| byte == b'-')
+        .all(|part| (1..=8).contains(&part.len()) && part.iter().all(u8::is_ascii_alphabetic))
+}
+
 fn png_iccp_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -1971,6 +1979,9 @@ fn png_itxt_valid(bytes: &[u8]) -> bool {
                 return false;
             };
             let lang_end = keyword_end + 3 + lang_end;
+            if !png_language_tag_valid(&data[keyword_end + 3..lang_end]) {
+                return false;
+            }
             let Some(translate_end) = data[lang_end + 1..].iter().position(|&b| b == 0) else {
                 return false;
             };
@@ -7556,6 +7567,45 @@ mod tests {
             duplicate_itxt_b64,
             "image/png"
         )]));
+        let itxt_with_lang = |lang: &[u8]| {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"Comment");
+            data.push(0);
+            data.extend_from_slice(&[0, 0]);
+            data.extend_from_slice(lang);
+            data.push(0);
+            data.push(0);
+            data.extend_from_slice(b"hello");
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            append_png_chunk(&mut png, b"iTXt", &data);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        for legal_lang in [b"en-US".as_ref(), b"x-klingon".as_ref()] {
+            let legal_b64 = itxt_with_lang(legal_lang);
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                legal_b64,
+                "image/png"
+            )]));
+        }
+        for bad_lang in [
+            b"en_US".as_ref(),
+            b"en-".as_ref(),
+            b"-en".as_ref(),
+            b"en-123".as_ref(),
+            b"en-aaaaaaaaa".as_ref(),
+            b"en uk".as_ref(),
+        ] {
+            let bad_b64 = itxt_with_lang(bad_lang);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                bad_b64,
+                "image/png"
+            )]));
+        }
 
         let mut splt_data = Vec::new();
         splt_data.extend_from_slice(b"Color");
