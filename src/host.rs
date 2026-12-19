@@ -2569,6 +2569,12 @@ fn jpeg_dqt_coefficient_count(index_byte: u8) -> Option<usize> {
     }
 }
 
+fn jpeg_dqt_coefficients_nonzero(bytes: &[u8], start: usize, count: usize) -> bool {
+    bytes
+        .get(start..start + count)
+        .is_some_and(|values| !values.contains(&0))
+}
+
 fn jpeg_dqt_table_ids(bytes: &[u8], offset: usize, segment_len: usize) -> Option<Vec<u8>> {
     let mut remaining = segment_len.checked_sub(2)?;
     let payload_start = offset.checked_add(4)?;
@@ -2582,6 +2588,10 @@ fn jpeg_dqt_table_ids(bytes: &[u8], offset: usize, segment_len: usize) -> Option
         let coefficient_count = jpeg_dqt_coefficient_count(index_byte)?;
         let table_len = coefficient_count.checked_add(1)?;
         if remaining < table_len {
+            return None;
+        }
+        let coefficient_start = payload_start.checked_add(consumed)?.checked_add(1)?;
+        if !jpeg_dqt_coefficients_nonzero(bytes, coefficient_start, coefficient_count) {
             return None;
         }
         table_ids.push(index_byte & 0x0f);
@@ -8671,11 +8681,21 @@ mod tests {
         }
         let mut valid_dqt_jpeg = Vec::new();
         valid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]);
-        valid_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        valid_dqt_jpeg.extend_from_slice(&[1u8; 64]);
         valid_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
         let valid_dqt_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_dqt_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
             valid_dqt_b64,
+            "image/jpeg"
+        )]));
+        let mut zero_coefficient_dqt_jpeg = Vec::new();
+        zero_coefficient_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]);
+        zero_coefficient_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        zero_coefficient_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let zero_coefficient_dqt_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&zero_coefficient_dqt_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            zero_coefficient_dqt_b64,
             "image/jpeg"
         )]));
         let mut sixteen_bit_dqt_jpeg = Vec::new();
@@ -8690,9 +8710,9 @@ mod tests {
         )]));
         let mut valid_two_table_dqt_jpeg = Vec::new();
         valid_two_table_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x84, 0x00]);
-        valid_two_table_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        valid_two_table_dqt_jpeg.extend_from_slice(&[1u8; 64]);
         valid_two_table_dqt_jpeg.push(0x01);
-        valid_two_table_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        valid_two_table_dqt_jpeg.extend_from_slice(&[1u8; 64]);
         valid_two_table_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
         let valid_two_table_dqt_b64 =
             base64::engine::general_purpose::STANDARD.encode(&valid_two_table_dqt_jpeg);
@@ -8702,7 +8722,7 @@ mod tests {
         )]));
         let mut referenced_quant_jpeg = Vec::new();
         referenced_quant_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x01]);
-        referenced_quant_jpeg.extend_from_slice(&[0u8; 64]);
+        referenced_quant_jpeg.extend_from_slice(&[1u8; 64]);
         let mut referenced_quant_sof = small_jpeg.to_vec();
         referenced_quant_sof[14] = 0x01;
         referenced_quant_jpeg.extend_from_slice(&referenced_quant_sof[2..]);
@@ -8714,7 +8734,7 @@ mod tests {
         )]));
         let mut unreferenced_quant_jpeg = Vec::new();
         unreferenced_quant_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x01]);
-        unreferenced_quant_jpeg.extend_from_slice(&[0u8; 64]);
+        unreferenced_quant_jpeg.extend_from_slice(&[1u8; 64]);
         unreferenced_quant_jpeg.extend_from_slice(&small_jpeg[2..]);
         let unreferenced_quant_b64 =
             base64::engine::general_purpose::STANDARD.encode(&unreferenced_quant_jpeg);
