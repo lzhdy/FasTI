@@ -1163,17 +1163,24 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
         2 => Some(6usize),
         _ => None,
     };
+    let mut palette_entries: Option<usize> = None;
     let mut offset = 33usize;
     while offset + 8 <= bytes.len() {
         let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"PLTE" && color_type == 3 && chunk_len.is_multiple_of(3) {
+            palette_entries = Some(chunk_len / 3);
+        }
         if kind == b"tRNS" {
             if prohibited {
                 return false;
             }
             return match expected_len {
                 Some(want) => chunk_len == want,
-                None => true,
+                None => match palette_entries {
+                    Some(entries) => chunk_len <= entries,
+                    None => false,
+                },
             };
         }
         if kind == b"IDAT" {
@@ -4464,6 +4471,45 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte);
         assert!(normalize_http_images(&mut [ImagePart::new(
             indexed_with_plte_b64,
+            "image/png"
+        )]));
+        let mut indexed_with_plte_and_trns = valid_full_png.clone();
+        indexed_with_plte_and_trns[24] = 8;
+        indexed_with_plte_and_trns[25] = 3;
+        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        indexed_with_plte_and_trns.extend_from_slice(&3u32.to_be_bytes());
+        indexed_with_plte_and_trns.extend_from_slice(b"PLTE");
+        indexed_with_plte_and_trns.extend_from_slice(&[1u8, 2, 3]);
+        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        indexed_with_plte_and_trns.extend_from_slice(&1u32.to_be_bytes());
+        indexed_with_plte_and_trns.extend_from_slice(b"tRNS");
+        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 1]);
+        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        indexed_with_plte_and_trns.extend_from_slice(&0u32.to_be_bytes());
+        indexed_with_plte_and_trns.extend_from_slice(b"IDAT");
+        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        let indexed_with_plte_and_trns_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte_and_trns);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            indexed_with_plte_and_trns_b64,
+            "image/png"
+        )]));
+        let mut indexed_with_excess_trns = valid_full_png.clone();
+        indexed_with_excess_trns[24] = 8;
+        indexed_with_excess_trns[25] = 3;
+        indexed_with_excess_trns.extend_from_slice(&[0u8; 4]);
+        indexed_with_excess_trns.extend_from_slice(&3u32.to_be_bytes());
+        indexed_with_excess_trns.extend_from_slice(b"PLTE");
+        indexed_with_excess_trns.extend_from_slice(&[1u8, 2, 3]);
+        indexed_with_excess_trns.extend_from_slice(&[0u8; 4]);
+        indexed_with_excess_trns.extend_from_slice(&2u32.to_be_bytes());
+        indexed_with_excess_trns.extend_from_slice(b"tRNS");
+        indexed_with_excess_trns.extend_from_slice(&[0u8; 2]);
+        indexed_with_excess_trns.extend_from_slice(&[0u8; 4]);
+        let indexed_with_excess_trns_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&indexed_with_excess_trns);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            indexed_with_excess_trns_b64,
             "image/png"
         )]));
         let mut bad_palette_length_png = valid_full_png.clone();
