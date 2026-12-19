@@ -8501,6 +8501,14 @@ mod tests {
             bad_version_vp8l_b64,
             "image/webp"
         )]));
+        let mut alpha_vp8l_webp = small_vp8l_webp.clone();
+        let alpha_bits: u32 = 1 << 28;
+        alpha_vp8l_webp[21..25].copy_from_slice(&alpha_bits.to_le_bytes());
+        let alpha_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&alpha_vp8l_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            alpha_vp8l_b64,
+            "image/webp"
+        )]));
         let mut bad_signature_vp8l_webp = small_vp8l_webp.clone();
         bad_signature_vp8l_webp[20] = 0x2e;
         let bad_signature_vp8l_b64 =
