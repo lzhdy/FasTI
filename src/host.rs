@@ -1073,6 +1073,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_hist_valid(bytes)
         && png_trns_valid(bytes)
         && png_idat_crc_valid(bytes)
+        && png_iend_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1276,6 +1277,40 @@ fn png_idat_crc_valid(bytes: &[u8]) -> bool {
             if data_end > bytes.len() {
                 return false;
             }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_iend_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"IEND" {
+            if chunk_len != 0 {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8) else {
+                return false;
+            };
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
@@ -5296,10 +5331,12 @@ mod tests {
         finish_png_ihdr(&mut indexed_with_plte);
         append_png_chunk(&mut indexed_with_plte, b"PLTE", &[1u8, 2, 3]);
         append_png_chunk(&mut indexed_with_plte, b"IDAT", &[]);
+        append_png_chunk(&mut indexed_with_plte, b"IEND", &[]);
         let indexed_with_plte_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte);
         assert_eq!(indexed_with_plte[44..48], 0x0d87_64d5u32.to_be_bytes());
         assert_eq!(indexed_with_plte[56..60], 0x35af_061eu32.to_be_bytes());
+        assert_eq!(indexed_with_plte[68..72], 0xae42_6082u32.to_be_bytes());
         assert!(normalize_http_images(&mut [ImagePart::new(
             indexed_with_plte_b64,
             "image/png"
@@ -5316,6 +5353,21 @@ mod tests {
         let bad_plte_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_plte_crc);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_plte_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_iend_crc = indexed_with_plte.clone();
+        bad_iend_crc[68] ^= 0xff;
+        let bad_iend_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_iend_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_iend_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_iend_length = indexed_with_plte.clone();
+        bad_iend_length[60..64].copy_from_slice(&1u32.to_be_bytes());
+        let bad_iend_length_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_iend_length);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_iend_length_b64,
             "image/png"
         )]));
         let mut indexed_with_plte_and_trns = valid_full_png.clone();
