@@ -3382,12 +3382,20 @@ fn bmp_bitfields_masks_disjoint(bytes: &[u8], dib_header_size: u32, compression:
     red & green == 0 && red & blue == 0 && green & blue == 0
 }
 
-/// 单个颜色掩码占用的位必须连续；未使用的零掩码放行。
+/// 单个颜色 / alpha 掩码占用的位必须连续；未使用的零掩码放行。
 fn bmp_bitfields_masks_contiguous(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
     let Some((red, green, blue)) = bmp_bitfields_masks(bytes, dib_header_size, compression) else {
         return true;
     };
-    bmp_mask_is_contiguous(red) && bmp_mask_is_contiguous(green) && bmp_mask_is_contiguous(blue)
+    let Some(alpha) = bmp_v4_v5_alpha_mask(bytes, dib_header_size, compression) else {
+        return bmp_mask_is_contiguous(red)
+            && bmp_mask_is_contiguous(green)
+            && bmp_mask_is_contiguous(blue);
+    };
+    bmp_mask_is_contiguous(red)
+        && bmp_mask_is_contiguous(green)
+        && bmp_mask_is_contiguous(blue)
+        && bmp_mask_is_contiguous(alpha)
 }
 
 /// V4/V5 的 alpha 掩码位于扩展头内；40 字节标准头没有独立 alpha 掩码字段。
@@ -9963,6 +9971,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&v4_high_alpha_mask_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             v4_high_alpha_mask_b64,
+            "image/bmp"
+        )]));
+        let mut v4_noncontiguous_alpha_bmp = v4_bitfields_bmp.clone();
+        v4_noncontiguous_alpha_bmp[70..74].copy_from_slice(&0x05000000u32.to_le_bytes());
+        let v4_noncontiguous_alpha_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&v4_noncontiguous_alpha_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            v4_noncontiguous_alpha_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
