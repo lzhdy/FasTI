@@ -1750,7 +1750,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
         if segment_len < 2 {
-            return None;
+            return Some(None);
         }
         if marker == 0xda {
             if sos_count >= MAX_JPEG_SCANS {
@@ -5729,6 +5729,15 @@ mod tests {
         let comment_b64 = base64::engine::general_purpose::STANDARD.encode(&comment_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
             comment_b64,
+            "image/jpeg"
+        )]));
+        let mut short_segment_jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01];
+        short_segment_jpeg.extend_from_slice(&small_jpeg[2..]);
+        assert_eq!(jpeg_sof_header(&short_segment_jpeg), Some(None));
+        let short_segment_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&short_segment_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            short_segment_b64,
             "image/jpeg"
         )]));
         let mut duplicate_sof_jpeg = small_jpeg.to_vec();
