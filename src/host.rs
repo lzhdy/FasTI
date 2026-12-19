@@ -3390,6 +3390,26 @@ fn bmp_bitfields_masks_contiguous(bytes: &[u8], dib_header_size: u32, compressio
     bmp_mask_is_contiguous(red) && bmp_mask_is_contiguous(green) && bmp_mask_is_contiguous(blue)
 }
 
+/// 16 bpp 像素是 `WORD`，掩码不得引用 16 位以上的不存在像素位；32 bpp 不做该上界限制。
+fn bmp_bitfields_masks_within_pixel_bits(
+    bytes: &[u8],
+    dib_header_size: u32,
+    compression: u32,
+    bit_depth: u16,
+) -> bool {
+    let Some((red, green, blue)) = bmp_bitfields_masks(bytes, dib_header_size, compression) else {
+        return true;
+    };
+    let Some(limit) = (match bit_depth {
+        16 => Some(0xffff),
+        32 => None,
+        _ => return true,
+    }) else {
+        return true;
+    };
+    red <= limit && green <= limit && blue <= limit
+}
+
 /// BMP 只核对文件头保留位、DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") || bytes[6..10] != [0, 0, 0, 0] {
@@ -3450,6 +3470,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         && bmp_bitfields_offset_valid(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_disjoint(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_contiguous(bytes, dib_header_size, compression)
+        && bmp_bitfields_masks_within_pixel_bits(bytes, dib_header_size, compression, bit_depth)
         && bmp_dimensions_within_limits(bytes)
 }
 
@@ -9857,6 +9878,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&contiguous_mask_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             contiguous_mask_b64,
+            "image/bmp"
+        )]));
+        let mut high_bit_mask_bmp = contiguous_mask_bmp.clone();
+        high_bit_mask_bmp[54..58].copy_from_slice(&0x00010000u32.to_le_bytes());
+        let high_bit_mask_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&high_bit_mask_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            high_bit_mask_b64,
             "image/bmp"
         )]));
         let mut v4_bitfields_bmp = vec![0u8; 122];
