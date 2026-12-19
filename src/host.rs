@@ -6723,6 +6723,23 @@ mod tests {
             gray_depth16_with_trns_b64,
             "image/png"
         )]));
+        let mut truecolor_depth16_with_trns = valid_full_png.clone();
+        truecolor_depth16_with_trns[24] = 16;
+        truecolor_depth16_with_trns[25] = 2;
+        finish_png_ihdr(&mut truecolor_depth16_with_trns);
+        append_png_chunk(
+            &mut truecolor_depth16_with_trns,
+            b"tRNS",
+            &[0x00, 0x80, 0x01, 0x00, 0xff, 0xff],
+        );
+        append_png_chunk(&mut truecolor_depth16_with_trns, b"IDAT", &[]);
+        append_png_chunk(&mut truecolor_depth16_with_trns, b"IEND", &[]);
+        let truecolor_depth16_with_trns_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&truecolor_depth16_with_trns);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            truecolor_depth16_with_trns_b64,
+            "image/png"
+        )]));
         let mut gray_depth1_trns_out_of_range = valid_full_png.clone();
         gray_depth1_trns_out_of_range[24] = 1;
         gray_depth1_trns_out_of_range[25] = 0;
