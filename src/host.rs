@@ -1216,6 +1216,17 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
         return true;
     }
     let color_type = bytes[25];
+    let bit_depth = bytes[24];
+    let Some(max_sample) = (match bit_depth {
+        1 => Some(1u16),
+        2 => Some(3u16),
+        4 => Some(15u16),
+        8 => Some(255u16),
+        16 => Some(65535u16),
+        _ => None,
+    }) else {
+        return false;
+    };
     let prohibited = matches!(color_type, 4 | 6);
     let expected_len = match color_type {
         0 => Some(2usize),
@@ -1250,6 +1261,28 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
             };
             if !valid {
                 return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let sample_count = match color_type {
+                0 => 1usize,
+                2 => 3usize,
+                _ => 0,
+            };
+            for sample in 0..sample_count {
+                let start = offset + 8 + sample * 2;
+                if start + 2 > data_end {
+                    return false;
+                }
+                let value = u16::from_be_bytes(bytes[start..start + 2].try_into().unwrap());
+                if value > max_sample {
+                    return false;
+                }
             }
             trns_seen = true;
         }
@@ -4690,6 +4723,34 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&truecolor_with_trns);
         assert!(normalize_http_images(&mut [ImagePart::new(
             truecolor_with_trns_b64,
+            "image/png"
+        )]));
+        let mut gray_depth1_with_trns = valid_full_png.clone();
+        gray_depth1_with_trns[24] = 1;
+        gray_depth1_with_trns[25] = 0;
+        gray_depth1_with_trns.extend_from_slice(&[0u8; 4]);
+        gray_depth1_with_trns.extend_from_slice(&2u32.to_be_bytes());
+        gray_depth1_with_trns.extend_from_slice(b"tRNS");
+        gray_depth1_with_trns.extend_from_slice(&[0u8, 1]);
+        gray_depth1_with_trns.extend_from_slice(&[0u8; 4]);
+        let gray_depth1_with_trns_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&gray_depth1_with_trns);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gray_depth1_with_trns_b64,
+            "image/png"
+        )]));
+        let mut gray_depth1_trns_out_of_range = valid_full_png.clone();
+        gray_depth1_trns_out_of_range[24] = 1;
+        gray_depth1_trns_out_of_range[25] = 0;
+        gray_depth1_trns_out_of_range.extend_from_slice(&[0u8; 4]);
+        gray_depth1_trns_out_of_range.extend_from_slice(&2u32.to_be_bytes());
+        gray_depth1_trns_out_of_range.extend_from_slice(b"tRNS");
+        gray_depth1_trns_out_of_range.extend_from_slice(&[0u8, 2]);
+        gray_depth1_trns_out_of_range.extend_from_slice(&[0u8; 4]);
+        let gray_depth1_trns_out_of_range_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&gray_depth1_trns_out_of_range);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            gray_depth1_trns_out_of_range_b64,
             "image/png"
         )]));
         let mut truecolor_with_plte_and_trns = valid_full_png.clone();
