@@ -1468,7 +1468,12 @@ fn jpeg_sos_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) ->
     })
 }
 
-fn jpeg_sos_scan_params_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
+fn jpeg_sos_scan_params_valid(
+    bytes: &[u8],
+    offset: usize,
+    component_count: u8,
+    progressive: bool,
+) -> bool {
     let Some(ss) = bytes
         .get(offset + 5 + 2 * component_count as usize)
         .copied()
@@ -1481,7 +1486,12 @@ fn jpeg_sos_scan_params_valid(bytes: &[u8], offset: usize, component_count: u8) 
     else {
         return false;
     };
-    ss <= 63 && se <= 63 && ss <= se
+    let dc_scan = ss == 0;
+    ss <= 63
+        && se <= 63
+        && ss <= se
+        && (!progressive || !dc_scan || se == 0)
+        && (dc_scan || component_count == 1)
 }
 
 fn jpeg_sos_approximation_valid(
@@ -1536,7 +1546,7 @@ fn jpeg_sos_header_valid(
     segment_len as usize == component_count as usize * 2 + 6
         && jpeg_sos_component_selectors_valid(sof_component_ids, bytes, offset, component_count)
         && jpeg_sos_selectors_valid(bytes, offset, component_count)
-        && jpeg_sos_scan_params_valid(bytes, offset, component_count)
+        && jpeg_sos_scan_params_valid(bytes, offset, component_count, progressive)
         && jpeg_sos_approximation_valid(bytes, offset, component_count, progressive)
 }
 
@@ -5777,6 +5787,52 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut two_component_progressive_sof = small_jpeg.to_vec();
+        two_component_progressive_sof.truncate(2);
+        two_component_progressive_sof.extend_from_slice(&[
+            0xff, 0xc2, 0x00, 0x0e, 0x08, 0x00, 0x01, 0x00, 0x01, 0x02, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00,
+        ]);
+        let mut interleaved_dc_sos = two_component_progressive_sof.clone();
+        interleaved_dc_sos.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let interleaved_dc_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&interleaved_dc_sos);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            interleaved_dc_b64,
+            "image/jpeg"
+        )]));
+        let mut single_component_ac_sos = small_jpeg.to_vec();
+        single_component_ac_sos[3] = 0xc2;
+        single_component_ac_sos
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00]);
+        let single_component_ac_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&single_component_ac_sos);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            single_component_ac_b64,
+            "image/jpeg"
+        )]));
+        let mut dc_scan_nonzero_end = small_jpeg.to_vec();
+        dc_scan_nonzero_end[3] = 0xc2;
+        dc_scan_nonzero_end
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00]);
+        let dc_scan_nonzero_end_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&dc_scan_nonzero_end);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            dc_scan_nonzero_end_b64,
+            "image/jpeg"
+        )]));
+        let mut interleaved_ac_sos = two_component_progressive_sof.clone();
+        interleaved_ac_sos.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x01, 0x3f, 0x00,
+        ]);
+        let interleaved_ac_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&interleaved_ac_sos);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            interleaved_ac_b64,
+            "image/jpeg"
+        )]));
         let mut sos_before_sof = Vec::new();
         sos_before_sof
             .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
