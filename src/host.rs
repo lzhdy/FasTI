@@ -1110,6 +1110,10 @@ fn png_chunk_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+fn png_chunk_type_ascii(kind: &[u8]) -> bool {
+    kind.len() == 4 && kind.iter().all(u8::is_ascii_alphabetic)
+}
+
 fn png_chunk_crc_matches(bytes: &[u8], chunk_offset: usize, data_end: usize) -> bool {
     let Some(crc_end) = data_end.checked_add(4) else {
         return false;
@@ -2176,6 +2180,9 @@ fn png_other_chunk_crc_valid(bytes: &[u8]) -> bool {
         }
         let chunk_len = chunk_len as usize;
         let kind = &bytes[offset + 4..offset + 8];
+        if !png_chunk_type_ascii(kind) {
+            return false;
+        }
         let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len)) else {
             return false;
         };
@@ -6172,6 +6179,23 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_other_chunk_crc);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_other_chunk_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_other_chunk_type = valid_full_png.clone();
+        bad_other_chunk_type[24] = 8;
+        bad_other_chunk_type[25] = 6;
+        finish_png_ihdr(&mut bad_other_chunk_type);
+        append_png_chunk(
+            &mut bad_other_chunk_type,
+            &[0x80, b'E', b'S', b'T'],
+            &[1u8, 2, 3],
+        );
+        append_png_chunk(&mut bad_other_chunk_type, b"IDAT", &[]);
+        append_png_chunk(&mut bad_other_chunk_type, b"IEND", &[]);
+        let bad_other_chunk_type_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_other_chunk_type);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_other_chunk_type_b64,
             "image/png"
         )]));
         let mut idat_gap = valid_full_png.clone();
