@@ -496,6 +496,8 @@ const MAX_IMAGE_DIMENSION: u32 = 65_535;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// JPEG SOF 组件数上限；对齐 libjpeg `MAX_COMPONENTS`。
 const MAX_JPEG_COMPONENTS: u8 = 10;
+/// 单张 JPEG 允许的 SOS 数量；对齐 Go `maxScans`。
+const MAX_JPEG_SCANS: u8 = 100;
 /// 单张解码图片字节上限；对齐 DSH 附件默认 50 MiB。
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 /// 单条提交内联图片解码字节聚合上限；对齐 DSH 附件默认 200 MiB。
@@ -1632,6 +1634,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut sof_quant_selectors: Vec<u8> = Vec::new();
     let mut declared_dqt: Vec<u8> = Vec::new();
     let mut seen_sos_components: Vec<u8> = Vec::new();
+    let mut sos_count: u8 = 0;
     while offset + 4 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
@@ -1705,6 +1708,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             return None;
         }
         if marker == 0xda {
+            if sos_count >= MAX_JPEG_SCANS {
+                return Some(None);
+            }
             let sos_valid = found.is_some()
                 && jpeg_sos_header_valid(
                     bytes,
@@ -1721,6 +1727,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             let Some(component_count) = bytes.get(offset + 4).copied() else {
                 return Some(None);
             };
+            sos_count += 1;
             if let Some(selectors) =
                 jpeg_sos_component_selector_list(bytes, offset, component_count)
             {
@@ -5925,6 +5932,24 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&progressive_repeat_sos);
         assert!(normalize_http_images(&mut [ImagePart::new(
             progressive_repeat_b64,
+            "image/jpeg"
+        )]));
+        let repeated_dc_sos = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let mut hundred_scans = small_jpeg.to_vec();
+        hundred_scans[3] = 0xc2;
+        for _ in 0..MAX_JPEG_SCANS {
+            hundred_scans.extend_from_slice(&repeated_dc_sos);
+        }
+        let hundred_scans_b64 = base64::engine::general_purpose::STANDARD.encode(&hundred_scans);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            hundred_scans_b64,
+            "image/jpeg"
+        )]));
+        let mut too_many_scans = hundred_scans.clone();
+        too_many_scans.extend_from_slice(&repeated_dc_sos);
+        let too_many_scans_b64 = base64::engine::general_purpose::STANDARD.encode(&too_many_scans);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            too_many_scans_b64,
             "image/jpeg"
         )]));
         for (ss, se) in [(0x40u8, 0x3fu8), (0x00, 0x40), (0x01, 0x00)] {
