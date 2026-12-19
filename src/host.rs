@@ -1901,7 +1901,10 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if chunk_size < 10 || chunk_size as usize > data_len {
             return Some(None);
         }
-        if (bytes[20] & 1) != 0 || bytes[23..26] != [0x9d, 0x01, 0x2a] {
+        if (bytes[20] & 1) != 0
+            || ((bytes[20] >> 1) & 0x07) > 3
+            || bytes[23..26] != [0x9d, 0x01, 0x2a]
+        {
             return Some(None);
         }
         let width = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as u32 & 0x3fff;
@@ -5629,6 +5632,21 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&interframe_vp8_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             interframe_vp8_b64,
+            "image/webp"
+        )]));
+        let mut bad_version_vp8_webp = small_vp8_webp.clone();
+        bad_version_vp8_webp[20] = 0x0e;
+        let bad_version_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_version_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_version_vp8_b64,
+            "image/webp"
+        )]));
+        let mut version3_vp8_webp = small_vp8_webp.clone();
+        version3_vp8_webp[20] = 0x06;
+        let version3_vp8_b64 = base64::engine::general_purpose::STANDARD.encode(&version3_vp8_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            version3_vp8_b64,
             "image/webp"
         )]));
         let mut overstated_riff_vp8_webp = small_vp8_webp.clone();
