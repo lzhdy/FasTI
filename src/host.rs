@@ -1943,6 +1943,40 @@ fn bmp_color_used_valid(bytes: &[u8], bit_depth: u16) -> bool {
     }
 }
 
+fn bmp_palette_offset_valid(
+    bytes: &[u8],
+    dib_header_size: u32,
+    bit_depth: u16,
+    compression: u32,
+) -> bool {
+    if dib_header_size == 12 || compression != 0 || bytes.len() < 50 {
+        return true;
+    }
+    let Ok(pixel_offset_bytes) = bytes[10..14].try_into() else {
+        return false;
+    };
+    let Ok(color_used_bytes) = bytes[46..50].try_into() else {
+        return false;
+    };
+    let pixel_offset = u32::from_le_bytes(pixel_offset_bytes);
+    let color_used = u32::from_le_bytes(color_used_bytes);
+    let palette_entries = match bit_depth {
+        1 | 2 | 4 | 8 if color_used == 0 => u32::from(1u16 << bit_depth),
+        1 | 2 | 4 | 8 | 16 | 24 | 32 => color_used,
+        _ => return false,
+    };
+    let Some(palette_size) = palette_entries.checked_mul(4) else {
+        return false;
+    };
+    let Some(header_end) = dib_header_size.checked_add(14) else {
+        return false;
+    };
+    let Some(expected_offset) = header_end.checked_add(palette_size) else {
+        return false;
+    };
+    pixel_offset == expected_offset
+}
+
 /// BMP 只核对 DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") {
@@ -1989,10 +2023,16 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         40..=124 => matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32),
         _ => false,
     };
+    let compression = if dib_header_size == 12 || bytes.len() < 34 {
+        0
+    } else {
+        u32::from_le_bytes(bytes[30..34].try_into().unwrap())
+    };
     planes == 1
         && valid_bit_depth
         && bmp_compression_valid(bytes, dib_header_size, bit_depth)
         && bmp_color_used_valid(bytes, bit_depth)
+        && bmp_palette_offset_valid(bytes, dib_header_size, bit_depth, compression)
         && bmp_dimensions_within_limits(bytes)
 }
 
@@ -6412,6 +6452,18 @@ mod tests {
                 "image/bmp"
             )]));
         }
+        for (bit_depth, color_used, pixel_offset) in [(24u16, 0u32, 55u32), (8, 16, 54)] {
+            color_used_bmp[10..14].copy_from_slice(&pixel_offset.to_le_bytes());
+            color_used_bmp[28..30].copy_from_slice(&bit_depth.to_le_bytes());
+            color_used_bmp[30..34].copy_from_slice(&0u32.to_le_bytes());
+            color_used_bmp[46..50].copy_from_slice(&color_used.to_le_bytes());
+            let offset_b64 = base64::engine::general_purpose::STANDARD.encode(&color_used_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                offset_b64,
+                "image/bmp"
+            )]));
+        }
+        color_used_bmp[10..14].copy_from_slice(&118u32.to_le_bytes());
         color_used_bmp[28..30].copy_from_slice(&8u16.to_le_bytes());
         color_used_bmp[46..50].copy_from_slice(&16u32.to_le_bytes());
         let valid_color_used_b64 =
