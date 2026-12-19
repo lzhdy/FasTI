@@ -1359,13 +1359,45 @@ fn jpeg_dqt_precision_valid(index_byte: u8) -> bool {
     matches!(index_byte >> 4, 0 | 1)
 }
 
-fn jpeg_dqt_coefficient_slots_valid(index_byte: u8, segment_len: usize) -> bool {
-    let coefficient_count = match index_byte >> 4 {
-        0 => 64,
-        1 => 128,
-        _ => return false,
+fn jpeg_dqt_coefficient_count(index_byte: u8) -> Option<usize> {
+    match index_byte >> 4 {
+        0 => Some(64),
+        1 => Some(128),
+        _ => None,
+    }
+}
+
+fn jpeg_dqt_segment_valid(bytes: &[u8], offset: usize, segment_len: usize) -> bool {
+    let Some(mut remaining) = segment_len.checked_sub(2) else {
+        return false;
     };
-    segment_len >= 2 + 1 + coefficient_count
+    let Some(payload_start) = offset.checked_add(4) else {
+        return false;
+    };
+    let mut consumed = 0usize;
+    while remaining > 0 {
+        let Some(index_byte) = bytes.get(payload_start + consumed).copied() else {
+            return false;
+        };
+        if !jpeg_dqt_table_index_valid(index_byte) || !jpeg_dqt_precision_valid(index_byte) {
+            return false;
+        }
+        let Some(coefficient_count) = jpeg_dqt_coefficient_count(index_byte) else {
+            return false;
+        };
+        let Some(table_len) = coefficient_count.checked_add(1) else {
+            return false;
+        };
+        if remaining < table_len {
+            return false;
+        }
+        remaining -= table_len;
+        consumed += table_len;
+    }
+    let Some(payload_end) = payload_start.checked_add(consumed) else {
+        return false;
+    };
+    payload_end <= bytes.len()
 }
 
 fn jpeg_dht_table_index_valid(index_byte: u8) -> bool {
@@ -1540,16 +1572,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
             return Some(None);
         }
-        if marker == 0xdb && segment_len >= 3 {
-            let Some(index_byte) = bytes.get(offset + 4) else {
-                return Some(None);
-            };
-            if !jpeg_dqt_table_index_valid(*index_byte)
-                || !jpeg_dqt_precision_valid(*index_byte)
-                || !jpeg_dqt_coefficient_slots_valid(*index_byte, segment_len)
-            {
-                return Some(None);
-            }
+        if marker == 0xdb && segment_len >= 3 && !jpeg_dqt_segment_valid(bytes, offset, segment_len)
+        {
+            return Some(None);
         }
         if marker == 0xc4 && !jpeg_dht_header_valid(bytes, offset, segment_len) {
             return Some(None);
@@ -5414,6 +5439,18 @@ mod tests {
             valid_16bit_dqt_b64,
             "image/jpeg"
         )]));
+        let mut valid_two_table_dqt_jpeg = Vec::new();
+        valid_two_table_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x84, 0x00]);
+        valid_two_table_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        valid_two_table_dqt_jpeg.push(0x01);
+        valid_two_table_dqt_jpeg.extend_from_slice(&[0u8; 64]);
+        valid_two_table_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let valid_two_table_dqt_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&valid_two_table_dqt_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_two_table_dqt_b64,
+            "image/jpeg"
+        )]));
         for invalid_dqt_index in [4u8, 0x0f] {
             let mut invalid_dqt_jpeg = Vec::new();
             invalid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x03]);
@@ -5453,6 +5490,30 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut second_table_bad_precision = Vec::new();
+        second_table_bad_precision.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x84, 0x00]);
+        second_table_bad_precision.extend_from_slice(&[0u8; 64]);
+        second_table_bad_precision.push(0x20);
+        second_table_bad_precision.extend_from_slice(&[0u8; 64]);
+        second_table_bad_precision.extend_from_slice(&small_jpeg[2..]);
+        let second_table_bad_precision_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&second_table_bad_precision);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            second_table_bad_precision_b64,
+            "image/jpeg"
+        )]));
+        let mut second_table_short_slots = Vec::new();
+        second_table_short_slots.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x46, 0x00]);
+        second_table_short_slots.extend_from_slice(&[0u8; 64]);
+        second_table_short_slots.push(0x00);
+        second_table_short_slots.extend_from_slice(&[0u8; 2]);
+        second_table_short_slots.extend_from_slice(&small_jpeg[2..]);
+        let second_table_short_slots_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&second_table_short_slots);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            second_table_short_slots_b64,
+            "image/jpeg"
+        )]));
         let mut valid_dht_jpeg = Vec::new();
         valid_dht_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13, 0x12]);
         valid_dht_jpeg.extend_from_slice(&[0u8; 16]);
