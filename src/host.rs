@@ -3255,6 +3255,18 @@ fn bmp_compression_valid(bytes: &[u8], dib_header_size: u32, bit_depth: u16) -> 
     }
 }
 
+/// 自上而下 DIB（负 `biHeight`）按 Microsoft 口径只允许 `BI_RGB` 或 `BI_BITFIELDS`。
+fn bmp_top_down_compression_valid(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
+    if dib_header_size == 12 || bytes.len() < 26 {
+        return true;
+    }
+    let Ok(height_bytes) = bytes[22..26].try_into() else {
+        return false;
+    };
+    let height = i32::from_le_bytes(height_bytes);
+    height >= 0 || matches!(compression, 0 | 3)
+}
+
 fn bmp_color_used_valid(bytes: &[u8], bit_depth: u16) -> bool {
     if bytes.len() < 50 {
         return true;
@@ -3358,6 +3370,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     planes == 1
         && valid_bit_depth
         && bmp_compression_valid(bytes, dib_header_size, bit_depth)
+        && bmp_top_down_compression_valid(bytes, dib_header_size, compression)
         && bmp_color_used_valid(bytes, bit_depth)
         && bmp_palette_offset_valid(bytes, dib_header_size, bit_depth, compression)
         && bmp_dimensions_within_limits(bytes)
@@ -9687,6 +9700,27 @@ mod tests {
         let top_down_b64 = base64::engine::general_purpose::STANDARD.encode(top_down_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             top_down_b64,
+            "image/bmp"
+        )]));
+        let mut top_down_rle_bmp = BMP_HEADER;
+        top_down_rle_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        top_down_rle_bmp[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+        top_down_rle_bmp[28..30].copy_from_slice(&8u16.to_le_bytes());
+        top_down_rle_bmp[30..34].copy_from_slice(&1u32.to_le_bytes());
+        let top_down_rle_b64 = base64::engine::general_purpose::STANDARD.encode(top_down_rle_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            top_down_rle_b64,
+            "image/bmp"
+        )]));
+        let mut top_down_bitfields_bmp = BMP_HEADER;
+        top_down_bitfields_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        top_down_bitfields_bmp[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+        top_down_bitfields_bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        top_down_bitfields_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        let top_down_bitfields_b64 =
+            base64::engine::general_purpose::STANDARD.encode(top_down_bitfields_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            top_down_bitfields_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
