@@ -1081,6 +1081,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_iccp_valid(bytes)
         && png_time_valid(bytes)
         && png_text_valid(bytes)
+        && png_ztxt_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1666,6 +1667,51 @@ fn png_text_valid(bytes: &[u8]) -> bool {
                 return false;
             };
             if !(1..=79).contains(&null_pos) || data[null_pos + 1..].contains(&0) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_ztxt_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"zTXt" {
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let Some(null_pos) = data.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !(1..=79).contains(&null_pos)
+                || null_pos + 1 >= data.len()
+                || data[null_pos + 1] != 0
+            {
                 return false;
             }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
@@ -6534,6 +6580,79 @@ mod tests {
         let duplicate_text_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_text);
         assert!(normalize_http_images(&mut [ImagePart::new(
             duplicate_text_b64,
+            "image/png"
+        )]));
+        let ztxt_data = b"Comment\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01";
+        let mut ztxt_png = valid_full_png.clone();
+        ztxt_png[24] = 8;
+        ztxt_png[25] = 6;
+        finish_png_ihdr(&mut ztxt_png);
+        append_png_chunk(&mut ztxt_png, b"zTXt", ztxt_data);
+        append_png_chunk(&mut ztxt_png, b"IDAT", &[]);
+        append_png_chunk(&mut ztxt_png, b"IEND", &[]);
+        assert_eq!(ztxt_png[58..62], 0xa06d_e1e9u32.to_be_bytes());
+        let ztxt_png_b64 = base64::engine::general_purpose::STANDARD.encode(&ztxt_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            ztxt_png_b64,
+            "image/png"
+        )]));
+        let mut bad_ztxt_crc = ztxt_png.clone();
+        bad_ztxt_crc[58] ^= 0xff;
+        let bad_ztxt_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_ztxt_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_ztxt_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_ztxt_method = ztxt_png.clone();
+        bad_ztxt_method[49] = 1;
+        let bad_ztxt_method_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_ztxt_method);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_ztxt_method_b64,
+            "image/png"
+        )]));
+        let mut bad_ztxt_null = ztxt_png.clone();
+        bad_ztxt_null[48] = b'h';
+        let bad_ztxt_null_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_ztxt_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_ztxt_null_b64,
+            "image/png"
+        )]));
+        let missing_method_data = b"Comment\x00";
+        let mut missing_method_png = valid_full_png.clone();
+        missing_method_png[24] = 8;
+        missing_method_png[25] = 6;
+        finish_png_ihdr(&mut missing_method_png);
+        append_png_chunk(&mut missing_method_png, b"zTXt", missing_method_data);
+        append_png_chunk(&mut missing_method_png, b"IDAT", &[]);
+        append_png_chunk(&mut missing_method_png, b"IEND", &[]);
+        let missing_method_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&missing_method_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_method_b64,
+            "image/png"
+        )]));
+        let mut long_keyword_ztxt = valid_full_png.clone();
+        long_keyword_ztxt[24] = 8;
+        long_keyword_ztxt[25] = 6;
+        finish_png_ihdr(&mut long_keyword_ztxt);
+        let mut long_ztxt_data = vec![b'a'; 80];
+        long_ztxt_data.push(0);
+        long_ztxt_data.push(0);
+        append_png_chunk(&mut long_keyword_ztxt, b"zTXt", &long_ztxt_data);
+        append_png_chunk(&mut long_keyword_ztxt, b"IDAT", &[]);
+        append_png_chunk(&mut long_keyword_ztxt, b"IEND", &[]);
+        let long_keyword_ztxt_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&long_keyword_ztxt);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            long_keyword_ztxt_b64,
+            "image/png"
+        )]));
+        let mut duplicate_ztxt = ztxt_png.clone();
+        append_png_chunk(&mut duplicate_ztxt, b"zTXt", ztxt_data);
+        let duplicate_ztxt_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_ztxt);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            duplicate_ztxt_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
