@@ -1152,7 +1152,28 @@ fn png_ihdr_metadata_valid(bytes: &[u8]) -> bool {
     }
     let expected_crc = png_chunk_crc32(&bytes[12..29]);
     let actual_crc = u32::from_be_bytes(bytes[29..33].try_into().unwrap());
-    expected_crc == actual_crc
+    if expected_crc != actual_crc {
+        return false;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if &bytes[offset + 4..offset + 8] == b"IHDR" {
+            return false;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len as usize))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
 }
 
 fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
@@ -6301,6 +6322,17 @@ mod tests {
         let bad_ihdr_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_ihdr_crc);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_ihdr_crc_b64,
+            "image/png"
+        )]));
+        let mut duplicate_ihdr = valid_full_png.clone();
+        finish_png_ihdr(&mut duplicate_ihdr);
+        let duplicate_ihdr_data = duplicate_ihdr[16..29].to_vec();
+        append_png_chunk(&mut duplicate_ihdr, b"IHDR", &duplicate_ihdr_data);
+        append_png_chunk(&mut duplicate_ihdr, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_ihdr, b"IEND", &[]);
+        let duplicate_ihdr_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_ihdr);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_ihdr_b64,
             "image/png"
         )]));
         let mut bad_compression_png = valid_full_png.clone();
