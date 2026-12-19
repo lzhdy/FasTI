@@ -1354,7 +1354,7 @@ fn png_iend_valid(bytes: &[u8]) -> bool {
         }
         offset = next;
     }
-    true
+    !idat_seen || iend_seen
 }
 
 fn png_phys_valid(bytes: &[u8]) -> bool {
@@ -5967,6 +5967,16 @@ mod tests {
             idat_gap_b64,
             "image/png"
         )]));
+        let mut missing_iend = valid_full_png.clone();
+        missing_iend[24] = 8;
+        missing_iend[25] = 6;
+        finish_png_ihdr(&mut missing_iend);
+        append_png_chunk(&mut missing_iend, b"IDAT", &[]);
+        let missing_iend_b64 = base64::engine::general_purpose::STANDARD.encode(&missing_iend);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_iend_b64,
+            "image/png"
+        )]));
         let mut bad_plte_crc = indexed_with_plte.clone();
         bad_plte_crc[44] ^= 0xff;
         let bad_plte_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_plte_crc);
@@ -6022,6 +6032,7 @@ mod tests {
         append_png_chunk(&mut indexed_with_plte_and_trns, b"PLTE", &[1u8, 2, 3]);
         append_png_chunk(&mut indexed_with_plte_and_trns, b"tRNS", &[0u8; 1]);
         append_png_chunk(&mut indexed_with_plte_and_trns, b"IDAT", &[]);
+        append_png_chunk(&mut indexed_with_plte_and_trns, b"IEND", &[]);
         let indexed_with_plte_and_trns_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte_and_trns);
         assert!(normalize_http_images(&mut [ImagePart::new(
@@ -6142,6 +6153,7 @@ mod tests {
         finish_png_ihdr(&mut truecolor_with_trns);
         append_png_chunk(&mut truecolor_with_trns, b"tRNS", &[0u8; 6]);
         append_png_chunk(&mut truecolor_with_trns, b"IDAT", &[]);
+        append_png_chunk(&mut truecolor_with_trns, b"IEND", &[]);
         assert_eq!(truecolor_with_trns[47..51], 0x6ea6_0791u32.to_be_bytes());
         let truecolor_with_trns_b64 =
             base64::engine::general_purpose::STANDARD.encode(&truecolor_with_trns);
@@ -6259,6 +6271,7 @@ mod tests {
         append_png_chunk(&mut indexed_with_hist, b"PLTE", &[1u8, 2, 3]);
         append_png_chunk(&mut indexed_with_hist, b"hIST", &[0u8, 0]);
         append_png_chunk(&mut indexed_with_hist, b"IDAT", &[]);
+        append_png_chunk(&mut indexed_with_hist, b"IEND", &[]);
         assert_eq!(indexed_with_hist[58..62], 0xb28b_308cu32.to_be_bytes());
         let indexed_with_hist_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_hist);
