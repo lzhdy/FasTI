@@ -1339,6 +1339,25 @@ fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8)
     })
 }
 
+fn jpeg_four_component_sampling_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
+    if component_count != 4 {
+        return true;
+    }
+    let Some(first) = bytes.get(offset + 11).copied() else {
+        return false;
+    };
+    let Some(second) = bytes.get(offset + 14).copied() else {
+        return false;
+    };
+    let Some(third) = bytes.get(offset + 17).copied() else {
+        return false;
+    };
+    let Some(fourth) = bytes.get(offset + 20).copied() else {
+        return false;
+    };
+    matches!(first, 0x11 | 0x22) && second == 0x11 && third == 0x11 && fourth == first
+}
+
 fn jpeg_quant_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
     (0..component_count as usize).all(|i| {
         let Some(selector) = bytes.get(offset + 12 + 3 * i) else {
@@ -1665,6 +1684,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             }
             if !jpeg_sampling_factors_valid(bytes, offset, component_count) {
+                return Some(None);
+            }
+            if !jpeg_four_component_sampling_valid(bytes, offset, component_count) {
                 return Some(None);
             }
             if !jpeg_quant_selectors_valid(bytes, offset, component_count) {
@@ -5687,6 +5709,27 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&repeated_component_jpeg);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             repeated_component_b64,
+            "image/jpeg"
+        )]));
+        let mut four_component_jpeg = Vec::new();
+        four_component_jpeg.extend_from_slice(&[
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x01, 0x00, 0x01, 0x04,
+        ]);
+        four_component_jpeg.extend_from_slice(&[
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0x04, 0x11, 0x00,
+        ]);
+        let four_component_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&four_component_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            four_component_b64,
+            "image/jpeg"
+        )]));
+        let mut invalid_four_component_jpeg = four_component_jpeg.clone();
+        invalid_four_component_jpeg[16] = 0x22;
+        let invalid_four_component_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&invalid_four_component_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            invalid_four_component_b64,
             "image/jpeg"
         )]));
         let mut valid_dri_jpeg = Vec::new();
