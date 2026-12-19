@@ -1083,6 +1083,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_text_valid(bytes)
         && png_ztxt_valid(bytes)
         && png_itxt_valid(bytes)
+        && png_splt_valid(bytes)
         && png_bkgd_valid(bytes)
         && png_sbit_valid(bytes)
         && png_other_chunk_crc_valid(bytes)
@@ -1812,6 +1813,81 @@ fn png_itxt_valid(bytes: &[u8]) -> bool {
     true
 }
 
+fn png_splt_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut idat_seen = false;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"sPLT" {
+            if idat_seen {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let Some(name_end) = data.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !(1..=79).contains(&name_end) {
+                return false;
+            }
+            let Some(depth_pos) = name_end.checked_add(1) else {
+                return false;
+            };
+            if depth_pos >= data.len() {
+                return false;
+            }
+            let depth = data[depth_pos];
+            if !(depth == 8 || depth == 16) {
+                return false;
+            }
+            let Some(entries_start) = depth_pos.checked_add(1) else {
+                return false;
+            };
+            let Some(entry_len) = data.len().checked_sub(entries_start) else {
+                return false;
+            };
+            let entry_size = if depth == 8 { 6 } else { 10 };
+            if !entry_len.is_multiple_of(entry_size) {
+                return false;
+            }
+            let name = &data[..name_end];
+            if names.iter().any(|existing| existing.as_slice() == name) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+            names.push(name.to_vec());
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
 fn png_bkgd_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -2114,6 +2190,7 @@ fn png_other_chunk_crc_valid(bytes: &[u8]) -> bool {
                 | b"tEXt"
                 | b"zTXt"
                 | b"iTXt"
+                | b"sPLT"
                 | b"bKGD"
                 | b"sBIT"
                 | b"acTL"
@@ -7136,6 +7213,155 @@ mod tests {
             duplicate_itxt_b64,
             "image/png"
         )]));
+
+        let mut splt_data = Vec::new();
+        splt_data.extend_from_slice(b"Color");
+        splt_data.push(0);
+        splt_data.push(8);
+        splt_data.extend_from_slice(&[1u8, 2, 3, 4]);
+        splt_data.extend_from_slice(&100u16.to_be_bytes());
+        let mut splt_png = valid_full_png.clone();
+        splt_png[24] = 8;
+        splt_png[25] = 6;
+        finish_png_ihdr(&mut splt_png);
+        append_png_chunk(&mut splt_png, b"sPLT", &splt_data);
+        append_png_chunk(&mut splt_png, b"IDAT", &[]);
+        append_png_chunk(&mut splt_png, b"IEND", &[]);
+        assert_eq!(splt_png[54..58], 0xa4d7_e8adu32.to_be_bytes());
+        let splt_png_b64 = base64::engine::general_purpose::STANDARD.encode(&splt_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_png_b64,
+            "image/png"
+        )]));
+
+        let mut bad_splt_crc = splt_png.clone();
+        bad_splt_crc[54] ^= 0xff;
+        let bad_splt_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_splt_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_splt_crc_b64,
+            "image/png"
+        )]));
+
+        let mut missing_splt_null = valid_full_png.clone();
+        missing_splt_null[24] = 8;
+        missing_splt_null[25] = 6;
+        finish_png_ihdr(&mut missing_splt_null);
+        let mut missing_null_data = splt_data.clone();
+        missing_null_data[5] = b'r';
+        append_png_chunk(&mut missing_splt_null, b"sPLT", &missing_null_data);
+        append_png_chunk(&mut missing_splt_null, b"IDAT", &[]);
+        append_png_chunk(&mut missing_splt_null, b"IEND", &[]);
+        let missing_splt_null_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&missing_splt_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_splt_null_b64,
+            "image/png"
+        )]));
+
+        let mut bad_splt_depth = valid_full_png.clone();
+        bad_splt_depth[24] = 8;
+        bad_splt_depth[25] = 6;
+        finish_png_ihdr(&mut bad_splt_depth);
+        let mut bad_depth_data = splt_data.clone();
+        bad_depth_data[6] = 1;
+        append_png_chunk(&mut bad_splt_depth, b"sPLT", &bad_depth_data);
+        append_png_chunk(&mut bad_splt_depth, b"IDAT", &[]);
+        append_png_chunk(&mut bad_splt_depth, b"IEND", &[]);
+        let bad_splt_depth_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_splt_depth);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_splt_depth_b64,
+            "image/png"
+        )]));
+
+        let mut bad_splt_entry_len = valid_full_png.clone();
+        bad_splt_entry_len[24] = 8;
+        bad_splt_entry_len[25] = 6;
+        finish_png_ihdr(&mut bad_splt_entry_len);
+        let mut bad_entry_len_data = splt_data.clone();
+        bad_entry_len_data.pop();
+        append_png_chunk(&mut bad_splt_entry_len, b"sPLT", &bad_entry_len_data);
+        append_png_chunk(&mut bad_splt_entry_len, b"IDAT", &[]);
+        append_png_chunk(&mut bad_splt_entry_len, b"IEND", &[]);
+        let bad_splt_entry_len_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_splt_entry_len);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_splt_entry_len_b64,
+            "image/png"
+        )]));
+
+        let mut splt_after_idat = valid_full_png.clone();
+        splt_after_idat[24] = 8;
+        splt_after_idat[25] = 6;
+        finish_png_ihdr(&mut splt_after_idat);
+        append_png_chunk(&mut splt_after_idat, b"IDAT", &[]);
+        append_png_chunk(&mut splt_after_idat, b"sPLT", &splt_data);
+        append_png_chunk(&mut splt_after_idat, b"IEND", &[]);
+        let splt_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&splt_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            splt_after_idat_b64,
+            "image/png"
+        )]));
+
+        let mut duplicate_splt_name = valid_full_png.clone();
+        duplicate_splt_name[24] = 8;
+        duplicate_splt_name[25] = 6;
+        finish_png_ihdr(&mut duplicate_splt_name);
+        append_png_chunk(&mut duplicate_splt_name, b"sPLT", &splt_data);
+        append_png_chunk(&mut duplicate_splt_name, b"sPLT", &splt_data);
+        append_png_chunk(&mut duplicate_splt_name, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_splt_name, b"IEND", &[]);
+        let duplicate_splt_name_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&duplicate_splt_name);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_splt_name_b64,
+            "image/png"
+        )]));
+
+        let mut other_splt_data = Vec::new();
+        other_splt_data.extend_from_slice(b"Gray");
+        other_splt_data.push(0);
+        other_splt_data.push(8);
+        other_splt_data.extend_from_slice(&[5u8, 6, 7, 8]);
+        other_splt_data.extend_from_slice(&300u16.to_be_bytes());
+        let mut multiple_splt = valid_full_png.clone();
+        multiple_splt[24] = 8;
+        multiple_splt[25] = 6;
+        finish_png_ihdr(&mut multiple_splt);
+        append_png_chunk(&mut multiple_splt, b"sPLT", &splt_data);
+        append_png_chunk(&mut multiple_splt, b"sPLT", &other_splt_data);
+        append_png_chunk(&mut multiple_splt, b"IDAT", &[]);
+        append_png_chunk(&mut multiple_splt, b"IEND", &[]);
+        let multiple_splt_b64 = base64::engine::general_purpose::STANDARD.encode(&multiple_splt);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            multiple_splt_b64,
+            "image/png"
+        )]));
+
+        let mut splt_16_data = Vec::new();
+        splt_16_data.extend_from_slice(b"Wide");
+        splt_16_data.push(0);
+        splt_16_data.push(16);
+        splt_16_data.extend_from_slice(
+            &[1u16, 2, 3, 4]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>(),
+        );
+        splt_16_data.extend_from_slice(&200u16.to_be_bytes());
+        let mut splt_16_png = valid_full_png.clone();
+        splt_16_png[24] = 8;
+        splt_16_png[25] = 6;
+        finish_png_ihdr(&mut splt_16_png);
+        append_png_chunk(&mut splt_16_png, b"sPLT", &splt_16_data);
+        append_png_chunk(&mut splt_16_png, b"IDAT", &[]);
+        append_png_chunk(&mut splt_16_png, b"IEND", &[]);
+        let splt_16_b64 = base64::engine::general_purpose::STANDARD.encode(&splt_16_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_16_b64,
+            "image/png"
+        )]));
+
         let bkgd_data = [0u8; 6];
         let mut bkgd_png = valid_full_png.clone();
         bkgd_png[24] = 8;
