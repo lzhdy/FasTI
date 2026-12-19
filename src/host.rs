@@ -1351,6 +1351,10 @@ fn jpeg_dri_segment_valid(segment_len: usize) -> bool {
     segment_len == 4
 }
 
+fn jpeg_dqt_table_index_valid(index_byte: u8) -> bool {
+    (index_byte & 0x0f) < 4
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1402,6 +1406,14 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
             return Some(None);
+        }
+        if marker == 0xdb && segment_len >= 3 {
+            let Some(index_byte) = bytes.get(offset + 4) else {
+                return Some(None);
+            };
+            if !jpeg_dqt_table_index_valid(*index_byte) {
+                return Some(None);
+            }
         }
         let next = offset
             .checked_add(2)
@@ -5241,6 +5253,26 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(&invalid_dri_jpeg);
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 invalid_dri_b64,
+                "image/jpeg"
+            )]));
+        }
+        let mut valid_dqt_jpeg = Vec::new();
+        valid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x03, 0x03, 0x00]);
+        valid_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let valid_dqt_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_dqt_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_dqt_b64,
+            "image/jpeg"
+        )]));
+        for invalid_dqt_index in [4u8, 0x0f] {
+            let mut invalid_dqt_jpeg = Vec::new();
+            invalid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x03]);
+            invalid_dqt_jpeg.extend_from_slice(&[invalid_dqt_index, 0x00]);
+            invalid_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+            let invalid_dqt_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_dqt_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_dqt_b64,
                 "image/jpeg"
             )]));
         }
