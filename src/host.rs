@@ -1477,7 +1477,7 @@ fn jpeg_dht_segment_valid(bytes: &[u8], offset: usize, segment_len: usize) -> bo
             return false;
         };
         let code_count: u32 = counts.iter().map(|count| u32::from(*count)).sum();
-        if code_count > 256 {
+        if code_count == 0 || code_count > 256 {
             return false;
         }
         let Some(table_len) = 17usize.checked_add(code_count as usize) else {
@@ -5939,13 +5939,13 @@ mod tests {
             second_table_short_slots_b64,
             "image/jpeg"
         )]));
-        let mut valid_dht_jpeg = Vec::new();
-        valid_dht_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13, 0x12]);
-        valid_dht_jpeg.extend_from_slice(&[0u8; 16]);
-        valid_dht_jpeg.extend_from_slice(&small_jpeg[2..]);
-        let valid_dht_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_dht_jpeg);
-        assert!(normalize_http_images(&mut [ImagePart::new(
-            valid_dht_b64,
+        let mut zero_code_dht = Vec::new();
+        zero_code_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13, 0x12]);
+        zero_code_dht.extend_from_slice(&[0u8; 16]);
+        zero_code_dht.extend_from_slice(&small_jpeg[2..]);
+        let zero_code_dht_b64 = base64::engine::general_purpose::STANDARD.encode(&zero_code_dht);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            zero_code_dht_b64,
             "image/jpeg"
         )]));
         for invalid_dht_index in [4u8, 0x14, 0x22] {
@@ -6003,10 +6003,14 @@ mod tests {
             "image/jpeg"
         )]));
         let mut valid_two_table_dht = Vec::new();
-        valid_two_table_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x24, 0x00]);
-        valid_two_table_dht.extend_from_slice(&[0u8; 16]);
+        valid_two_table_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x26, 0x00]);
+        let mut two_table_counts = [0u8; 16];
+        two_table_counts[0] = 1;
+        valid_two_table_dht.extend_from_slice(&two_table_counts);
+        valid_two_table_dht.push(0x00);
         valid_two_table_dht.push(0x11);
-        valid_two_table_dht.extend_from_slice(&[0u8; 16]);
+        valid_two_table_dht.extend_from_slice(&two_table_counts);
+        valid_two_table_dht.push(0x00);
         valid_two_table_dht.extend_from_slice(&small_jpeg[2..]);
         let valid_two_table_dht_b64 =
             base64::engine::general_purpose::STANDARD.encode(&valid_two_table_dht);
