@@ -1598,6 +1598,10 @@ fn png_language_tag_valid(tag: &[u8]) -> bool {
         .all(|part| (1..=8).contains(&part.len()) && part.iter().all(u8::is_ascii_alphabetic))
 }
 
+fn png_utf8_valid(value: &[u8]) -> bool {
+    std::str::from_utf8(value).is_ok()
+}
+
 fn png_iccp_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -1987,6 +1991,12 @@ fn png_itxt_valid(bytes: &[u8]) -> bool {
             };
             let translate_end = lang_end + 1 + translate_end;
             if data[translate_end + 1..].contains(&0) {
+                return false;
+            }
+            if !png_utf8_valid(&data[lang_end + 1..translate_end]) {
+                return false;
+            }
+            if compression_flag == 0 && !png_utf8_valid(&data[translate_end + 1..]) {
                 return false;
             }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
@@ -7606,6 +7616,46 @@ mod tests {
                 "image/png"
             )]));
         }
+        let itxt_utf8 = |translate: &[u8], body: &[u8], flag: u8| {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"Comment");
+            data.push(0);
+            data.push(flag);
+            data.push(0);
+            data.extend_from_slice(b"en");
+            data.push(0);
+            data.extend_from_slice(translate);
+            data.push(0);
+            data.extend_from_slice(body);
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            append_png_chunk(&mut png, b"iTXt", &data);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        let legal_utf8_b64 = itxt_utf8("标题".as_bytes(), "你好".as_bytes(), 0);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            legal_utf8_b64,
+            "image/png"
+        )]));
+        let bad_translate_b64 = itxt_utf8(&[0xff], b"hello", 0);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_translate_b64,
+            "image/png"
+        )]));
+        let bad_body_b64 = itxt_utf8(b"Title", &[0xff], 0);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_body_b64,
+            "image/png"
+        )]));
+        let compressed_bad_body_b64 = itxt_utf8(b"Title", &[0xff], 1);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            compressed_bad_body_b64,
+            "image/png"
+        )]));
 
         let mut splt_data = Vec::new();
         splt_data.extend_from_slice(b"Color");
