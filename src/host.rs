@@ -8180,6 +8180,23 @@ mod tests {
             truecolor_bkgd_b64,
             "image/png"
         )]));
+        let mut truecolor_16bit_bkgd = valid_full_png.clone();
+        truecolor_16bit_bkgd[24] = 16;
+        truecolor_16bit_bkgd[25] = 2;
+        finish_png_ihdr(&mut truecolor_16bit_bkgd);
+        append_png_chunk(
+            &mut truecolor_16bit_bkgd,
+            b"bKGD",
+            &[255, 255, 255, 255, 255, 255],
+        );
+        append_png_chunk(&mut truecolor_16bit_bkgd, b"IDAT", &[]);
+        append_png_chunk(&mut truecolor_16bit_bkgd, b"IEND", &[]);
+        let truecolor_16bit_bkgd_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&truecolor_16bit_bkgd);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            truecolor_16bit_bkgd_b64,
+            "image/png"
+        )]));
         let sbit_data = [8u8, 8, 8, 8];
         let mut sbit_png = valid_full_png.clone();
         sbit_png[24] = 8;
