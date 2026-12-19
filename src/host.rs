@@ -7943,6 +7943,45 @@ mod tests {
             "image/png"
         )]));
 
+        let splt_two_entries_16 = |frequencies: [u16; 2]| {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"Color");
+            data.push(0);
+            data.push(16);
+            for (index, frequency) in frequencies.iter().enumerate() {
+                let rgb_alpha = [
+                    1u16 + index as u16,
+                    2u16 + index as u16,
+                    3u16 + index as u16,
+                    4u16,
+                ];
+                for sample in rgb_alpha {
+                    data.extend_from_slice(&sample.to_be_bytes());
+                }
+                data.extend_from_slice(&frequency.to_be_bytes());
+            }
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            append_png_chunk(&mut png, b"sPLT", &data);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries_16([100, 50]),
+            "image/png"
+        )]));
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries_16([100, 100]),
+            "image/png"
+        )]));
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries_16([50, 100]),
+            "image/png"
+        )]));
+
         let text_name_payloads = |name: &[u8]| {
             let mut text = name.to_vec();
             text.push(0);
