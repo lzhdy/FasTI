@@ -1081,6 +1081,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_iccp_valid(bytes)
         && png_profile_exclusive_valid(bytes)
         && png_srgb_gama_valid(bytes)
+        && png_srgb_chrm_valid(bytes)
         && png_time_valid(bytes)
         && png_text_valid(bytes)
         && png_ztxt_valid(bytes)
@@ -1702,6 +1703,58 @@ fn png_srgb_gama_valid(bytes: &[u8]) -> bool {
             ));
         }
         if srgb_seen && gama.is_some() && gama != Some(45_455) {
+            return false;
+        }
+        let Some(next) = data_end.checked_add(4) else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return true;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_srgb_chrm_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    const COMPAT_CHRM: [u32; 8] = [
+        31_270, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000,
+    ];
+    let mut srgb_seen = false;
+    let mut chrm: Option<[u32; 8]> = None;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if chunk_len > i32::MAX as u32 {
+            return false;
+        }
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"sRGB" {
+            srgb_seen = true;
+        }
+        let Some(data_end) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len as usize))
+        else {
+            return false;
+        };
+        if data_end > bytes.len() {
+            return true;
+        }
+        if kind == b"cHRM" && chunk_len == 32 {
+            let values = bytes[offset + 8..data_end].as_chunks::<4>().0;
+            if values.len() == 8 {
+                let mut parsed = [0u32; 8];
+                for (entry, value) in parsed.iter_mut().zip(values) {
+                    *entry = u32::from_be_bytes(*value);
+                }
+                chrm = Some(parsed);
+            }
+        }
+        if srgb_seen && chrm.is_some() && chrm != Some(COMPAT_CHRM) {
             return false;
         }
         let Some(next) = data_end.checked_add(4) else {
@@ -7096,6 +7149,40 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&srgb_incompatible_gama_png);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             srgb_incompatible_gama_b64,
+            "image/png"
+        )]));
+        let mut srgb_compatible_chrm_png = valid_full_png.clone();
+        srgb_compatible_chrm_png[24] = 8;
+        srgb_compatible_chrm_png[25] = 6;
+        finish_png_ihdr(&mut srgb_compatible_chrm_png);
+        append_png_chunk(&mut srgb_compatible_chrm_png, b"cHRM", &chrm_data);
+        append_png_chunk(&mut srgb_compatible_chrm_png, b"sRGB", &[0u8]);
+        append_png_chunk(&mut srgb_compatible_chrm_png, b"IDAT", &[]);
+        append_png_chunk(&mut srgb_compatible_chrm_png, b"IEND", &[]);
+        let srgb_compatible_chrm_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&srgb_compatible_chrm_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            srgb_compatible_chrm_b64,
+            "image/png"
+        )]));
+        let mut srgb_incompatible_chrm_data = chrm_data.clone();
+        srgb_incompatible_chrm_data[0..4].copy_from_slice(&31_271u32.to_be_bytes());
+        let mut srgb_incompatible_chrm_png = valid_full_png.clone();
+        srgb_incompatible_chrm_png[24] = 8;
+        srgb_incompatible_chrm_png[25] = 6;
+        finish_png_ihdr(&mut srgb_incompatible_chrm_png);
+        append_png_chunk(
+            &mut srgb_incompatible_chrm_png,
+            b"cHRM",
+            &srgb_incompatible_chrm_data,
+        );
+        append_png_chunk(&mut srgb_incompatible_chrm_png, b"sRGB", &[0u8]);
+        append_png_chunk(&mut srgb_incompatible_chrm_png, b"IDAT", &[]);
+        append_png_chunk(&mut srgb_incompatible_chrm_png, b"IEND", &[]);
+        let srgb_incompatible_chrm_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&srgb_incompatible_chrm_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            srgb_incompatible_chrm_b64,
             "image/png"
         )]));
         let time_data = [7u8, 195, 12, 31, 23, 59, 60];
