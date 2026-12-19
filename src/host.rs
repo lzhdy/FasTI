@@ -3409,7 +3409,7 @@ fn bmp_bitfields_alpha_disjoint_rgb(bytes: &[u8], dib_header_size: u32, compress
     alpha & red == 0 && alpha & green == 0 && alpha & blue == 0
 }
 
-/// 16 bpp 像素是 `WORD`，掩码不得引用 16 位以上的不存在像素位；32 bpp 不做该上界限制。
+/// 16 bpp 像素是 `WORD`，RGB / alpha 掩码不得引用 16 位以上的不存在像素位；32 bpp 不做该上界限制。
 fn bmp_bitfields_masks_within_pixel_bits(
     bytes: &[u8],
     dib_header_size: u32,
@@ -3426,7 +3426,10 @@ fn bmp_bitfields_masks_within_pixel_bits(
     }) else {
         return true;
     };
-    red <= limit && green <= limit && blue <= limit
+    let Some(alpha) = bmp_v4_v5_alpha_mask(bytes, dib_header_size, compression) else {
+        return red <= limit && green <= limit && blue <= limit;
+    };
+    red <= limit && green <= limit && blue <= limit && alpha <= limit
 }
 
 /// BMP 只核对文件头保留位、DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
@@ -9941,6 +9944,25 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&v4_alpha_overlap_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             v4_alpha_overlap_b64,
+            "image/bmp"
+        )]));
+        let mut v4_16_mask_bmp = v4_bitfields_bmp.clone();
+        v4_16_mask_bmp[28..30].copy_from_slice(&16u16.to_le_bytes());
+        v4_16_mask_bmp[58..62].copy_from_slice(&0x7c00u32.to_le_bytes());
+        v4_16_mask_bmp[62..66].copy_from_slice(&0x03e0u32.to_le_bytes());
+        v4_16_mask_bmp[66..70].copy_from_slice(&0x001fu32.to_le_bytes());
+        v4_16_mask_bmp[70..74].copy_from_slice(&0u32.to_le_bytes());
+        let v4_16_mask_b64 = base64::engine::general_purpose::STANDARD.encode(&v4_16_mask_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            v4_16_mask_b64,
+            "image/bmp"
+        )]));
+        let mut v4_high_alpha_mask_bmp = v4_16_mask_bmp.clone();
+        v4_high_alpha_mask_bmp[70..74].copy_from_slice(&0x00010000u32.to_le_bytes());
+        let v4_high_alpha_mask_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&v4_high_alpha_mask_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            v4_high_alpha_mask_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
