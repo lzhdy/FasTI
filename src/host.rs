@@ -1867,7 +1867,10 @@ fn webp_riff_size(bytes: &[u8]) -> Option<u32> {
 fn webp_riff_header_valid(bytes: &[u8]) -> bool {
     match webp_riff_size(bytes) {
         None => true,
-        Some(size) => size >= 4 && size % 2 == 0,
+        Some(size) => {
+            let available = u32::try_from(bytes.len().saturating_sub(8)).unwrap_or(u32::MAX);
+            size >= 4 && size % 2 == 0 && size <= available
+        }
     }
 }
 
@@ -5569,7 +5572,7 @@ mod tests {
         )]));
         let mut large_vp8_webp = Vec::new();
         large_vp8_webp.extend_from_slice(b"RIFF");
-        large_vp8_webp.extend_from_slice(&26u32.to_le_bytes());
+        large_vp8_webp.extend_from_slice(&22u32.to_le_bytes());
         large_vp8_webp.extend_from_slice(b"WEBP");
         large_vp8_webp.extend_from_slice(b"VP8 ");
         large_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
@@ -5584,7 +5587,7 @@ mod tests {
         )]));
         let mut small_vp8_webp = Vec::new();
         small_vp8_webp.extend_from_slice(b"RIFF");
-        small_vp8_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8_webp.extend_from_slice(&22u32.to_le_bytes());
         small_vp8_webp.extend_from_slice(b"WEBP");
         small_vp8_webp.extend_from_slice(b"VP8 ");
         small_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
@@ -5628,9 +5631,17 @@ mod tests {
             interframe_vp8_b64,
             "image/webp"
         )]));
+        let mut overstated_riff_vp8_webp = small_vp8_webp.clone();
+        overstated_riff_vp8_webp[4..8].copy_from_slice(&100u32.to_le_bytes());
+        let overstated_riff_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&overstated_riff_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            overstated_riff_vp8_b64,
+            "image/webp"
+        )]));
         let mut small_vp8l_webp = Vec::new();
         small_vp8l_webp.extend_from_slice(b"RIFF");
-        small_vp8l_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8l_webp.extend_from_slice(&22u32.to_le_bytes());
         small_vp8l_webp.extend_from_slice(b"WEBP");
         small_vp8l_webp.extend_from_slice(b"VP8L");
         small_vp8l_webp.resize(30, 0);
@@ -5684,7 +5695,7 @@ mod tests {
         )]));
         let mut small_vp8x_webp = Vec::new();
         small_vp8x_webp.extend_from_slice(b"RIFF");
-        small_vp8x_webp.extend_from_slice(&26u32.to_le_bytes());
+        small_vp8x_webp.extend_from_slice(&22u32.to_le_bytes());
         small_vp8x_webp.extend_from_slice(b"WEBP");
         small_vp8x_webp.extend_from_slice(b"VP8X");
         small_vp8x_webp.extend_from_slice(&10u32.to_le_bytes());
