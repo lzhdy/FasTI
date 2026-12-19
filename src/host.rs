@@ -1080,6 +1080,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_srgb_valid(bytes)
         && png_iccp_valid(bytes)
         && png_time_valid(bytes)
+        && png_text_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1628,6 +1629,48 @@ fn png_time_valid(bytes: &[u8]) -> bool {
                 return false;
             }
             time_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_text_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"tEXt" {
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let Some(null_pos) = data.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !(1..=79).contains(&null_pos) || data[null_pos + 1..].contains(&0) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
         }
         let Some(next) = offset
             .checked_add(8)
@@ -6419,6 +6462,78 @@ mod tests {
         let duplicate_time_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_time);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_time_b64,
+            "image/png"
+        )]));
+        let text_data = b"Comment\x00hello";
+        let mut text_png = valid_full_png.clone();
+        text_png[24] = 8;
+        text_png[25] = 6;
+        finish_png_ihdr(&mut text_png);
+        append_png_chunk(&mut text_png, b"tEXt", text_data);
+        append_png_chunk(&mut text_png, b"IDAT", &[]);
+        append_png_chunk(&mut text_png, b"IEND", &[]);
+        assert_eq!(text_png[54..58], 0xe6ff_ae24u32.to_be_bytes());
+        let text_png_b64 = base64::engine::general_purpose::STANDARD.encode(&text_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            text_png_b64,
+            "image/png"
+        )]));
+        let mut bad_text_crc = text_png.clone();
+        bad_text_crc[54] ^= 0xff;
+        let bad_text_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_text_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_text_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_text_null = text_png.clone();
+        bad_text_null[48] = b'h';
+        let bad_text_null_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_text_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_text_null_b64,
+            "image/png"
+        )]));
+        let mut long_keyword_text = valid_full_png.clone();
+        long_keyword_text[24] = 8;
+        long_keyword_text[25] = 6;
+        finish_png_ihdr(&mut long_keyword_text);
+        let mut long_data = vec![b'a'; 80];
+        long_data.push(0);
+        long_data.push(b'x');
+        append_png_chunk(&mut long_keyword_text, b"tEXt", &long_data);
+        append_png_chunk(&mut long_keyword_text, b"IDAT", &[]);
+        append_png_chunk(&mut long_keyword_text, b"IEND", &[]);
+        let long_keyword_text_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&long_keyword_text);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            long_keyword_text_b64,
+            "image/png"
+        )]));
+        let mut bad_text_body_null = text_png.clone();
+        bad_text_body_null[49] = 0;
+        let bad_text_body_null_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_text_body_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_text_body_null_b64,
+            "image/png"
+        )]));
+        let empty_text_data = b"Comment\x00";
+        let mut empty_text_png = valid_full_png.clone();
+        empty_text_png[24] = 8;
+        empty_text_png[25] = 6;
+        finish_png_ihdr(&mut empty_text_png);
+        append_png_chunk(&mut empty_text_png, b"tEXt", empty_text_data);
+        append_png_chunk(&mut empty_text_png, b"IDAT", &[]);
+        append_png_chunk(&mut empty_text_png, b"IEND", &[]);
+        let empty_text_png_b64 = base64::engine::general_purpose::STANDARD.encode(&empty_text_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            empty_text_png_b64,
+            "image/png"
+        )]));
+        let mut duplicate_text = text_png.clone();
+        append_png_chunk(&mut duplicate_text, b"tEXt", text_data);
+        let duplicate_text_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_text);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            duplicate_text_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
