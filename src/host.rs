@@ -1082,6 +1082,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_time_valid(bytes)
         && png_text_valid(bytes)
         && png_ztxt_valid(bytes)
+        && png_bkgd_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1717,6 +1718,109 @@ fn png_ztxt_valid(bytes: &[u8]) -> bool {
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_bkgd_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let color_type = bytes[25];
+    let bit_depth = bytes[24];
+    let Some(max_sample) = (match bit_depth {
+        1 => Some(1u16),
+        2 => Some(3u16),
+        4 => Some(15u16),
+        8 => Some(255u16),
+        16 => Some(65535u16),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let expected_len = match color_type {
+        0 | 4 => Some(2usize),
+        2 | 6 => Some(6usize),
+        3 => Some(1usize),
+        _ => None,
+    };
+    let mut palette_seen = false;
+    let mut palette_entries: Option<usize> = None;
+    let mut bkgd_seen = false;
+    let mut idat_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"PLTE" {
+            if bkgd_seen {
+                return false;
+            }
+            if chunk_len != 0 && chunk_len.is_multiple_of(3) {
+                palette_entries = Some(chunk_len / 3);
+            }
+            palette_seen = true;
+        }
+        if kind == b"bKGD" {
+            if bkgd_seen || idat_seen || (color_type == 3 && !palette_seen) {
+                return false;
+            }
+            let Some(want_len) = expected_len else {
+                return false;
+            };
+            if chunk_len != want_len {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            match color_type {
+                3 => {
+                    let Some(entries) = palette_entries else {
+                        return false;
+                    };
+                    if data[0] as usize >= entries {
+                        return false;
+                    }
+                }
+                0 | 4 | 2 | 6 => {
+                    for sample in 0..(want_len / 2) {
+                        let start = offset + 8 + sample * 2;
+                        if start + 2 > data_end {
+                            return false;
+                        }
+                        let value = u16::from_be_bytes(bytes[start..start + 2].try_into().unwrap());
+                        if value > max_sample {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+            bkgd_seen = true;
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -6653,6 +6757,109 @@ mod tests {
         let duplicate_ztxt_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_ztxt);
         assert!(normalize_http_images(&mut [ImagePart::new(
             duplicate_ztxt_b64,
+            "image/png"
+        )]));
+        let bkgd_data = [0u8; 6];
+        let mut bkgd_png = valid_full_png.clone();
+        bkgd_png[24] = 8;
+        bkgd_png[25] = 6;
+        finish_png_ihdr(&mut bkgd_png);
+        append_png_chunk(&mut bkgd_png, b"bKGD", &bkgd_data);
+        append_png_chunk(&mut bkgd_png, b"IDAT", &[]);
+        append_png_chunk(&mut bkgd_png, b"IEND", &[]);
+        assert_eq!(bkgd_png[47..51], 0xf943_bb7fu32.to_be_bytes());
+        let bkgd_png_b64 = base64::engine::general_purpose::STANDARD.encode(&bkgd_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            bkgd_png_b64,
+            "image/png"
+        )]));
+        let mut bad_bkgd_crc = bkgd_png.clone();
+        bad_bkgd_crc[47] ^= 0xff;
+        let bad_bkgd_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_bkgd_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_bkgd_crc_b64,
+            "image/png"
+        )]));
+        let bad_bkgd_len_data = [0u8; 2];
+        let mut bad_bkgd_len = valid_full_png.clone();
+        bad_bkgd_len[24] = 8;
+        bad_bkgd_len[25] = 6;
+        finish_png_ihdr(&mut bad_bkgd_len);
+        append_png_chunk(&mut bad_bkgd_len, b"bKGD", &bad_bkgd_len_data);
+        append_png_chunk(&mut bad_bkgd_len, b"IDAT", &[]);
+        append_png_chunk(&mut bad_bkgd_len, b"IEND", &[]);
+        let bad_bkgd_len_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_bkgd_len);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_bkgd_len_b64,
+            "image/png"
+        )]));
+        let mut bad_bkgd_sample = bkgd_png.clone();
+        bad_bkgd_sample[42] = 1;
+        let bad_bkgd_sample_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_bkgd_sample);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_bkgd_sample_b64,
+            "image/png"
+        )]));
+        let mut duplicate_bkgd = bkgd_png.clone();
+        append_png_chunk(&mut duplicate_bkgd, b"bKGD", &bkgd_data);
+        let duplicate_bkgd_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_bkgd);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_bkgd_b64,
+            "image/png"
+        )]));
+        let mut bkgd_after_idat = valid_full_png.clone();
+        bkgd_after_idat[24] = 8;
+        bkgd_after_idat[25] = 6;
+        finish_png_ihdr(&mut bkgd_after_idat);
+        append_png_chunk(&mut bkgd_after_idat, b"IDAT", &[]);
+        append_png_chunk(&mut bkgd_after_idat, b"bKGD", &bkgd_data);
+        append_png_chunk(&mut bkgd_after_idat, b"IEND", &[]);
+        let bkgd_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bkgd_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bkgd_after_idat_b64,
+            "image/png"
+        )]));
+        let mut indexed_bkgd = valid_full_png.clone();
+        indexed_bkgd[24] = 8;
+        indexed_bkgd[25] = 3;
+        finish_png_ihdr(&mut indexed_bkgd);
+        append_png_chunk(&mut indexed_bkgd, b"PLTE", &[1u8, 2, 3]);
+        append_png_chunk(&mut indexed_bkgd, b"bKGD", &[0]);
+        append_png_chunk(&mut indexed_bkgd, b"IDAT", &[]);
+        append_png_chunk(&mut indexed_bkgd, b"IEND", &[]);
+        let indexed_bkgd_b64 = base64::engine::general_purpose::STANDARD.encode(&indexed_bkgd);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            indexed_bkgd_b64,
+            "image/png"
+        )]));
+        let mut bkgd_before_plte = valid_full_png.clone();
+        bkgd_before_plte[24] = 8;
+        bkgd_before_plte[25] = 3;
+        finish_png_ihdr(&mut bkgd_before_plte);
+        append_png_chunk(&mut bkgd_before_plte, b"bKGD", &[0]);
+        append_png_chunk(&mut bkgd_before_plte, b"PLTE", &[1u8, 2, 3]);
+        append_png_chunk(&mut bkgd_before_plte, b"IDAT", &[]);
+        append_png_chunk(&mut bkgd_before_plte, b"IEND", &[]);
+        let bkgd_before_plte_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bkgd_before_plte);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bkgd_before_plte_b64,
+            "image/png"
+        )]));
+        let mut indexed_bkgd_out_of_range = valid_full_png.clone();
+        indexed_bkgd_out_of_range[24] = 8;
+        indexed_bkgd_out_of_range[25] = 3;
+        finish_png_ihdr(&mut indexed_bkgd_out_of_range);
+        append_png_chunk(&mut indexed_bkgd_out_of_range, b"PLTE", &[1u8, 2, 3]);
+        append_png_chunk(&mut indexed_bkgd_out_of_range, b"bKGD", &[3]);
+        append_png_chunk(&mut indexed_bkgd_out_of_range, b"IDAT", &[]);
+        append_png_chunk(&mut indexed_bkgd_out_of_range, b"IEND", &[]);
+        let indexed_bkgd_out_of_range_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&indexed_bkgd_out_of_range);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            indexed_bkgd_out_of_range_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
