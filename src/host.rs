@@ -1492,12 +1492,17 @@ fn png_chrm_valid(bytes: &[u8]) -> bool {
                 return false;
             }
             let data = &bytes[offset + 8..data_end];
-            let in_range = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|value| u32::from_be_bytes(*value) <= 100_000);
-            if !in_range {
+            let mut values = [0u32; 8];
+            for (slot, chunk) in values.iter_mut().zip(data.as_chunks::<4>().0) {
+                *slot = u32::from_be_bytes(*chunk);
+            }
+            let coordinates_valid = values.iter().all(|value| *value <= 100_000)
+                && values.as_chunks::<2>().0.iter().all(|pair| {
+                    pair[0]
+                        .checked_add(pair[1])
+                        .is_some_and(|sum| sum <= 100_000)
+                });
+            if !coordinates_valid {
                 return false;
             }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
@@ -6995,6 +7000,21 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_chrm_range_png);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_chrm_range_b64,
+            "image/png"
+        )]));
+        let mut bad_chrm_sum_data = chrm_data.clone();
+        bad_chrm_sum_data[0..4].copy_from_slice(&60_000u32.to_be_bytes());
+        bad_chrm_sum_data[4..8].copy_from_slice(&50_000u32.to_be_bytes());
+        let mut bad_chrm_sum_png = valid_full_png.clone();
+        bad_chrm_sum_png[24] = 8;
+        bad_chrm_sum_png[25] = 6;
+        finish_png_ihdr(&mut bad_chrm_sum_png);
+        append_png_chunk(&mut bad_chrm_sum_png, b"cHRM", &bad_chrm_sum_data);
+        append_png_chunk(&mut bad_chrm_sum_png, b"IDAT", &[]);
+        append_png_chunk(&mut bad_chrm_sum_png, b"IEND", &[]);
+        let bad_chrm_sum_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_chrm_sum_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_chrm_sum_b64,
             "image/png"
         )]));
         let mut chrm_after_plte = valid_full_png.clone();
