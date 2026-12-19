@@ -1322,7 +1322,7 @@ fn jpeg_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
 }
 
 fn jpeg_precision_valid(bytes: &[u8], offset: usize) -> bool {
-    matches!(bytes.get(offset + 4), Some(precision) if (8..=12).contains(precision))
+    matches!(bytes.get(offset + 4), Some(8))
 }
 
 fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
@@ -5651,6 +5651,16 @@ mod tests {
             small_jpeg_b64,
             "image/jpeg"
         )]));
+        for unsupported_precision in [0x09u8, 0x0c] {
+            let mut rejected_precision = small_jpeg.to_vec();
+            rejected_precision[6] = unsupported_precision;
+            let rejected_precision_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&rejected_precision);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                rejected_precision_b64,
+                "image/jpeg"
+            )]));
+        }
         for supported_sof in [0xc1u8, 0xc2, 0xc9, 0xca] {
             let mut accepted_sof = small_jpeg.to_vec();
             accepted_sof[3] = supported_sof;
