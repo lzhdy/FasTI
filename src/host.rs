@@ -1173,7 +1173,7 @@ fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
     bytes[offset] as u32 + ((bytes[offset + 1] as u32) << 8) + ((bytes[offset + 2] as u32) << 16)
 }
 
-/// 外层 `None`：未知 chunk 或前缀不足；内层 `None`：已知 VP8L 头字段非法。
+/// 外层 `None`：未知 chunk 或前缀不足；内层 `None`：已知 WebP 头字段非法。
 fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     if bytes.len() < 30 {
         return None;
@@ -1190,6 +1190,10 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         Some(Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)))
     } else if chunk == b"VP8X" {
+        let flags = bytes[20];
+        if flags & 0b1100_0001 != 0 || bytes[21] != 0 || bytes[22] != 0 || bytes[23] != 0 {
+            return Some(None);
+        }
         Some(Some((webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1)))
     } else {
         None
@@ -4352,6 +4356,15 @@ mod tests {
         let large_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8x_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             large_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut bad_reserved_vp8x_webp = small_vp8x_webp.clone();
+        bad_reserved_vp8x_webp[20] = 0x01;
+        bad_reserved_vp8x_webp[21] = 0x01;
+        let bad_reserved_vp8x_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_reserved_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_reserved_vp8x_b64,
             "image/webp"
         )]));
         let large_jpeg = [
