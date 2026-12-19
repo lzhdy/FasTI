@@ -1921,7 +1921,8 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             return Some(None);
         }
         let flags = bytes[20];
-        if flags & 0b1000_0011 != 0 || bytes[21] != 0 || bytes[22] != 0 || bytes[23] != 0 {
+        // 保留位为 top 2 bits 与 bit 0；0x02/0x04/0x08/0x10/0x20 是功能位。
+        if flags & 0b1100_0001 != 0 || bytes[21] != 0 || bytes[22] != 0 || bytes[23] != 0 {
             return Some(None);
         }
         Some(Some((webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1)))
@@ -5664,13 +5665,16 @@ mod tests {
             odd_vp8x_b64,
             "image/webp"
         )]));
-        let mut iccp_vp8x_webp = small_vp8x_webp.clone();
-        iccp_vp8x_webp[20] = 0x40;
-        let iccp_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&iccp_vp8x_webp);
-        assert!(normalize_http_images(&mut [ImagePart::new(
-            iccp_vp8x_b64,
-            "image/webp"
-        )]));
+        for feature_flag in [0x02u8, 0x04, 0x08, 0x10, 0x20] {
+            let mut feature_vp8x_webp = small_vp8x_webp.clone();
+            feature_vp8x_webp[20] = feature_flag;
+            let feature_vp8x_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&feature_vp8x_webp);
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                feature_vp8x_b64,
+                "image/webp"
+            )]));
+        }
         let mut large_vp8x_webp = small_vp8x_webp.clone();
         large_vp8x_webp[24..26].copy_from_slice(&8_001u16.to_le_bytes());
         large_vp8x_webp[27..29].copy_from_slice(&8_001u16.to_le_bytes());
@@ -5679,7 +5683,7 @@ mod tests {
             large_vp8x_b64,
             "image/webp"
         )]));
-        for reserved_flag in [0x01u8, 0x02, 0x80] {
+        for reserved_flag in [0x01u8, 0x40, 0x80] {
             let mut reserved_vp8x_webp = small_vp8x_webp.clone();
             reserved_vp8x_webp[20] = reserved_flag;
             let reserved_vp8x_b64 =
