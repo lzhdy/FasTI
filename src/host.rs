@@ -1530,21 +1530,38 @@ fn jpeg_sos_approximation_valid(
 
 fn jpeg_sos_component_selectors_valid(
     sof_component_ids: &[u8],
+    previous_scans: &[u8],
     bytes: &[u8],
     offset: usize,
     component_count: u8,
+    progressive: bool,
 ) -> bool {
     let mut seen = Vec::new();
     (0..component_count as usize).all(|i| {
         let Some(selector) = bytes.get(offset + 5 + 2 * i).copied() else {
             return false;
         };
-        if seen.contains(&selector) || !sof_component_ids.contains(&selector) {
+        if seen.contains(&selector)
+            || !sof_component_ids.contains(&selector)
+            || (!progressive && previous_scans.contains(&selector))
+        {
             return false;
         }
         seen.push(selector);
         true
     })
+}
+
+fn jpeg_sos_component_selector_list(
+    bytes: &[u8],
+    offset: usize,
+    component_count: u8,
+) -> Option<Vec<u8>> {
+    let mut selectors = Vec::with_capacity(component_count as usize);
+    for index in 0..component_count as usize {
+        selectors.push(bytes.get(offset + 5 + 2 * index).copied()?);
+    }
+    Some(selectors)
 }
 
 fn jpeg_sos_mcu_blocks_valid(
@@ -1575,6 +1592,7 @@ fn jpeg_sos_header_valid(
     baseline: bool,
     sof_component_ids: &[u8],
     sof_components: &[(u8, u8, u8)],
+    previous_scans: &[u8],
 ) -> bool {
     let Some(component_count) = bytes.get(offset + 4).copied() else {
         return false;
@@ -1586,7 +1604,14 @@ fn jpeg_sos_header_valid(
         return false;
     }
     segment_len as usize == component_count as usize * 2 + 6
-        && jpeg_sos_component_selectors_valid(sof_component_ids, bytes, offset, component_count)
+        && jpeg_sos_component_selectors_valid(
+            sof_component_ids,
+            previous_scans,
+            bytes,
+            offset,
+            component_count,
+            progressive,
+        )
         && jpeg_sos_mcu_blocks_valid(sof_components, bytes, offset, component_count)
         && jpeg_sos_selectors_valid(bytes, offset, component_count, baseline)
         && jpeg_sos_scan_params_valid(bytes, offset, component_count, progressive)
@@ -1603,6 +1628,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut sof_sampling: Vec<(u8, u8, u8)> = Vec::new();
     let mut sof_quant_selectors: Vec<u8> = Vec::new();
     let mut declared_dqt: Vec<u8> = Vec::new();
+    let mut seen_sos_components: Vec<u8> = Vec::new();
     while offset + 4 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
@@ -1675,18 +1701,28 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if segment_len < 2 {
             return None;
         }
-        if marker == 0xda
-            && (found.is_none()
-                || !jpeg_sos_header_valid(
+        if marker == 0xda {
+            let sos_valid = found.is_some()
+                && jpeg_sos_header_valid(
                     bytes,
                     offset,
                     progressive,
                     baseline,
                     &sof_component_ids,
                     &sof_sampling,
-                ))
-        {
-            return Some(None);
+                    &seen_sos_components,
+                );
+            if !sos_valid {
+                return Some(None);
+            }
+            let Some(component_count) = bytes.get(offset + 4).copied() else {
+                return Some(None);
+            };
+            if let Some(selectors) =
+                jpeg_sos_component_selector_list(bytes, offset, component_count)
+            {
+                seen_sos_components.extend(selectors);
+            }
         }
         if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
             return Some(None);
@@ -5864,6 +5900,28 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&invalid_sos_component);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             invalid_sos_component_b64,
+            "image/jpeg"
+        )]));
+        let sequential_sos = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00];
+        let mut duplicate_sequential_sos = small_jpeg.to_vec();
+        duplicate_sequential_sos.extend_from_slice(&sequential_sos);
+        duplicate_sequential_sos.extend_from_slice(&sequential_sos);
+        let duplicate_sequential_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&duplicate_sequential_sos);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_sequential_b64,
+            "image/jpeg"
+        )]));
+        let mut progressive_repeat_sos = small_jpeg.to_vec();
+        progressive_repeat_sos[3] = 0xc2;
+        progressive_repeat_sos
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        progressive_repeat_sos
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00]);
+        let progressive_repeat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&progressive_repeat_sos);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            progressive_repeat_b64,
             "image/jpeg"
         )]));
         for (ss, se) in [(0x40u8, 0x3fu8), (0x00, 0x40), (0x01, 0x00)] {
