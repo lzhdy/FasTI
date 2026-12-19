@@ -1838,6 +1838,21 @@ fn gif_dimensions_within_limits(bytes: &[u8]) -> bool {
     }
 }
 
+fn gif_global_color_table_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 13 {
+        return true;
+    }
+    let packed = bytes[10];
+    if packed & 0x80 == 0 {
+        return true;
+    }
+    let entries = 1u32 << ((packed & 0x07) + 1);
+    let Some(palette_len) = entries.checked_mul(3) else {
+        return false;
+    };
+    bytes.len() >= 13 + palette_len as usize
+}
+
 fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
     bytes[offset] as u32 + ((bytes[offset + 1] as u32) << 8) + ((bytes[offset + 2] as u32) << 16)
 }
@@ -2134,6 +2149,7 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/png")
     } else if (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
         && gif_dimensions_within_limits(bytes)
+        && gif_global_color_table_valid(bytes)
     {
         Some("image/gif")
     } else if bytes.len() >= 12
@@ -5521,6 +5537,26 @@ mod tests {
         let small_gif_b64 = base64::engine::general_purpose::STANDARD.encode(&small_gif);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_gif_b64,
+            "image/gif"
+        )]));
+        let mut missing_gct_gif = b"GIF89a".to_vec();
+        missing_gct_gif.extend_from_slice(&1u16.to_le_bytes());
+        missing_gct_gif.extend_from_slice(&1u16.to_le_bytes());
+        missing_gct_gif.extend_from_slice(&[0x80, 0, 0]);
+        let missing_gct_gif_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&missing_gct_gif);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_gct_gif_b64,
+            "image/gif"
+        )]));
+        let mut gct_gif = b"GIF89a".to_vec();
+        gct_gif.extend_from_slice(&1u16.to_le_bytes());
+        gct_gif.extend_from_slice(&1u16.to_le_bytes());
+        gct_gif.extend_from_slice(&[0x80, 0, 0]);
+        gct_gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        let gct_gif_b64 = base64::engine::general_purpose::STANDARD.encode(&gct_gif);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gct_gif_b64,
             "image/gif"
         )]));
         let mut large_vp8_webp = Vec::new();
