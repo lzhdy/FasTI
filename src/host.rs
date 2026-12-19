@@ -1079,6 +1079,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_chrm_valid(bytes)
         && png_srgb_valid(bytes)
         && png_iccp_valid(bytes)
+        && png_profile_exclusive_valid(bytes)
         && png_time_valid(bytes)
         && png_text_valid(bytes)
         && png_ztxt_valid(bytes)
@@ -1621,6 +1622,48 @@ fn png_iccp_valid(bytes: &[u8]) -> bool {
         };
         if next <= offset || next > bytes.len() {
             return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_profile_exclusive_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut srgb_seen = false;
+    let mut iccp_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if chunk_len > i32::MAX as u32 {
+            return false;
+        }
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"sRGB" {
+            srgb_seen = true;
+        }
+        if kind == b"iCCP" {
+            iccp_seen = true;
+        }
+        if srgb_seen && iccp_seen {
+            return false;
+        }
+        let Some(data_end) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len as usize))
+        else {
+            return false;
+        };
+        if data_end > bytes.len() {
+            return true;
+        }
+        let Some(next) = data_end.checked_add(4) else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return true;
         }
         offset = next;
     }
@@ -6957,6 +7000,20 @@ mod tests {
         let duplicate_iccp_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_iccp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_iccp_b64,
+            "image/png"
+        )]));
+        let mut profile_conflict = valid_full_png.clone();
+        profile_conflict[24] = 8;
+        profile_conflict[25] = 6;
+        finish_png_ihdr(&mut profile_conflict);
+        append_png_chunk(&mut profile_conflict, b"sRGB", &[0u8]);
+        append_png_chunk(&mut profile_conflict, b"iCCP", iccp_data);
+        append_png_chunk(&mut profile_conflict, b"IDAT", &[]);
+        append_png_chunk(&mut profile_conflict, b"IEND", &[]);
+        let profile_conflict_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&profile_conflict);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            profile_conflict_b64,
             "image/png"
         )]));
         let time_data = [7u8, 195, 12, 31, 23, 59, 60];
