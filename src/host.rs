@@ -1879,6 +1879,19 @@ fn webp_minimum_riff_size(chunk_size: u32) -> Option<u32> {
     12u32.checked_add(padded_chunk_size)
 }
 
+fn webp_chunk_padding_valid(bytes: &[u8], chunk_size: u32) -> bool {
+    if chunk_size.is_multiple_of(2) {
+        return true;
+    }
+    let Ok(payload_start) = usize::try_from(chunk_size) else {
+        return false;
+    };
+    let Some(padding_start) = payload_start.checked_add(20) else {
+        return false;
+    };
+    bytes.get(padding_start).is_none_or(|padding| *padding == 0)
+}
+
 /// 外层 `None`：未知 chunk 或前缀不足；内层 `None`：已知 WebP 头字段非法。
 fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     if bytes.len() < 30 {
@@ -1898,7 +1911,10 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             return Some(None);
         }
         let data_len = bytes.len().saturating_sub(20);
-        if chunk_size < 10 || chunk_size as usize > data_len {
+        if chunk_size < 10
+            || chunk_size as usize > data_len
+            || !webp_chunk_padding_valid(bytes, chunk_size)
+        {
             return Some(None);
         }
         let frame_tag =
@@ -1923,7 +1939,10 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             return Some(None);
         }
         let data_len = bytes.len().saturating_sub(20);
-        if chunk_size < 5 || chunk_size as usize > data_len {
+        if chunk_size < 5
+            || chunk_size as usize > data_len
+            || !webp_chunk_padding_valid(bytes, chunk_size)
+        {
             return Some(None);
         }
         if bytes[20] != 0x2f {
@@ -5678,6 +5697,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&overstated_riff_vp8_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             overstated_riff_vp8_b64,
+            "image/webp"
+        )]));
+        let mut nonzero_padding_vp8_webp = partition_size1_vp8_webp.clone();
+        nonzero_padding_vp8_webp[31] = 0x01;
+        let nonzero_padding_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&nonzero_padding_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            nonzero_padding_vp8_b64,
             "image/webp"
         )]));
         let mut small_vp8l_webp = Vec::new();
