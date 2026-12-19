@@ -1066,6 +1066,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && &bytes[12..16] == b"IHDR"
         && !png_has_actl_before_idat(bytes)
         && png_dimensions_within_limits(bytes)
+        && png_ihdr_metadata_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1075,6 +1076,23 @@ fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     Some((width, height))
+}
+
+fn png_ihdr_metadata_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    if bytes[26] != 0 || bytes[27] != 0 || !matches!(bytes[28], 0 | 1) {
+        return false;
+    }
+    match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    }
 }
 
 fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
@@ -4267,6 +4285,42 @@ mod tests {
         let small_png_b64 = base64::engine::general_purpose::STANDARD.encode(&small_png);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_png_b64,
+            "image/png"
+        )]));
+        let mut valid_full_png = small_png.clone();
+        valid_full_png.resize(29, 0);
+        valid_full_png[24] = 8;
+        valid_full_png[25] = 6;
+        valid_full_png[26] = 0;
+        valid_full_png[27] = 0;
+        valid_full_png[28] = 0;
+        let valid_full_png_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_full_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_full_png_b64,
+            "image/png"
+        )]));
+        let mut bad_compression_png = valid_full_png.clone();
+        bad_compression_png[26] = 1;
+        let bad_compression_png_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_compression_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_compression_png_b64,
+            "image/png"
+        )]));
+        let mut bad_depth_png = valid_full_png.clone();
+        bad_depth_png[24] = 4;
+        bad_depth_png[25] = 2;
+        let bad_depth_png_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_depth_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_depth_png_b64,
+            "image/png"
+        )]));
+        let mut bad_interlace_png = valid_full_png.clone();
+        bad_interlace_png[28] = 2;
+        let bad_interlace_png_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_interlace_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_interlace_png_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
