@@ -1355,6 +1355,10 @@ fn jpeg_dqt_table_index_valid(index_byte: u8) -> bool {
     (index_byte & 0x0f) < 4
 }
 
+fn jpeg_dqt_precision_valid(index_byte: u8) -> bool {
+    matches!(index_byte >> 4, 0 | 1)
+}
+
 fn jpeg_dht_table_index_valid(index_byte: u8) -> bool {
     let table = if index_byte & 0x10 != 0 {
         index_byte - 0x10
@@ -1517,7 +1521,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             let Some(index_byte) = bytes.get(offset + 4) else {
                 return Some(None);
             };
-            if !jpeg_dqt_table_index_valid(*index_byte) {
+            if !jpeg_dqt_table_index_valid(*index_byte) || !jpeg_dqt_precision_valid(*index_byte) {
                 return Some(None);
             }
         }
@@ -5382,6 +5386,18 @@ mod tests {
             let mut invalid_dqt_jpeg = Vec::new();
             invalid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x03]);
             invalid_dqt_jpeg.extend_from_slice(&[invalid_dqt_index, 0x00]);
+            invalid_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+            let invalid_dqt_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_dqt_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_dqt_b64,
+                "image/jpeg"
+            )]));
+        }
+        for invalid_dqt_precision in [0x20u8, 0x31] {
+            let mut invalid_dqt_jpeg = Vec::new();
+            invalid_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x03]);
+            invalid_dqt_jpeg.extend_from_slice(&[invalid_dqt_precision, 0x00]);
             invalid_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
             let invalid_dqt_b64 =
                 base64::engine::general_purpose::STANDARD.encode(&invalid_dqt_jpeg);
