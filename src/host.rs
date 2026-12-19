@@ -1074,6 +1074,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_trns_valid(bytes)
         && png_idat_crc_valid(bytes)
         && png_iend_valid(bytes)
+        && png_phys_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1314,6 +1315,52 @@ fn png_iend_valid(bytes: &[u8]) -> bool {
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_phys_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut idat_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"pHYs" {
+            if idat_seen || chunk_len != 9 {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let unit = bytes[data_end - 1];
+            if !matches!(unit, 0 | 1) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -5715,6 +5762,50 @@ mod tests {
         let duplicate_hist_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_hist);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_hist_b64,
+            "image/png"
+        )]));
+        let mut phys_png = valid_full_png.clone();
+        phys_png[24] = 8;
+        phys_png[25] = 6;
+        finish_png_ihdr(&mut phys_png);
+        append_png_chunk(&mut phys_png, b"pHYs", &[0u8, 0, 0, 0, 0, 0, 0, 0, 1]);
+        append_png_chunk(&mut phys_png, b"IDAT", &[]);
+        append_png_chunk(&mut phys_png, b"IEND", &[]);
+        assert_eq!(phys_png[50..54], 0xea65_16a4u32.to_be_bytes());
+        let phys_png_b64 = base64::engine::general_purpose::STANDARD.encode(&phys_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            phys_png_b64,
+            "image/png"
+        )]));
+        let mut bad_phys_crc = phys_png.clone();
+        bad_phys_crc[50] ^= 0xff;
+        let bad_phys_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_phys_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_phys_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_phys_unit = phys_png.clone();
+        bad_phys_unit[49] = 2;
+        let bad_phys_unit_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_phys_unit);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_phys_unit_b64,
+            "image/png"
+        )]));
+        let mut phys_after_idat = valid_full_png.clone();
+        phys_after_idat[24] = 8;
+        phys_after_idat[25] = 6;
+        finish_png_ihdr(&mut phys_after_idat);
+        append_png_chunk(&mut phys_after_idat, b"IDAT", &[]);
+        append_png_chunk(
+            &mut phys_after_idat,
+            b"pHYs",
+            &[0u8, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        append_png_chunk(&mut phys_after_idat, b"IEND", &[]);
+        let phys_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&phys_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            phys_after_idat_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
