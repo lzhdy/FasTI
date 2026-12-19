@@ -1311,11 +1311,19 @@ fn png_iend_valid(bytes: &[u8]) -> bool {
         return true;
     }
     let mut offset = 33usize;
+    let mut idat_seen = false;
+    let mut iend_seen = false;
     while offset + 8 <= bytes.len() {
         let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
+        if iend_seen {
+            return false;
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
+        }
         if kind == b"IEND" {
-            if chunk_len != 0 {
+            if !idat_seen || chunk_len != 0 {
                 return false;
             }
             let Some(data_end) = offset.checked_add(8) else {
@@ -1324,6 +1332,7 @@ fn png_iend_valid(bytes: &[u8]) -> bool {
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
+            iend_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -5946,6 +5955,32 @@ mod tests {
             bad_iend_length_b64,
             "image/png"
         )]));
+        let mut duplicate_iend = indexed_with_plte.clone();
+        append_png_chunk(&mut duplicate_iend, b"IEND", &[]);
+        let duplicate_iend_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_iend);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_iend_b64,
+            "image/png"
+        )]));
+        let mut iend_before_idat = valid_full_png.clone();
+        finish_png_ihdr(&mut iend_before_idat);
+        append_png_chunk(&mut iend_before_idat, b"IEND", &[]);
+        append_png_chunk(&mut iend_before_idat, b"IDAT", &[]);
+        append_png_chunk(&mut iend_before_idat, b"IEND", &[]);
+        let iend_before_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&iend_before_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            iend_before_idat_b64,
+            "image/png"
+        )]));
+        let mut chunk_after_iend = indexed_with_plte.clone();
+        append_png_chunk(&mut chunk_after_iend, b"xYZW", &[]);
+        let chunk_after_iend_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&chunk_after_iend);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            chunk_after_iend_b64,
+            "image/png"
+        )]));
         let mut indexed_with_plte_and_trns = valid_full_png.clone();
         indexed_with_plte_and_trns[24] = 8;
         indexed_with_plte_and_trns[25] = 3;
@@ -6748,8 +6783,14 @@ mod tests {
             empty_text_png_b64,
             "image/png"
         )]));
-        let mut duplicate_text = text_png.clone();
+        let mut duplicate_text = valid_full_png.clone();
+        duplicate_text[24] = 8;
+        duplicate_text[25] = 6;
+        finish_png_ihdr(&mut duplicate_text);
         append_png_chunk(&mut duplicate_text, b"tEXt", text_data);
+        append_png_chunk(&mut duplicate_text, b"tEXt", text_data);
+        append_png_chunk(&mut duplicate_text, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_text, b"IEND", &[]);
         let duplicate_text_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_text);
         assert!(normalize_http_images(&mut [ImagePart::new(
             duplicate_text_b64,
@@ -6821,8 +6862,14 @@ mod tests {
             long_keyword_ztxt_b64,
             "image/png"
         )]));
-        let mut duplicate_ztxt = ztxt_png.clone();
+        let mut duplicate_ztxt = valid_full_png.clone();
+        duplicate_ztxt[24] = 8;
+        duplicate_ztxt[25] = 6;
+        finish_png_ihdr(&mut duplicate_ztxt);
         append_png_chunk(&mut duplicate_ztxt, b"zTXt", ztxt_data);
+        append_png_chunk(&mut duplicate_ztxt, b"zTXt", ztxt_data);
+        append_png_chunk(&mut duplicate_ztxt, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_ztxt, b"IEND", &[]);
         let duplicate_ztxt_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_ztxt);
         assert!(normalize_http_images(&mut [ImagePart::new(
             duplicate_ztxt_b64,
