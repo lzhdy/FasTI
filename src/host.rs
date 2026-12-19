@@ -1368,6 +1368,15 @@ fn jpeg_dht_header_valid(segment_len: usize, index_byte: u8) -> bool {
     segment_len >= 19 && jpeg_dht_table_index_valid(index_byte)
 }
 
+fn jpeg_sos_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
+    (0..component_count as usize).all(|i| {
+        let Some(selector) = bytes.get(offset + 6 + 2 * i) else {
+            return false;
+        };
+        (*selector >> 4) <= 3 && (*selector & 0x0f) <= 3
+    })
+}
+
 fn jpeg_sos_header_valid(bytes: &[u8], offset: usize, progressive: bool) -> bool {
     let Some(component_count) = bytes.get(offset + 4).copied() else {
         return false;
@@ -1379,6 +1388,7 @@ fn jpeg_sos_header_valid(bytes: &[u8], offset: usize, progressive: bool) -> bool
         return false;
     }
     segment_len as usize == component_count as usize * 2 + 6
+        && jpeg_sos_selectors_valid(bytes, offset, component_count)
 }
 
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
@@ -5346,6 +5356,27 @@ mod tests {
             valid_sos_b64,
             "image/jpeg"
         )]));
+        for invalid_sos_selector in [0x40u8, 0x04] {
+            let mut invalid_sos_jpeg = small_jpeg.to_vec();
+            invalid_sos_jpeg.extend_from_slice(&[
+                0xff,
+                0xda,
+                0x00,
+                0x08,
+                0x01,
+                0x01,
+                invalid_sos_selector,
+                0x00,
+                0x3f,
+                0x00,
+            ]);
+            let invalid_sos_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_sos_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_sos_b64,
+                "image/jpeg"
+            )]));
+        }
         let mut sos_before_sof = Vec::new();
         sos_before_sof
             .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
