@@ -1368,11 +1368,25 @@ fn jpeg_dht_header_valid(segment_len: usize, index_byte: u8) -> bool {
     segment_len >= 19 && jpeg_dht_table_index_valid(index_byte)
 }
 
+fn jpeg_sos_header_valid(bytes: &[u8], offset: usize, progressive: bool) -> bool {
+    let Some(component_count) = bytes.get(offset + 4).copied() else {
+        return false;
+    };
+    let Some(segment_len) = jpeg_u16_be(bytes, offset + 2) else {
+        return false;
+    };
+    if component_count > 4 || (component_count == 0 && !progressive) {
+        return false;
+    }
+    segment_len as usize == component_count as usize * 2 + 6
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
     let mut found: Option<(u32, u32)> = None;
-    while offset + 9 <= bytes.len() {
+    let mut progressive = false;
+    while offset + 4 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
         }
@@ -1409,6 +1423,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
+            progressive = marker == 0xc2;
             found = Some((width as u32, height as u32));
         } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             return Some(None);
@@ -1416,6 +1431,10 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
         if segment_len < 2 {
             return None;
+        }
+        if marker == 0xda && (found.is_none() || !jpeg_sos_header_valid(bytes, offset, progressive))
+        {
+            return Some(None);
         }
         if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
             return Some(None);
@@ -5319,6 +5338,49 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut valid_sos_jpeg = small_jpeg.to_vec();
+        valid_sos_jpeg
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        let valid_sos_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_sos_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_sos_b64,
+            "image/jpeg"
+        )]));
+        let mut sos_before_sof = Vec::new();
+        sos_before_sof
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        sos_before_sof.extend_from_slice(&small_jpeg[2..]);
+        let sos_before_sof_b64 = base64::engine::general_purpose::STANDARD.encode(&sos_before_sof);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            sos_before_sof_b64,
+            "image/jpeg"
+        )]));
+        let mut too_many_sos_components = small_jpeg.to_vec();
+        too_many_sos_components.extend_from_slice(&[0xff, 0xda, 0x00, 0x10, 0x05]);
+        too_many_sos_components.extend_from_slice(&[0u8; 13]);
+        let too_many_sos_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&too_many_sos_components);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            too_many_sos_b64,
+            "image/jpeg"
+        )]));
+        let mut mismatched_sos_length = small_jpeg.to_vec();
+        mismatched_sos_length
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x09, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        let mismatched_sos_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&mismatched_sos_length);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            mismatched_sos_b64,
+            "image/jpeg"
+        )]));
+        let mut empty_sos_in_baseline = small_jpeg.to_vec();
+        empty_sos_in_baseline.extend_from_slice(&[0xff, 0xda, 0x00, 0x06, 0x00, 0x00, 0x3f, 0x00]);
+        let empty_sos_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&empty_sos_in_baseline);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            empty_sos_b64,
+            "image/jpeg"
+        )]));
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
             let mut zero_dimension_jpeg = [
                 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11,
