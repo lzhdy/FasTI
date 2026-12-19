@@ -494,8 +494,6 @@ const MAX_IMAGES_PER_MESSAGE: usize = 20;
 const MAX_IMAGE_DIMENSION: u32 = 65_535;
 /// 单张图片源图像素总数上限；对齐 DSH 附件默认像素预算 64,000,000。
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
-/// JPEG SOF 组件数上限；对齐 libjpeg `MAX_COMPONENTS`。
-const MAX_JPEG_COMPONENTS: u8 = 10;
 /// 单张 JPEG 允许的 SOS 数量；对齐 Go `maxScans`。
 const MAX_JPEG_SCANS: u8 = 100;
 /// 单张解码图片字节上限；对齐 DSH 附件默认 50 MiB。
@@ -1325,6 +1323,10 @@ fn jpeg_precision_valid(bytes: &[u8], offset: usize) -> bool {
     matches!(bytes.get(offset + 4), Some(8))
 }
 
+fn jpeg_sof_component_count_valid(component_count: u8) -> bool {
+    matches!(component_count, 1 | 3 | 4)
+}
+
 fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
     (0..component_count as usize).all(|i| {
         let Some(sampling) = bytes.get(offset + 11 + 3 * i) else {
@@ -1675,7 +1677,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             }
             let component_count = *bytes.get(offset + 9)?;
-            if !(1..=MAX_JPEG_COMPONENTS).contains(&component_count) {
+            if !jpeg_sof_component_count_valid(component_count) {
                 return Some(None);
             }
             let Some(expected_segment_len) = 8usize.checked_add(component_count as usize * 3)
@@ -6183,13 +6185,13 @@ mod tests {
                 "image/jpeg"
             )]));
         }
-        let mut two_component_progressive_sof = small_jpeg.to_vec();
-        two_component_progressive_sof.truncate(2);
-        two_component_progressive_sof.extend_from_slice(&[
-            0xff, 0xc2, 0x00, 0x0e, 0x08, 0x00, 0x01, 0x00, 0x01, 0x02, 0x01, 0x11, 0x00, 0x02,
-            0x11, 0x00,
+        let mut three_component_progressive_sof = small_jpeg.to_vec();
+        three_component_progressive_sof.truncate(2);
+        three_component_progressive_sof.extend_from_slice(&[
+            0xff, 0xc2, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00,
         ]);
-        let mut interleaved_dc_sos = two_component_progressive_sof.clone();
+        let mut interleaved_dc_sos = three_component_progressive_sof.clone();
         interleaved_dc_sos.extend_from_slice(&[
             0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
         ]);
@@ -6199,7 +6201,7 @@ mod tests {
             interleaved_dc_b64,
             "image/jpeg"
         )]));
-        let mut over_mcu_sos = two_component_progressive_sof.clone();
+        let mut over_mcu_sos = three_component_progressive_sof.clone();
         over_mcu_sos[16] = 0x44;
         over_mcu_sos.extend_from_slice(&[
             0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
@@ -6229,7 +6231,7 @@ mod tests {
             dc_scan_nonzero_end_b64,
             "image/jpeg"
         )]));
-        let mut interleaved_ac_sos = two_component_progressive_sof.clone();
+        let mut interleaved_ac_sos = three_component_progressive_sof.clone();
         interleaved_ac_sos.extend_from_slice(&[
             0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x01, 0x3f, 0x00,
         ]);
@@ -6239,7 +6241,7 @@ mod tests {
             interleaved_ac_b64,
             "image/jpeg"
         )]));
-        let mut repeated_component_sos = two_component_progressive_sof.clone();
+        let mut repeated_component_sos = three_component_progressive_sof.clone();
         repeated_component_sos.extend_from_slice(&[
             0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
         ]);
@@ -6307,20 +6309,32 @@ mod tests {
             zero_components_b64,
             "image/jpeg"
         )]));
-        let mut too_many_components_jpeg = Vec::new();
-        too_many_components_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc0]);
-        too_many_components_jpeg
-            .extend_from_slice(&u16::try_from(8 + 3 * 11).unwrap().to_be_bytes());
-        too_many_components_jpeg.extend_from_slice(&[0x08, 0x00, 0x01, 0x00, 0x01, 11]);
-        for _ in 0..11 {
-            too_many_components_jpeg.extend_from_slice(&[0x01, 0x11, 0x00]);
+        for too_many_component_count in [2u8, 5, 11] {
+            let mut too_many_components_jpeg = Vec::new();
+            too_many_components_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc0]);
+            too_many_components_jpeg.extend_from_slice(
+                &u16::try_from(8 + 3 * too_many_component_count as usize)
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+            too_many_components_jpeg.extend_from_slice(&[
+                0x08,
+                0x00,
+                0x01,
+                0x00,
+                0x01,
+                too_many_component_count,
+            ]);
+            for component_id in 1..=too_many_component_count {
+                too_many_components_jpeg.extend_from_slice(&[component_id, 0x11, 0x00]);
+            }
+            let too_many_components_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&too_many_components_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                too_many_components_b64,
+                "image/jpeg"
+            )]));
         }
-        let too_many_components_b64 =
-            base64::engine::general_purpose::STANDARD.encode(&too_many_components_jpeg);
-        assert!(!normalize_http_images(&mut [ImagePart::new(
-            too_many_components_b64,
-            "image/jpeg"
-        )]));
         let mismatched_segment_len_jpeg = [
             0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
             0x00,
