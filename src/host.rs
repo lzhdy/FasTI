@@ -1850,7 +1850,7 @@ fn gif_global_color_table_valid(bytes: &[u8]) -> bool {
     let Some(palette_len) = entries.checked_mul(3) else {
         return false;
     };
-    bytes.len() >= 13 + palette_len as usize
+    bytes.len() >= 13 + palette_len as usize && u32::from(bytes[11]) < entries
 }
 
 fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
@@ -5557,6 +5557,14 @@ mod tests {
         let gct_gif_b64 = base64::engine::general_purpose::STANDARD.encode(&gct_gif);
         assert!(normalize_http_images(&mut [ImagePart::new(
             gct_gif_b64,
+            "image/gif"
+        )]));
+        let mut overflow_background_gif = gct_gif.clone();
+        overflow_background_gif[11] = 2;
+        let overflow_background_gif_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&overflow_background_gif);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            overflow_background_gif_b64,
             "image/gif"
         )]));
         let mut large_vp8_webp = Vec::new();
