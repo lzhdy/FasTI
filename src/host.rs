@@ -1276,10 +1276,16 @@ fn png_idat_crc_valid(bytes: &[u8]) -> bool {
         return true;
     }
     let mut offset = 33usize;
+    let mut idat_started = false;
+    let mut idat_finished = false;
     while offset + 8 <= bytes.len() {
         let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
         if kind == b"IDAT" {
+            if idat_finished {
+                return false;
+            }
+            idat_started = true;
             let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
             else {
                 return false;
@@ -1290,6 +1296,8 @@ fn png_idat_crc_valid(bytes: &[u8]) -> bool {
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
+        } else if idat_started {
+            idat_finished = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -5931,6 +5939,32 @@ mod tests {
         let bad_idat_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_idat_crc);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_idat_crc_b64,
+            "image/png"
+        )]));
+        let mut consecutive_idat = valid_full_png.clone();
+        consecutive_idat[24] = 8;
+        consecutive_idat[25] = 6;
+        finish_png_ihdr(&mut consecutive_idat);
+        append_png_chunk(&mut consecutive_idat, b"IDAT", &[]);
+        append_png_chunk(&mut consecutive_idat, b"IDAT", &[]);
+        append_png_chunk(&mut consecutive_idat, b"IEND", &[]);
+        let consecutive_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&consecutive_idat);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            consecutive_idat_b64,
+            "image/png"
+        )]));
+        let mut idat_gap = valid_full_png.clone();
+        idat_gap[24] = 8;
+        idat_gap[25] = 6;
+        finish_png_ihdr(&mut idat_gap);
+        append_png_chunk(&mut idat_gap, b"IDAT", &[]);
+        append_png_chunk(&mut idat_gap, b"xYZW", &[]);
+        append_png_chunk(&mut idat_gap, b"IDAT", &[]);
+        append_png_chunk(&mut idat_gap, b"IEND", &[]);
+        let idat_gap_b64 = base64::engine::general_purpose::STANDARD.encode(&idat_gap);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            idat_gap_b64,
             "image/png"
         )]));
         let mut bad_plte_crc = indexed_with_plte.clone();
