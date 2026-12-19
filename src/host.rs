@@ -1223,6 +1223,7 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
         _ => None,
     };
     let mut palette_entries: Option<usize> = None;
+    let mut trns_seen = false;
     let mut idat_seen = false;
     let mut offset = 33usize;
     while offset + 8 <= bytes.len() {
@@ -1232,16 +1233,20 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
             palette_entries = Some(chunk_len / 3);
         }
         if kind == b"tRNS" {
-            if prohibited || idat_seen {
+            if trns_seen || prohibited || idat_seen {
                 return false;
             }
-            return match expected_len {
+            let valid = match expected_len {
                 Some(want) => chunk_len == want,
                 None => match palette_entries {
                     Some(entries) => chunk_len <= entries,
                     None => false,
                 },
             };
+            if !valid {
+                return false;
+            }
+            trns_seen = true;
         }
         if kind == b"IDAT" {
             idat_seen = true;
@@ -4709,6 +4714,20 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&truecolor_trns_after_idat);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             truecolor_trns_after_idat_b64,
+            "image/png"
+        )]));
+        let mut duplicate_trns = valid_full_png.clone();
+        duplicate_trns[25] = 2;
+        for _ in 0..2 {
+            duplicate_trns.extend_from_slice(&[0u8; 4]);
+            duplicate_trns.extend_from_slice(&6u32.to_be_bytes());
+            duplicate_trns.extend_from_slice(b"tRNS");
+            duplicate_trns.extend_from_slice(&[0u8; 6]);
+            duplicate_trns.extend_from_slice(&[0u8; 4]);
+        }
+        let duplicate_trns_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_trns);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_trns_b64,
             "image/png"
         )]));
         let mut indexed_with_hist = valid_full_png.clone();
