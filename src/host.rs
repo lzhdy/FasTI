@@ -1572,6 +1572,24 @@ fn png_srgb_valid(bytes: &[u8]) -> bool {
     true
 }
 
+fn png_iccp_profile_name_valid(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 79 || name[0] == 32 || name[name.len() - 1] == 32 {
+        return false;
+    }
+    let mut previous_space = false;
+    for &byte in name {
+        let is_space = byte == 32;
+        if is_space && previous_space {
+            return false;
+        }
+        if !is_space && !(33..=126).contains(&byte) && !(161..=255).contains(&byte) {
+            return false;
+        }
+        previous_space = is_space;
+    }
+    true
+}
+
 fn png_iccp_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -1605,6 +1623,9 @@ fn png_iccp_valid(bytes: &[u8]) -> bool {
                 return false;
             };
             if !(1..=79).contains(&null_pos) || null_pos + 1 >= data.len() {
+                return false;
+            }
+            if !png_iccp_profile_name_valid(&data[..null_pos]) {
                 return false;
             }
             if data[null_pos + 1] != 0 {
@@ -7100,6 +7121,42 @@ mod tests {
             duplicate_iccp_b64,
             "image/png"
         )]));
+        let iccp_png_with_name = |name: &[u8]| {
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            let mut data = name.to_vec();
+            data.push(0);
+            data.push(0);
+            append_png_chunk(&mut png, b"iCCP", &data);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        let iccp_name_space_b64 = iccp_png_with_name(b"ICC Profile");
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            iccp_name_space_b64,
+            "image/png"
+        )]));
+        let iccp_name_latin1_b64 = iccp_png_with_name(b"\xe9");
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            iccp_name_latin1_b64,
+            "image/png"
+        )]));
+        for bad_name in [
+            b" Profile".as_ref(),
+            b"Profile ".as_ref(),
+            b"ICC  Profile".as_ref(),
+            b"a\tb".as_ref(),
+            b"a\xa0b".as_ref(),
+        ] {
+            let bad_iccp_name_b64 = iccp_png_with_name(bad_name);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                bad_iccp_name_b64,
+                "image/png"
+            )]));
+        }
         let mut profile_conflict = valid_full_png.clone();
         profile_conflict[24] = 8;
         profile_conflict[25] = 6;
