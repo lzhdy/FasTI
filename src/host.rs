@@ -1330,7 +1330,10 @@ fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8)
         };
         let horizontal = (sampling >> 4) & 0x0f;
         let vertical = sampling & 0x0f;
-        (1..=4).contains(&horizontal) && (1..=4).contains(&vertical)
+        (1..=4).contains(&horizontal)
+            && (1..=4).contains(&vertical)
+            && horizontal != 3
+            && vertical != 3
     })
 }
 
@@ -6017,7 +6020,7 @@ mod tests {
             "image/jpeg"
         )]));
         let mut over_mcu_sos = two_component_progressive_sof.clone();
-        over_mcu_sos[16] = 0x34;
+        over_mcu_sos[16] = 0x44;
         over_mcu_sos.extend_from_slice(&[
             0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
         ]);
@@ -6167,7 +6170,7 @@ mod tests {
                 "image/jpeg"
             )]));
         }
-        for invalid_sampling in [0x01u8, 0x10, 0x51] {
+        for invalid_sampling in [0x01u8, 0x10, 0x31, 0x13, 0x51] {
             let mut invalid_sampling_jpeg = small_jpeg.to_vec();
             invalid_sampling_jpeg[13] = invalid_sampling;
             let invalid_sampling_b64 =
