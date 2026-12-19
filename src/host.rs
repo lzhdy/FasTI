@@ -1534,6 +1534,7 @@ fn jpeg_sos_scan_params_valid(
     ss <= 63
         && se <= 63
         && ss <= se
+        && (progressive || (ss == 0 && se == 63))
         && (!progressive || !dc_scan || se == 0)
         && (dc_scan || component_count == 1)
 }
@@ -6228,7 +6229,7 @@ mod tests {
             too_many_scans_b64,
             "image/jpeg"
         )]));
-        for (ss, se) in [(0x40u8, 0x3fu8), (0x00, 0x40), (0x01, 0x00)] {
+        for (ss, se) in [(0x40u8, 0x3fu8), (0x00, 0x40), (0x01, 0x00), (0x01, 0x3f)] {
             let mut invalid_sos_range_jpeg = small_jpeg.to_vec();
             invalid_sos_range_jpeg
                 .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, ss, se, 0x00]);
