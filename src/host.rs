@@ -1387,6 +1387,13 @@ fn jpeg_sof_supported(marker: u8) -> bool {
     matches!(marker, 0xc0..=0xc2)
 }
 
+fn jpeg_segment_marker_allowed(marker: u8) -> bool {
+    matches!(
+        marker,
+        0xc0..=0xc2 | 0xc4 | 0xdb | 0xda | 0xdd | 0xe0..=0xef | 0xfe
+    )
+}
+
 fn jpeg_dri_segment_valid(segment_len: usize) -> bool {
     segment_len == 4
 }
@@ -1735,8 +1742,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             sof_sampling = sampling;
             sof_quant_selectors = quant_selectors;
             found = Some((width as u32, height as u32));
-        } else if (0xc0..=0xcf).contains(&marker) && marker != 0xc4
+        } else if ((0xc0..=0xcf).contains(&marker) && marker != 0xc4)
             || matches!(marker, 0xdc | 0xde | 0xdf)
+            || !jpeg_segment_marker_allowed(marker)
         {
             return Some(None);
         }
@@ -5706,6 +5714,23 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut unknown_marker_jpeg = vec![0xff, 0xd8, 0xff, 0x01, 0x00, 0x02];
+        unknown_marker_jpeg.extend_from_slice(&small_jpeg[2..]);
+        assert_eq!(jpeg_sof_header(&unknown_marker_jpeg), Some(None));
+        let unknown_marker_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&unknown_marker_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            unknown_marker_b64,
+            "image/jpeg"
+        )]));
+        let mut comment_jpeg = vec![0xff, 0xd8, 0xff, 0xfe, 0x00, 0x02];
+        comment_jpeg.extend_from_slice(&small_jpeg[2..]);
+        assert_eq!(jpeg_sof_header(&comment_jpeg), Some(Some((1, 1))));
+        let comment_b64 = base64::engine::general_purpose::STANDARD.encode(&comment_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            comment_b64,
+            "image/jpeg"
+        )]));
         let mut duplicate_sof_jpeg = small_jpeg.to_vec();
         duplicate_sof_jpeg.extend_from_slice(&small_jpeg[2..]);
         let duplicate_sof_b64 =
