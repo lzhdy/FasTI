@@ -1072,6 +1072,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_palette_valid(bytes)
         && png_hist_valid(bytes)
         && png_trns_valid(bytes)
+        && png_idat_crc_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1243,6 +1244,41 @@ fn png_hist_valid(bytes: &[u8]) -> bool {
         }
         if kind == b"IDAT" {
             idat_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_idat_crc_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"IDAT" {
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
         }
         let Some(next) = offset
             .checked_add(8)
@@ -5259,14 +5295,20 @@ mod tests {
         indexed_with_plte[25] = 3;
         finish_png_ihdr(&mut indexed_with_plte);
         append_png_chunk(&mut indexed_with_plte, b"PLTE", &[1u8, 2, 3]);
-        indexed_with_plte.extend_from_slice(&0u32.to_be_bytes());
-        indexed_with_plte.extend_from_slice(b"IDAT");
-        indexed_with_plte.extend_from_slice(&[0u8; 4]);
+        append_png_chunk(&mut indexed_with_plte, b"IDAT", &[]);
         let indexed_with_plte_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte);
         assert_eq!(indexed_with_plte[44..48], 0x0d87_64d5u32.to_be_bytes());
+        assert_eq!(indexed_with_plte[56..60], 0x35af_061eu32.to_be_bytes());
         assert!(normalize_http_images(&mut [ImagePart::new(
             indexed_with_plte_b64,
+            "image/png"
+        )]));
+        let mut bad_idat_crc = indexed_with_plte.clone();
+        bad_idat_crc[56] ^= 0xff;
+        let bad_idat_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_idat_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_idat_crc_b64,
             "image/png"
         )]));
         let mut bad_plte_crc = indexed_with_plte.clone();
@@ -5282,9 +5324,7 @@ mod tests {
         finish_png_ihdr(&mut indexed_with_plte_and_trns);
         append_png_chunk(&mut indexed_with_plte_and_trns, b"PLTE", &[1u8, 2, 3]);
         append_png_chunk(&mut indexed_with_plte_and_trns, b"tRNS", &[0u8; 1]);
-        indexed_with_plte_and_trns.extend_from_slice(&0u32.to_be_bytes());
-        indexed_with_plte_and_trns.extend_from_slice(b"IDAT");
-        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        append_png_chunk(&mut indexed_with_plte_and_trns, b"IDAT", &[]);
         let indexed_with_plte_and_trns_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte_and_trns);
         assert!(normalize_http_images(&mut [ImagePart::new(
@@ -5404,9 +5444,7 @@ mod tests {
         truecolor_with_trns[25] = 2;
         finish_png_ihdr(&mut truecolor_with_trns);
         append_png_chunk(&mut truecolor_with_trns, b"tRNS", &[0u8; 6]);
-        truecolor_with_trns.extend_from_slice(&0u32.to_be_bytes());
-        truecolor_with_trns.extend_from_slice(b"IDAT");
-        truecolor_with_trns.extend_from_slice(&[0u8; 4]);
+        append_png_chunk(&mut truecolor_with_trns, b"IDAT", &[]);
         assert_eq!(truecolor_with_trns[47..51], 0x6ea6_0791u32.to_be_bytes());
         let truecolor_with_trns_b64 =
             base64::engine::general_purpose::STANDARD.encode(&truecolor_with_trns);
@@ -5523,9 +5561,7 @@ mod tests {
         finish_png_ihdr(&mut indexed_with_hist);
         append_png_chunk(&mut indexed_with_hist, b"PLTE", &[1u8, 2, 3]);
         append_png_chunk(&mut indexed_with_hist, b"hIST", &[0u8, 0]);
-        indexed_with_hist.extend_from_slice(&0u32.to_be_bytes());
-        indexed_with_hist.extend_from_slice(b"IDAT");
-        indexed_with_hist.extend_from_slice(&[0u8; 4]);
+        append_png_chunk(&mut indexed_with_hist, b"IDAT", &[]);
         assert_eq!(indexed_with_hist[58..62], 0xb28b_308cu32.to_be_bytes());
         let indexed_with_hist_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_hist);
