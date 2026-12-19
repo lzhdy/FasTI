@@ -1922,6 +1922,7 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         let first_partition_size = (frame_tag >> 5) & 0x7ffff;
         if (bytes[20] & 1) != 0
             || ((bytes[20] >> 1) & 0x07) > 3
+            || (frame_tag >> 4) & 1 == 0
             || first_partition_size > chunk_size - 10
             || bytes[23..26] != [0x9d, 0x01, 0x2a]
         {
@@ -5618,6 +5619,7 @@ mod tests {
         small_vp8_webp.extend_from_slice(b"VP8 ");
         small_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
         small_vp8_webp.resize(30, 0);
+        small_vp8_webp[20] = 0x10;
         small_vp8_webp[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
         small_vp8_webp[26..28].copy_from_slice(&1u16.to_le_bytes());
         small_vp8_webp[28..30].copy_from_slice(&1u16.to_le_bytes());
@@ -5657,6 +5659,14 @@ mod tests {
             interframe_vp8_b64,
             "image/webp"
         )]));
+        let mut invisible_vp8_webp = small_vp8_webp.clone();
+        invisible_vp8_webp[20] = 0x00;
+        let invisible_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&invisible_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            invisible_vp8_b64,
+            "image/webp"
+        )]));
         let mut bad_version_vp8_webp = small_vp8_webp.clone();
         bad_version_vp8_webp[20] = 0x0e;
         let bad_version_vp8_b64 =
@@ -5666,7 +5676,7 @@ mod tests {
             "image/webp"
         )]));
         let mut version3_vp8_webp = small_vp8_webp.clone();
-        version3_vp8_webp[20] = 0x06;
+        version3_vp8_webp[20] = 0x16;
         let version3_vp8_b64 = base64::engine::general_purpose::STANDARD.encode(&version3_vp8_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             version3_vp8_b64,
@@ -5684,7 +5694,7 @@ mod tests {
         partition_size1_vp8_webp.resize(32, 0);
         partition_size1_vp8_webp[4..8].copy_from_slice(&24u32.to_le_bytes());
         partition_size1_vp8_webp[16..20].copy_from_slice(&11u32.to_le_bytes());
-        partition_size1_vp8_webp[20] = 0x20;
+        partition_size1_vp8_webp[20] = 0x30;
         let partition_size1_vp8_b64 =
             base64::engine::general_purpose::STANDARD.encode(&partition_size1_vp8_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
