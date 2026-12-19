@@ -1082,6 +1082,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_time_valid(bytes)
         && png_text_valid(bytes)
         && png_ztxt_valid(bytes)
+        && png_itxt_valid(bytes)
         && png_bkgd_valid(bytes)
         && png_sbit_valid(bytes)
         && png_other_chunk_crc_valid(bytes)
@@ -1753,6 +1754,64 @@ fn png_ztxt_valid(bytes: &[u8]) -> bool {
     true
 }
 
+fn png_itxt_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"iTXt" {
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let Some(keyword_end) = data.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !(1..=79).contains(&keyword_end) || keyword_end + 2 >= data.len() {
+                return false;
+            }
+            let compression_flag = data[keyword_end + 1];
+            let compression_method = data[keyword_end + 2];
+            if !(0..=1).contains(&compression_flag) || compression_method != 0 {
+                return false;
+            }
+            let Some(lang_end) = data[keyword_end + 3..].iter().position(|&b| b == 0) else {
+                return false;
+            };
+            let lang_end = keyword_end + 3 + lang_end;
+            let Some(translate_end) = data[lang_end + 1..].iter().position(|&b| b == 0) else {
+                return false;
+            };
+            let translate_end = lang_end + 1 + translate_end;
+            if data[translate_end + 1..].contains(&0) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
 fn png_bkgd_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -2054,6 +2113,7 @@ fn png_other_chunk_crc_valid(bytes: &[u8]) -> bool {
                 | b"tIME"
                 | b"tEXt"
                 | b"zTXt"
+                | b"iTXt"
                 | b"bKGD"
                 | b"sBIT"
                 | b"acTL"
@@ -6994,6 +7054,86 @@ mod tests {
         let duplicate_ztxt_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_ztxt);
         assert!(normalize_http_images(&mut [ImagePart::new(
             duplicate_ztxt_b64,
+            "image/png"
+        )]));
+        let itxt_data = b"Comment\x00\x00\x00\x00\x00hello";
+        let mut itxt_png = valid_full_png.clone();
+        itxt_png[24] = 8;
+        itxt_png[25] = 6;
+        finish_png_ihdr(&mut itxt_png);
+        append_png_chunk(&mut itxt_png, b"iTXt", itxt_data);
+        append_png_chunk(&mut itxt_png, b"IDAT", &[]);
+        append_png_chunk(&mut itxt_png, b"IEND", &[]);
+        assert_eq!(itxt_png[58..62], 0xc6eb_f428u32.to_be_bytes());
+        let itxt_png_b64 = base64::engine::general_purpose::STANDARD.encode(&itxt_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            itxt_png_b64,
+            "image/png"
+        )]));
+        let mut bad_itxt_crc = itxt_png.clone();
+        bad_itxt_crc[58] ^= 0xff;
+        let bad_itxt_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_itxt_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_itxt_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_itxt_flag = itxt_png.clone();
+        bad_itxt_flag[49] = 2;
+        let bad_itxt_flag_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_itxt_flag);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_itxt_flag_b64,
+            "image/png"
+        )]));
+        let mut bad_itxt_method = itxt_png.clone();
+        bad_itxt_method[50] = 1;
+        let bad_itxt_method_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_itxt_method);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_itxt_method_b64,
+            "image/png"
+        )]));
+        let mut missing_itxt_translate_null = itxt_png.clone();
+        missing_itxt_translate_null[52] = b'h';
+        let missing_itxt_translate_null_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&missing_itxt_translate_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_itxt_translate_null_b64,
+            "image/png"
+        )]));
+        let mut bad_itxt_body_null = itxt_png.clone();
+        bad_itxt_body_null[53] = 0;
+        let bad_itxt_body_null_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_itxt_body_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_itxt_body_null_b64,
+            "image/png"
+        )]));
+        let mut long_keyword_itxt = valid_full_png.clone();
+        long_keyword_itxt[24] = 8;
+        long_keyword_itxt[25] = 6;
+        finish_png_ihdr(&mut long_keyword_itxt);
+        let mut long_itxt_data = vec![b'a'; 80];
+        long_itxt_data.extend_from_slice(&[0, 0, 0, 0, 0]);
+        append_png_chunk(&mut long_keyword_itxt, b"iTXt", &long_itxt_data);
+        append_png_chunk(&mut long_keyword_itxt, b"IDAT", &[]);
+        append_png_chunk(&mut long_keyword_itxt, b"IEND", &[]);
+        let long_keyword_itxt_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&long_keyword_itxt);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            long_keyword_itxt_b64,
+            "image/png"
+        )]));
+        let mut duplicate_itxt = valid_full_png.clone();
+        duplicate_itxt[24] = 8;
+        duplicate_itxt[25] = 6;
+        finish_png_ihdr(&mut duplicate_itxt);
+        append_png_chunk(&mut duplicate_itxt, b"iTXt", itxt_data);
+        append_png_chunk(&mut duplicate_itxt, b"iTXt", itxt_data);
+        append_png_chunk(&mut duplicate_itxt, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_itxt, b"IEND", &[]);
+        let duplicate_itxt_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_itxt);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            duplicate_itxt_b64,
             "image/png"
         )]));
         let bkgd_data = [0u8; 6];
