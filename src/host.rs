@@ -3347,7 +3347,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     let valid_bit_depth = match dib_header_size {
         12 => matches!(bit_depth, 1 | 4 | 8 | 24),
-        40 | 108 | 124 => matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32),
+        40 | 108 | 124 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16 | 24 | 32),
         _ => false,
     };
     let compression = if dib_header_size == 12 || bytes.len() < 34 {
@@ -9628,6 +9628,21 @@ mod tests {
         let small_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_bmp_b64,
+            "image/bmp"
+        )]));
+        let mut bpp2_bmp = vec![0u8; 74];
+        bpp2_bmp[0..2].copy_from_slice(b"BM");
+        bpp2_bmp[2..6].copy_from_slice(&74u32.to_le_bytes());
+        bpp2_bmp[10..14].copy_from_slice(&70u32.to_le_bytes());
+        bpp2_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bpp2_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bpp2_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bpp2_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bpp2_bmp[28..30].copy_from_slice(&2u16.to_le_bytes());
+        bpp2_bmp[30..34].copy_from_slice(&0u32.to_le_bytes());
+        let bpp2_b64 = base64::engine::general_purpose::STANDARD.encode(&bpp2_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            bpp2_b64,
             "image/bmp"
         )]));
         let mut reserved_bmp = BMP_HEADER;
