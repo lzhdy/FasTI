@@ -1229,6 +1229,16 @@ fn png_hist_valid(bytes: &[u8]) -> bool {
             if chunk_len != want_len {
                 return false;
             }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
             hist_seen = true;
         }
         if kind == b"IDAT" {
@@ -5512,17 +5522,22 @@ mod tests {
         indexed_with_hist[25] = 3;
         finish_png_ihdr(&mut indexed_with_hist);
         append_png_chunk(&mut indexed_with_hist, b"PLTE", &[1u8, 2, 3]);
-        indexed_with_hist.extend_from_slice(&2u32.to_be_bytes());
-        indexed_with_hist.extend_from_slice(b"hIST");
-        indexed_with_hist.extend_from_slice(&[0u8, 0]);
-        indexed_with_hist.extend_from_slice(&[0u8; 4]);
+        append_png_chunk(&mut indexed_with_hist, b"hIST", &[0u8, 0]);
         indexed_with_hist.extend_from_slice(&0u32.to_be_bytes());
         indexed_with_hist.extend_from_slice(b"IDAT");
         indexed_with_hist.extend_from_slice(&[0u8; 4]);
+        assert_eq!(indexed_with_hist[58..62], 0xb28b_308cu32.to_be_bytes());
         let indexed_with_hist_b64 =
             base64::engine::general_purpose::STANDARD.encode(&indexed_with_hist);
         assert!(normalize_http_images(&mut [ImagePart::new(
             indexed_with_hist_b64,
+            "image/png"
+        )]));
+        let mut bad_hist_crc = indexed_with_hist.clone();
+        bad_hist_crc[58] ^= 0xff;
+        let bad_hist_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_hist_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_hist_crc_b64,
             "image/png"
         )]));
         let mut hist_without_plte = valid_full_png.clone();
