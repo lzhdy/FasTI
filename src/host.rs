@@ -1393,7 +1393,26 @@ fn jpeg_sos_scan_params_valid(bytes: &[u8], offset: usize, component_count: u8) 
     ss <= 63 && se <= 63 && ss <= se
 }
 
-fn jpeg_sos_header_valid(bytes: &[u8], offset: usize, progressive: bool) -> bool {
+fn jpeg_sos_component_selectors_valid(
+    sof_component_ids: &[u8],
+    bytes: &[u8],
+    offset: usize,
+    component_count: u8,
+) -> bool {
+    (0..component_count as usize).all(|i| {
+        let Some(selector) = bytes.get(offset + 5 + 2 * i).copied() else {
+            return false;
+        };
+        sof_component_ids.contains(&selector)
+    })
+}
+
+fn jpeg_sos_header_valid(
+    bytes: &[u8],
+    offset: usize,
+    progressive: bool,
+    sof_component_ids: &[u8],
+) -> bool {
     let Some(component_count) = bytes.get(offset + 4).copied() else {
         return false;
     };
@@ -1404,6 +1423,7 @@ fn jpeg_sos_header_valid(bytes: &[u8], offset: usize, progressive: bool) -> bool
         return false;
     }
     segment_len as usize == component_count as usize * 2 + 6
+        && jpeg_sos_component_selectors_valid(sof_component_ids, bytes, offset, component_count)
         && jpeg_sos_selectors_valid(bytes, offset, component_count)
         && jpeg_sos_scan_params_valid(bytes, offset, component_count)
 }
@@ -1413,6 +1433,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
     let mut found: Option<(u32, u32)> = None;
     let mut progressive = false;
+    let mut sof_component_ids: Vec<u8> = Vec::new();
     while offset + 4 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
@@ -1448,9 +1469,17 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             if !jpeg_quant_selectors_valid(bytes, offset, component_count) {
                 return Some(None);
             }
+            let mut component_ids = Vec::with_capacity(component_count as usize);
+            for index in 0..component_count as usize {
+                let Some(component_id) = bytes.get(offset + 10 + 3 * index).copied() else {
+                    return Some(None);
+                };
+                component_ids.push(component_id);
+            }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
             progressive = marker == 0xc2;
+            sof_component_ids = component_ids;
             found = Some((width as u32, height as u32));
         } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             return Some(None);
@@ -1459,7 +1488,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if segment_len < 2 {
             return None;
         }
-        if marker == 0xda && (found.is_none() || !jpeg_sos_header_valid(bytes, offset, progressive))
+        if marker == 0xda
+            && (found.is_none()
+                || !jpeg_sos_header_valid(bytes, offset, progressive, &sof_component_ids))
         {
             return Some(None);
         }
@@ -5268,7 +5299,7 @@ mod tests {
             "image/jpeg"
         )]));
         let small_jpeg = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x11,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
             0x00,
         ];
         let small_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(small_jpeg);
@@ -5394,6 +5425,15 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut invalid_sos_component = small_jpeg.to_vec();
+        invalid_sos_component
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x02, 0x00, 0x00, 0x3f, 0x00]);
+        let invalid_sos_component_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&invalid_sos_component);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            invalid_sos_component_b64,
+            "image/jpeg"
+        )]));
         for (ss, se) in [(0x40u8, 0x3fu8), (0x00, 0x40), (0x01, 0x00)] {
             let mut invalid_sos_range_jpeg = small_jpeg.to_vec();
             invalid_sos_range_jpeg
