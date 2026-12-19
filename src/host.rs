@@ -1343,6 +1343,10 @@ fn jpeg_quant_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) 
     })
 }
 
+fn jpeg_sof_supported(marker: u8) -> bool {
+    matches!(marker, 0xc0 | 0xc1 | 0xc2 | 0xc9 | 0xca)
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1355,7 +1359,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             offset += 1;
             continue;
         }
-        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+        if jpeg_sof_supported(marker) {
             let component_count = *bytes.get(offset + 9)?;
             if !(1..=MAX_JPEG_COMPONENTS).contains(&component_count) {
                 return Some(None);
@@ -1381,6 +1385,8 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
             return Some(Some((width as u32, height as u32)));
+        } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            return Some(None);
         }
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
         if segment_len < 2 {
@@ -5180,6 +5186,24 @@ mod tests {
             small_jpeg_b64,
             "image/jpeg"
         )]));
+        for supported_sof in [0xc1u8, 0xc2, 0xc9, 0xca] {
+            let mut accepted_sof = small_jpeg.to_vec();
+            accepted_sof[3] = supported_sof;
+            let accepted_sof_b64 = base64::engine::general_purpose::STANDARD.encode(accepted_sof);
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                accepted_sof_b64,
+                "image/jpeg"
+            )]));
+        }
+        for unsupported_sof in [0xc3u8, 0xc5, 0xc6, 0xc7, 0xcb, 0xcd, 0xce, 0xcf] {
+            let mut rejected_sof = small_jpeg.to_vec();
+            rejected_sof[3] = unsupported_sof;
+            let rejected_sof_b64 = base64::engine::general_purpose::STANDARD.encode(rejected_sof);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                rejected_sof_b64,
+                "image/jpeg"
+            )]));
+        }
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
             let mut zero_dimension_jpeg = [
                 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11,
