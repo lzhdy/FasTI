@@ -1067,6 +1067,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && !png_has_actl_before_idat(bytes)
         && png_dimensions_within_limits(bytes)
         && png_ihdr_metadata_valid(bytes)
+        && png_palette_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1102,6 +1103,52 @@ fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
             width != 0 && height != 0 && dimensions_within_limits(width, height)
         }
     }
+}
+
+fn png_palette_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 || bytes[25] != 3 {
+        return true;
+    }
+    let bit_depth = bytes[24];
+    let max_entries = 1u32.checked_shl(bit_depth as u32).unwrap_or(0);
+    let mut palette_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"PLTE" {
+            if palette_seen {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len()
+                || !chunk_len.is_multiple_of(3)
+                || chunk_len == 0
+                || (chunk_len / 3) as u32 > max_entries
+            {
+                return false;
+            }
+            palette_seen = true;
+        }
+        if kind == b"IDAT" {
+            return palette_seen;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
 }
 
 fn dimensions_within_limits(width: u32, height: u32) -> bool {
@@ -4344,6 +4391,50 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_interlace_png);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_interlace_png_b64,
+            "image/png"
+        )]));
+        let mut indexed_without_plte = valid_full_png.clone();
+        indexed_without_plte[24] = 8;
+        indexed_without_plte[25] = 3;
+        indexed_without_plte.extend_from_slice(&[0u8; 4]);
+        indexed_without_plte.extend_from_slice(&0u32.to_be_bytes());
+        indexed_without_plte.extend_from_slice(b"IDAT");
+        indexed_without_plte.extend_from_slice(&[0u8; 4]);
+        let indexed_without_plte_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&indexed_without_plte);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            indexed_without_plte_b64,
+            "image/png"
+        )]));
+        let mut indexed_with_plte = valid_full_png.clone();
+        indexed_with_plte[24] = 8;
+        indexed_with_plte[25] = 3;
+        indexed_with_plte.extend_from_slice(&[0u8; 4]);
+        indexed_with_plte.extend_from_slice(&3u32.to_be_bytes());
+        indexed_with_plte.extend_from_slice(b"PLTE");
+        indexed_with_plte.extend_from_slice(&[1u8, 2, 3]);
+        indexed_with_plte.extend_from_slice(&[0u8; 4]);
+        indexed_with_plte.extend_from_slice(&0u32.to_be_bytes());
+        indexed_with_plte.extend_from_slice(b"IDAT");
+        indexed_with_plte.extend_from_slice(&[0u8; 4]);
+        let indexed_with_plte_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&indexed_with_plte);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            indexed_with_plte_b64,
+            "image/png"
+        )]));
+        let mut bad_palette_length_png = valid_full_png.clone();
+        bad_palette_length_png[24] = 8;
+        bad_palette_length_png[25] = 3;
+        bad_palette_length_png.extend_from_slice(&[0u8; 4]);
+        bad_palette_length_png.extend_from_slice(&4u32.to_be_bytes());
+        bad_palette_length_png.extend_from_slice(b"PLTE");
+        bad_palette_length_png.extend_from_slice(&[1u8, 2, 3, 4]);
+        bad_palette_length_png.extend_from_slice(&[0u8; 4]);
+        let bad_palette_length_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_palette_length_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_palette_length_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
