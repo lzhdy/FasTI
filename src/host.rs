@@ -2633,6 +2633,16 @@ fn jpeg_dht_segment_valid(bytes: &[u8], offset: usize, segment_len: usize, basel
         if code_count == 0 || code_count > 256 {
             return false;
         }
+        let Some(vals_end) = counts_end.checked_add(code_count as usize) else {
+            return false;
+        };
+        let Some(vals) = bytes.get(counts_end..vals_end) else {
+            return false;
+        };
+        let table_class = index_byte >> 4;
+        if table_class == 0 && vals.iter().any(|value| *value > 15) {
+            return false;
+        }
         let Some(table_len) = 17usize.checked_add(code_count as usize) else {
             return false;
         };
@@ -8780,6 +8790,19 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut dc_high_symbol_dht = Vec::new();
+        dc_high_symbol_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x14, 0x00]);
+        let mut dc_high_counts = [0u8; 16];
+        dc_high_counts[0] = 1;
+        dc_high_symbol_dht.extend_from_slice(&dc_high_counts);
+        dc_high_symbol_dht.push(0x10);
+        dc_high_symbol_dht.extend_from_slice(&small_jpeg[2..]);
+        let dc_high_symbol_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&dc_high_symbol_dht);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            dc_high_symbol_b64,
+            "image/jpeg"
+        )]));
         let mut valid_one_code_dht = Vec::new();
         valid_one_code_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x14, 0x11]);
         let mut one_code_counts = [0u8; 16];
