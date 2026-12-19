@@ -1285,7 +1285,7 @@ fn bmp_dimensions_within_limits(bytes: &[u8]) -> bool {
     }
 }
 
-fn bmp_compression_valid(bytes: &[u8], dib_header_size: u32) -> bool {
+fn bmp_compression_valid(bytes: &[u8], dib_header_size: u32, bit_depth: u16) -> bool {
     if dib_header_size == 12 || bytes.len() < 34 {
         return true;
     }
@@ -1293,7 +1293,16 @@ fn bmp_compression_valid(bytes: &[u8], dib_header_size: u32) -> bool {
         return false;
     };
     let compression = u32::from_le_bytes(compression_bytes);
-    (0..=5).contains(&compression)
+    if !(0..=5).contains(&compression) {
+        return false;
+    }
+    match compression {
+        0 => true,
+        1 => bit_depth == 8,
+        2 => bit_depth == 4,
+        3 => matches!(bit_depth, 16 | 32),
+        _ => true,
+    }
 }
 
 /// BMP 只核对 DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
@@ -1344,7 +1353,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     planes == 1
         && valid_bit_depth
-        && bmp_compression_valid(bytes, dib_header_size)
+        && bmp_compression_valid(bytes, dib_header_size, bit_depth)
         && bmp_dimensions_within_limits(bytes)
 }
 
@@ -4620,6 +4629,28 @@ mod tests {
             invalid_compression_b64,
             "image/bmp"
         )]));
+
+        let mut compressed_bmp = BMP_HEADER;
+        compressed_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        compressed_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        for invalid in [(1u32, 4u16), (2, 8), (3, 24)] {
+            compressed_bmp[28..30].copy_from_slice(&invalid.1.to_le_bytes());
+            compressed_bmp[30..34].copy_from_slice(&invalid.0.to_le_bytes());
+            let invalid_b64 = base64::engine::general_purpose::STANDARD.encode(compressed_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_b64,
+                "image/bmp"
+            )]));
+        }
+        for valid in [(1u32, 8u16), (2, 4), (3, 16)] {
+            compressed_bmp[28..30].copy_from_slice(&valid.1.to_le_bytes());
+            compressed_bmp[30..34].copy_from_slice(&valid.0.to_le_bytes());
+            let valid_b64 = base64::engine::general_purpose::STANDARD.encode(compressed_bmp);
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                valid_b64,
+                "image/bmp"
+            )]));
+        }
         let mut bmp_core = [0u8; 26];
         bmp_core[0..2].copy_from_slice(b"BM");
         bmp_core[10..14].copy_from_slice(&26u32.to_le_bytes());
