@@ -1901,8 +1901,12 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if chunk_size < 10 || chunk_size as usize > data_len {
             return Some(None);
         }
+        let frame_tag =
+            u32::from(bytes[20]) | (u32::from(bytes[21]) << 8) | (u32::from(bytes[22]) << 16);
+        let first_partition_size = (frame_tag >> 5) & 0x7ffff;
         if (bytes[20] & 1) != 0
             || ((bytes[20] >> 1) & 0x07) > 3
+            || first_partition_size > chunk_size - 10
             || bytes[23..26] != [0x9d, 0x01, 0x2a]
         {
             return Some(None);
@@ -5647,6 +5651,25 @@ mod tests {
         let version3_vp8_b64 = base64::engine::general_purpose::STANDARD.encode(&version3_vp8_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             version3_vp8_b64,
+            "image/webp"
+        )]));
+        let mut oversized_partition_vp8_webp = small_vp8_webp.clone();
+        oversized_partition_vp8_webp[20] = 0x20;
+        let oversized_partition_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&oversized_partition_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            oversized_partition_vp8_b64,
+            "image/webp"
+        )]));
+        let mut partition_size1_vp8_webp = small_vp8_webp.clone();
+        partition_size1_vp8_webp.resize(32, 0);
+        partition_size1_vp8_webp[4..8].copy_from_slice(&24u32.to_le_bytes());
+        partition_size1_vp8_webp[16..20].copy_from_slice(&11u32.to_le_bytes());
+        partition_size1_vp8_webp[20] = 0x20;
+        let partition_size1_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&partition_size1_vp8_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            partition_size1_vp8_b64,
             "image/webp"
         )]));
         let mut overstated_riff_vp8_webp = small_vp8_webp.clone();
