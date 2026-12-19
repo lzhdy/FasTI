@@ -1317,6 +1317,17 @@ fn jpeg_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
     ))
 }
 
+fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
+    (0..component_count as usize).all(|i| {
+        let Some(sampling) = bytes.get(offset + 11 + 3 * i) else {
+            return false;
+        };
+        let horizontal = (sampling >> 4) & 0x0f;
+        let vertical = sampling & 0x0f;
+        (1..=4).contains(&horizontal) && (1..=4).contains(&vertical)
+    })
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1341,6 +1352,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
             let available = bytes.len().checked_sub(offset + 2)?;
             if segment_len != expected_segment_len || segment_len > available {
+                return Some(None);
+            }
+            if !jpeg_sampling_factors_valid(bytes, offset, component_count) {
                 return Some(None);
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
@@ -5137,7 +5151,7 @@ mod tests {
             "image/jpeg"
         )]));
         let small_jpeg = [
-            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x11,
             0x00,
         ];
         let small_jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(small_jpeg);
@@ -5187,6 +5201,16 @@ mod tests {
             truncated_segment_tail_b64,
             "image/jpeg"
         )]));
+        for invalid_sampling in [0x01u8, 0x10, 0x51] {
+            let mut invalid_sampling_jpeg = small_jpeg.to_vec();
+            invalid_sampling_jpeg[13] = invalid_sampling;
+            let invalid_sampling_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_sampling_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_sampling_b64,
+                "image/jpeg"
+            )]));
+        }
         let mut large_jpeg_after_app = Vec::new();
         large_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         large_jpeg_after_app.extend_from_slice(&[0; 6]);
@@ -5203,7 +5227,7 @@ mod tests {
         small_jpeg_after_app.extend_from_slice(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x08]);
         small_jpeg_after_app.extend_from_slice(&[0; 6]);
         small_jpeg_after_app.extend_from_slice(&[
-            0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+            0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x11, 0x00,
         ]);
         let small_jpeg_after_app_b64 =
             base64::engine::general_purpose::STANDARD.encode(small_jpeg_after_app);
