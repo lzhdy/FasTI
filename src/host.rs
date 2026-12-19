@@ -1340,12 +1340,13 @@ fn png_phys_valid(bytes: &[u8]) -> bool {
         return true;
     }
     let mut idat_seen = false;
+    let mut phys_seen = false;
     let mut offset = 33usize;
     while offset + 8 <= bytes.len() {
         let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
         if kind == b"pHYs" {
-            if idat_seen || chunk_len != 9 {
+            if phys_seen || idat_seen || chunk_len != 9 {
                 return false;
             }
             let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
@@ -1362,6 +1363,7 @@ fn png_phys_valid(bytes: &[u8]) -> bool {
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
+            phys_seen = true;
         }
         if kind == b"IDAT" {
             idat_seen = true;
@@ -6016,6 +6018,19 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&phys_after_idat);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             phys_after_idat_b64,
+            "image/png"
+        )]));
+        let mut duplicate_phys = valid_full_png.clone();
+        duplicate_phys[24] = 8;
+        duplicate_phys[25] = 6;
+        finish_png_ihdr(&mut duplicate_phys);
+        append_png_chunk(&mut duplicate_phys, b"pHYs", &[0u8, 0, 0, 0, 0, 0, 0, 0, 1]);
+        append_png_chunk(&mut duplicate_phys, b"pHYs", &[0u8, 0, 0, 0, 0, 0, 0, 0, 1]);
+        append_png_chunk(&mut duplicate_phys, b"IDAT", &[]);
+        append_png_chunk(&mut duplicate_phys, b"IEND", &[]);
+        let duplicate_phys_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_phys);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_phys_b64,
             "image/png"
         )]));
         let mut gama_png = valid_full_png.clone();
