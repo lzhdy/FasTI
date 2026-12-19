@@ -1403,6 +1403,9 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if chunk_size < 10 || chunk_size as usize > data_len {
             return Some(None);
         }
+        if (bytes[20] & 1) != 0 || bytes[23..26] != [0x9d, 0x01, 0x2a] {
+            return Some(None);
+        }
         let width = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as u32 & 0x3fff;
         let height = u16::from_le_bytes(bytes[28..30].try_into().ok()?) as u32 & 0x3fff;
         Some(Some((width, height)))
@@ -4978,6 +4981,7 @@ mod tests {
         large_vp8_webp.extend_from_slice(b"VP8 ");
         large_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
         large_vp8_webp.resize(30, 0);
+        large_vp8_webp[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
         large_vp8_webp[26..28].copy_from_slice(&8_001u16.to_le_bytes());
         large_vp8_webp[28..30].copy_from_slice(&8_001u16.to_le_bytes());
         let large_vp8_webp_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8_webp);
@@ -4992,6 +4996,7 @@ mod tests {
         small_vp8_webp.extend_from_slice(b"VP8 ");
         small_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
         small_vp8_webp.resize(30, 0);
+        small_vp8_webp[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
         small_vp8_webp[26..28].copy_from_slice(&1u16.to_le_bytes());
         small_vp8_webp[28..30].copy_from_slice(&1u16.to_le_bytes());
         let small_vp8_webp_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8_webp);
@@ -5012,6 +5017,22 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&oversized_vp8_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             oversized_vp8_b64,
+            "image/webp"
+        )]));
+        let mut bad_start_code_vp8_webp = small_vp8_webp.clone();
+        bad_start_code_vp8_webp[23] = 0x9c;
+        let bad_start_code_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_start_code_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_start_code_vp8_b64,
+            "image/webp"
+        )]));
+        let mut interframe_vp8_webp = small_vp8_webp.clone();
+        interframe_vp8_webp[20] |= 1;
+        let interframe_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&interframe_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            interframe_vp8_b64,
             "image/webp"
         )]));
         let mut small_vp8l_webp = Vec::new();
