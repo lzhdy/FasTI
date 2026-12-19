@@ -2018,6 +2018,19 @@ fn png_itxt_valid(bytes: &[u8]) -> bool {
     true
 }
 
+fn png_splt_frequency_ordered(entries: &[u8], depth: u8) -> bool {
+    let entry_size = if depth == 8 { 6 } else { 10 };
+    let mut previous: Option<u16> = None;
+    for entry in entries.chunks_exact(entry_size) {
+        let frequency = u16::from_be_bytes(entry[entry_size - 2..].try_into().unwrap());
+        if previous.is_some_and(|previous_frequency| frequency > previous_frequency) {
+            return false;
+        }
+        previous = Some(frequency);
+    }
+    true
+}
+
 fn png_splt_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -2067,6 +2080,9 @@ fn png_splt_valid(bytes: &[u8]) -> bool {
             };
             let entry_size = if depth == 8 { 6 } else { 10 };
             if !entry_len.is_multiple_of(entry_size) {
+                return false;
+            }
+            if !png_splt_frequency_ordered(&data[entries_start..], depth) {
                 return false;
             }
             let name = &data[..name_end];
@@ -7802,6 +7818,37 @@ mod tests {
         let splt_16_b64 = base64::engine::general_purpose::STANDARD.encode(&splt_16_png);
         assert!(normalize_http_images(&mut [ImagePart::new(
             splt_16_b64,
+            "image/png"
+        )]));
+
+        let splt_two_entries = |frequencies: [u16; 2]| {
+            let mut data = Vec::new();
+            data.extend_from_slice(b"Color");
+            data.push(0);
+            data.push(8);
+            for (index, frequency) in frequencies.iter().enumerate() {
+                data.extend_from_slice(&[1 + index as u8, 2 + index as u8, 3 + index as u8, 4]);
+                data.extend_from_slice(&frequency.to_be_bytes());
+            }
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            append_png_chunk(&mut png, b"sPLT", &data);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries([100, 50]),
+            "image/png"
+        )]));
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries([100, 100]),
+            "image/png"
+        )]));
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            splt_two_entries([50, 100]),
             "image/png"
         )]));
 
