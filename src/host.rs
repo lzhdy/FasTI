@@ -2602,6 +2602,24 @@ fn jpeg_dht_table_index_valid(index_byte: u8, baseline: bool) -> bool {
     tc <= 1 && th <= 3 && (!baseline || th <= 1)
 }
 
+fn jpeg_dht_code_tree_valid(counts: &[u8]) -> bool {
+    let mut code: u32 = 0;
+    for (index, &count) in counts.iter().enumerate() {
+        code <<= 1;
+        let Some(next_code) = code.checked_add(u32::from(count)) else {
+            return false;
+        };
+        code = next_code;
+        let Some(capacity) = 1u32.checked_shl(index as u32 + 1) else {
+            return false;
+        };
+        if code > capacity {
+            return false;
+        }
+    }
+    true
+}
+
 fn jpeg_dht_segment_valid(bytes: &[u8], offset: usize, segment_len: usize, baseline: bool) -> bool {
     let Some(mut remaining) = segment_len.checked_sub(2) else {
         return false;
@@ -2630,7 +2648,7 @@ fn jpeg_dht_segment_valid(bytes: &[u8], offset: usize, segment_len: usize, basel
             return false;
         };
         let code_count: u32 = counts.iter().map(|count| u32::from(*count)).sum();
-        if code_count == 0 || code_count > 256 {
+        if code_count == 0 || code_count > 256 || !jpeg_dht_code_tree_valid(counts) {
             return false;
         }
         let Some(vals_end) = counts_end.checked_add(code_count as usize) else {
@@ -8801,6 +8819,20 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&dc_high_symbol_dht);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             dc_high_symbol_b64,
+            "image/jpeg"
+        )]));
+        let mut invalid_prefix_dht = Vec::new();
+        invalid_prefix_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x16, 0x11]);
+        let mut invalid_prefix_counts = [0u8; 16];
+        invalid_prefix_counts[0] = 2;
+        invalid_prefix_counts[1] = 1;
+        invalid_prefix_dht.extend_from_slice(&invalid_prefix_counts);
+        invalid_prefix_dht.extend_from_slice(&[0x00, 0x01, 0x02]);
+        invalid_prefix_dht.extend_from_slice(&small_jpeg[2..]);
+        let invalid_prefix_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&invalid_prefix_dht);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            invalid_prefix_b64,
             "image/jpeg"
         )]));
         let mut valid_one_code_dht = Vec::new();
