@@ -1068,6 +1068,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_dimensions_within_limits(bytes)
         && png_ihdr_metadata_valid(bytes)
         && png_palette_valid(bytes)
+        && png_trns_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1135,6 +1136,48 @@ fn png_palette_valid(bytes: &[u8]) -> bool {
         }
         if kind == b"IDAT" {
             return palette_seen;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_trns_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let color_type = bytes[25];
+    let prohibited = matches!(color_type, 4 | 6);
+    let expected_len = match color_type {
+        0 => Some(2usize),
+        2 => Some(6usize),
+        _ => None,
+    };
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"tRNS" {
+            if prohibited {
+                return false;
+            }
+            return match expected_len {
+                Some(want) => chunk_len == want,
+                None => true,
+            };
+        }
+        if kind == b"IDAT" {
+            return true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -4435,6 +4478,45 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_palette_length_png);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_palette_length_b64,
+            "image/png"
+        )]));
+        let mut rgba_with_trns = valid_full_png.clone();
+        rgba_with_trns.extend_from_slice(&[0u8; 4]);
+        rgba_with_trns.extend_from_slice(&0u32.to_be_bytes());
+        rgba_with_trns.extend_from_slice(b"tRNS");
+        rgba_with_trns.extend_from_slice(&[0u8; 4]);
+        let rgba_with_trns_b64 = base64::engine::general_purpose::STANDARD.encode(&rgba_with_trns);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            rgba_with_trns_b64,
+            "image/png"
+        )]));
+        let mut truecolor_with_trns = valid_full_png.clone();
+        truecolor_with_trns[25] = 2;
+        truecolor_with_trns.extend_from_slice(&[0u8; 4]);
+        truecolor_with_trns.extend_from_slice(&6u32.to_be_bytes());
+        truecolor_with_trns.extend_from_slice(b"tRNS");
+        truecolor_with_trns.extend_from_slice(&[0u8; 6]);
+        truecolor_with_trns.extend_from_slice(&[0u8; 4]);
+        truecolor_with_trns.extend_from_slice(&0u32.to_be_bytes());
+        truecolor_with_trns.extend_from_slice(b"IDAT");
+        truecolor_with_trns.extend_from_slice(&[0u8; 4]);
+        let truecolor_with_trns_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&truecolor_with_trns);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            truecolor_with_trns_b64,
+            "image/png"
+        )]));
+        let mut bad_trns_length_png = valid_full_png.clone();
+        bad_trns_length_png[25] = 2;
+        bad_trns_length_png.extend_from_slice(&[0u8; 4]);
+        bad_trns_length_png.extend_from_slice(&5u32.to_be_bytes());
+        bad_trns_length_png.extend_from_slice(b"tRNS");
+        bad_trns_length_png.extend_from_slice(&[0u8; 5]);
+        bad_trns_length_png.extend_from_slice(&[0u8; 4]);
+        let bad_trns_length_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_trns_length_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_trns_length_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
