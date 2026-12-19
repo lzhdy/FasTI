@@ -1520,11 +1520,16 @@ fn jpeg_sos_component_selectors_valid(
     offset: usize,
     component_count: u8,
 ) -> bool {
+    let mut seen = Vec::new();
     (0..component_count as usize).all(|i| {
         let Some(selector) = bytes.get(offset + 5 + 2 * i).copied() else {
             return false;
         };
-        sof_component_ids.contains(&selector)
+        if seen.contains(&selector) || !sof_component_ids.contains(&selector) {
+            return false;
+        }
+        seen.push(selector);
+        true
     })
 }
 
@@ -5831,6 +5836,16 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&interleaved_ac_sos);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             interleaved_ac_b64,
+            "image/jpeg"
+        )]));
+        let mut repeated_component_sos = two_component_progressive_sof.clone();
+        repeated_component_sos.extend_from_slice(&[
+            0xff, 0xda, 0x00, 0x0a, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let repeated_component_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&repeated_component_sos);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            repeated_component_b64,
             "image/jpeg"
         )]));
         let mut sos_before_sof = Vec::new();
