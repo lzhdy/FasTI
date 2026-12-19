@@ -1173,7 +1173,8 @@ fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
     bytes[offset] as u32 + ((bytes[offset + 1] as u32) << 8) + ((bytes[offset + 2] as u32) << 16)
 }
 
-fn webp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// 外层 `None`：未知 chunk 或前缀不足；内层 `None`：已知 VP8L 头字段非法。
+fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     if bytes.len() < 30 {
         return None;
     }
@@ -1181,12 +1182,15 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if chunk == b"VP8 " {
         let width = u16::from_le_bytes(bytes[26..28].try_into().ok()?) as u32 & 0x3fff;
         let height = u16::from_le_bytes(bytes[28..30].try_into().ok()?) as u32 & 0x3fff;
-        Some((width, height))
+        Some(Some((width, height)))
     } else if chunk == b"VP8L" {
         let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
-        Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        if (bits >> 29) & 0b111 != 0 {
+            return Some(None);
+        }
+        Some(Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)))
     } else if chunk == b"VP8X" {
-        Some((webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1))
+        Some(Some((webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1)))
     } else {
         None
     }
@@ -1195,7 +1199,8 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 fn webp_dimensions_within_limits(bytes: &[u8]) -> bool {
     match webp_declared_dimensions(bytes) {
         None => true,
-        Some((width, height)) => dimensions_within_limits(width, height),
+        Some(None) => false,
+        Some(Some((width, height))) => dimensions_within_limits(width, height),
     }
 }
 
@@ -4319,6 +4324,15 @@ mod tests {
         let large_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&large_vp8l_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             large_vp8l_b64,
+            "image/webp"
+        )]));
+        let mut bad_version_vp8l_webp = small_vp8l_webp.clone();
+        let bad_version_bits: u32 = 1 << 29;
+        bad_version_vp8l_webp[21..25].copy_from_slice(&bad_version_bits.to_le_bytes());
+        let bad_version_vp8l_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_version_vp8l_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_version_vp8l_b64,
             "image/webp"
         )]));
         let mut small_vp8x_webp = Vec::new();
