@@ -1928,6 +1928,21 @@ fn bmp_compression_valid(bytes: &[u8], dib_header_size: u32, bit_depth: u16) -> 
     }
 }
 
+fn bmp_color_used_valid(bytes: &[u8], bit_depth: u16) -> bool {
+    if bytes.len() < 50 {
+        return true;
+    }
+    let Ok(color_used_bytes) = bytes[46..50].try_into() else {
+        return false;
+    };
+    let color_used = u32::from_le_bytes(color_used_bytes);
+    match bit_depth {
+        1 | 2 | 4 | 8 => color_used <= u32::from(1u16 << bit_depth),
+        24 | 32 => color_used <= 256,
+        _ => true,
+    }
+}
+
 /// BMP 只核对 DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
     if bytes.len() < 26 || !bytes.starts_with(b"BM") {
@@ -1977,6 +1992,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     planes == 1
         && valid_bit_depth
         && bmp_compression_valid(bytes, dib_header_size, bit_depth)
+        && bmp_color_used_valid(bytes, bit_depth)
         && bmp_dimensions_within_limits(bytes)
 }
 
@@ -6382,6 +6398,28 @@ mod tests {
                 "image/bmp"
             )]));
         }
+        let mut color_used_bmp = BMP_HEADER.to_vec();
+        color_used_bmp.resize(54, 0);
+        color_used_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        color_used_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        for (bit_depth, color_used) in [(8u16, 257u32), (24, 257), (4, 17)] {
+            color_used_bmp[28..30].copy_from_slice(&bit_depth.to_le_bytes());
+            color_used_bmp[30..34].copy_from_slice(&0u32.to_le_bytes());
+            color_used_bmp[46..50].copy_from_slice(&color_used.to_le_bytes());
+            let color_used_b64 = base64::engine::general_purpose::STANDARD.encode(&color_used_bmp);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                color_used_b64,
+                "image/bmp"
+            )]));
+        }
+        color_used_bmp[28..30].copy_from_slice(&8u16.to_le_bytes());
+        color_used_bmp[46..50].copy_from_slice(&16u32.to_le_bytes());
+        let valid_color_used_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&color_used_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_color_used_b64,
+            "image/bmp"
+        )]));
         let mut bmp_core = [0u8; 26];
         bmp_core[0..2].copy_from_slice(b"BM");
         bmp_core[10..14].copy_from_slice(&26u32.to_le_bytes());
