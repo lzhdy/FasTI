@@ -1350,6 +1350,7 @@ fn jpeg_sof_supported(marker: u8) -> bool {
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
+    let mut found: Option<(u32, u32)> = None;
     while offset + 9 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
@@ -1360,6 +1361,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             continue;
         }
         if jpeg_sof_supported(marker) {
+            if found.is_some() {
+                return Some(None);
+            }
             let component_count = *bytes.get(offset + 9)?;
             if !(1..=MAX_JPEG_COMPONENTS).contains(&component_count) {
                 return Some(None);
@@ -1384,7 +1388,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
-            return Some(Some((width as u32, height as u32)));
+            found = Some((width as u32, height as u32));
         } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             return Some(None);
         }
@@ -1400,7 +1404,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         offset = next;
     }
-    None
+    found.map(Some)
 }
 
 fn jpeg_dimensions_within_limits(bytes: &[u8]) -> bool {
@@ -5204,6 +5208,14 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut duplicate_sof_jpeg = small_jpeg.to_vec();
+        duplicate_sof_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let duplicate_sof_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&duplicate_sof_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_sof_b64,
+            "image/jpeg"
+        )]));
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
             let mut zero_dimension_jpeg = [
                 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11,
