@@ -2559,13 +2559,12 @@ fn jpeg_dqt_table_index_valid(index_byte: u8) -> bool {
 }
 
 fn jpeg_dqt_precision_valid(index_byte: u8) -> bool {
-    matches!(index_byte >> 4, 0 | 1)
+    index_byte >> 4 == 0
 }
 
 fn jpeg_dqt_coefficient_count(index_byte: u8) -> Option<usize> {
     match index_byte >> 4 {
         0 => Some(64),
-        1 => Some(128),
         _ => None,
     }
 }
@@ -8679,14 +8678,14 @@ mod tests {
             valid_dqt_b64,
             "image/jpeg"
         )]));
-        let mut valid_16bit_dqt_jpeg = Vec::new();
-        valid_16bit_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x83, 0x10]);
-        valid_16bit_dqt_jpeg.extend_from_slice(&[0u8; 128]);
-        valid_16bit_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
-        let valid_16bit_dqt_b64 =
-            base64::engine::general_purpose::STANDARD.encode(&valid_16bit_dqt_jpeg);
-        assert!(normalize_http_images(&mut [ImagePart::new(
-            valid_16bit_dqt_b64,
+        let mut sixteen_bit_dqt_jpeg = Vec::new();
+        sixteen_bit_dqt_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x83, 0x10]);
+        sixteen_bit_dqt_jpeg.extend_from_slice(&[0u8; 128]);
+        sixteen_bit_dqt_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let sixteen_bit_dqt_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&sixteen_bit_dqt_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            sixteen_bit_dqt_b64,
             "image/jpeg"
         )]));
         let mut valid_two_table_dqt_jpeg = Vec::new();
