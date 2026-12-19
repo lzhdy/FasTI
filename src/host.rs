@@ -1381,37 +1381,30 @@ fn jpeg_dqt_coefficient_count(index_byte: u8) -> Option<usize> {
     }
 }
 
-fn jpeg_dqt_segment_valid(bytes: &[u8], offset: usize, segment_len: usize) -> bool {
-    let Some(mut remaining) = segment_len.checked_sub(2) else {
-        return false;
-    };
-    let Some(payload_start) = offset.checked_add(4) else {
-        return false;
-    };
+fn jpeg_dqt_table_ids(bytes: &[u8], offset: usize, segment_len: usize) -> Option<Vec<u8>> {
+    let mut remaining = segment_len.checked_sub(2)?;
+    let payload_start = offset.checked_add(4)?;
     let mut consumed = 0usize;
+    let mut table_ids = Vec::new();
     while remaining > 0 {
-        let Some(index_byte) = bytes.get(payload_start + consumed).copied() else {
-            return false;
-        };
+        let index_byte = bytes.get(payload_start + consumed).copied()?;
         if !jpeg_dqt_table_index_valid(index_byte) || !jpeg_dqt_precision_valid(index_byte) {
-            return false;
+            return None;
         }
-        let Some(coefficient_count) = jpeg_dqt_coefficient_count(index_byte) else {
-            return false;
-        };
-        let Some(table_len) = coefficient_count.checked_add(1) else {
-            return false;
-        };
+        let coefficient_count = jpeg_dqt_coefficient_count(index_byte)?;
+        let table_len = coefficient_count.checked_add(1)?;
         if remaining < table_len {
-            return false;
+            return None;
         }
+        table_ids.push(index_byte & 0x0f);
         remaining -= table_len;
         consumed += table_len;
     }
-    let Some(payload_end) = payload_start.checked_add(consumed) else {
-        return false;
-    };
-    payload_end <= bytes.len()
+    let payload_end = payload_start.checked_add(consumed)?;
+    if payload_end > bytes.len() {
+        return None;
+    }
+    Some(table_ids)
 }
 
 fn jpeg_dht_table_index_valid(index_byte: u8) -> bool {
@@ -1584,6 +1577,8 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut progressive = false;
     let mut baseline = false;
     let mut sof_component_ids: Vec<u8> = Vec::new();
+    let mut sof_quant_selectors: Vec<u8> = Vec::new();
+    let mut declared_dqt: Vec<u8> = Vec::new();
     while offset + 4 <= bytes.len() {
         if bytes[offset] != 0xff {
             return None;
@@ -1623,17 +1618,23 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             }
             let mut component_ids = Vec::with_capacity(component_count as usize);
+            let mut quant_selectors = Vec::with_capacity(component_count as usize);
             for index in 0..component_count as usize {
                 let Some(component_id) = bytes.get(offset + 10 + 3 * index).copied() else {
                     return Some(None);
                 };
+                let Some(quant_selector) = bytes.get(offset + 12 + 3 * index).copied() else {
+                    return Some(None);
+                };
                 component_ids.push(component_id);
+                quant_selectors.push(quant_selector);
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
             let width = jpeg_u16_be(bytes, offset + 7)?;
             progressive = marker == 0xc2;
             baseline = marker == 0xc0;
             sof_component_ids = component_ids;
+            sof_quant_selectors = quant_selectors;
             found = Some((width as u32, height as u32));
         } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             return Some(None);
@@ -1651,9 +1652,11 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
             return Some(None);
         }
-        if marker == 0xdb && segment_len >= 3 && !jpeg_dqt_segment_valid(bytes, offset, segment_len)
-        {
-            return Some(None);
+        if marker == 0xdb {
+            match jpeg_dqt_table_ids(bytes, offset, segment_len) {
+                Some(table_ids) => declared_dqt.extend(table_ids),
+                None => return Some(None),
+            }
         }
         if marker == 0xc4 && !jpeg_dht_header_valid(bytes, offset, segment_len) {
             return Some(None);
@@ -1665,6 +1668,14 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             return None;
         }
         offset = next;
+    }
+    if found.is_some()
+        && !declared_dqt.is_empty()
+        && !sof_quant_selectors
+            .iter()
+            .all(|selector| declared_dqt.contains(selector))
+    {
+        return Some(None);
     }
     found.map(Some)
 }
@@ -5548,6 +5559,28 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&valid_two_table_dqt_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
             valid_two_table_dqt_b64,
+            "image/jpeg"
+        )]));
+        let mut referenced_quant_jpeg = Vec::new();
+        referenced_quant_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x01]);
+        referenced_quant_jpeg.extend_from_slice(&[0u8; 64]);
+        let mut referenced_quant_sof = small_jpeg.to_vec();
+        referenced_quant_sof[14] = 0x01;
+        referenced_quant_jpeg.extend_from_slice(&referenced_quant_sof[2..]);
+        let referenced_quant_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&referenced_quant_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            referenced_quant_b64,
+            "image/jpeg"
+        )]));
+        let mut unreferenced_quant_jpeg = Vec::new();
+        unreferenced_quant_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x01]);
+        unreferenced_quant_jpeg.extend_from_slice(&[0u8; 64]);
+        unreferenced_quant_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let unreferenced_quant_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&unreferenced_quant_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            unreferenced_quant_b64,
             "image/jpeg"
         )]));
         for invalid_dqt_index in [4u8, 0x0f] {
