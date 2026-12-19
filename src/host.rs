@@ -3164,7 +3164,9 @@ fn webp_dimensions_within_limits(bytes: &[u8]) -> bool {
     match webp_declared_dimensions(bytes) {
         None => true,
         Some(None) => false,
-        Some(Some((width, height))) => dimensions_within_limits(width, height),
+        Some(Some((width, height))) => {
+            width != 0 && height != 0 && dimensions_within_limits(width, height)
+        }
     }
 }
 
@@ -8271,6 +8273,15 @@ mod tests {
         let small_vp8_webp_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_vp8_webp_b64,
+            "image/webp"
+        )]));
+        let mut zero_width_vp8_webp = small_vp8_webp.clone();
+        zero_width_vp8_webp[26..28].copy_from_slice(&0u16.to_le_bytes());
+        zero_width_vp8_webp[28..30].copy_from_slice(&1u16.to_le_bytes());
+        let zero_width_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&zero_width_vp8_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            zero_width_vp8_b64,
             "image/webp"
         )]));
         let mut bad_size_vp8_webp = small_vp8_webp.clone();
