@@ -1083,6 +1083,18 @@ fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+fn png_chunk_crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let polynomial = if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            crc = (crc >> 1) ^ polynomial;
+        }
+    }
+    !crc
+}
+
 fn png_ihdr_metadata_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 29 {
         return true;
@@ -1092,12 +1104,21 @@ fn png_ihdr_metadata_valid(bytes: &[u8]) -> bool {
     if bytes[26] != 0 || bytes[27] != 0 || !matches!(bytes[28], 0 | 1) {
         return false;
     }
-    match color_type {
+    let metadata_valid = match color_type {
         0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
         2 | 4 | 6 => matches!(bit_depth, 8 | 16),
         3 => matches!(bit_depth, 1 | 2 | 4 | 8),
         _ => false,
+    };
+    if !metadata_valid {
+        return false;
     }
+    if bytes.len() < 33 {
+        return true;
+    }
+    let expected_crc = png_chunk_crc32(&bytes[12..29]);
+    let actual_crc = u32::from_be_bytes(bytes[29..33].try_into().unwrap());
+    expected_crc == actual_crc
 }
 
 fn png_dimensions_within_limits(bytes: &[u8]) -> bool {
@@ -5134,6 +5155,33 @@ mod tests {
             valid_full_png_b64,
             "image/png"
         )]));
+        let finish_png_ihdr = |bytes: &mut Vec<u8>| {
+            bytes.resize(33, 0);
+            let crc = png_chunk_crc32(&bytes[12..29]);
+            bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        };
+        let mut short_crc_png = valid_full_png.clone();
+        short_crc_png.resize(32, 0);
+        let short_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&short_crc_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            short_crc_b64,
+            "image/png"
+        )]));
+        let mut valid_crc_png = valid_full_png.clone();
+        finish_png_ihdr(&mut valid_crc_png);
+        assert_eq!(png_chunk_crc32(&valid_crc_png[12..29]), 0x1f15_c489);
+        let valid_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_crc_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_ihdr_crc = valid_crc_png.clone();
+        bad_ihdr_crc[29] ^= 0xff;
+        let bad_ihdr_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_ihdr_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_ihdr_crc_b64,
+            "image/png"
+        )]));
         let mut bad_compression_png = valid_full_png.clone();
         bad_compression_png[26] = 1;
         let bad_compression_png_b64 =
@@ -5174,7 +5222,7 @@ mod tests {
         let mut indexed_with_plte = valid_full_png.clone();
         indexed_with_plte[24] = 8;
         indexed_with_plte[25] = 3;
-        indexed_with_plte.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut indexed_with_plte);
         indexed_with_plte.extend_from_slice(&3u32.to_be_bytes());
         indexed_with_plte.extend_from_slice(b"PLTE");
         indexed_with_plte.extend_from_slice(&[1u8, 2, 3]);
@@ -5191,7 +5239,7 @@ mod tests {
         let mut indexed_with_plte_and_trns = valid_full_png.clone();
         indexed_with_plte_and_trns[24] = 8;
         indexed_with_plte_and_trns[25] = 3;
-        indexed_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut indexed_with_plte_and_trns);
         indexed_with_plte_and_trns.extend_from_slice(&3u32.to_be_bytes());
         indexed_with_plte_and_trns.extend_from_slice(b"PLTE");
         indexed_with_plte_and_trns.extend_from_slice(&[1u8, 2, 3]);
@@ -5271,7 +5319,7 @@ mod tests {
         )]));
         let mut truecolor_with_suggested_plte = valid_full_png.clone();
         truecolor_with_suggested_plte[25] = 2;
-        truecolor_with_suggested_plte.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut truecolor_with_suggested_plte);
         truecolor_with_suggested_plte.extend_from_slice(&3u32.to_be_bytes());
         truecolor_with_suggested_plte.extend_from_slice(b"PLTE");
         truecolor_with_suggested_plte.extend_from_slice(&[1u8, 2, 3]);
@@ -5323,7 +5371,7 @@ mod tests {
         )]));
         let mut truecolor_with_trns = valid_full_png.clone();
         truecolor_with_trns[25] = 2;
-        truecolor_with_trns.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut truecolor_with_trns);
         truecolor_with_trns.extend_from_slice(&6u32.to_be_bytes());
         truecolor_with_trns.extend_from_slice(b"tRNS");
         truecolor_with_trns.extend_from_slice(&[0u8; 6]);
@@ -5340,7 +5388,7 @@ mod tests {
         let mut gray_depth1_with_trns = valid_full_png.clone();
         gray_depth1_with_trns[24] = 1;
         gray_depth1_with_trns[25] = 0;
-        gray_depth1_with_trns.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut gray_depth1_with_trns);
         gray_depth1_with_trns.extend_from_slice(&2u32.to_be_bytes());
         gray_depth1_with_trns.extend_from_slice(b"tRNS");
         gray_depth1_with_trns.extend_from_slice(&[0u8, 1]);
@@ -5367,7 +5415,7 @@ mod tests {
         )]));
         let mut truecolor_with_plte_and_trns = valid_full_png.clone();
         truecolor_with_plte_and_trns[25] = 2;
-        truecolor_with_plte_and_trns.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut truecolor_with_plte_and_trns);
         truecolor_with_plte_and_trns.extend_from_slice(&3u32.to_be_bytes());
         truecolor_with_plte_and_trns.extend_from_slice(b"PLTE");
         truecolor_with_plte_and_trns.extend_from_slice(&[1u8, 2, 3]);
@@ -5445,7 +5493,7 @@ mod tests {
         let mut indexed_with_hist = valid_full_png.clone();
         indexed_with_hist[24] = 8;
         indexed_with_hist[25] = 3;
-        indexed_with_hist.extend_from_slice(&[0u8; 4]);
+        finish_png_ihdr(&mut indexed_with_hist);
         indexed_with_hist.extend_from_slice(&3u32.to_be_bytes());
         indexed_with_hist.extend_from_slice(b"PLTE");
         indexed_with_hist.extend_from_slice(&[1u8, 2, 3]);
