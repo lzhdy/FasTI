@@ -1078,6 +1078,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_gama_valid(bytes)
         && png_chrm_valid(bytes)
         && png_srgb_valid(bytes)
+        && png_iccp_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1512,6 +1513,64 @@ fn png_srgb_valid(bytes: &[u8]) -> bool {
                 return false;
             }
             srgb_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_iccp_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut plte_seen = false;
+    let mut idat_seen = false;
+    let mut iccp_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"PLTE" {
+            plte_seen = true;
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
+        }
+        if kind == b"iCCP" {
+            if iccp_seen || plte_seen || idat_seen {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let Some(null_pos) = data.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            if !(1..=79).contains(&null_pos) || null_pos + 1 >= data.len() {
+                return false;
+            }
+            if data[null_pos + 1] != 0 {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+            iccp_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -6155,6 +6214,76 @@ mod tests {
         let duplicate_srgb_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_srgb);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_srgb_b64,
+            "image/png"
+        )]));
+        let iccp_data = b"x\x00\x00";
+        let mut iccp_png = valid_full_png.clone();
+        iccp_png[24] = 8;
+        iccp_png[25] = 6;
+        finish_png_ihdr(&mut iccp_png);
+        append_png_chunk(&mut iccp_png, b"iCCP", iccp_data);
+        append_png_chunk(&mut iccp_png, b"IDAT", &[]);
+        append_png_chunk(&mut iccp_png, b"IEND", &[]);
+        assert_eq!(iccp_png[44..48], 0x8432_ba59u32.to_be_bytes());
+        let iccp_png_b64 = base64::engine::general_purpose::STANDARD.encode(&iccp_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            iccp_png_b64,
+            "image/png"
+        )]));
+        let mut bad_iccp_crc = iccp_png.clone();
+        bad_iccp_crc[44] ^= 0xff;
+        let bad_iccp_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_iccp_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_iccp_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_iccp_method = iccp_png.clone();
+        bad_iccp_method[43] = 1;
+        let bad_iccp_method_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_iccp_method);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_iccp_method_b64,
+            "image/png"
+        )]));
+        let mut bad_iccp_null = iccp_png.clone();
+        bad_iccp_null[42] = b'x';
+        let bad_iccp_null_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_iccp_null);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_iccp_null_b64,
+            "image/png"
+        )]));
+        let mut iccp_after_plte = valid_full_png.clone();
+        iccp_after_plte[24] = 8;
+        iccp_after_plte[25] = 6;
+        finish_png_ihdr(&mut iccp_after_plte);
+        append_png_chunk(&mut iccp_after_plte, b"PLTE", &[1u8, 2, 3]);
+        append_png_chunk(&mut iccp_after_plte, b"iCCP", iccp_data);
+        append_png_chunk(&mut iccp_after_plte, b"IDAT", &[]);
+        append_png_chunk(&mut iccp_after_plte, b"IEND", &[]);
+        let iccp_after_plte_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&iccp_after_plte);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            iccp_after_plte_b64,
+            "image/png"
+        )]));
+        let mut iccp_after_idat = valid_full_png.clone();
+        iccp_after_idat[24] = 8;
+        iccp_after_idat[25] = 6;
+        finish_png_ihdr(&mut iccp_after_idat);
+        append_png_chunk(&mut iccp_after_idat, b"IDAT", &[]);
+        append_png_chunk(&mut iccp_after_idat, b"iCCP", iccp_data);
+        append_png_chunk(&mut iccp_after_idat, b"IEND", &[]);
+        let iccp_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&iccp_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            iccp_after_idat_b64,
+            "image/png"
+        )]));
+        let mut duplicate_iccp = iccp_png.clone();
+        append_png_chunk(&mut duplicate_iccp, b"iCCP", iccp_data);
+        let duplicate_iccp_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_iccp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_iccp_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
