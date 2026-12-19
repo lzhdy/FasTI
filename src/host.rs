@@ -494,6 +494,8 @@ const MAX_IMAGES_PER_MESSAGE: usize = 20;
 const MAX_IMAGE_DIMENSION: u32 = 65_535;
 /// 单张图片源图像素总数上限；对齐 DSH 附件默认像素预算 64,000,000。
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// JPEG SOF 组件数上限；对齐 libjpeg `MAX_COMPONENTS`。
+const MAX_JPEG_COMPONENTS: u8 = 10;
 /// 单张解码图片字节上限；对齐 DSH 附件默认 50 MiB。
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 /// 单条提交内联图片解码字节聚合上限；对齐 DSH 附件默认 200 MiB。
@@ -1355,7 +1357,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             let component_count = *bytes.get(offset + 9)?;
-            if component_count == 0 {
+            if !(1..=MAX_JPEG_COMPONENTS).contains(&component_count) {
                 return Some(None);
             }
             let Some(expected_segment_len) = 8usize.checked_add(component_count as usize * 3)
@@ -5199,6 +5201,20 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(zero_components_jpeg);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             zero_components_b64,
+            "image/jpeg"
+        )]));
+        let mut too_many_components_jpeg = Vec::new();
+        too_many_components_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc0]);
+        too_many_components_jpeg
+            .extend_from_slice(&u16::try_from(8 + 3 * 11).unwrap().to_be_bytes());
+        too_many_components_jpeg.extend_from_slice(&[0x08, 0x00, 0x01, 0x00, 0x01, 11]);
+        for _ in 0..11 {
+            too_many_components_jpeg.extend_from_slice(&[0x01, 0x11, 0x00]);
+        }
+        let too_many_components_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&too_many_components_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            too_many_components_b64,
             "image/jpeg"
         )]));
         let mismatched_segment_len_jpeg = [
