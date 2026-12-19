@@ -2063,9 +2063,9 @@ fn bmp_palette_offset_valid(
     pixel_offset == expected_offset
 }
 
-/// BMP 只核对 DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
+/// BMP 只核对文件头保留位、DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
 fn looks_like_bmp(bytes: &[u8]) -> bool {
-    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") || bytes[6..10] != [0, 0, 0, 0] {
         return false;
     }
     let file_size = u32::from_le_bytes(bytes[2..6].try_into().unwrap());
@@ -6600,6 +6600,15 @@ mod tests {
         let small_bmp_b64 = base64::engine::general_purpose::STANDARD.encode(small_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_bmp_b64,
+            "image/bmp"
+        )]));
+        let mut reserved_bmp = BMP_HEADER;
+        reserved_bmp[6] = 0x01;
+        reserved_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        reserved_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        let reserved_b64 = base64::engine::general_purpose::STANDARD.encode(reserved_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            reserved_b64,
             "image/bmp"
         )]));
         let mut negative_width_bmp = BMP_HEADER;
