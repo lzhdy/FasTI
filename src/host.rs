@@ -1841,14 +1841,43 @@ fn webp_u24(bytes: &[u8], offset: usize) -> u32 {
     bytes[offset] as u32 + ((bytes[offset + 1] as u32) << 8) + ((bytes[offset + 2] as u32) << 16)
 }
 
+fn webp_riff_size(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[4..8].try_into().ok()?))
+}
+
+fn webp_riff_header_valid(bytes: &[u8]) -> bool {
+    match webp_riff_size(bytes) {
+        None => true,
+        Some(size) => size >= 4 && size % 2 == 0,
+    }
+}
+
+fn webp_minimum_riff_size(chunk_size: u32) -> Option<u32> {
+    let padded_chunk_size = chunk_size.checked_add(chunk_size & 1)?;
+    12u32.checked_add(padded_chunk_size)
+}
+
 /// 外层 `None`：未知 chunk 或前缀不足；内层 `None`：已知 WebP 头字段非法。
 fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     if bytes.len() < 30 {
         return None;
     }
+    let riff_size = webp_riff_size(bytes)?;
+    if !webp_riff_header_valid(bytes) {
+        return Some(None);
+    }
     let chunk = &bytes[12..16];
     if chunk == b"VP8 " {
         let chunk_size = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let Some(minimum_riff_size) = webp_minimum_riff_size(chunk_size) else {
+            return Some(None);
+        };
+        if riff_size < minimum_riff_size {
+            return Some(None);
+        }
         let data_len = bytes.len().saturating_sub(20);
         if chunk_size < 10 || chunk_size as usize > data_len {
             return Some(None);
@@ -1861,6 +1890,12 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         Some(Some((width, height)))
     } else if chunk == b"VP8L" {
         let chunk_size = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let Some(minimum_riff_size) = webp_minimum_riff_size(chunk_size) else {
+            return Some(None);
+        };
+        if riff_size < minimum_riff_size {
+            return Some(None);
+        }
         let data_len = bytes.len().saturating_sub(20);
         if chunk_size < 5 || chunk_size as usize > data_len {
             return Some(None);
@@ -1875,6 +1910,12 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         Some(Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)))
     } else if chunk == b"VP8X" {
         let chunk_size = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let Some(minimum_riff_size) = webp_minimum_riff_size(chunk_size) else {
+            return Some(None);
+        };
+        if riff_size < minimum_riff_size {
+            return Some(None);
+        }
         if chunk_size != 10 {
             return Some(None);
         }
@@ -5605,6 +5646,21 @@ mod tests {
         let small_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8x_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut understated_vp8x_webp = small_vp8x_webp.clone();
+        understated_vp8x_webp[4..8].copy_from_slice(&4u32.to_le_bytes());
+        let understated_vp8x_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&understated_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            understated_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut odd_vp8x_webp = small_vp8x_webp.clone();
+        odd_vp8x_webp[4..8].copy_from_slice(&25u32.to_le_bytes());
+        let odd_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&odd_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            odd_vp8x_b64,
             "image/webp"
         )]));
         let mut iccp_vp8x_webp = small_vp8x_webp.clone();
