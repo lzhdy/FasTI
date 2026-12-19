@@ -2806,7 +2806,7 @@ fn jpeg_sos_mcu_blocks_valid(
         };
         total_blocks += u32::from(*horizontal) * u32::from(*vertical);
         true
-    }) && (component_count <= 1 || total_blocks <= 10)
+    }) && (sof_components.len() <= 1 || total_blocks <= 10)
 }
 
 fn jpeg_sos_header_valid(
@@ -8965,6 +8965,18 @@ mod tests {
         let valid_sos_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_sos_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
             valid_sos_b64,
+            "image/jpeg"
+        )]));
+        let mut high_mcu_sos_jpeg = Vec::new();
+        high_mcu_sos_jpeg.extend_from_slice(&[
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x44,
+            0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+        ]);
+        high_mcu_sos_jpeg
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        let high_mcu_sos_b64 = base64::engine::general_purpose::STANDARD.encode(&high_mcu_sos_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            high_mcu_sos_b64,
             "image/jpeg"
         )]));
         for invalid_sos_selector in [0x40u8, 0x04] {
