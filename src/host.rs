@@ -1411,6 +1411,10 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         }
         Some(Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)))
     } else if chunk == b"VP8X" {
+        let chunk_size = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        if chunk_size != 10 {
+            return Some(None);
+        }
         let flags = bytes[20];
         if flags & 0b1100_0001 != 0 || bytes[21] != 0 || bytes[22] != 0 || bytes[23] != 0 {
             return Some(None);
@@ -5027,6 +5031,7 @@ mod tests {
         small_vp8x_webp.extend_from_slice(&26u32.to_le_bytes());
         small_vp8x_webp.extend_from_slice(b"WEBP");
         small_vp8x_webp.extend_from_slice(b"VP8X");
+        small_vp8x_webp.extend_from_slice(&10u32.to_le_bytes());
         small_vp8x_webp.resize(30, 0);
         let small_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8x_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
@@ -5048,6 +5053,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_reserved_vp8x_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_reserved_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut bad_size_vp8x_webp = small_vp8x_webp.clone();
+        bad_size_vp8x_webp[16..20].copy_from_slice(&9u32.to_le_bytes());
+        let bad_size_vp8x_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_size_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_size_vp8x_b64,
             "image/webp"
         )]));
         let large_jpeg = [
