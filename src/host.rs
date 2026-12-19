@@ -2787,7 +2787,7 @@ fn jpeg_sos_header_valid(
     let Some(segment_len) = jpeg_u16_be(bytes, offset + 2) else {
         return false;
     };
-    if component_count > 4 || (component_count == 0 && !progressive) {
+    if !(1..=4).contains(&component_count) {
         return false;
     }
     segment_len as usize == component_count as usize * 2 + 6
@@ -9158,6 +9158,15 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&empty_sos_in_baseline);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             empty_sos_b64,
+            "image/jpeg"
+        )]));
+        let mut empty_sos_in_progressive = three_component_progressive_sof.clone();
+        empty_sos_in_progressive
+            .extend_from_slice(&[0xff, 0xda, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00]);
+        let empty_progressive_sos_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&empty_sos_in_progressive);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            empty_progressive_sos_b64,
             "image/jpeg"
         )]));
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
