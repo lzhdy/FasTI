@@ -3351,25 +3351,42 @@ fn bmp_mask_is_contiguous(mask: u32) -> bool {
     }
 }
 
+/// 读取 BITFIELDS 的 RGB 掩码；40 字节头后接在 `bmiColors`，V4/V5 掩码位于扩展头内。
+fn bmp_bitfields_masks(
+    bytes: &[u8],
+    dib_header_size: u32,
+    compression: u32,
+) -> Option<(u32, u32, u32)> {
+    if dib_header_size == 12 || compression != 3 {
+        return None;
+    }
+    let (red_off, green_off, blue_off, prefix_len) = match dib_header_size {
+        40 => (54, 58, 62, 66),
+        108 | 124 => (58, 62, 66, 70),
+        _ => return None,
+    };
+    if bytes.len() < prefix_len {
+        return None;
+    }
+    let red = u32::from_le_bytes(bytes[red_off..red_off + 4].try_into().unwrap());
+    let green = u32::from_le_bytes(bytes[green_off..green_off + 4].try_into().unwrap());
+    let blue = u32::from_le_bytes(bytes[blue_off..blue_off + 4].try_into().unwrap());
+    Some((red, green, blue))
+}
+
 /// RGB 掩码不得互相占用同一像素位；前缀不足时仍按头结构保守放行。
 fn bmp_bitfields_masks_disjoint(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
-    if dib_header_size == 12 || compression != 3 || bytes.len() < 66 {
+    let Some((red, green, blue)) = bmp_bitfields_masks(bytes, dib_header_size, compression) else {
         return true;
-    }
-    let red = u32::from_le_bytes(bytes[54..58].try_into().unwrap());
-    let green = u32::from_le_bytes(bytes[58..62].try_into().unwrap());
-    let blue = u32::from_le_bytes(bytes[62..66].try_into().unwrap());
+    };
     red & green == 0 && red & blue == 0 && green & blue == 0
 }
 
 /// 单个颜色掩码占用的位必须连续；未使用的零掩码放行。
 fn bmp_bitfields_masks_contiguous(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
-    if dib_header_size == 12 || compression != 3 || bytes.len() < 66 {
+    let Some((red, green, blue)) = bmp_bitfields_masks(bytes, dib_header_size, compression) else {
         return true;
-    }
-    let red = u32::from_le_bytes(bytes[54..58].try_into().unwrap());
-    let green = u32::from_le_bytes(bytes[58..62].try_into().unwrap());
-    let blue = u32::from_le_bytes(bytes[62..66].try_into().unwrap());
+    };
     bmp_mask_is_contiguous(red) && bmp_mask_is_contiguous(green) && bmp_mask_is_contiguous(blue)
 }
 
@@ -9840,6 +9857,33 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&contiguous_mask_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             contiguous_mask_b64,
+            "image/bmp"
+        )]));
+        let mut v4_bitfields_bmp = vec![0u8; 122];
+        v4_bitfields_bmp[0..2].copy_from_slice(b"BM");
+        v4_bitfields_bmp[2..6].copy_from_slice(&126u32.to_le_bytes());
+        v4_bitfields_bmp[10..14].copy_from_slice(&122u32.to_le_bytes());
+        v4_bitfields_bmp[14..18].copy_from_slice(&108u32.to_le_bytes());
+        v4_bitfields_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        v4_bitfields_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        v4_bitfields_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        v4_bitfields_bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        v4_bitfields_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        v4_bitfields_bmp[58..62].copy_from_slice(&0xff0000u32.to_le_bytes());
+        v4_bitfields_bmp[62..66].copy_from_slice(&0x00ff00u32.to_le_bytes());
+        v4_bitfields_bmp[66..70].copy_from_slice(&0x0000ffu32.to_le_bytes());
+        v4_bitfields_bmp[70..74].copy_from_slice(&0xff000000u32.to_le_bytes());
+        let v4_bitfields_b64 = base64::engine::general_purpose::STANDARD.encode(&v4_bitfields_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            v4_bitfields_b64,
+            "image/bmp"
+        )]));
+        let mut v4_overlap_mask_bmp = v4_bitfields_bmp.clone();
+        v4_overlap_mask_bmp[66..70].copy_from_slice(&0xff0000u32.to_le_bytes());
+        let v4_overlap_mask_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&v4_overlap_mask_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            v4_overlap_mask_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
