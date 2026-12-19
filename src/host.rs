@@ -1572,7 +1572,7 @@ fn png_srgb_valid(bytes: &[u8]) -> bool {
     true
 }
 
-fn png_iccp_profile_name_valid(name: &[u8]) -> bool {
+fn png_text_name_valid(name: &[u8]) -> bool {
     if name.is_empty() || name.len() > 79 || name[0] == 32 || name[name.len() - 1] == 32 {
         return false;
     }
@@ -1625,7 +1625,7 @@ fn png_iccp_valid(bytes: &[u8]) -> bool {
             if !(1..=79).contains(&null_pos) || null_pos + 1 >= data.len() {
                 return false;
             }
-            if !png_iccp_profile_name_valid(&data[..null_pos]) {
+            if !png_text_name_valid(&data[..null_pos]) {
                 return false;
             }
             if data[null_pos + 1] != 0 {
@@ -1866,6 +1866,9 @@ fn png_text_valid(bytes: &[u8]) -> bool {
             if !(1..=79).contains(&null_pos) || data[null_pos + 1..].contains(&0) {
                 return false;
             }
+            if !png_text_name_valid(&data[..null_pos]) {
+                return false;
+            }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
@@ -1911,6 +1914,9 @@ fn png_ztxt_valid(bytes: &[u8]) -> bool {
             {
                 return false;
             }
+            if !png_text_name_valid(&data[..null_pos]) {
+                return false;
+            }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
@@ -1951,6 +1957,9 @@ fn png_itxt_valid(bytes: &[u8]) -> bool {
                 return false;
             };
             if !(1..=79).contains(&keyword_end) || keyword_end + 2 >= data.len() {
+                return false;
+            }
+            if !png_text_name_valid(&data[..keyword_end]) {
                 return false;
             }
             let compression_flag = data[keyword_end + 1];
@@ -2014,6 +2023,9 @@ fn png_splt_valid(bytes: &[u8]) -> bool {
                 return false;
             };
             if !(1..=79).contains(&name_end) {
+                return false;
+            }
+            if !png_text_name_valid(&data[..name_end]) {
                 return false;
             }
             let Some(depth_pos) = name_end.checked_add(1) else {
@@ -7692,6 +7704,64 @@ mod tests {
             splt_16_b64,
             "image/png"
         )]));
+
+        let text_name_payloads = |name: &[u8]| {
+            let mut text = name.to_vec();
+            text.push(0);
+            text.extend_from_slice(b"hello");
+            let mut ztxt = name.to_vec();
+            ztxt.push(0);
+            ztxt.push(0);
+            ztxt.extend_from_slice(&ztxt_data[9..]);
+            let mut itxt = name.to_vec();
+            itxt.extend_from_slice(&[0, 0, 0, 0, 0]);
+            itxt.extend_from_slice(b"hello");
+            let mut splt = name.to_vec();
+            splt.push(0);
+            splt.push(8);
+            splt.extend_from_slice(&[1u8, 2, 3, 4]);
+            splt.extend_from_slice(&100u16.to_be_bytes());
+            [
+                (b"tEXt" as &[u8; 4], text),
+                (b"zTXt", ztxt),
+                (b"iTXt", itxt),
+                (b"sPLT", splt),
+            ]
+        };
+        let text_name_png = |kind: &[u8; 4], payload: &[u8]| {
+            let mut png = valid_full_png.clone();
+            png[24] = 8;
+            png[25] = 6;
+            finish_png_ihdr(&mut png);
+            append_png_chunk(&mut png, kind, payload);
+            append_png_chunk(&mut png, b"IDAT", &[]);
+            append_png_chunk(&mut png, b"IEND", &[]);
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        };
+        for legal_name in [b"Cre ator".as_ref(), b"\xe9".as_ref()] {
+            for (kind, payload) in text_name_payloads(legal_name) {
+                let legal_b64 = text_name_png(kind, &payload);
+                assert!(normalize_http_images(&mut [ImagePart::new(
+                    legal_b64,
+                    "image/png"
+                )]));
+            }
+        }
+        for bad_name in [
+            b" Comment".as_ref(),
+            b"Comment ".as_ref(),
+            b"Com  ment".as_ref(),
+            b"a\tb".as_ref(),
+            b"a\xa0b".as_ref(),
+        ] {
+            for (kind, payload) in text_name_payloads(bad_name) {
+                let bad_b64 = text_name_png(kind, &payload);
+                assert!(!normalize_http_images(&mut [ImagePart::new(
+                    bad_b64,
+                    "image/png"
+                )]));
+            }
+        }
 
         let bkgd_data = [0u8; 6];
         let mut bkgd_png = valid_full_png.clone();
