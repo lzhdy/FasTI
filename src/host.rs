@@ -1496,7 +1496,12 @@ fn jpeg_sos_approximation_valid(
     else {
         return false;
     };
-    progressive || approximation == 0
+    if !progressive {
+        return approximation == 0;
+    }
+    let ah = approximation >> 4;
+    let al = approximation & 0x0f;
+    ah <= 13 && al <= 13 && (ah == 0 || ah == al + 1)
 }
 
 fn jpeg_sos_component_selectors_valid(
@@ -5725,6 +5730,50 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(&invalid_sos_approximation);
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 invalid_sos_approximation_b64,
+                "image/jpeg"
+            )]));
+        }
+        for valid_progressive_approximation in [0x00u8, 0x10, 0x21] {
+            let mut valid_progressive_sos = small_jpeg.to_vec();
+            valid_progressive_sos[3] = 0xc2;
+            valid_progressive_sos.extend_from_slice(&[
+                0xff,
+                0xda,
+                0x00,
+                0x08,
+                0x01,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
+                valid_progressive_approximation,
+            ]);
+            let valid_progressive_sos_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&valid_progressive_sos);
+            assert!(normalize_http_images(&mut [ImagePart::new(
+                valid_progressive_sos_b64,
+                "image/jpeg"
+            )]));
+        }
+        for invalid_progressive_approximation in [0x11u8, 0x20, 0x0e, 0xee] {
+            let mut invalid_progressive_sos = small_jpeg.to_vec();
+            invalid_progressive_sos[3] = 0xc2;
+            invalid_progressive_sos.extend_from_slice(&[
+                0xff,
+                0xda,
+                0x00,
+                0x08,
+                0x01,
+                0x01,
+                0x00,
+                0x00,
+                0x00,
+                invalid_progressive_approximation,
+            ]);
+            let invalid_progressive_sos_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_progressive_sos);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_progressive_sos_b64,
                 "image/jpeg"
             )]));
         }
