@@ -1663,6 +1663,10 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             offset += 1;
             continue;
         }
+        if (0xd0..=0xd7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
         if jpeg_sof_supported(marker) {
             if found.is_some() {
                 return Some(None);
@@ -6375,6 +6379,15 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(small_jpeg_after_app);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_jpeg_after_app_b64,
+            "image/jpeg"
+        )]));
+        let mut rst_then_app_jpeg = small_jpeg.to_vec();
+        rst_then_app_jpeg
+            .extend_from_slice(&[0xff, 0xd0, 0xff, 0xe0, 0x00, 0x08, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(jpeg_sof_header(&rst_then_app_jpeg), Some(Some((1, 1))));
+        let rst_then_app_b64 = base64::engine::general_purpose::STANDARD.encode(&rst_then_app_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            rst_then_app_b64,
             "image/jpeg"
         )]));
         let mut apng = Vec::new();
