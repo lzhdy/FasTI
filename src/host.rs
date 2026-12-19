@@ -3338,6 +3338,19 @@ fn bmp_bitfields_offset_valid(bytes: &[u8], dib_header_size: u32, compression: u
     pixel_offset >= mask_end
 }
 
+fn bmp_mask_is_contiguous(mask: u32) -> bool {
+    if mask == 0 {
+        return true;
+    }
+    let low = mask.trailing_zeros();
+    let high = 31 - mask.leading_zeros();
+    let span = high - low + 1;
+    match (1u32).checked_shl(span) {
+        Some(ones) => mask == (ones - 1) << low,
+        None => mask == u32::MAX,
+    }
+}
+
 /// RGB 掩码不得互相占用同一像素位；前缀不足时仍按头结构保守放行。
 fn bmp_bitfields_masks_disjoint(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
     if dib_header_size == 12 || compression != 3 || bytes.len() < 66 {
@@ -3347,6 +3360,17 @@ fn bmp_bitfields_masks_disjoint(bytes: &[u8], dib_header_size: u32, compression:
     let green = u32::from_le_bytes(bytes[58..62].try_into().unwrap());
     let blue = u32::from_le_bytes(bytes[62..66].try_into().unwrap());
     red & green == 0 && red & blue == 0 && green & blue == 0
+}
+
+/// 单个颜色掩码占用的位必须连续；未使用的零掩码放行。
+fn bmp_bitfields_masks_contiguous(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
+    if dib_header_size == 12 || compression != 3 || bytes.len() < 66 {
+        return true;
+    }
+    let red = u32::from_le_bytes(bytes[54..58].try_into().unwrap());
+    let green = u32::from_le_bytes(bytes[58..62].try_into().unwrap());
+    let blue = u32::from_le_bytes(bytes[62..66].try_into().unwrap());
+    bmp_mask_is_contiguous(red) && bmp_mask_is_contiguous(green) && bmp_mask_is_contiguous(blue)
 }
 
 /// BMP 只核对文件头保留位、DIB 头大小、像素偏移、平面数、位深、压缩代码、非负宽度与声明宽高，不验证像素或压缩负载。
@@ -3408,6 +3432,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         && bmp_palette_offset_valid(bytes, dib_header_size, bit_depth, compression)
         && bmp_bitfields_offset_valid(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_disjoint(bytes, dib_header_size, compression)
+        && bmp_bitfields_masks_contiguous(bytes, dib_header_size, compression)
         && bmp_dimensions_within_limits(bytes)
 }
 
@@ -9783,6 +9808,38 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&overlapping_mask_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             overlapping_mask_b64,
+            "image/bmp"
+        )]));
+        let mut noncontiguous_mask_bmp = BMP_HEADER.to_vec();
+        noncontiguous_mask_bmp.resize(66, 0);
+        noncontiguous_mask_bmp[10..14].copy_from_slice(&66u32.to_le_bytes());
+        noncontiguous_mask_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        noncontiguous_mask_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        noncontiguous_mask_bmp[28..30].copy_from_slice(&16u16.to_le_bytes());
+        noncontiguous_mask_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        noncontiguous_mask_bmp[54..58].copy_from_slice(&0x0005u32.to_le_bytes());
+        noncontiguous_mask_bmp[58..62].copy_from_slice(&0x0010u32.to_le_bytes());
+        noncontiguous_mask_bmp[62..66].copy_from_slice(&0x0020u32.to_le_bytes());
+        let noncontiguous_mask_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&noncontiguous_mask_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            noncontiguous_mask_b64,
+            "image/bmp"
+        )]));
+        let mut contiguous_mask_bmp = BMP_HEADER.to_vec();
+        contiguous_mask_bmp.resize(66, 0);
+        contiguous_mask_bmp[10..14].copy_from_slice(&66u32.to_le_bytes());
+        contiguous_mask_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        contiguous_mask_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        contiguous_mask_bmp[28..30].copy_from_slice(&16u16.to_le_bytes());
+        contiguous_mask_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        contiguous_mask_bmp[54..58].copy_from_slice(&0x7c00u32.to_le_bytes());
+        contiguous_mask_bmp[58..62].copy_from_slice(&0x03e0u32.to_le_bytes());
+        contiguous_mask_bmp[62..66].copy_from_slice(&0x001fu32.to_le_bytes());
+        let contiguous_mask_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&contiguous_mask_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            contiguous_mask_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
