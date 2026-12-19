@@ -1887,7 +1887,7 @@ fn bmp_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             u16::from_le_bytes(bytes[18..20].try_into().ok()?) as u32,
             u16::from_le_bytes(bytes[20..22].try_into().ok()?) as u32,
         )),
-        40..=124 => {
+        40 | 108 | 124 => {
             let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
             let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
             if width < 0 {
@@ -1999,7 +1999,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     }
     let bit_depth = match dib_header_size {
         12 => u16::from_le_bytes(bytes[24..26].try_into().unwrap()),
-        40..=124 => {
+        40 | 108 | 124 => {
             if bytes.len() < 30 {
                 return false;
             }
@@ -2009,7 +2009,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     let planes = match dib_header_size {
         12 => u16::from_le_bytes(bytes[22..24].try_into().unwrap()),
-        40..=124 => {
+        40 | 108 | 124 => {
             let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
             if width < 0 {
                 return false;
@@ -2020,7 +2020,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     let valid_bit_depth = match dib_header_size {
         12 => matches!(bit_depth, 1 | 4 | 8 | 24),
-        40..=124 => matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32),
+        40 | 108 | 124 => matches!(bit_depth, 1 | 4 | 8 | 16 | 24 | 32),
         _ => false,
     };
     let compression = if dib_header_size == 12 || bytes.len() < 34 {
@@ -6414,6 +6414,30 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(invalid_compression_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             invalid_compression_b64,
+            "image/bmp"
+        )]));
+
+        let mut unsupported_dib_bmp = BMP_HEADER.to_vec();
+        unsupported_dib_bmp.resize(78, 0);
+        unsupported_dib_bmp[10..14].copy_from_slice(&78u32.to_le_bytes());
+        unsupported_dib_bmp[14..18].copy_from_slice(&64u32.to_le_bytes());
+        unsupported_dib_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        unsupported_dib_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        let unsupported_dib_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&unsupported_dib_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            unsupported_dib_b64,
+            "image/bmp"
+        )]));
+        let mut v4_bmp = BMP_HEADER.to_vec();
+        v4_bmp.resize(122, 0);
+        v4_bmp[10..14].copy_from_slice(&122u32.to_le_bytes());
+        v4_bmp[14..18].copy_from_slice(&108u32.to_le_bytes());
+        v4_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        v4_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        let v4_b64 = base64::engine::general_purpose::STANDARD.encode(&v4_bmp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            v4_b64,
             "image/bmp"
         )]));
 
