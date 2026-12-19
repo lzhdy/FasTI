@@ -1077,6 +1077,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_phys_valid(bytes)
         && png_gama_valid(bytes)
         && png_chrm_valid(bytes)
+        && png_srgb_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1459,6 +1460,58 @@ fn png_chrm_valid(bytes: &[u8]) -> bool {
                 return false;
             }
             chrm_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_srgb_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut plte_seen = false;
+    let mut idat_seen = false;
+    let mut srgb_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"PLTE" {
+            plte_seen = true;
+        }
+        if kind == b"IDAT" {
+            idat_seen = true;
+        }
+        if kind == b"sRGB" {
+            if srgb_seen || plte_seen || idat_seen || chunk_len != 1 {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let intent = bytes[data_end - 1];
+            if !(0..=3).contains(&intent) {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+            srgb_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -6033,6 +6086,75 @@ mod tests {
         let duplicate_chrm_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_chrm);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_chrm_b64,
+            "image/png"
+        )]));
+        let mut srgb_png = valid_full_png.clone();
+        srgb_png[24] = 8;
+        srgb_png[25] = 6;
+        finish_png_ihdr(&mut srgb_png);
+        append_png_chunk(&mut srgb_png, b"sRGB", &[0u8]);
+        append_png_chunk(&mut srgb_png, b"IDAT", &[]);
+        append_png_chunk(&mut srgb_png, b"IEND", &[]);
+        assert_eq!(srgb_png[42..46], 0xaece_1ce9u32.to_be_bytes());
+        let srgb_png_b64 = base64::engine::general_purpose::STANDARD.encode(&srgb_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            srgb_png_b64,
+            "image/png"
+        )]));
+        let mut bad_srgb_crc = srgb_png.clone();
+        bad_srgb_crc[42] ^= 0xff;
+        let bad_srgb_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_srgb_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_srgb_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_srgb_len = srgb_png.clone();
+        bad_srgb_len[36] = 0;
+        let bad_srgb_len_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_srgb_len);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_srgb_len_b64,
+            "image/png"
+        )]));
+        let mut bad_srgb_intent = srgb_png.clone();
+        bad_srgb_intent[41] = 4;
+        let bad_srgb_intent_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_srgb_intent);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_srgb_intent_b64,
+            "image/png"
+        )]));
+        let mut srgb_after_plte = valid_full_png.clone();
+        srgb_after_plte[24] = 8;
+        srgb_after_plte[25] = 6;
+        finish_png_ihdr(&mut srgb_after_plte);
+        append_png_chunk(&mut srgb_after_plte, b"PLTE", &[1u8, 2, 3]);
+        append_png_chunk(&mut srgb_after_plte, b"sRGB", &[0u8]);
+        append_png_chunk(&mut srgb_after_plte, b"IDAT", &[]);
+        append_png_chunk(&mut srgb_after_plte, b"IEND", &[]);
+        let srgb_after_plte_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&srgb_after_plte);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            srgb_after_plte_b64,
+            "image/png"
+        )]));
+        let mut srgb_after_idat = valid_full_png.clone();
+        srgb_after_idat[24] = 8;
+        srgb_after_idat[25] = 6;
+        finish_png_ihdr(&mut srgb_after_idat);
+        append_png_chunk(&mut srgb_after_idat, b"IDAT", &[]);
+        append_png_chunk(&mut srgb_after_idat, b"sRGB", &[0u8]);
+        append_png_chunk(&mut srgb_after_idat, b"IEND", &[]);
+        let srgb_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&srgb_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            srgb_after_idat_b64,
+            "image/png"
+        )]));
+        let mut duplicate_srgb = srgb_png.clone();
+        append_png_chunk(&mut duplicate_srgb, b"sRGB", &[0u8]);
+        let duplicate_srgb_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_srgb);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_srgb_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
