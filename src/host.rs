@@ -1484,6 +1484,15 @@ fn png_chrm_valid(bytes: &[u8]) -> bool {
             if data_end > bytes.len() {
                 return false;
             }
+            let data = &bytes[offset + 8..data_end];
+            let in_range = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|value| u32::from_be_bytes(*value) <= 100_000);
+            if !in_range {
+                return false;
+            }
             if !png_chunk_crc_matches(bytes, offset, data_end) {
                 return false;
             }
@@ -6736,6 +6745,21 @@ mod tests {
         let bad_chrm_len_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_chrm_len);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_chrm_len_b64,
+            "image/png"
+        )]));
+        let mut bad_chrm_range_data = chrm_data.clone();
+        bad_chrm_range_data[0..4].copy_from_slice(&100_001u32.to_be_bytes());
+        let mut bad_chrm_range_png = valid_full_png.clone();
+        bad_chrm_range_png[24] = 8;
+        bad_chrm_range_png[25] = 6;
+        finish_png_ihdr(&mut bad_chrm_range_png);
+        append_png_chunk(&mut bad_chrm_range_png, b"cHRM", &bad_chrm_range_data);
+        append_png_chunk(&mut bad_chrm_range_png, b"IDAT", &[]);
+        append_png_chunk(&mut bad_chrm_range_png, b"IEND", &[]);
+        let bad_chrm_range_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_chrm_range_png);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_chrm_range_b64,
             "image/png"
         )]));
         let mut chrm_after_plte = valid_full_png.clone();
