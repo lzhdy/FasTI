@@ -1368,8 +1368,22 @@ fn jpeg_dht_table_index_valid(index_byte: u8) -> bool {
     table < 4
 }
 
-fn jpeg_dht_header_valid(segment_len: usize, index_byte: u8) -> bool {
-    segment_len >= 19 && jpeg_dht_table_index_valid(index_byte)
+fn jpeg_dht_code_counts_valid(bytes: &[u8], offset: usize, segment_len: usize) -> bool {
+    let Some(index_byte) = bytes.get(offset + 4).copied() else {
+        return false;
+    };
+    let Some(remaining) = segment_len.checked_sub(2).and_then(|v| v.checked_sub(17)) else {
+        return false;
+    };
+    let Some(counts) = bytes.get(offset + 5..offset + 21) else {
+        return false;
+    };
+    let code_count: u32 = counts.iter().map(|count| u32::from(*count)).sum();
+    code_count <= 256 && code_count as usize <= remaining && jpeg_dht_table_index_valid(index_byte)
+}
+
+fn jpeg_dht_header_valid(bytes: &[u8], offset: usize, segment_len: usize) -> bool {
+    segment_len >= 19 && jpeg_dht_code_counts_valid(bytes, offset, segment_len)
 }
 
 fn jpeg_sos_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
@@ -1525,13 +1539,8 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             }
         }
-        if marker == 0xc4 {
-            let Some(index_byte) = bytes.get(offset + 4) else {
-                return Some(None);
-            };
-            if !jpeg_dht_header_valid(segment_len, *index_byte) {
-                return Some(None);
-            }
+        if marker == 0xc4 && !jpeg_dht_header_valid(bytes, offset, segment_len) {
+            return Some(None);
         }
         let next = offset
             .checked_add(2)
@@ -5428,6 +5437,47 @@ mod tests {
                 "image/jpeg"
             )]));
         }
+        let mut valid_one_code_dht = Vec::new();
+        valid_one_code_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x14, 0x12]);
+        let mut one_code_counts = [0u8; 16];
+        one_code_counts[0] = 1;
+        valid_one_code_dht.extend_from_slice(&one_code_counts);
+        valid_one_code_dht.push(0x00);
+        valid_one_code_dht.extend_from_slice(&small_jpeg[2..]);
+        let valid_one_code_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&valid_one_code_dht);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_one_code_b64,
+            "image/jpeg"
+        )]));
+        let mut missing_symbol_dht = Vec::new();
+        missing_symbol_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13, 0x12]);
+        let mut missing_symbol_counts = [0u8; 16];
+        missing_symbol_counts[0] = 1;
+        missing_symbol_dht.extend_from_slice(&missing_symbol_counts);
+        missing_symbol_dht.extend_from_slice(&small_jpeg[2..]);
+        let missing_symbol_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&missing_symbol_dht);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            missing_symbol_b64,
+            "image/jpeg"
+        )]));
+        let mut excessive_code_dht = Vec::new();
+        excessive_code_dht.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4]);
+        excessive_code_dht.extend_from_slice(&276u16.to_be_bytes());
+        excessive_code_dht.push(0x12);
+        let mut excessive_counts = [0u8; 16];
+        excessive_counts[0] = 255;
+        excessive_counts[1] = 2;
+        excessive_code_dht.extend_from_slice(&excessive_counts);
+        excessive_code_dht.extend_from_slice(&[0u8; 257]);
+        excessive_code_dht.extend_from_slice(&small_jpeg[2..]);
+        let excessive_code_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&excessive_code_dht);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            excessive_code_b64,
+            "image/jpeg"
+        )]));
         let mut valid_sos_jpeg = small_jpeg.to_vec();
         valid_sos_jpeg
             .extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
