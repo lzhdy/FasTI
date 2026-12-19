@@ -1184,6 +1184,9 @@ fn webp_declared_dimensions(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         let height = u16::from_le_bytes(bytes[28..30].try_into().ok()?) as u32 & 0x3fff;
         Some(Some((width, height)))
     } else if chunk == b"VP8L" {
+        if bytes[20] != 0x2f {
+            return Some(None);
+        }
         let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
         if (bits >> 29) & 0b111 != 0 {
             return Some(None);
@@ -4317,6 +4320,7 @@ mod tests {
         small_vp8l_webp.extend_from_slice(b"WEBP");
         small_vp8l_webp.extend_from_slice(b"VP8L");
         small_vp8l_webp.resize(30, 0);
+        small_vp8l_webp[20] = 0x2f;
         let small_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8l_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_vp8l_b64,
@@ -4337,6 +4341,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&bad_version_vp8l_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bad_version_vp8l_b64,
+            "image/webp"
+        )]));
+        let mut bad_signature_vp8l_webp = small_vp8l_webp.clone();
+        bad_signature_vp8l_webp[20] = 0x2e;
+        let bad_signature_vp8l_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_signature_vp8l_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_signature_vp8l_b64,
             "image/webp"
         )]));
         let mut small_vp8x_webp = Vec::new();
