@@ -1347,6 +1347,10 @@ fn jpeg_sof_supported(marker: u8) -> bool {
     matches!(marker, 0xc0 | 0xc1 | 0xc2 | 0xc9 | 0xca)
 }
 
+fn jpeg_dri_segment_valid(segment_len: usize) -> bool {
+    segment_len == 4
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1395,6 +1399,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
         if segment_len < 2 {
             return None;
+        }
+        if marker == 0xdd && !jpeg_dri_segment_valid(segment_len) {
+            return Some(None);
         }
         let next = offset
             .checked_add(2)
@@ -5216,6 +5223,27 @@ mod tests {
             duplicate_sof_b64,
             "image/jpeg"
         )]));
+        let mut valid_dri_jpeg = Vec::new();
+        valid_dri_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdd, 0x00, 0x04, 0x00, 0x00]);
+        valid_dri_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let valid_dri_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_dri_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_dri_b64,
+            "image/jpeg"
+        )]));
+        for invalid_dri_len in [3u16, 5] {
+            let mut invalid_dri_jpeg = Vec::new();
+            invalid_dri_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xdd]);
+            invalid_dri_jpeg.extend_from_slice(&invalid_dri_len.to_be_bytes());
+            invalid_dri_jpeg.extend_from_slice(&[0x00, 0x00]);
+            invalid_dri_jpeg.extend_from_slice(&small_jpeg[2..]);
+            let invalid_dri_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_dri_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_dri_b64,
+                "image/jpeg"
+            )]));
+        }
         for zero_dimensions in [[0u16, 1u16], [1u16, 0u16]] {
             let mut zero_dimension_jpeg = [
                 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11,
