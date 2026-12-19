@@ -1355,6 +1355,19 @@ fn jpeg_dqt_table_index_valid(index_byte: u8) -> bool {
     (index_byte & 0x0f) < 4
 }
 
+fn jpeg_dht_table_index_valid(index_byte: u8) -> bool {
+    let table = if index_byte & 0x10 != 0 {
+        index_byte - 0x10
+    } else {
+        index_byte
+    };
+    table < 4
+}
+
+fn jpeg_dht_header_valid(segment_len: usize, index_byte: u8) -> bool {
+    segment_len >= 19 && jpeg_dht_table_index_valid(index_byte)
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1412,6 +1425,14 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             };
             if !jpeg_dqt_table_index_valid(*index_byte) {
+                return Some(None);
+            }
+        }
+        if marker == 0xc4 {
+            let Some(index_byte) = bytes.get(offset + 4) else {
+                return Some(None);
+            };
+            if !jpeg_dht_header_valid(segment_len, *index_byte) {
                 return Some(None);
             }
         }
@@ -5273,6 +5294,28 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(&invalid_dqt_jpeg);
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 invalid_dqt_b64,
+                "image/jpeg"
+            )]));
+        }
+        let mut valid_dht_jpeg = Vec::new();
+        valid_dht_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13, 0x12]);
+        valid_dht_jpeg.extend_from_slice(&[0u8; 16]);
+        valid_dht_jpeg.extend_from_slice(&small_jpeg[2..]);
+        let valid_dht_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_dht_jpeg);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            valid_dht_b64,
+            "image/jpeg"
+        )]));
+        for invalid_dht_index in [4u8, 0x14, 0x22] {
+            let mut invalid_dht_jpeg = Vec::new();
+            invalid_dht_jpeg.extend_from_slice(&[0xff, 0xd8, 0xff, 0xc4, 0x00, 0x13]);
+            invalid_dht_jpeg.push(invalid_dht_index);
+            invalid_dht_jpeg.extend_from_slice(&[0u8; 16]);
+            invalid_dht_jpeg.extend_from_slice(&small_jpeg[2..]);
+            let invalid_dht_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_dht_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_dht_b64,
                 "image/jpeg"
             )]));
         }
