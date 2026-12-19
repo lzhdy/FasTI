@@ -1665,6 +1665,10 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             offset += 1;
             continue;
         }
+        if marker == 0x00 {
+            offset += 2;
+            continue;
+        }
         if marker == 0xd9 {
             break;
         }
@@ -6415,6 +6419,15 @@ mod tests {
         let mut eoi_then_garbage = small_jpeg.to_vec();
         eoi_then_garbage.extend_from_slice(&[0xff, 0xd9, 0, 0]);
         assert_eq!(jpeg_sof_header(&eoi_then_garbage), Some(Some((1, 1))));
+        let mut filler_before_sof = vec![0xff, 0xd8, 0xff, 0x00];
+        filler_before_sof.extend_from_slice(&small_jpeg[2..]);
+        assert_eq!(jpeg_sof_header(&filler_before_sof), Some(Some((1, 1))));
+        let filler_before_sof_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&filler_before_sof);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            filler_before_sof_b64,
+            "image/jpeg"
+        )]));
         let rst_then_app_b64 = base64::engine::general_purpose::STANDARD.encode(&rst_then_app_jpeg);
         assert!(normalize_http_images(&mut [ImagePart::new(
             rst_then_app_b64,
