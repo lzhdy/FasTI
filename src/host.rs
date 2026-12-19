@@ -1384,7 +1384,7 @@ fn jpeg_sof_component_ids_valid(bytes: &[u8], offset: usize, component_count: u8
 }
 
 fn jpeg_sof_supported(marker: u8) -> bool {
-    matches!(marker, 0xc0 | 0xc1 | 0xc2 | 0xc9 | 0xca)
+    matches!(marker, 0xc0..=0xc2)
 }
 
 fn jpeg_dri_segment_valid(segment_len: usize) -> bool {
@@ -5663,7 +5663,7 @@ mod tests {
                 "image/jpeg"
             )]));
         }
-        for supported_sof in [0xc1u8, 0xc2, 0xc9, 0xca] {
+        for supported_sof in [0xc1u8, 0xc2] {
             let mut accepted_sof = small_jpeg.to_vec();
             accepted_sof[3] = supported_sof;
             let accepted_sof_b64 = base64::engine::general_purpose::STANDARD.encode(accepted_sof);
@@ -5672,7 +5672,7 @@ mod tests {
                 "image/jpeg"
             )]));
         }
-        for unsupported_sof in [0xc3u8, 0xc5, 0xc6, 0xc7, 0xcb, 0xcd, 0xce, 0xcf] {
+        for unsupported_sof in [0xc3u8, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf] {
             let mut rejected_sof = small_jpeg.to_vec();
             rejected_sof[3] = unsupported_sof;
             let rejected_sof_b64 = base64::engine::general_purpose::STANDARD.encode(rejected_sof);
