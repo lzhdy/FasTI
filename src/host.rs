@@ -1700,7 +1700,7 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
             sof_sampling = sampling;
             sof_quant_selectors = quant_selectors;
             found = Some((width as u32, height as u32));
-        } else if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+        } else if (0xc0..=0xcf).contains(&marker) && marker != 0xc4 {
             return Some(None);
         }
         let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
@@ -5563,6 +5563,16 @@ mod tests {
             let rejected_sof_b64 = base64::engine::general_purpose::STANDARD.encode(rejected_sof);
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 rejected_sof_b64,
+                "image/jpeg"
+            )]));
+        }
+        for unsupported_marker in [0xc8u8, 0xcc] {
+            let mut rejected_marker = vec![0xff, 0xd8, 0xff, unsupported_marker, 0x00, 0x02];
+            rejected_marker.extend_from_slice(&small_jpeg[2..]);
+            let rejected_marker_b64 =
+                base64::engine::general_purpose::STANDARD.encode(rejected_marker);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                rejected_marker_b64,
                 "image/jpeg"
             )]));
         }
