@@ -1084,6 +1084,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_ztxt_valid(bytes)
         && png_bkgd_valid(bytes)
         && png_sbit_valid(bytes)
+        && png_other_chunk_crc_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -2009,6 +2010,58 @@ fn png_trns_valid(bytes: &[u8]) -> bool {
             .and_then(|v| v.checked_add(chunk_len))
             .and_then(|v| v.checked_add(4))
         else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_other_chunk_crc_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        if chunk_len > i32::MAX as u32 {
+            return false;
+        }
+        let chunk_len = chunk_len as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len)) else {
+            return false;
+        };
+        if data_end > bytes.len() {
+            return false;
+        }
+        let recognized = matches!(
+            kind,
+            b"IHDR"
+                | b"PLTE"
+                | b"tRNS"
+                | b"hIST"
+                | b"IDAT"
+                | b"IEND"
+                | b"pHYs"
+                | b"gAMA"
+                | b"cHRM"
+                | b"sRGB"
+                | b"iCCP"
+                | b"tIME"
+                | b"tEXt"
+                | b"zTXt"
+                | b"bKGD"
+                | b"sBIT"
+                | b"acTL"
+        );
+        if !recognized && !png_chunk_crc_matches(bytes, offset, data_end) {
+            return false;
+        }
+        let Some(next) = data_end.checked_add(4) else {
             return false;
         };
         if next <= offset || next > bytes.len() {
@@ -5952,6 +6005,27 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&consecutive_idat);
         assert!(normalize_http_images(&mut [ImagePart::new(
             consecutive_idat_b64,
+            "image/png"
+        )]));
+        let mut other_chunk = valid_full_png.clone();
+        other_chunk[24] = 8;
+        other_chunk[25] = 6;
+        finish_png_ihdr(&mut other_chunk);
+        append_png_chunk(&mut other_chunk, b"tEST", &[1u8, 2, 3]);
+        let other_chunk_crc = other_chunk.len() - 4;
+        append_png_chunk(&mut other_chunk, b"IDAT", &[]);
+        append_png_chunk(&mut other_chunk, b"IEND", &[]);
+        let other_chunk_b64 = base64::engine::general_purpose::STANDARD.encode(&other_chunk);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            other_chunk_b64,
+            "image/png"
+        )]));
+        let mut bad_other_chunk_crc = other_chunk.clone();
+        bad_other_chunk_crc[other_chunk_crc] ^= 0xff;
+        let bad_other_chunk_crc_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_other_chunk_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_other_chunk_crc_b64,
             "image/png"
         )]));
         let mut idat_gap = valid_full_png.clone();
