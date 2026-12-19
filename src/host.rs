@@ -8283,6 +8283,18 @@ mod tests {
             gray_alpha_sbit_b64,
             "image/png"
         )]));
+        let mut truecolor_sbit = valid_full_png.clone();
+        truecolor_sbit[24] = 8;
+        truecolor_sbit[25] = 2;
+        finish_png_ihdr(&mut truecolor_sbit);
+        append_png_chunk(&mut truecolor_sbit, b"sBIT", &[8, 8, 8]);
+        append_png_chunk(&mut truecolor_sbit, b"IDAT", &[]);
+        append_png_chunk(&mut truecolor_sbit, b"IEND", &[]);
+        let truecolor_sbit_b64 = base64::engine::general_purpose::STANDARD.encode(&truecolor_sbit);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            truecolor_sbit_b64,
+            "image/png"
+        )]));
         let mut indexed_sbit_after_plte = valid_full_png.clone();
         indexed_sbit_after_plte[24] = 8;
         indexed_sbit_after_plte[25] = 3;
