@@ -1079,6 +1079,7 @@ fn looks_like_png(bytes: &[u8]) -> bool {
         && png_chrm_valid(bytes)
         && png_srgb_valid(bytes)
         && png_iccp_valid(bytes)
+        && png_time_valid(bytes)
 }
 
 fn png_declared_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1573,6 +1574,60 @@ fn png_iccp_valid(bytes: &[u8]) -> bool {
                 return false;
             }
             iccp_seen = true;
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(chunk_len))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return false;
+        };
+        if next <= offset || next > bytes.len() {
+            return false;
+        }
+        offset = next;
+    }
+    true
+}
+
+fn png_time_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 29 {
+        return true;
+    }
+    let mut time_seen = false;
+    let mut offset = 33usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind == b"tIME" {
+            if time_seen || chunk_len != 7 {
+                return false;
+            }
+            let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
+            else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = &bytes[offset + 8..data_end];
+            let month = data[2];
+            let day = data[3];
+            let hour = data[4];
+            let minute = data[5];
+            let second = data[6];
+            if !(1..=12).contains(&month)
+                || !(1..=31).contains(&day)
+                || hour > 23
+                || minute > 59
+                || second > 60
+            {
+                return false;
+            }
+            if !png_chunk_crc_matches(bytes, offset, data_end) {
+                return false;
+            }
+            time_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -6299,6 +6354,71 @@ mod tests {
         let duplicate_iccp_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_iccp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_iccp_b64,
+            "image/png"
+        )]));
+        let time_data = [7u8, 195, 12, 31, 23, 59, 60];
+        let mut time_png = valid_full_png.clone();
+        time_png[24] = 8;
+        time_png[25] = 6;
+        finish_png_ihdr(&mut time_png);
+        append_png_chunk(&mut time_png, b"tIME", &time_data);
+        append_png_chunk(&mut time_png, b"IDAT", &[]);
+        append_png_chunk(&mut time_png, b"IEND", &[]);
+        assert_eq!(time_png[48..52], 0x9c96_4a38u32.to_be_bytes());
+        let time_png_b64 = base64::engine::general_purpose::STANDARD.encode(&time_png);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            time_png_b64,
+            "image/png"
+        )]));
+        let mut bad_time_crc = time_png.clone();
+        bad_time_crc[48] ^= 0xff;
+        let bad_time_crc_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_time_crc);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_crc_b64,
+            "image/png"
+        )]));
+        let mut bad_time_month = time_png.clone();
+        bad_time_month[42] = 13;
+        let bad_time_month_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_time_month);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_month_b64,
+            "image/png"
+        )]));
+        let mut bad_time_day = time_png.clone();
+        bad_time_day[43] = 32;
+        let bad_time_day_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_time_day);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_day_b64,
+            "image/png"
+        )]));
+        let mut bad_time_hour = time_png.clone();
+        bad_time_hour[44] = 24;
+        let bad_time_hour_b64 = base64::engine::general_purpose::STANDARD.encode(&bad_time_hour);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_hour_b64,
+            "image/png"
+        )]));
+        let mut bad_time_minute = time_png.clone();
+        bad_time_minute[45] = 60;
+        let bad_time_minute_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_time_minute);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_minute_b64,
+            "image/png"
+        )]));
+        let mut bad_time_second = time_png.clone();
+        bad_time_second[46] = 61;
+        let bad_time_second_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&bad_time_second);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bad_time_second_b64,
+            "image/png"
+        )]));
+        let mut duplicate_time = time_png.clone();
+        append_png_chunk(&mut duplicate_time, b"tIME", &time_data);
+        let duplicate_time_b64 = base64::engine::general_purpose::STANDARD.encode(&duplicate_time);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_time_b64,
             "image/png"
         )]));
         let mut large_pixels_gif = b"GIF89a".to_vec();
