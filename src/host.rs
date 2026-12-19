@@ -1328,6 +1328,15 @@ fn jpeg_sampling_factors_valid(bytes: &[u8], offset: usize, component_count: u8)
     })
 }
 
+fn jpeg_quant_selectors_valid(bytes: &[u8], offset: usize, component_count: u8) -> bool {
+    (0..component_count as usize).all(|i| {
+        let Some(selector) = bytes.get(offset + 12 + 3 * i) else {
+            return false;
+        };
+        *selector <= 3
+    })
+}
+
 /// 外层 `None`：未找到 SOF 或前缀损坏；内层 `None`：SOF 找到但头字段非法。
 fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
     let mut offset = 2usize;
@@ -1355,6 +1364,9 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             }
             if !jpeg_sampling_factors_valid(bytes, offset, component_count) {
+                return Some(None);
+            }
+            if !jpeg_quant_selectors_valid(bytes, offset, component_count) {
                 return Some(None);
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
@@ -5208,6 +5220,16 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(&invalid_sampling_jpeg);
             assert!(!normalize_http_images(&mut [ImagePart::new(
                 invalid_sampling_b64,
+                "image/jpeg"
+            )]));
+        }
+        for invalid_quant in [4u8, 17] {
+            let mut invalid_quant_jpeg = small_jpeg.to_vec();
+            invalid_quant_jpeg[14] = invalid_quant;
+            let invalid_quant_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&invalid_quant_jpeg);
+            assert!(!normalize_http_images(&mut [ImagePart::new(
+                invalid_quant_b64,
                 "image/jpeg"
             )]));
         }
