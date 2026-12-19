@@ -1339,7 +1339,8 @@ fn jpeg_sof_header(bytes: &[u8]) -> Option<Option<(u32, u32)>> {
                 return Some(None);
             };
             let segment_len = jpeg_u16_be(bytes, offset + 2)? as usize;
-            if segment_len != expected_segment_len {
+            let available = bytes.len().checked_sub(offset + 2)?;
+            if segment_len != expected_segment_len || segment_len > available {
                 return Some(None);
             }
             let height = jpeg_u16_be(bytes, offset + 5)?;
@@ -5175,6 +5176,15 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(mismatched_segment_len_jpeg);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             mismatched_segment_len_b64,
+            "image/jpeg"
+        )]));
+        let truncated_segment_tail_jpeg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+        ];
+        let truncated_segment_tail_b64 =
+            base64::engine::general_purpose::STANDARD.encode(truncated_segment_tail_jpeg);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            truncated_segment_tail_b64,
             "image/jpeg"
         )]));
         let mut large_jpeg_after_app = Vec::new();
