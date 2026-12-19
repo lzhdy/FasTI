@@ -3390,6 +3390,25 @@ fn bmp_bitfields_masks_contiguous(bytes: &[u8], dib_header_size: u32, compressio
     bmp_mask_is_contiguous(red) && bmp_mask_is_contiguous(green) && bmp_mask_is_contiguous(blue)
 }
 
+/// V4/V5 的 alpha 掩码位于扩展头内；40 字节标准头没有独立 alpha 掩码字段。
+fn bmp_v4_v5_alpha_mask(bytes: &[u8], dib_header_size: u32, compression: u32) -> Option<u32> {
+    if (dib_header_size != 108 && dib_header_size != 124) || compression != 3 || bytes.len() < 74 {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[70..74].try_into().unwrap()))
+}
+
+/// alpha 分量掩码不得与红 / 绿 / 蓝分量掩码占用同一像素位；前缀不足时保守放行。
+fn bmp_bitfields_alpha_disjoint_rgb(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
+    let Some((red, green, blue)) = bmp_bitfields_masks(bytes, dib_header_size, compression) else {
+        return true;
+    };
+    let Some(alpha) = bmp_v4_v5_alpha_mask(bytes, dib_header_size, compression) else {
+        return true;
+    };
+    alpha & red == 0 && alpha & green == 0 && alpha & blue == 0
+}
+
 /// 16 bpp 像素是 `WORD`，掩码不得引用 16 位以上的不存在像素位；32 bpp 不做该上界限制。
 fn bmp_bitfields_masks_within_pixel_bits(
     bytes: &[u8],
@@ -3470,6 +3489,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         && bmp_bitfields_offset_valid(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_disjoint(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_contiguous(bytes, dib_header_size, compression)
+        && bmp_bitfields_alpha_disjoint_rgb(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_within_pixel_bits(bytes, dib_header_size, compression, bit_depth)
         && bmp_dimensions_within_limits(bytes)
 }
@@ -9913,6 +9933,14 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&v4_overlap_mask_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             v4_overlap_mask_b64,
+            "image/bmp"
+        )]));
+        let mut v4_alpha_overlap_bmp = v4_bitfields_bmp.clone();
+        v4_alpha_overlap_bmp[70..74].copy_from_slice(&0x0000ff00u32.to_le_bytes());
+        let v4_alpha_overlap_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&v4_alpha_overlap_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            v4_alpha_overlap_b64,
             "image/bmp"
         )]));
         let mut invalid_compression_bmp = BMP_HEADER;
