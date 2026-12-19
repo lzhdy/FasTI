@@ -1114,12 +1114,13 @@ fn png_palette_valid(bytes: &[u8]) -> bool {
     let bit_depth = bytes[24];
     let indexed = color_type == 3;
     let mut palette_seen = false;
+    let mut idat_seen = false;
     let mut offset = 33usize;
     while offset + 8 <= bytes.len() {
         let chunk_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
         let kind = &bytes[offset + 4..offset + 8];
         if kind == b"PLTE" {
-            if palette_seen || matches!(color_type, 0 | 4) {
+            if idat_seen || palette_seen || matches!(color_type, 0 | 4) {
                 return false;
             }
             let Some(data_end) = offset.checked_add(8).and_then(|v| v.checked_add(chunk_len))
@@ -1145,7 +1146,7 @@ fn png_palette_valid(bytes: &[u8]) -> bool {
             palette_seen = true;
         }
         if kind == b"IDAT" {
-            return !indexed || palette_seen;
+            idat_seen = true;
         }
         let Some(next) = offset
             .checked_add(8)
@@ -1159,7 +1160,7 @@ fn png_palette_valid(bytes: &[u8]) -> bool {
         }
         offset = next;
     }
-    true
+    !indexed || palette_seen
 }
 
 fn png_trns_valid(bytes: &[u8]) -> bool {
@@ -4588,6 +4589,22 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&truecolor_plte_bad_length);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             truecolor_plte_bad_length_b64,
+            "image/png"
+        )]));
+        let mut truecolor_plte_after_idat = valid_full_png.clone();
+        truecolor_plte_after_idat[25] = 2;
+        truecolor_plte_after_idat.extend_from_slice(&[0u8; 4]);
+        truecolor_plte_after_idat.extend_from_slice(&0u32.to_be_bytes());
+        truecolor_plte_after_idat.extend_from_slice(b"IDAT");
+        truecolor_plte_after_idat.extend_from_slice(&[0u8; 4]);
+        truecolor_plte_after_idat.extend_from_slice(&3u32.to_be_bytes());
+        truecolor_plte_after_idat.extend_from_slice(b"PLTE");
+        truecolor_plte_after_idat.extend_from_slice(&[1u8, 2, 3]);
+        truecolor_plte_after_idat.extend_from_slice(&[0u8; 4]);
+        let truecolor_plte_after_idat_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&truecolor_plte_after_idat);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            truecolor_plte_after_idat_b64,
             "image/png"
         )]));
         let mut rgba_with_trns = valid_full_png.clone();
