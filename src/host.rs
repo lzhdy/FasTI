@@ -8143,6 +8143,31 @@ mod tests {
             indexed_bkgd_out_of_range_b64,
             "image/png"
         )]));
+        let mut gray_bkgd = valid_full_png.clone();
+        gray_bkgd[24] = 8;
+        gray_bkgd[25] = 0;
+        finish_png_ihdr(&mut gray_bkgd);
+        append_png_chunk(&mut gray_bkgd, b"bKGD", &[0, 128]);
+        append_png_chunk(&mut gray_bkgd, b"IDAT", &[]);
+        append_png_chunk(&mut gray_bkgd, b"IEND", &[]);
+        let gray_bkgd_b64 = base64::engine::general_purpose::STANDARD.encode(&gray_bkgd);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gray_bkgd_b64,
+            "image/png"
+        )]));
+        let mut gray_alpha_bkgd = valid_full_png.clone();
+        gray_alpha_bkgd[24] = 8;
+        gray_alpha_bkgd[25] = 4;
+        finish_png_ihdr(&mut gray_alpha_bkgd);
+        append_png_chunk(&mut gray_alpha_bkgd, b"bKGD", &[0, 128]);
+        append_png_chunk(&mut gray_alpha_bkgd, b"IDAT", &[]);
+        append_png_chunk(&mut gray_alpha_bkgd, b"IEND", &[]);
+        let gray_alpha_bkgd_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&gray_alpha_bkgd);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gray_alpha_bkgd_b64,
+            "image/png"
+        )]));
         let sbit_data = [8u8, 8, 8, 8];
         let mut sbit_png = valid_full_png.clone();
         sbit_png[24] = 8;
@@ -8231,6 +8256,31 @@ mod tests {
         let indexed_sbit_b64 = base64::engine::general_purpose::STANDARD.encode(&indexed_sbit);
         assert!(normalize_http_images(&mut [ImagePart::new(
             indexed_sbit_b64,
+            "image/png"
+        )]));
+        let mut gray_sbit = valid_full_png.clone();
+        gray_sbit[24] = 8;
+        gray_sbit[25] = 0;
+        finish_png_ihdr(&mut gray_sbit);
+        append_png_chunk(&mut gray_sbit, b"sBIT", &[8]);
+        append_png_chunk(&mut gray_sbit, b"IDAT", &[]);
+        append_png_chunk(&mut gray_sbit, b"IEND", &[]);
+        let gray_sbit_b64 = base64::engine::general_purpose::STANDARD.encode(&gray_sbit);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gray_sbit_b64,
+            "image/png"
+        )]));
+        let mut gray_alpha_sbit = valid_full_png.clone();
+        gray_alpha_sbit[24] = 8;
+        gray_alpha_sbit[25] = 4;
+        finish_png_ihdr(&mut gray_alpha_sbit);
+        append_png_chunk(&mut gray_alpha_sbit, b"sBIT", &[8, 8]);
+        append_png_chunk(&mut gray_alpha_sbit, b"IDAT", &[]);
+        append_png_chunk(&mut gray_alpha_sbit, b"IEND", &[]);
+        let gray_alpha_sbit_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&gray_alpha_sbit);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            gray_alpha_sbit_b64,
             "image/png"
         )]));
         let mut indexed_sbit_after_plte = valid_full_png.clone();
