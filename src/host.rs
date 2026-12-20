@@ -29,7 +29,7 @@
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks`（可选 task runtime 的
 //! 最近已发布记录列表，支持 kind / status / after_id / limit）、
 //! `POST /v1/tasks`（仅接受显式 id、`fasthi.agent-drain` 与可选 owner；202 新建、
-//! 200 同 id 同 kind 幂等回放、409 同 id 异 kind 或 owner 已不可承接新后代，提交后唤醒）、
+//! 200 同 id 同 kind 且 owner 兼容的幂等回放、409 同 id 异 kind / 显式异 owner 或 owner 已不可承接新后代，提交后唤醒）、
 //! `GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
 //! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
@@ -5221,6 +5221,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         409,
                         "Conflict",
                         &error_json("task_kind_conflict"),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::OwnerConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_owner_conflict"),
                     )
                     .await;
                 }

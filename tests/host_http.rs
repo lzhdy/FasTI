@@ -1094,7 +1094,7 @@ async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
 }
 
 #[tokio::test]
-async fn post_tasks_validates_owner_and_preserves_it_on_idempotent_replay() {
+async fn post_tasks_validates_owner_and_rejects_conflicting_idempotent_owner() {
     LocalSet::new()
         .run_until(async {
             let calls = Rc::new(Cell::new(0));
@@ -1147,6 +1147,17 @@ async fn post_tasks_validates_owner_and_preserves_it_on_idempotent_replay() {
             })
             .to_string();
             let (status, body) = post_json(port, "/v1/tasks", &replay_body).await;
+            assert_eq!(status, 409, "body={body}");
+            assert_eq!(body, r#"{"error":"task_owner_conflict"}"#);
+            let unchanged = tasks.task("http-owned-child").unwrap().unwrap();
+            assert_eq!(unchanged.owner.as_deref(), Some("http-live-owner"));
+
+            let ownerless_replay = serde_json::json!({
+                "id": "http-owned-child",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &ownerless_replay).await;
             assert_eq!(status, 200, "body={body}");
             let replayed: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
             assert_eq!(replayed.owner.as_deref(), Some("http-live-owner"));

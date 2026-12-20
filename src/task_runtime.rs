@@ -264,13 +264,14 @@ pub enum OwnerRejection {
     AbortRequested,
 }
 
-/// 外部创建任务的事务结果。`Existing` 是同 id 同 kind 的幂等回放；
-/// `KindConflict` 返回原记录，调用方不得用新 kind 覆盖它。
+/// 外部创建任务的事务结果。`Existing` 是同 id 同 kind、且本次未指定不同 owner
+/// 的幂等回放；`KindConflict` / `OwnerConflict` 返回原记录，调用方不得覆盖它。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateTaskOutcome {
     Created(TaskRecord),
     Existing(TaskRecord),
     KindConflict(TaskRecord),
+    OwnerConflict(TaskRecord),
     OwnerRejected {
         owner: String,
         reason: OwnerRejection,
@@ -707,7 +708,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 以显式 id 创建 Pending task。无 owner 的根任务为后台任务；有 owner 的子任务按 pi
     /// 规则保持前台，使 abort 能继续沿 owner 图传播。owner 必须在同一决策快照中 live 且
     /// 未打 abort；目标 id 与 owner 的旧值都参与 CAS，冲突后只窄重载这些 id 并重试一次。
-    /// 同 id 同 kind 直接回放，不校验也不修改本次传入的 owner。
+    /// 同 id 同 kind 且省略 owner（或显式传入相同 owner）时直接回放；显式传入不同
+    /// owner 返回冲突，不校验新 owner，也不修改原记录。
     pub fn create_pending_owned(
         &self,
         id: &str,
@@ -719,11 +721,15 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let mut store = borrow_runtime(&self.store)?;
             let result = table_mut(&mut *tasks).transact_create(&mut *store, id, owner, |table| {
                 if let Some(existing) = table.get(id) {
-                    return if existing.kind == kind {
-                        CreateTaskOutcome::Existing(existing.clone())
-                    } else {
-                        CreateTaskOutcome::KindConflict(existing.clone())
-                    };
+                    if existing.kind != kind {
+                        return CreateTaskOutcome::KindConflict(existing.clone());
+                    }
+                    if let Some(expected_owner) = owner {
+                        if existing.owner.as_deref() != Some(expected_owner) {
+                            return CreateTaskOutcome::OwnerConflict(existing.clone());
+                        }
+                    }
+                    return CreateTaskOutcome::Existing(existing.clone());
                 }
                 if let Some(owner_id) = owner {
                     let rejection = match table.get(owner_id) {
@@ -1857,10 +1863,17 @@ mod tests {
         ));
         assert!(tasks.task("after-terminal").unwrap().is_none());
 
-        // 已存在的同 id 记录优先做幂等回放；新增请求里的无效 owner 不得改动原记录。
+        // 已存在的同 id 记录先比较创建身份；显式不同 owner 冲突且不校验新 owner，
+        // 省略 owner 的普通重试仍幂等返回原记录。
         let outcome = tasks
             .create_pending_owned("terminal-root", "kind", Some("missing"))
             .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerConflict(record)
+                if record.id == "terminal-root" && record.owner.is_none()
+        ));
+        let outcome = tasks.create_pending("terminal-root", "kind").unwrap();
         assert!(matches!(
             outcome,
             CreateTaskOutcome::Existing(record)
