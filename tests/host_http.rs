@@ -467,13 +467,35 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
             assert!(snapshot.contains("\"result\":\"ok\""), "{snapshot}");
             assert_eq!(calls.get(), 1);
 
-            let record = tasks
-                .task("host-agent-drain-0")
-                .unwrap()
-                .expect("初始唤醒应创建可追踪的 agent-drain task");
+            let mut record = None;
+            for _ in 0..100 {
+                for n in 0..16 {
+                    let Some(candidate) = tasks.task(&format!("host-agent-drain-{n}")).unwrap()
+                    else {
+                        continue;
+                    };
+                    let contains_request = matches!(
+                        candidate.outcome.as_ref(),
+                        Some(fasthi_loop::TaskOutcome::Completed { result })
+                            if result["request_ids"] == serde_json::json!(["task-host-1"])
+                    );
+                    if contains_request {
+                        record = Some(candidate);
+                        break;
+                    }
+                }
+                if record.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let record = record.expect("应能通过 request_id 找到实际处理它的 drain task");
             assert_eq!(record.kind, "fasthi.agent-drain");
-            assert_eq!(record.status, fasthi_loop::scheduler::TaskStatus::Terminal);
-            assert!(record.outcome.is_some(), "完成回执应已持久提交");
+            let Some(fasthi_loop::TaskOutcome::Completed { result }) = record.outcome else {
+                panic!("应为 Completed outcome：{record:?}");
+            };
+            assert_eq!(result["end"], "completed");
+            assert_eq!(result["request_ids"], serde_json::json!(["task-host-1"]));
         })
         .await;
 }
@@ -728,9 +750,14 @@ async fn task_host_cancel_maps_to_running_task_persistent_abort() {
             }
             let record = aborted.expect("cancel 后 task 应终结");
             assert!(record.abort_requested);
-            assert!(record.outcome.as_ref().is_some_and(|outcome| {
-                matches!(outcome, fasthi_loop::TaskOutcome::Aborted { .. })
-            }));
+            let Some(fasthi_loop::TaskOutcome::Aborted {
+                result: Some(result),
+                ..
+            }) = &record.outcome
+            else {
+                panic!("应为带结果的 Aborted outcome：{record:?}");
+            };
+            assert_eq!(result["request_ids"], serde_json::json!(["task-cancel-1"]));
             assert_eq!(calls.get(), 1);
 
             let (status, body) = post_json(

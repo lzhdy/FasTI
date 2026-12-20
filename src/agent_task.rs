@@ -1,8 +1,11 @@
 //! Agent 队列排空与持久任务调度器的最小适配器。
 
+use std::collections::HashMap;
+
 use serde_json::json;
 
 use crate::agent::{Agent, RunOutcome};
+use crate::inbox_flow::FlowStatus;
 use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
@@ -28,29 +31,53 @@ impl<A: std::borrow::BorrowMut<Agent>> AgentDrainExecutor<A> {
         self.agent.borrow()
     }
 
-    fn outcome(outcome: RunOutcome) -> TaskOutcome {
+    fn changed_request_ids(agent: &Agent, before: &HashMap<u64, FlowStatus>) -> Vec<String> {
+        let mut changed: Vec<(u64, &str)> = agent
+            .inbox_projection()
+            .submissions
+            .iter()
+            .filter(|(id, submission)| before.get(id) != Some(&submission.status))
+            .map(|(id, submission)| (*id, submission.request_id.as_str()))
+            .collect();
+        changed.sort_by_key(|(id, _)| *id);
+        changed
+            .into_iter()
+            .map(|(_, request_id)| request_id.to_string())
+            .collect()
+    }
+
+    fn outcome(outcome: RunOutcome, request_ids: Vec<String>) -> TaskOutcome {
         match outcome {
             RunOutcome::Completed => TaskOutcome::Completed {
-                result: json!({"end": "completed"}),
+                result: json!({"end": "completed", "request_ids": request_ids}),
             },
             RunOutcome::MaxTokens => TaskOutcome::Completed {
-                result: json!({"end": "max_tokens"}),
+                result: json!({"end": "max_tokens", "request_ids": request_ids}),
             },
             RunOutcome::Failed { code, message } => TaskOutcome::Failed {
                 error: TaskOutcomeError {
                     message,
-                    detail: Some(json!({"code": format!("{code:?}")})),
+                    detail: Some(json!({
+                        "code": format!("{code:?}"),
+                        "request_ids": request_ids,
+                    })),
                 },
                 result: None,
             },
             RunOutcome::Aborted { source, partial } => TaskOutcome::Aborted {
                 reason: Some(format!("{source:?}")),
-                result: Some(json!({"partial": partial})),
+                result: Some(json!({
+                    "partial": partial,
+                    "request_ids": request_ids,
+                })),
             },
             RunOutcome::Blocked { reason } => TaskOutcome::Failed {
                 error: TaskOutcomeError {
                     message: reason,
-                    detail: Some(json!({"code": "blocked"})),
+                    detail: Some(json!({
+                        "code": "blocked",
+                        "request_ids": request_ids,
+                    })),
                 },
                 result: None,
             },
@@ -68,11 +95,23 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         task: TaskRecord,
         _progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
+        let before = self
+            .agent
+            .borrow()
+            .inbox_projection()
+            .submissions
+            .iter()
+            .map(|(id, submission)| (*id, submission.status.clone()))
+            .collect();
         let outcome = self
             .agent
             .borrow_mut()
             .run_pending_task(task.abort_requested)
             .await;
-        TaskExecution::Complete(Self::outcome(outcome))
+        let request_ids = {
+            let agent = self.agent.borrow();
+            Self::changed_request_ids(agent, &before)
+        };
+        TaskExecution::Complete(Self::outcome(outcome, request_ids))
     }
 }
