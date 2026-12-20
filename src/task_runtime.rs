@@ -1855,6 +1855,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_failed_dependency_persists_fail_fast_abort_and_drains() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-fail-fast-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("dep", "blocking", Some("join"), true);
+                table.add_pending_kind("sibling", "blocking", Some("join"), true);
+                table.add_pending_kind("join", "blocking", None, true);
+                assert!(table.mark_running("dep"));
+                assert!(table.mark_running("join"));
+                assert!(table.commit_wait(
+                    "join",
+                    json!({"phase": "wait"}),
+                    vec!["dep".to_string(), "sibling".to_string()],
+                    WaitMode::FailFast,
+                ));
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let mut external_dep = external_store
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "dep")
+            .unwrap();
+        external_dep.status = TaskStatus::Terminal;
+        external_dep.outcome = Some(TaskOutcome::Failed {
+            error: crate::scheduler::TaskOutcomeError {
+                message: "expected failure".to_string(),
+                detail: None,
+            },
+            result: None,
+        });
+        external_dep.checkpoint = None;
+        external_dep.until = None;
+        external_dep.waiting_on.clear();
+        external_dep.wake = None;
+        external_store
+            .commit(|tx| tx.put_task(external_dep))
+            .unwrap();
+
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        let sibling = tasks.task("sibling").unwrap().unwrap();
+        assert!(sibling.abort_requested);
+        let join = tasks.task("join").unwrap().unwrap();
+        assert_eq!(join.status, TaskStatus::Waiting);
+        assert_eq!(join.waiting_on, vec!["dep", "sibling"]);
+        assert_eq!(join.checkpoint, Some(json!({"phase": "wait"})));
+
+        {
+            let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let records = verifier.task_records().unwrap();
+            let persisted_sibling = records
+                .iter()
+                .find(|record| record.id == "sibling")
+                .unwrap();
+            assert!(persisted_sibling.abort_requested);
+            let persisted_join = records.iter().find(|record| record.id == "join").unwrap();
+            assert_eq!(persisted_join.waiting_on, vec!["dep", "sibling"]);
+            assert_eq!(persisted_join.checkpoint, Some(json!({"phase": "wait"})));
+        }
+
+        struct FailFastExecutor {
+            calls: Vec<(String, bool, Vec<String>)>,
+        }
+
+        impl TaskExecutor for FailFastExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                let ended = match task.wake {
+                    Some(WakeReason::Tasks { ended }) => ended,
+                    _ => Vec::new(),
+                };
+                let aborted = task.abort_requested;
+                self.calls.push((task.id, aborted, ended));
+                if aborted {
+                    TaskExecution::Complete(TaskOutcome::Aborted {
+                        reason: Some("fail-fast".to_string()),
+                        result: None,
+                    })
+                } else {
+                    TaskExecution::Complete(TaskOutcome::Completed {
+                        result: json!({"ok": true}),
+                    })
+                }
+            }
+        }
+
+        let mut executor = FailFastExecutor { calls: Vec::new() };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 2);
+        assert_eq!(report.receipts, 2);
+        assert_eq!(
+            executor.calls,
+            vec![
+                ("sibling".to_string(), true, Vec::new()),
+                (
+                    "join".to_string(),
+                    false,
+                    vec!["dep".to_string(), "sibling".to_string()]
+                ),
+            ]
+        );
+
+        drop(tasks);
+        drop(external_store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
     async fn external_abort_releases_waiting_without_importing_dependency_changes() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
