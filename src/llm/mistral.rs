@@ -876,4 +876,21 @@ mod tests {
         );
         assert_eq!(body5["reasoning_effort"], json!("none"));
     }
+
+    #[test]
+    fn tool_result_text_trims_prefix_and_empty_placeholder() {
+        // 文本 trim、错误前缀与空输出占位口径，对齐 pi
+        // mistral-conversations.ts `buildToolResultText` 的文本 / 占位分支。
+        let cases = [
+            ("  payload  ", false, "payload"),
+            ("  payload  ", true, "[tool error] payload"),
+            ("", false, "(no tool output)"),
+            ("   ", false, "(no tool output)"),
+            ("", true, "[tool error] (no tool output)"),
+            ("  \n\t ", true, "[tool error] (no tool output)"),
+        ];
+        for (text, is_error, want) in cases {
+            assert_eq!(tool_result_text(text, is_error), want);
+        }
+    }
 }
