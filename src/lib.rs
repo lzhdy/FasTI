@@ -23,6 +23,7 @@ pub mod recovery;
 pub mod scheduler;
 pub mod sqlite_store;
 pub mod store;
+pub mod task_runtime;
 pub mod tools;
 pub mod types;
 
@@ -48,6 +49,7 @@ pub use scheduler::{
     DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
+pub use task_runtime::{drain_ready, DrainReport, TaskExecutor};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,

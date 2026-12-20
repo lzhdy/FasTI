@@ -1032,14 +1032,16 @@ impl TaskTable {
     /// 一次遍历 `plan.ready` 批量认领（`scheduler.ts:2024-2062`，逐条 `reserved(record,
     /// woke)` 置 running 后 push 进 reservations；到上限者 `faulted.push` 后 `continue`，
     /// `scheduler.ts:2036-2040`）。pi 的 invocation 在跑去重、异步 cascade reconcile 与
-    /// 注册表解析仍未建模；本仓以 Running 状态覆盖单进程在跑去重。候选顺序不保证稳定。
+    /// 注册表解析仍未建模；本仓以 Running 状态覆盖单进程在跑去重。候选按任务 id 排序，
+    /// 认领顺序稳定。
     pub fn reserve_all(&mut self, now_ms: u64) -> Vec<TaskRecord> {
         self.reconcile_fail_fast();
-        let ids: Vec<String> = self
+        let mut ids: Vec<String> = self
             .runnable_now(now_ms)
             .iter()
             .map(|id| id.to_string())
             .collect();
+        ids.sort();
         let mut taken = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(record) = self.claim_or_fail(&id) {
@@ -1049,14 +1051,24 @@ impl TaskTable {
         taken
     }
 
-    /// 认领一个现在可运行的任务：候选取自 [`runnable_now`](Self::runnable_now)，只认领
-    /// 首个候选；命中上限终结则终结返回 `None`，否则置 Running 退出睡眠索引。对齐 pi
-    /// `#reserve()` 经 `reserved()` 置 running（`scheduler.ts:2056,3382`）。注意：本方法
-    /// 一次只认领一个，[`reserve_all`](Self::reserve_all) 才一次排空全部就绪候选。
+    /// 认领一个现在可运行的任务：候选按 id 排序，跳过因达到重启上限而被直接终结的记录，
+    /// 直到认领一个可执行任务或候选耗尽。对齐 pi `#reserve()` 对 faulted 候选 `continue`
+    /// 的分流（`scheduler.ts:2030-2040`）与 `reserved()` 置 running（`:2056,3382`）。
+    /// 本方法一次只认领一个，[`reserve_all`](Self::reserve_all) 批量处理全部就绪候选。
     pub fn reserve_next(&mut self, now_ms: u64) -> Option<TaskRecord> {
         self.reconcile_fail_fast();
-        let id = self.runnable_now(now_ms).into_iter().next()?.to_string();
-        self.claim_or_fail(&id)
+        let mut ids: Vec<String> = self
+            .runnable_now(now_ms)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        ids.sort();
+        for id in ids {
+            if let Some(record) = self.claim_or_fail(&id) {
+                return Some(record);
+            }
+        }
+        None
     }
 }
 
@@ -1536,6 +1548,21 @@ mod tests {
         assert_restart_limit(ended);
         // 终态不再进候选，再次认领仍为空。
         assert!(table.reserve_next(0).is_none());
+    }
+
+    #[test]
+    fn reserve_next_skips_limit_fault_and_claims_later_candidate() {
+        let mut table = test_table();
+        table.add_pending("a-limit");
+        table.add_pending("b-runnable");
+        table.get_mut("a-limit").unwrap().restarts = DEFAULT_RESTART_LIMIT;
+
+        let claimed = table
+            .reserve_next(0)
+            .expect("应跳过 a-limit 并认领 b-runnable");
+        assert_eq!(claimed.id, "b-runnable");
+        assert_eq!(table.get("a-limit").unwrap().status, TaskStatus::Terminal);
+        assert_eq!(table.get("b-runnable").unwrap().status, TaskStatus::Running);
     }
 
     #[test]
