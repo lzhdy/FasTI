@@ -783,6 +783,44 @@ mod tests {
     }
 
     #[test]
+    fn task_transaction_failure_keeps_memory_and_database_at_old_state() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .commit(|tx| tx.put_task(TaskRecord::pending("task-1")))
+            .unwrap();
+        let mut table = crate::scheduler::TaskTable::open(&mut store).unwrap();
+        table.register_task("task", 1);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_task_update BEFORE UPDATE ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+            )
+            .unwrap();
+
+        let failed = table.transact(&mut store, |draft| draft.reserve_next(0));
+        assert!(failed.is_err());
+        assert_eq!(table.get("task-1").unwrap().status, TaskStatus::Pending);
+        assert_eq!(
+            store.replay().tasks[0].status,
+            TaskStatus::Pending,
+            "存储失败不能只回滚数据库而留下已 Running 的内存表"
+        );
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_task_update")
+            .unwrap();
+        let claimed = table
+            .transact(&mut store, |draft| draft.reserve_next(0))
+            .unwrap()
+            .expect("故障解除后应可认领");
+        assert_eq!(claimed.id, "task-1");
+        assert_eq!(table.get("task-1").unwrap().status, TaskStatus::Running);
+        assert_eq!(store.replay().tasks[0].status, TaskStatus::Running);
+    }
+
+    #[test]
     fn failed_commit_rolls_back_sql_writes() {
         let path = temp_db();
         {

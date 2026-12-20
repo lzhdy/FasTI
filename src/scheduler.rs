@@ -4,9 +4,10 @@
 //! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联、abort 后等待
 //! 普通前台子工作退出，outcome 先 held 在 completing、子工作清空后再 terminal 的
 //! 两阶段收尾，以及 kind/version 注册表 fit 已接入候选 / 认领判定；checkpoint（phase/attempt）
-//! 与完整记录的 Serde 格式已落地，可经 [`crate::store::StoreTx::put_task`] 随事务保存并由
-//! [`TaskTable::from_records`] 重建。每次状态转移的自动持久化、open 恢复编排、到期排空唤醒
-//! 执行仍未接线；当前不接 [`crate::agent`]、不写会话账本、不依赖真实模型。
+//! 与完整记录的 Serde 格式已落地，可经 [`crate::store::StoreTx::put_task`] 随事务保存；
+//! [`TaskTable::open`] 恢复被切断的 Running 任务，[`TaskTable::transact`] 在存储提交成功后
+//! 才替换内存草稿。直接调用各状态转移方法仍只改内存，宿主 / Agent 尚未统一接入 transact；
+//! failFast / Completing 的完整 open 重扫、到期排空唤醒执行仍未接线，不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
 //! 毫秒、`#runsNow(now)` / `#asleep(record, now)` 判定睡眠是否到期；`#sleeping` 集合只
@@ -19,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::store::{DurableStore, StoreError};
 
 /// 可注入时钟：生产实现取墙上时钟毫秒，测试注入固定值以离线锁定到期判定。
 pub trait Clock {
@@ -251,8 +254,9 @@ pub struct WakeDecision {
     pub next_wake: Option<u64>,
 }
 
-/// 内存任务表：镜像非终结任务，并为睡眠任务维护专用索引（对齐 pi `#live` + `#sleeping`），
-/// 到期排空只遍历睡眠索引，不扫全表。当前纯内存，不接账本与 Agent。
+/// 调度表：内存状态机 + 睡眠索引；通过 [`TaskTable::transact`] 可把一次草稿上的全部
+/// 记录变更原子写回 DurableStore。到期排空只遍历睡眠索引，不扫全表。
+#[derive(Clone)]
 pub struct TaskTable {
     tasks: HashMap<String, TaskRecord>,
     sleeping: HashSet<String>,
@@ -279,7 +283,7 @@ impl TaskTable {
     /// 从持久存储重放的记录重建内存索引。重复 id 是存储损坏，返回错误而不是静默覆盖；
     /// kind 定义版本、restart limit 与 `limits_restarts` 仍由宿主按本次启动配置注册。
     /// 本函数只重建 sleeping 索引，不自动把 Running 计为重启，也不执行 failFast /
-    /// completing 恢复扫描；这些恢复动作由后续 open 流程显式完成。
+    /// completing 恢复扫描；Running 恢复由 [`TaskTable::open`] 显式完成。
     pub fn from_records(records: impl IntoIterator<Item = TaskRecord>) -> Result<Self, String> {
         let mut table = Self::new();
         for record in records {
@@ -292,6 +296,53 @@ impl TaskTable {
             table.tasks.insert(record.id.clone(), record);
         }
         Ok(table)
+    }
+
+    /// 从持久存储打开调度表，并在一个事务里恢复上次进程切断的 Running 任务。
+    /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting /
+    /// Completing 不在这里擅自推进；到上限仍等下一次 reserve 终结。普通 abort 标记和
+    /// checkpoint 保留。failFast 重扫、Completing 终态化与 owner 级联由后续恢复流程负责。
+    ///
+    /// 当前假设单个可写宿主；`replay` 与恢复 commit 之间没有跨进程锁。
+    pub fn open(store: &mut impl DurableStore) -> Result<Self, StoreError> {
+        let records = store.replay().tasks;
+        let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
+        table.transact(store, |draft| {
+            draft.recover_running();
+        })?;
+        Ok(table)
+    }
+
+    /// 在内存草稿上执行一次任务状态转移，只把发生变化的记录交给存储事务；commit 成功后
+    /// 才替换当前表，失败时 self 保持调用前状态。新任务、取消级联和终态化产生的多处修改
+    /// 会同属一个事务。闭包只应修改任务记录；kind 注册表和 restart 配置不随事务持久化。
+    ///
+    /// 这是调用方获得自动落盘的推荐入口；直接调用 `reserve_next` 等方法仍只改内存，
+    /// 便于既有纯状态机测试和尚未接线的宿主渐进迁移。
+    pub fn transact<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        let mut draft = self.clone();
+        let result = work(&mut draft);
+        let changed: Vec<TaskRecord> = draft
+            .tasks
+            .iter()
+            .filter(|(id, record)| self.tasks.get(*id) != Some(*record))
+            .map(|(_, record)| record.clone())
+            .collect();
+
+        if !changed.is_empty() {
+            store.commit(move |tx| {
+                for record in changed {
+                    tx.put_task(record)?;
+                }
+                Ok(())
+            })?;
+        }
+        *self = draft;
+        Ok(result)
     }
 
     /// 覆盖重启上限；配置合法性（`>= 1`）由调用方保证，纯判定函数不校验。
@@ -693,12 +744,27 @@ impl TaskTable {
         finalized
     }
 
-    /// 任务在上次运行中被切断、本次重开：`restarts` 饱和加 1，并回到 [`TaskStatus::Pending`]
-    /// 重新参与排空，同时退出睡眠索引。对齐 pi `open()` 把 `running` 回退 `pending` 并
-    /// `restarts = (restarts ?? 0) + 1`（`scheduler.ts:513-514`）。Completing / Terminal
-    /// 任务与未知 id 不改动，返回 `false`。裁剪：pi 只对 `running` 计数，本仓不区分被
-    /// 切断前的 Pending / Running / Waiting / Sleeping，由恢复路径在确属“运行中被切断”
-    /// 时调用；是否到上限终结由后续 reserve 相位结合 [`restart_limit_reached`] 判定。
+    /// 启动恢复：只把 Running 视为上次进程切断的执行，逐项增加 restart 计数并退回 Pending。
+    /// 返回按 id 排序的恢复集合；其他状态完全不动。通常由 [`TaskTable::open`] 在持久事务中调用。
+    pub fn recover_running(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, record)| record.status == TaskStatus::Running)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        for id in &ids {
+            let recovered = self.bump_restart(id);
+            debug_assert!(recovered, "刚扫描到的 Running 任务必须可恢复");
+        }
+        ids
+    }
+
+    /// 通用重启原语：`restarts` 饱和加 1，并回到 [`TaskStatus::Pending`] 重新参与排空，
+    /// 同时退出睡眠索引。启动切断恢复应使用只筛选 Running 的 [`TaskTable::recover_running`]；
+    /// Completing / Terminal 任务与未知 id 不改动，返回 `false`。是否到上限终结由后续
+    /// reserve 相位结合 [`restart_limit_reached`] 判定。
     pub fn bump_restart(&mut self, id: &str) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
@@ -1012,6 +1078,58 @@ mod tests {
             panic!("restart limit must be a faulted outcome");
         };
         assert_eq!(error.detail, Some(json!({ "reason": "restart_limit" })));
+    }
+
+    #[test]
+    fn open_persists_running_recovery_and_transact_saves_new_tasks() {
+        let mut store = crate::store::MemoryStore::new();
+        let mut running = TaskRecord::pending("running");
+        running.status = TaskStatus::Running;
+        running.restarts = 4;
+        running.checkpoint = Some(json!({"phase": "generate"}));
+        let mut sleeping = TaskRecord::pending("sleeping");
+        sleeping.status = TaskStatus::Sleeping;
+        sleeping.until = Some(50);
+        let mut waiting = TaskRecord::pending("waiting");
+        waiting.status = TaskStatus::Waiting;
+        waiting.waiting_on = vec!["other".into()];
+        store
+            .commit(|tx| {
+                tx.put_task(running)?;
+                tx.put_task(sleeping)?;
+                tx.put_task(waiting)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut table = TaskTable::open(&mut store).unwrap();
+        let recovered = table.get("running").unwrap();
+        assert_eq!(recovered.status, TaskStatus::Pending);
+        assert_eq!(recovered.restarts, 5);
+        assert_eq!(recovered.checkpoint, Some(json!({"phase": "generate"})));
+        assert_eq!(table.get("sleeping").unwrap().status, TaskStatus::Sleeping);
+        assert_eq!(table.get("waiting").unwrap().status, TaskStatus::Waiting);
+
+        let replayed = store.replay();
+        let running = replayed
+            .tasks
+            .iter()
+            .find(|record| record.id == "running")
+            .unwrap();
+        assert_eq!(running.status, TaskStatus::Pending);
+        assert_eq!(running.restarts, 5);
+        assert!(replayed
+            .tasks
+            .iter()
+            .find(|record| record.id == "sleeping")
+            .unwrap()
+            .until
+            .is_some());
+
+        table
+            .transact(&mut store, |draft| draft.add_pending("created"))
+            .unwrap();
+        assert_eq!(store.replay().tasks.len(), 4);
     }
 
     #[test]
