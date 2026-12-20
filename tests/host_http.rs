@@ -580,6 +580,81 @@ async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
 }
 
 #[tokio::test]
+async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{Clock, SystemClock};
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let until = SystemClock.now_ms() + 60_000;
+            tasks
+                .transact(|table| {
+                    table.add_pending_kind(
+                        "host-abort-sleep",
+                        fasthi_loop::AGENT_DRAIN_KIND,
+                        None,
+                        true,
+                    );
+                    assert!(table.mark_sleeping("host-abort-sleep", Some(until)));
+                })
+                .unwrap();
+
+            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(port, "/v1/tasks/host-abort-sleep/abort", "").await;
+            assert_eq!(status, 202, "body={body}");
+            let queued: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(queued["status"], "abort_queued");
+            assert_eq!(queued["id"], "host-abort-sleep");
+
+            let mut terminal = None;
+            for _ in 0..250 {
+                let (status, body) = get_json(port, "/v1/tasks/host-abort-sleep").await;
+                assert_eq!(status, 200, "body={body}");
+                let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+                if record["status"] == "terminal" {
+                    terminal = Some(record);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let record = terminal.expect("abort 应提前唤醒 Sleeping task 并终结");
+            assert_eq!(record["abort_requested"], true, "{record}");
+            assert!(
+                record["outcome"]["aborted"].is_object(),
+                "应为 Aborted outcome：{record}"
+            );
+            assert_eq!(calls.get(), 0, "空收件箱的 abort 不应调用模型");
+
+            let (status, body) = get_json(port, "/v1/tasks/host-abort-sleep/abort").await;
+            assert_eq!(status, 405, "body={body}");
+
+            let disabled_agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let disabled_host = Host::new(disabled_agent).unwrap();
+            let disabled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let disabled_port = disabled_listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(disabled_host.serve(disabled_listener));
+            let (status, body) =
+                post_json(disabled_port, "/v1/tasks/host-abort-sleep/abort", "").await;
+            assert_eq!(status, 503, "body={body}");
+            assert_eq!(body, r#"{"error":"tasks_disabled"}"#);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_host_timer_wakes_due_sleep_without_http_submission() {
     LocalSet::new()
         .run_until(async {

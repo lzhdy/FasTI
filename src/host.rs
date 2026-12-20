@@ -27,7 +27,8 @@
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
-//! 最近已发布记录快照；未启用时 503）、`POST /v1/withdraw`（撤回排队）、
+//! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
+//! 意图并唤醒单写者；202 不等于已持久提交）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
@@ -83,7 +84,7 @@ use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::scheduler::{Clock, SystemClock, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
-use crate::task_runtime::{SharedTaskRuntime, TaskQueryHandle};
+use crate::task_runtime::{SharedTaskRuntime, TaskAbortHandle, TaskQueryHandle};
 use crate::types::{CancelSource, ImagePart};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -540,6 +541,7 @@ pub struct HostHandle {
     storage_failed: Arc<AtomicBool>,
     state: StateTable,
     task_query: Option<TaskQueryHandle>,
+    task_abort: Option<TaskAbortHandle>,
     replays: ReplayTable,
     global_events: SharedEvents,
     entries: EntryTable,
@@ -890,6 +892,7 @@ impl Host {
             storage_failed,
             state: state.clone(),
             task_query: tasks.as_ref().map(|tasks| tasks.query_handle()),
+            task_abort: tasks.as_ref().map(|tasks| tasks.abort_handle()),
             replays: replays.clone(),
             global_events,
             entries,
@@ -4952,6 +4955,61 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
+        if let Some(task_id) = rest
+            .strip_suffix("/abort")
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+        {
+            if method != "POST" {
+                return respond_method_not_allowed(
+                    head_request,
+                    &mut sock,
+                    "POST",
+                    "该路径仅支持 POST",
+                )
+                .await;
+            }
+            let task_id = match decode_path_segment(task_id) {
+                Ok(task_id) => task_id,
+                Err(()) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        400,
+                        "Bad Request",
+                        &error_json("task_id 路径编码无效"),
+                    )
+                    .await;
+                }
+            };
+            if let Err(message) = reject_unknown_query(raw_query, &[]) {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&message),
+                )
+                .await;
+            }
+            let Some(abort) = handle.task_abort.as_ref() else {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    503,
+                    "Service Unavailable",
+                    &error_json("tasks_disabled"),
+                )
+                .await;
+            };
+            abort.request_abort(task_id.clone());
+            handle.wake.notify_one();
+            let body = serde_json::json!({
+                "status": "abort_queued",
+                "id": task_id,
+            })
+            .to_string();
+            return respond_json(head_request, &mut sock, 202, "Accepted", &body).await;
+        }
         if method != "GET" && method != "HEAD" {
             return respond_method_not_allowed(
                 head_request,
