@@ -1315,11 +1315,28 @@ async fn host_discovers_external_pending_task_without_http_wake() {
             let agent = Agent::new(Box::new(CountModel {
                 calls: calls.clone(),
             }));
-            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
             let handle = host.handle();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::task::spawn_local(host.serve(listener));
+
+            for _ in 0..100 {
+                if tasks
+                    .task("host-agent-drain-0")
+                    .unwrap()
+                    .is_some_and(|record| {
+                        record.status == fasthi_loop::scheduler::TaskStatus::Terminal
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                tasks.task("host-agent-drain-0").unwrap().unwrap().status,
+                fasthi_loop::scheduler::TaskStatus::Terminal
+            );
 
             let mut external = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
             use fasthi_loop::store::DurableStore;
@@ -1348,6 +1365,10 @@ async fn host_discovers_external_pending_task_without_http_wake() {
             assert_eq!(task["kind"], fasthi_loop::AGENT_DRAIN_KIND);
             assert_eq!(task["outcome"]["completed"]["result"]["end"], "completed");
             assert_eq!(calls.get(), 0, "空 agent drain 不应调用模型");
+            assert!(
+                tasks.task("host-agent-drain-1").unwrap().is_none(),
+                "纯外部任务发现不应在本地无 Queued turn 时新建空 host drain"
+            );
 
             handle.shutdown();
             tokio::time::timeout(Duration::from_secs(5), server)

@@ -1060,7 +1060,14 @@ impl<S: DurableStore + 'static> Host<S> {
                         if let Some(tasks) = tasks.as_ref() {
                             match tasks.discover_external() {
                                 Ok(0) => create_agent_task = false,
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    // 外部任务 / 终态变化本身不需要再合成一个空 Agent turn。
+                                    // 已有未终结宿主 task 仍由下面的 drain_ready 认领；
+                                    // 本地有 Queued turn 时保留 ensure，以免漏掉提交唤醒。
+                                    if agent.inbox_projection().turn.is_empty() {
+                                        create_agent_task = false;
+                                    }
+                                }
                                 Err(_) => {
                                     create_agent_task = false;
                                     discovery_error = true;
