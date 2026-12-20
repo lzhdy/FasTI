@@ -391,7 +391,18 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, work)
+        self.transact_inner(store, None, false, work)
+    }
+
+    /// 认领事务：写入前逐条确认持久记录仍等于本次内存草稿所基于的旧记录。
+    /// 这会检查本次 reserve 产生的 Running、重启上限终结及级联修改，避免两个
+    /// Host 用同一份旧 Pending / Sleeping 快照互相覆盖。它不是租约或选举。
+    pub fn transact_reserve<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        self.transact_inner(store, None, true, work)
     }
 
     /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
@@ -404,13 +415,14 @@ impl TaskTable {
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, Some((id, attempt)), work)
+        self.transact_inner(store, Some((id, attempt)), false, work)
     }
 
     fn transact_inner<R>(
         &mut self,
         store: &mut impl DurableStore,
         guard: Option<(&str, u64)>,
+        compare_before: bool,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         let mut draft = self.clone();
@@ -421,9 +433,47 @@ impl TaskTable {
             .filter(|(id, record)| self.tasks.get(*id) != Some(*record))
             .map(|(_, record)| record.clone())
             .collect();
+        let before = if compare_before {
+            changed
+                .iter()
+                .map(|record| {
+                    let id = record.id.clone();
+                    let previous = self.tasks.get(&id).cloned();
+                    (id, previous)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         if !changed.is_empty() || guard.is_some() {
             store.commit(move |tx| {
+                if compare_before {
+                    for (id, expected) in &before {
+                        let current = tx.task_record(id)?;
+                        if current.as_ref() != expected.as_ref() {
+                            let describe = |record: Option<&TaskRecord>| {
+                                record.map_or_else(
+                                    || "不存在".to_string(),
+                                    |record| {
+                                        format!(
+                                            "{:?}/attempt={}",
+                                            record.status, record.attempt
+                                        )
+                                    },
+                                )
+                            };
+                            return Err(StoreError::Conflict {
+                                task_id: Some(id.clone()),
+                                message: format!(
+                                    "任务 {id} 在认领前已被其他写入者推进（本地快照：{}；持久记录：{}）",
+                                    describe(expected.as_ref()),
+                                    describe(current.as_ref())
+                                ),
+                            });
+                        }
+                    }
+                }
                 if let Some((id, attempt)) = guard {
                     let current = tx.task_record(id)?;
                     let valid = current.as_ref().is_some_and(|record| {
@@ -433,10 +483,13 @@ impl TaskTable {
                         let actual = current.map(|record| {
                             format!("{:?}/attempt={}", record.status, record.attempt)
                         });
-                        return Err(StoreError::Conflict(format!(
-                            "任务 {id} 的执行 attempt={attempt} 已失去持久 Running 身份（当前：{}）",
-                            actual.unwrap_or_else(|| "不存在".to_string())
-                        )));
+                        return Err(StoreError::Conflict {
+                            task_id: Some(id.to_string()),
+                            message: format!(
+                                "任务 {id} 的执行 attempt={attempt} 已失去持久 Running 身份（当前：{}）",
+                                actual.unwrap_or_else(|| "不存在".to_string())
+                            ),
+                        });
                     }
                 }
                 for record in changed {

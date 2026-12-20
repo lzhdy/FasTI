@@ -14,7 +14,7 @@
 //! [`TaskInvocationCancellation`] 按 task id 单独发送。常驻宿主和 HTTP 任务创建入口尚未接入。
 
 use std::cell::{RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -384,6 +384,16 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         result
     }
 
+    fn transact_reserve<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let mut store = borrow_runtime(&self.store)?;
+        let result = table_mut(&mut *tasks).transact_reserve(&mut *store, work);
+        if result.is_ok() {
+            self.query.replace(table_mut(&mut *tasks));
+        }
+        result
+    }
+
     /// 读取一条任务记录；若当前正处于同步事务，返回后端忙错误而不是 panic。
     pub fn task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
@@ -524,10 +534,28 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         let mut discovery = tokio::time::interval(std::time::Duration::from_secs(1));
         discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         discovery.reset_after(std::time::Duration::from_secs(1));
+        let mut reserve_conflicts = HashSet::new();
         loop {
             self.flush_abort_requests()?;
-            let task = self.transact(|tasks| tasks.reserve_next(clock.now_ms()))?;
+            let reservation = self.transact_reserve(|tasks| tasks.reserve_next(clock.now_ms()));
+            let task = match reservation {
+                Ok(task) => task,
+                Err(error) => {
+                    let Some(id) = error.conflict_task_id() else {
+                        return Err(error);
+                    };
+                    let id = id.to_string();
+                    // 同一 id 重载后仍在认领时冲突，说明外部写入仍在推进；
+                    // 返回错误，避免在持续争用中无界忙循环。
+                    if !reserve_conflicts.insert(id.clone()) {
+                        return Err(error);
+                    }
+                    let _ = self.reload_task(&id);
+                    continue;
+                }
+            };
             let Some(task) = task else { break };
+            reserve_conflicts.clear();
             report.reserved += 1;
             let id = task.id.clone();
             let attempt = task.attempt;
@@ -594,7 +622,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 }
             };
             if let Some(error) = progress.failure.take() {
-                if matches!(error, StoreError::Conflict(_)) {
+                if matches!(error, StoreError::Conflict { .. }) {
                     let _ = self.reload_task(&id);
                 }
                 return Err(error);
@@ -620,7 +648,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             if let Err(error) = receipt {
                 drop(store);
                 drop(tasks);
-                if matches!(error, StoreError::Conflict(_)) {
+                if matches!(error, StoreError::Conflict { .. }) {
                     let _ = self.reload_task(&id);
                 }
                 return Err(error);
@@ -1327,7 +1355,9 @@ mod tests {
             .drain_ready(&mut executor, &FakeClock::new(0))
             .await
             .expect_err("旧 attempt 的完成回执必须被拒绝");
-        assert!(matches!(error, StoreError::Conflict(message) if message.contains("attempt=1")));
+        assert!(
+            matches!(error, StoreError::Conflict { message, .. } if message.contains("attempt=1"))
+        );
 
         let current = tasks.task("job").unwrap().unwrap();
         assert_eq!(current.status, TaskStatus::Running);
@@ -1430,7 +1460,9 @@ mod tests {
                 )
             })
             .expect_err("旧 Host 不得用未同步的本地记录覆盖持久 attempt=2");
-        assert!(matches!(error, StoreError::Conflict(message) if message.contains("attempt=1")));
+        assert!(
+            matches!(error, StoreError::Conflict { message, .. } if message.contains("attempt=1"))
+        );
         drop(store);
         drop(tasks);
 
@@ -1467,6 +1499,122 @@ mod tests {
             second.task("job").unwrap().unwrap().status,
             TaskStatus::Terminal
         );
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_cas_reloads_winner_and_does_not_execute_same_pending_twice() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-reserve-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("blocking", 1).unwrap();
+        first
+            .transact(|table| {
+                table.add_pending_kind("job", "blocking", None, true);
+            })
+            .unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second.register_task("blocking", 1).unwrap();
+
+        let claim = first
+            .transact_reserve(|table| table.reserve_next(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.attempt, 1);
+
+        let error = second
+            .transact_reserve(|table| table.reserve_next(0))
+            .expect_err("旧 Pending 快照不得覆盖第一个 Host 的 Running");
+        assert_eq!(error.conflict_task_id(), Some("job"));
+        assert!(matches!(error, StoreError::Conflict { .. }));
+        assert_eq!(
+            second.task("job").unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+
+        let mut executor = FakeExecutor::default();
+        let report = second
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 0);
+        assert_eq!(report.receipts, 0);
+        assert!(executor.calls.is_empty());
+        let reloaded = second.task("job").unwrap().unwrap();
+        assert_eq!(reloaded.status, TaskStatus::Running);
+        assert_eq!(reloaded.attempt, 1);
+        assert_eq!(second.query_handle().get("job"), Some(reloaded));
+
+        drop(first);
+        drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn reserve_cas_does_not_overwrite_external_abort_mark() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-reserve-abort-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("blocking", 1).unwrap();
+        first
+            .transact(|table| {
+                table.add_pending_kind("job", "blocking", None, true);
+            })
+            .unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second.register_task("blocking", 1).unwrap();
+
+        assert!(first.abort("job").unwrap());
+        let error = second
+            .transact_reserve(|table| table.reserve_next(0))
+            .expect_err("外部 abort 不得被旧认领快照覆盖");
+        assert_eq!(error.conflict_task_id(), Some("job"));
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "job")
+            .unwrap();
+        assert_eq!(persisted.status, TaskStatus::Pending);
+        assert!(persisted.abort_requested);
+        assert_eq!(persisted.attempt, 0);
+        assert_eq!(
+            second.task("job").unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        assert!(!second.task("job").unwrap().unwrap().abort_requested);
+        assert!(second.reload_task("job").unwrap());
+        assert!(second.task("job").unwrap().unwrap().abort_requested);
 
         drop(first);
         drop(second);
