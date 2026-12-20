@@ -519,6 +519,8 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 当前轮收尾后等待已有 HTTP / SSE 连接自行结束的上限，避免不读响应的客户端拖住退出。
 const SHUTDOWN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(10);
+/// 单活动 Host 对外部新建任务的低频发现间隔；不是 SQLite watch 或多写者选举。
+const TASK_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
@@ -963,6 +965,12 @@ impl Host {
         let mut task_warning_emitted = false;
         let mut last_agent_task: Option<String> = None;
         let mut next_wake_ms: Option<u64> = None;
+        let mut discovery = tasks.as_ref().map(|_| {
+            let mut interval = tokio::time::interval(TASK_DISCOVERY_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.reset_after(TASK_DISCOVERY_INTERVAL);
+            interval
+        });
         let driver = tokio::task::spawn_local(async move {
             loop {
                 if *driver_shutdown.borrow_and_update() {
@@ -977,9 +985,29 @@ impl Host {
                     }
                 };
                 tokio::pin!(timer);
+                let mut create_agent_task = true;
+                let mut discovery_error = false;
                 tokio::select! {
                     _ = driver_wake.notified() => {}
                     _ = timer => {}
+                    _ = async {
+                        if let Some(interval) = discovery.as_mut() {
+                            interval.tick().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        if let Some(tasks) = tasks.as_ref() {
+                            match tasks.discover_new() {
+                                Ok(0) => create_agent_task = false,
+                                Ok(_) => {}
+                                Err(_) => {
+                                    create_agent_task = false;
+                                    discovery_error = true;
+                                }
+                            }
+                        }
+                    }
                     changed = driver_shutdown.changed() => {
                         if changed.is_err() || *driver_shutdown.borrow_and_update() {
                             break;
@@ -995,8 +1023,11 @@ impl Host {
                 // 未开步提交退回 Queued，等下一次 submit / kick；持久 Sleep 的最早到期
                 // 则由本轮末尾计算的 next_wake_ms 定时唤醒。
                 let task_result = if let Some(tasks) = tasks.as_ref() {
-                    let ensured =
-                        ensure_host_agent_task(tasks, &mut last_agent_task, &mut next_task_id);
+                    let ensured = if create_agent_task {
+                        ensure_host_agent_task(tasks, &mut last_agent_task, &mut next_task_id)
+                    } else {
+                        Ok(())
+                    };
                     match ensured {
                         Ok(()) => {
                             let mut executor = AgentDrainExecutor::new(&mut agent);
@@ -1011,7 +1042,7 @@ impl Host {
                     agent.run_pending().await;
                     Ok(())
                 };
-                let mut task_failed = task_result.is_err();
+                let mut task_failed = task_result.is_err() || discovery_error;
                 if let Some(tasks) = tasks.as_ref() {
                     match tasks.next_wake(SystemClock.now_ms()) {
                         Ok(wake) => next_wake_ms = wake,

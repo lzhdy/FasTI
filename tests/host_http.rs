@@ -602,6 +602,72 @@ async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
 }
 
 #[tokio::test]
+async fn host_discovers_external_pending_task_without_http_wake() {
+    LocalSet::new()
+        .run_until(async {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let db = std::env::temp_dir().join(format!(
+                "fasti-external-task-discovery-{}-{unique}.sqlite3",
+                std::process::id()
+            ));
+            let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let mut external = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            use fasthi_loop::store::DurableStore;
+            let record = fasthi_loop::scheduler::TaskRecord::pending_with_kind(
+                "external-new",
+                fasthi_loop::AGENT_DRAIN_KIND,
+            );
+            external.commit(|tx| tx.put_task(record)).unwrap();
+            drop(external);
+
+            let mut terminal = None;
+            for _ in 0..100 {
+                let (status, body) = get_json(port, "/v1/tasks/external-new").await;
+                if status == 200 {
+                    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    if value["status"] == "terminal" {
+                        terminal = Some(value);
+                        break;
+                    }
+                } else {
+                    assert_eq!(status, 404, "发现前只允许未知任务：{body}");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let task = terminal.expect("1 秒发现轮询应导入并执行外部 Pending 任务");
+            assert_eq!(task["kind"], fasthi_loop::AGENT_DRAIN_KIND);
+            assert_eq!(task["outcome"]["completed"]["result"]["end"], "completed");
+            assert_eq!(calls.get(), 0, "空 agent drain 不应调用模型");
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("Host 应及时停止")
+                .unwrap()
+                .unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_list_filters_sorts_and_paginates_snapshot() {
     LocalSet::new()
         .run_until(async {

@@ -392,6 +392,10 @@ impl DurableStore for SqliteStore {
     fn replay(&self) -> Snapshot {
         self.replay_inner().expect("replay 只读查询应成功")
     }
+
+    fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        self.load_tasks()
+    }
 }
 
 fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
@@ -402,6 +406,27 @@ fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
 }
 
 impl SqliteStore {
+    fn load_tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, record_json FROM tasks ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            let (id, record_json) = row?;
+            let record: TaskRecord = from_json(&record_json)?;
+            if record.id != id {
+                return Err(StoreError::Backend(format!(
+                    "任务表主键与记录 id 不一致：{id}"
+                )));
+            }
+            tasks.push(record);
+        }
+        Ok(tasks)
+    }
+
     fn replay_inner(&self) -> Result<Snapshot, StoreError> {
         let next_seq = self.load_meta_i64("next_seq")? as u64;
         let next_submission_id = self.load_meta_i64("next_submission_id")? as u64;
@@ -490,25 +515,7 @@ impl SqliteStore {
             }
         }
 
-        let mut tasks = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, record_json FROM tasks ORDER BY id")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, record_json) = row?;
-                let record: TaskRecord = from_json(&record_json)?;
-                if record.id != id {
-                    return Err(StoreError::Backend(format!(
-                        "任务表主键与记录 id 不一致：{id}"
-                    )));
-                }
-                tasks.push(record);
-            }
-        }
+        let tasks = self.load_tasks()?;
 
         Ok(Snapshot {
             next_seq,

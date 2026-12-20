@@ -316,6 +316,12 @@ pub trait DurableStore {
 
     /// 重放得到条目、未结算提交、队列与运行状态。
     fn replay(&self) -> Snapshot;
+
+    /// 只读取任务记录，供低频外部新任务发现使用。默认复用完整 replay；
+    /// SQLite 可覆盖为仅查询 tasks 表，避免轮询加载全部账本与提交。
+    fn task_records(&self) -> Result<Vec<crate::scheduler::TaskRecord>, StoreError> {
+        Ok(self.replay().tasks)
+    }
 }
 
 impl<T: DurableStore + ?Sized> DurableStore for &mut T {
@@ -328,6 +334,10 @@ impl<T: DurableStore + ?Sized> DurableStore for &mut T {
 
     fn replay(&self) -> Snapshot {
         (**self).replay()
+    }
+
+    fn task_records(&self) -> Result<Vec<crate::scheduler::TaskRecord>, StoreError> {
+        (**self).task_records()
     }
 }
 

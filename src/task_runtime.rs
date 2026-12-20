@@ -245,8 +245,8 @@ impl TaskAbortHandle {
     }
 }
 
-/// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务后刷新，
-/// 不代表能自动看到其他进程或外部 SQLite 连接随后提交的修改。
+/// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务及发现新任务后刷新，
+/// 不代表能自动看到外部进程对**已有记录**随后提交的修改。
 #[derive(Clone, Default)]
 pub struct TaskQueryHandle {
     records: Arc<Mutex<HashMap<String, TaskRecord>>>,
@@ -387,6 +387,21 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     pub fn task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
         Ok(table_mut(&mut *tasks).get(id).cloned())
+    }
+
+    /// 读取存储中的任务并导入本进程尚未见过的 Pending / Sleeping 记录。
+    /// 只读发现本身不写库；后续认领 / 回执仍走正常事务。不会覆盖已有同 id 状态。
+    pub fn discover_new(&self) -> Result<usize, StoreError> {
+        let records = {
+            let store = borrow_runtime(&self.store)?;
+            store.task_records()?
+        };
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let imported = table_mut(&mut *tasks).import_new(records);
+        if imported > 0 {
+            self.query.replace(table_mut(&mut *tasks));
+        }
+        Ok(imported)
     }
 
     /// 最早仍未到期的 Sleeping 时刻；只持有同步任务表借用，不访问存储或跨 await。

@@ -313,6 +313,26 @@ impl TaskTable {
         Ok(table)
     }
 
+    /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。只接受 Pending / Sleeping：
+    /// 不覆盖同 id 的本地状态，也不导入可能属于其他活动宿主的 Running，或依赖 / owner
+    /// 语义尚未合并的 Waiting / Completing。返回实际导入数；这不是多写者冲突解决。
+    pub fn import_new(&mut self, records: impl IntoIterator<Item = TaskRecord>) -> usize {
+        let mut imported = 0;
+        for record in records {
+            if self.tasks.contains_key(&record.id)
+                || !matches!(record.status, TaskStatus::Pending | TaskStatus::Sleeping)
+            {
+                continue;
+            }
+            if record.status == TaskStatus::Sleeping {
+                self.sleeping.insert(record.id.clone());
+            }
+            self.tasks.insert(record.id.clone(), record);
+            imported += 1;
+        }
+        imported
+    }
+
     /// 从持久存储打开调度表，并在一个事务里恢复上次进程留下的图状态。
     /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting
     /// 本身不被改写；随后执行与 pi reconcile 对应的 owner abort 下传、FailFast 取消和
@@ -1945,6 +1965,36 @@ mod tests {
             None,
             "未到期的显式状态转换不能伪报 time wake"
         );
+    }
+
+    #[test]
+    fn import_new_only_adds_unseen_pending_and_sleeping() {
+        let mut table = test_table();
+        table.add_pending("local");
+        assert!(table.mark_running("local"));
+
+        let duplicate = TaskRecord::pending_with_kind("local", "task");
+        let mut sleeping = TaskRecord::pending_with_kind("new-sleep", "task");
+        sleeping.status = TaskStatus::Sleeping;
+        sleeping.until = Some(100);
+        let mut running = TaskRecord::pending_with_kind("new-running", "task");
+        running.status = TaskStatus::Running;
+        let mut waiting = TaskRecord::pending_with_kind("new-wait", "task");
+        waiting.status = TaskStatus::Waiting;
+        let imported = table.import_new([
+            duplicate,
+            TaskRecord::pending_with_kind("new-pending", "task"),
+            sleeping,
+            running,
+            waiting,
+        ]);
+
+        assert_eq!(imported, 2);
+        assert_eq!(table.get("local").unwrap().status, TaskStatus::Running);
+        assert!(table.get("new-pending").is_some());
+        assert!(table.get("new-running").is_none());
+        assert!(table.get("new-wait").is_none());
+        assert_eq!(table.runnable_now(100), vec!["new-pending", "new-sleep"]);
     }
 
     #[test]
