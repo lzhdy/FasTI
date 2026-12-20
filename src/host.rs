@@ -3304,6 +3304,11 @@ fn webp_alpha_chunk_valid(bytes: &[u8]) -> bool {
         };
         let size = u32::from_le_bytes(size_bytes);
         if fourcc == b"ALPH" {
+            // 扩展格式只允许一个 ALPH：Go 首见后即把 wantAlpha 置 false，第二个 ALPH
+            // 命中 !wantAlpha 返回 errInvalidFormat。
+            if seen_alph {
+                return false;
+            }
             if !alpha_flagged {
                 return false;
             }
@@ -9121,6 +9126,30 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&alph_bad_compression_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             alph_bad_compression_b64,
+            "image/webp"
+        )]));
+        // 第二个 ALPH 副 chunk：Go 首见后 wantAlpha 已置 false，重复 ALPH 拒绝。
+        let mut dup_alph_webp = small_vp8x_webp.clone();
+        dup_alph_webp[20] = 0x10;
+        dup_alph_webp.extend_from_slice(b"ALPH");
+        dup_alph_webp.extend_from_slice(&2u32.to_le_bytes());
+        dup_alph_webp.extend_from_slice(&[0u8; 2]);
+        dup_alph_webp.extend_from_slice(b"ALPH");
+        dup_alph_webp.extend_from_slice(&2u32.to_le_bytes());
+        dup_alph_webp.extend_from_slice(&[0u8; 2]);
+        dup_alph_webp.extend_from_slice(b"VP8 ");
+        dup_alph_webp.extend_from_slice(&10u32.to_le_bytes());
+        dup_alph_webp.resize(dup_alph_webp.len() + 10, 0);
+        let dup_alph_payload = dup_alph_webp.len() - 10;
+        dup_alph_webp[dup_alph_payload + 3..dup_alph_payload + 6]
+            .copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        dup_alph_webp[dup_alph_payload + 6..dup_alph_payload + 8]
+            .copy_from_slice(&1u16.to_le_bytes());
+        dup_alph_webp[dup_alph_payload + 8..dup_alph_payload + 10]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let dup_alph_b64 = base64::engine::general_purpose::STANDARD.encode(&dup_alph_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            dup_alph_b64,
             "image/webp"
         )]));
         let mut understated_vp8x_webp = small_vp8x_webp.clone();
