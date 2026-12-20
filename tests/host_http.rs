@@ -1169,6 +1169,121 @@ async fn post_tasks_accepts_absolute_until_and_uses_existing_sleep_scheduler() {
 }
 
 #[tokio::test]
+async fn post_tasks_creates_waiting_task_and_rejects_unknown_or_self_dependency() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{SystemClock, TaskStatus};
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let dep_body = serde_json::json!({
+                "id": "wait-dep",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "until_ms": SystemClock.now_ms() + 60_000,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &dep_body).await;
+            assert_eq!(status, 202, "body={body}");
+
+            let waiter_body = serde_json::json!({
+                "id": "wait-created",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "waiting_on": ["wait-dep"],
+                "wait_mode": "all",
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &waiter_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let created: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(created.status, TaskStatus::Waiting);
+            assert_eq!(created.waiting_on, vec!["wait-dep"]);
+            assert_eq!(created.wait_mode, fasthi_loop::WaitMode::All);
+            assert_eq!(created.checkpoint, None);
+
+            let (status, replay_body) = post_json(port, "/v1/tasks", &waiter_body).await;
+            assert_eq!(status, 200, "body={replay_body}");
+
+            for (id, dependency) in [("missing-wait", "not-created"), ("self-wait", "self-wait")] {
+                let body = serde_json::json!({
+                    "id": id,
+                    "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                    "waiting_on": [dependency],
+                })
+                .to_string();
+                let (status, response) = post_json(port, "/v1/tasks", &body).await;
+                assert_eq!(status, 400, "id={id}, body={response}");
+                let error: serde_json::Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(error["error"], "task_wait_rejected");
+                assert!(
+                    tasks.task(id).unwrap().is_none(),
+                    "非法创建不能留下 Pending"
+                );
+            }
+
+            let rejected = [
+                (
+                    "fail-fast-create",
+                    serde_json::json!({
+                        "id": "fail-fast-create",
+                        "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                        "waiting_on": ["wait-dep"],
+                        "wait_mode": "fail_fast",
+                    }),
+                    "task_wait_rejected",
+                ),
+                (
+                    "sleep-wait-create",
+                    serde_json::json!({
+                        "id": "sleep-wait-create",
+                        "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                        "until_ms": 0,
+                        "waiting_on": ["wait-dep"],
+                    }),
+                    "invalid_task_wait",
+                ),
+            ];
+            for (id, payload, expected_code) in rejected {
+                let (status, response) = post_json(port, "/v1/tasks", &payload.to_string()).await;
+                assert_eq!(status, 400, "id={id}, body={response}");
+                let error: serde_json::Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(error["error"], expected_code);
+                assert!(tasks.task(id).unwrap().is_none());
+            }
+
+            let (status, _) = post_json(port, "/v1/tasks/wait-dep/abort", "{}").await;
+            assert_eq!(status, 200);
+            let mut both_terminal = false;
+            for _ in 0..500 {
+                let terminal = |id| {
+                    tasks
+                        .task(id)
+                        .unwrap()
+                        .is_some_and(|record| record.status == TaskStatus::Terminal)
+                };
+                if terminal("wait-dep") && terminal("wait-created") {
+                    both_terminal = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(both_terminal, "依赖 abort 后 waiter 应被释放并执行");
+            assert_eq!(calls.get(), 0, "空收件箱不应调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn post_tasks_validates_owner_and_rejects_conflicting_idempotent_owner() {
     LocalSet::new()
         .run_until(async {

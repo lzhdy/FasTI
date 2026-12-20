@@ -85,7 +85,7 @@ use crate::agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSIO
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
-use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus};
+use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus, WaitMode};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, DurableStore, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{
@@ -980,11 +980,13 @@ impl<S: DurableStore + 'static> Host<S> {
                     loop {
                         tokio::select! {
                             mut command = commands.wait() => {
-                                let result = tasks.create_task_owned(
+                                let result = tasks.create_task_wait_owned(
                                     &command.id,
                                     &command.kind,
                                     command.owner.as_deref(),
                                     command.until_ms,
+                                    &command.waiting_on,
+                                    command.wait_mode,
                                 );
                                 let should_wake = result.is_ok();
                                 if let Some(receipt) = command.receipt.take() {
@@ -1330,6 +1332,11 @@ struct CreateTaskBody {
     /// 绝对 Unix 毫秒到期时间；仅新建时用于直接进入 Sleeping，省略则为 Pending。
     #[serde(default)]
     until_ms: Option<u64>,
+    /// 仅新建时登记的外部依赖；提供后任务直接进入 Waiting，回放不覆盖。
+    #[serde(default)]
+    waiting_on: Option<Vec<String>>,
+    #[serde(default)]
+    wait_mode: Option<WaitMode>,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5184,6 +5191,25 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
+            let waiting_requested = parsed.waiting_on.is_some();
+            let waiting_on = parsed.waiting_on.unwrap_or_default();
+            let wait_mode = parsed.wait_mode.unwrap_or_default();
+            if (parsed.until_ms.is_some() && waiting_requested)
+                || (waiting_requested && waiting_on.is_empty())
+                || (parsed.wait_mode.is_some() && !waiting_requested)
+                || waiting_on
+                    .iter()
+                    .any(|dependency| dependency.trim().is_empty() || dependency.contains('\0'))
+            {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("invalid_task_wait"),
+                )
+                .await;
+            }
             let Some(create) = handle.task_create.as_ref() else {
                 return respond_json(
                     head_request,
@@ -5194,11 +5220,13 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             };
-            let receipt = create.request_create_with_receipt(
+            let receipt = create.request_create_wait_with_receipt(
                 parsed.id,
                 parsed.kind,
                 parsed.owner,
                 parsed.until_ms,
+                waiting_on,
+                wait_mode,
             );
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
@@ -5272,6 +5300,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         status,
                         status_text,
                         &error_json(code),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::WaitRejected => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        400,
+                        "Bad Request",
+                        &error_json("task_wait_rejected"),
                     )
                     .await;
                 }

@@ -253,6 +253,8 @@ pub(crate) struct CreateTaskCommand {
     pub(crate) kind: String,
     pub(crate) owner: Option<String>,
     pub(crate) until_ms: Option<u64>,
+    pub(crate) waiting_on: Vec<String>,
+    pub(crate) wait_mode: WaitMode,
     pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
 }
 
@@ -277,6 +279,7 @@ pub enum CreateTaskOutcome {
         owner: String,
         reason: OwnerRejection,
     },
+    WaitRejected,
 }
 
 /// 可跨线程投递的 task 创建意图。与 abort 一样，生产者不直接接触任务表；
@@ -295,6 +298,18 @@ impl TaskCreateHandle {
         owner: Option<String>,
         until_ms: Option<u64>,
     ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
+        self.request_create_wait_with_receipt(id, kind, owner, until_ms, Vec::new(), WaitMode::All)
+    }
+
+    pub fn request_create_wait_with_receipt(
+        &self,
+        id: impl Into<String>,
+        kind: impl Into<String>,
+        owner: Option<String>,
+        until_ms: Option<u64>,
+        waiting_on: Vec<String>,
+        wait_mode: WaitMode,
+    ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
@@ -304,6 +319,8 @@ impl TaskCreateHandle {
                 kind: kind.into(),
                 owner,
                 until_ms,
+                waiting_on,
+                wait_mode,
                 receipt: Some(sender),
             });
         self.wake.notify_one();
@@ -761,55 +778,100 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         owner: Option<&str>,
         until_ms: Option<u64>,
     ) -> Result<CreateTaskOutcome, StoreError> {
+        self.create_task_wait_owned(id, kind, owner, until_ms, &[], WaitMode::All)
+    }
+
+    /// 创建尚未执行、已登记外部依赖的 Waiting task。此时 checkpoint 仍为 `None`；
+    /// agent-drain 首次被依赖释放后才绑定当前 turn，不能把创建前等待误当成一次
+    /// Running 执行期 Wait。依赖图先从持久快照补载，相关记录旧值与目标 / owner 一并
+    /// 进入创建 CAS；未知依赖、环和 FailFast 非 owned 依赖在写入新行前拒绝。
+    pub fn create_task_wait_owned(
+        &self,
+        id: &str,
+        kind: &str,
+        owner: Option<&str>,
+        until_ms: Option<u64>,
+        waiting_on: &[String],
+        wait_mode: WaitMode,
+    ) -> Result<CreateTaskOutcome, StoreError> {
         for attempt in 0..2 {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
-            let result = table_mut(&mut *tasks).transact_create(&mut *store, id, owner, |table| {
-                if let Some(existing) = table.get(id) {
-                    if existing.kind != kind {
-                        return CreateTaskOutcome::KindConflict(existing.clone());
+            let wait_read_ids = if waiting_on.is_empty() {
+                Vec::new()
+            } else {
+                prepare_wait_graph(table_mut(&mut *tasks), &mut *store, waiting_on)?
+            };
+            let result = table_mut(&mut *tasks).transact_create(
+                &mut *store,
+                id,
+                owner,
+                &wait_read_ids,
+                |table| {
+                    if let Some(existing) = table.get(id) {
+                        if existing.kind != kind {
+                            return CreateTaskOutcome::KindConflict(existing.clone());
+                        }
+                        if let Some(expected_owner) = owner {
+                            if existing.owner.as_deref() != Some(expected_owner) {
+                                return CreateTaskOutcome::OwnerConflict(existing.clone());
+                            }
+                        }
+                        return CreateTaskOutcome::Existing(existing.clone());
                     }
-                    if let Some(expected_owner) = owner {
-                        if existing.owner.as_deref() != Some(expected_owner) {
-                            return CreateTaskOutcome::OwnerConflict(existing.clone());
-                        }
-                    }
-                    return CreateTaskOutcome::Existing(existing.clone());
-                }
-                if let Some(owner_id) = owner {
-                    let rejection = match table.get(owner_id) {
-                        None => Some(OwnerRejection::Unknown),
-                        Some(parent) if parent.status == TaskStatus::Terminal => {
-                            Some(OwnerRejection::Terminal)
-                        }
-                        Some(parent) if parent.status == TaskStatus::Completing => {
-                            Some(OwnerRejection::Completing)
-                        }
-                        Some(parent) if parent.abort_requested => {
-                            Some(OwnerRejection::AbortRequested)
-                        }
-                        Some(_) => None,
-                    };
-                    if let Some(reason) = rejection {
-                        return CreateTaskOutcome::OwnerRejected {
-                            owner: owner_id.to_string(),
-                            reason,
+                    if let Some(owner_id) = owner {
+                        let rejection = match table.get(owner_id) {
+                            None => Some(OwnerRejection::Unknown),
+                            Some(parent) if parent.status == TaskStatus::Terminal => {
+                                Some(OwnerRejection::Terminal)
+                            }
+                            Some(parent) if parent.status == TaskStatus::Completing => {
+                                Some(OwnerRejection::Completing)
+                            }
+                            Some(parent) if parent.abort_requested => {
+                                Some(OwnerRejection::AbortRequested)
+                            }
+                            Some(_) => None,
                         };
+                        if let Some(reason) = rejection {
+                            return CreateTaskOutcome::OwnerRejected {
+                                owner: owner_id.to_string(),
+                                reason,
+                            };
+                        }
                     }
-                }
-                table.add_pending_kind(id.to_string(), kind.to_string(), owner, owner.is_none());
-                if let Some(until_ms) = until_ms {
-                    assert!(
-                        table.mark_sleeping(id, Some(until_ms)),
-                        "刚创建的 Pending task 必须能进入 Sleeping"
+                    if until_ms.is_some() && !waiting_on.is_empty() {
+                        return CreateTaskOutcome::WaitRejected;
+                    }
+                    if !waiting_on.is_empty() && !table.new_wait_allowed(id, waiting_on, wait_mode)
+                    {
+                        return CreateTaskOutcome::WaitRejected;
+                    }
+                    table.add_pending_kind(
+                        id.to_string(),
+                        kind.to_string(),
+                        owner,
+                        owner.is_none(),
                     );
-                }
-                let record = table
-                    .get(id)
-                    .expect("刚创建的 Pending task 必须存在")
-                    .clone();
-                CreateTaskOutcome::Created(record)
-            });
+                    if let Some(until_ms) = until_ms {
+                        assert!(
+                            table.mark_sleeping(id, Some(until_ms)),
+                            "刚创建的 Pending task 必须能进入 Sleeping"
+                        );
+                    }
+                    if !waiting_on.is_empty() {
+                        assert!(
+                            table.mark_waiting(id, waiting_on.iter().cloned(), wait_mode),
+                            "刚创建且预检通过的 Pending task 必须能进入 Waiting"
+                        );
+                    }
+                    let record = table
+                        .get(id)
+                        .expect("刚创建的 Pending task 必须存在")
+                        .clone();
+                    CreateTaskOutcome::Created(record)
+                },
+            );
             match result {
                 Ok(outcome) => {
                     self.query.replace(table_mut(&mut *tasks));
@@ -821,6 +883,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     self.reload_task_for_create(id)?;
                     if let Some(owner) = owner {
                         self.reload_task_for_create(owner)?;
+                    }
+                    for read_id in wait_read_ids {
+                        self.reload_task_for_create(&read_id)?;
                     }
                 }
                 Err(error) => return Err(error),
@@ -2010,6 +2075,53 @@ mod tests {
             }
         ));
         assert!(first.task("rejected-child").unwrap().is_none());
+
+        drop(first);
+        drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn waiting_create_imports_external_dependency_before_cas() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-create-wait-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        second
+            .create_pending("external-dependency", "kind")
+            .unwrap();
+        assert!(first.task("external-dependency").unwrap().is_none());
+        let outcome = first
+            .create_task_wait_owned(
+                "initial-waiter",
+                "kind",
+                None,
+                None,
+                &["external-dependency".to_string()],
+                WaitMode::All,
+            )
+            .unwrap();
+        assert!(matches!(outcome, CreateTaskOutcome::Created(_)));
+        assert_eq!(
+            first.task("external-dependency").unwrap().unwrap().id,
+            "external-dependency"
+        );
+        let waiter = first.task("initial-waiter").unwrap().unwrap();
+        assert_eq!(waiter.status, TaskStatus::Waiting);
+        assert_eq!(waiter.waiting_on, vec!["external-dependency"]);
+        assert_eq!(waiter.checkpoint, None);
 
         drop(first);
         drop(second);

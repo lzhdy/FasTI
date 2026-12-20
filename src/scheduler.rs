@@ -549,6 +549,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         id: &str,
         owner: Option<&str>,
+        wait_read_ids: &[String],
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         let owner = owner.filter(|_| !self.tasks.contains_key(id));
@@ -556,6 +557,7 @@ impl TaskTable {
         if let Some(owner) = owner {
             guarded_ids.push(owner);
         }
+        guarded_ids.extend(wait_read_ids.iter().map(String::as_str));
         self.transact_inner(store, None, true, &guarded_ids, None, work)
     }
 
@@ -1060,6 +1062,16 @@ impl TaskTable {
         if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
             return false;
         }
+        self.wait_graph_allowed(id, on, mode)
+    }
+
+    /// 创建时尚未有 waiter 记录；只校验依赖图。`wait_cycle` 在遍历到目标 id 时先于
+    /// 记录查询判定成环，因此不需要为了预检而提前写入一条 Pending。
+    pub fn new_wait_allowed(&self, id: &str, on: &[String], mode: WaitMode) -> bool {
+        self.wait_graph_allowed(id, on, mode)
+    }
+
+    fn wait_graph_allowed(&self, id: &str, on: &[String], mode: WaitMode) -> bool {
         if on
             .iter()
             .any(|dependency| !self.tasks.contains_key(dependency))
