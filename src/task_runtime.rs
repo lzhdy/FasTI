@@ -595,10 +595,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping、直接依赖均已
     /// 加载的 Waiting 与 Terminal，并为候选递归补齐缺失 owner 祖先；仅作为 owner 图节点
-    /// 导入的外部 Running 可在远端 Waiting 且依赖齐全时窄升级。已知非终态任务新增的普通
-    /// abort、外部已经写入的 Terminal 结果也会合并；其他活跃 checkpoint / outcome 不整体
-    /// 导入。Terminal 导入后执行本地图对账，失败待办会在后续发现轮次重试。
-    /// 返回导入、终态导入 / 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
+    /// 导入的外部 Running 可在远端 Waiting 且依赖齐全时窄升级。已知 Pending / Sleeping /
+    /// Waiting 可窄升级为外部失败 Completing，以及时参与 FailFast；已知非终态任务
+    /// 新增的普通 abort、外部已经写入的 Terminal 结果也会合并。其他活跃 checkpoint / outcome
+    /// 不整体导入。Terminal / 失败 Completing 导入后执行本地图对账，失败待办会在后续发现轮次重试。
+    /// 返回导入、终态 / Completing 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
@@ -607,7 +608,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         };
         let mut abort_ids = Vec::new();
         let mut terminal_records = Vec::new();
-        let (imported, terminal_imported) = {
+        let mut completing_records = Vec::new();
+        let (imported, terminal_imported, completing_imported) = {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let table = table_mut(&mut *tasks);
             for record in &records {
@@ -621,6 +623,16 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 };
                 if local.status != TaskStatus::Terminal && record.status == TaskStatus::Terminal {
                     terminal_records.push(record.clone());
+                }
+                if matches!(
+                    local.status,
+                    TaskStatus::Pending | TaskStatus::Sleeping | TaskStatus::Waiting
+                ) && record.status == TaskStatus::Completing
+                    && TaskTable::failed_outcome(record)
+                {
+                    // 这些本地状态没有正在执行的 invocation；外部失败 Completing 可用于
+                    // 立即触发 FailFast。Running 仍可能属于本进程活动执行，不覆盖。
+                    completing_records.push(record.clone());
                 }
                 if matches!(
                     local.status,
@@ -649,14 +661,20 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     terminal_imported += 1;
                 }
             }
+            let mut completing_imported = 0;
+            for record in completing_records {
+                if table.replace_known(record) {
+                    completing_imported += 1;
+                }
+            }
             let imported = table.import_new(records);
-            if imported > 0 || terminal_imported > 0 {
+            if imported > 0 || terminal_imported > 0 || completing_imported > 0 {
                 self.query.replace(table);
             }
-            (imported, terminal_imported)
+            (imported, terminal_imported, completing_imported)
         };
-        let mut changed = imported + terminal_imported;
-        if imported > 0 || terminal_imported > 0 {
+        let mut changed = imported + terminal_imported + completing_imported;
+        if imported > 0 || terminal_imported > 0 || completing_imported > 0 {
             // 新 Waiting 可能首次把 FailFast 边带入本地图；新 Pending / Sleeping 也可能
             // 是 abort 所有者的后代。即使没有新的 Terminal，也要跑一次幂等图对账。
             self.reconcile_pending.set(true);
@@ -756,7 +774,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
     /// 以显式 id 创建 Pending task。无 owner 的根任务为后台任务；有 owner 的子任务按 pi
     /// 规则保持前台，使 abort 能继续沿 owner 图传播。owner 必须在同一决策快照中 live 且
-    /// 未打 abort；目标 id 与 owner 的旧值都参与 CAS，冲突后只窄重载这些 id 并重试一次。
+    /// 未打 abort；目标 id 与 owner 的旧值都参与 CAS，冲突后窄重载并最多尝试三次。
     /// 同 id 同 kind 且省略 owner（或显式传入相同 owner）时直接回放；显式传入不同
     /// owner 返回冲突，不校验新 owner，也不修改原记录。
     pub fn create_pending_owned(
@@ -4378,6 +4396,94 @@ mod tests {
         assert!(
             external.task("p-peer").unwrap().unwrap().abort_requested,
             "FailFast abort 必须已持久化，而不是只改查询快照"
+        );
+
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_failed_completing_dependency_triggers_fail_fast_before_terminal() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-failfast-completing-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("w-fail-fast", "blocking", None, true);
+                table.add_pending_kind("d-fail", "blocking", Some("w-fail-fast"), false);
+                table.add_pending_kind("p-peer", "blocking", Some("w-fail-fast"), false);
+                table.add_pending_kind("d-child", "blocking", Some("d-fail"), false);
+                assert!(table.mark_running("w-fail-fast"));
+            })
+            .unwrap();
+        tasks.discover_external().unwrap();
+
+        external
+            .transact_checked(|table| {
+                assert!(table.commit_wait(
+                    "w-fail-fast",
+                    json!({"phase": "wait-fail-fast"}),
+                    ["d-fail".to_string(), "p-peer".to_string()],
+                    WaitMode::FailFast,
+                ));
+            })
+            .unwrap();
+        tasks.discover_external().unwrap();
+        assert_eq!(
+            tasks.task("w-fail-fast").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+
+        external
+            .transact_checked(|table| {
+                assert!(table.mark_running("d-fail"));
+                assert!(table.complete(
+                    "d-fail",
+                    TaskOutcome::Failed {
+                        error: crate::scheduler::TaskOutcomeError {
+                            message: "expected completing failure".to_string(),
+                            detail: None,
+                        },
+                        result: None,
+                    }
+                ));
+                assert_eq!(
+                    table.get("d-fail").unwrap().status,
+                    TaskStatus::Completing,
+                    "live child 使失败依赖先停在 Completing"
+                );
+            })
+            .unwrap();
+
+        tasks.discover_external().unwrap();
+        let dependency = tasks.task("d-fail").unwrap().unwrap();
+        assert_eq!(dependency.status, TaskStatus::Completing);
+        assert!(matches!(
+            dependency.outcome,
+            Some(TaskOutcome::Failed { .. })
+        ));
+        assert!(
+            tasks.task("p-peer").unwrap().unwrap().abort_requested,
+            "失败依赖在 Completing 时就必须 abort 其余 FailFast 依赖，不能等 Terminal"
+        );
+        external.reload_task("p-peer").unwrap();
+        assert!(
+            external.task("p-peer").unwrap().unwrap().abort_requested,
+            "FailFast abort 必须已持久化"
         );
 
         drop(tasks);

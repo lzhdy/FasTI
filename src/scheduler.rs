@@ -1411,7 +1411,7 @@ impl TaskTable {
     /// pi `failedOutcome`：Completing / Terminal 已持有非 completed 结果即算失败；
     /// 因此失败的 owner 还在等 owned children 收尾时，failFast 已可取消其他依赖。
     /// 未知 / 非终态记录与 `Completed` 都不触发（`scheduler.ts:3248-3252`）。
-    fn failed_outcome(record: &TaskRecord) -> bool {
+    pub(crate) fn failed_outcome(record: &TaskRecord) -> bool {
         matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
             && record
                 .outcome
