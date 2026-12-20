@@ -4813,3 +4813,111 @@ async fn agent_drain_task_recovers_running_claim_and_persists_terminal_outcome()
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[tokio::test]
+async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
+    let journal_path = temp_journal("agent-task-lost-receipt");
+    let db_path = journal_path.with_extension("agent-tasks.sqlite");
+
+    let enqueue_model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(enqueue_model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "lost-receipt-enqueue")
+        .unwrap();
+    agent.enqueue(Turn::new("只执行一次")).unwrap();
+    drop(agent);
+
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind("agent-lost-receipt", AGENT_DRAIN_KIND, None, false);
+            })
+            .unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_agent_terminal_receipt
+             BEFORE UPDATE ON tasks
+             WHEN json_extract(NEW.record_json, '$.status') = 'terminal'
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced terminal receipt failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("已经回答"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    let agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "lost-receipt-first-run")
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+
+    let result = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0)).await;
+    assert!(result.is_err(), "故障 trigger 必须让终态回执事务失败");
+    assert_eq!(model.calls(), 1);
+    assert_eq!(ledger_user_texts(executor.agent()), vec!["只执行一次"]);
+    assert_eq!(
+        tasks.get("agent-lost-receipt").unwrap().status,
+        TaskStatus::Running,
+        "回执失败后内存表也必须保留 Running"
+    );
+    drop(executor);
+    drop(tasks);
+    drop(store);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER reject_agent_terminal_receipt;")
+            .unwrap();
+    }
+
+    let retry_model = ScriptedModel::new(vec![]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    assert_eq!(tasks.get("agent-lost-receipt").unwrap().restarts, 1);
+    let agent = Agent::new(Box::new(retry_model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "lost-receipt-retry")
+        .unwrap();
+    let mut retry_executor = AgentDrainExecutor::new(agent);
+
+    let report = drain_ready(
+        &mut tasks,
+        &mut store,
+        &mut retry_executor,
+        &FakeClock::new(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.reserved, 1);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(retry_model.calls(), 0, "已完成 turn 不得再次请求模型");
+    assert_eq!(model.calls(), 1);
+    assert_eq!(
+        ledger_user_texts(retry_executor.agent()),
+        vec!["只执行一次"],
+        "恢复不得重复写 User"
+    );
+    assert_eq!(
+        tasks.get("agent-lost-receipt").unwrap().status,
+        TaskStatus::Terminal
+    );
+
+    drop(retry_executor);
+    drop(tasks);
+    drop(store);
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
