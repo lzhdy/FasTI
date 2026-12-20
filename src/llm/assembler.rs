@@ -388,4 +388,60 @@ mod tests {
         asm.push(done(DoneReason::Length));
         assert_eq!(asm.finish().unwrap().stop, Stop::MaxTokens);
     }
+
+    #[test]
+    fn stop_reason_with_existing_calls_corrects_to_tool_calls() {
+        // 个别厂商在已有工具调用时仍给 Stop；按消息内容事实修正结束态（对齐 pi 以
+        // content 里 toolCall 块判定还有工具，而非只看 stopReason）。
+        let mut asm = Assembler::default();
+        asm.push(ModelEvent::ToolCallStart {
+            index: 0,
+            id: Some("c1".into()),
+            name: Some("count".into()),
+        });
+        asm.push(ModelEvent::ToolCallDelta {
+            index: 0,
+            arguments_delta: "{}".into(),
+        });
+        asm.push(ModelEvent::ToolCallEnd {
+            index: 0,
+            call: ToolCall {
+                id: "c1".into(),
+                name: "count".into(),
+                arguments: "{}".into(),
+                thought_signature: None,
+            },
+        });
+        asm.push(done(DoneReason::Stop));
+
+        let reply = asm.finish().unwrap();
+        assert_eq!(reply.stop, Stop::ToolCalls);
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "c1");
+    }
+
+    #[test]
+    fn done_replay_blocks_are_attached_after_thinking() {
+        // Done 携带的厂商不透明回放块排在思考文本块之后进入 reply.reasoning；
+        // 内核只存取落账，不解释块内容。
+        let mut asm = Assembler::default();
+        asm.push(ModelEvent::ThinkingDelta {
+            index: 0,
+            delta: "先想".into(),
+        });
+        let replay = vec![crate::types::ReasoningBlock {
+            kind: "responses.item".into(),
+            payload: serde_json::json!({"id": "fc_1"}),
+        }];
+        asm.push(ModelEvent::Done {
+            reason: DoneReason::Stop,
+            usage: None,
+            replay,
+        });
+
+        let reply = asm.finish().unwrap();
+        assert_eq!(reply.reasoning.len(), 2);
+        assert_eq!(reply.reasoning[0].as_text(), Some("先想"));
+        assert_eq!(reply.reasoning[1].kind, "responses.item");
+    }
 }
