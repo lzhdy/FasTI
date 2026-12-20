@@ -717,6 +717,9 @@ mod tests {
         running.version = 7;
         running.restarts = 2;
         running.checkpoint = Some(serde_json::json!({"phase": "generate", "attempt": 1}));
+        running.wake = Some(crate::scheduler::WakeReason::Tasks {
+            ended: vec!["wait".into()],
+        });
         expected.push(running);
 
         {
@@ -778,6 +781,12 @@ mod tests {
             .unwrap();
         assert_eq!(recover.status, TaskStatus::Pending);
         assert_eq!(recover.restarts, 3);
+        assert_eq!(
+            recover.wake,
+            Some(crate::scheduler::WakeReason::Tasks {
+                ended: vec!["wait".into()]
+            })
+        );
 
         cleanup(&path);
     }

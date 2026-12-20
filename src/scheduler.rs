@@ -161,6 +161,15 @@ pub enum WaitMode {
     FailFast,
 }
 
+/// 本次运行从持久等待中恢复的原因。当前只实现 pi 的 `tasks` 子集：`All` / `FailFast`
+/// 包含登记的全部依赖，`Any` 只包含认领时已经离开 live 的依赖。该信息随 Running /
+/// Pending 记录保留，任务提交不同 checkpoint、再次 park 或终结时清除。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum WakeReason {
+    Tasks { ended: Vec<String> },
+}
+
 /// 当前注册版本不能接管任务的原因。对齐 pi `BlockedReason` 的 `missing_task` /
 /// `task_too_old` / `migration_failed`（`scheduler.ts:102,2200-2207`）；本仓尚未实现
 /// 输入 / checkpoint 迁移，因此“定义更新但记录更旧”先明确报 `MigrationUnavailable`，
@@ -200,6 +209,10 @@ pub struct TaskRecord {
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
     pub wait_mode: WaitMode,
+    /// 最近一次从 Waiting 被认领时的唤醒原因；Pending 恢复与 Running 重执行期间保留。
+    /// 旧记录缺字段时按 `None` 反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakeReason>,
     /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行：绕过普通睡眠与 `waiting_on`
     /// 依赖，但必须等其普通前台后代均离开 live，以实现自底向上的取消收尾。
     /// 对齐 pi `TaskRecord.abortRequested` 与 `#waitingOn` 的 abort 分支。
@@ -237,6 +250,7 @@ impl TaskRecord {
             outcome: None,
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
+            wake: None,
             abort_requested: false,
             abort_reason: None,
             checkpoint: None,
@@ -582,6 +596,7 @@ impl TaskTable {
         record.until = until;
         record.outcome = None;
         record.waiting_on.clear();
+        record.wake = None;
         if was_running {
             // Running -> Sleeping 本身就是一次新的持久状态提交，即使 checkpoint 没变。
             record.restarts = 0;
@@ -593,16 +608,40 @@ impl TaskTable {
     /// 把任务移出睡眠索引并置为给定状态；`until`、outcome 与等待依赖一并清空。
     /// 未知 id，或任务已处于 Completing / Terminal 时返回 `false`。
     fn leave_sleeping(&mut self, id: &str, status: TaskStatus) -> bool {
-        let Some(record) = self.tasks.get_mut(id) else {
+        let Some(previous) = self.tasks.get(id) else {
             return false;
         };
-        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+        if matches!(
+            previous.status,
+            TaskStatus::Completing | TaskStatus::Terminal
+        ) {
             return false;
         }
+        let previous_status = previous.status;
+        let tasks_wake = (previous_status == TaskStatus::Waiting && !previous.abort_requested)
+            .then(|| {
+                let ended = previous
+                    .waiting_on
+                    .iter()
+                    .filter(|dependency| {
+                        previous.wait_mode != WaitMode::Any || !self.dependency_is_live(dependency)
+                    })
+                    .cloned()
+                    .collect();
+                WakeReason::Tasks { ended }
+            });
+
+        let record = self.tasks.get_mut(id).expect("前面已确认任务存在");
         record.status = status;
         record.until = None;
         record.outcome = None;
         record.waiting_on.clear();
+        match previous_status {
+            TaskStatus::Waiting => record.wake = tasks_wake,
+            TaskStatus::Sleeping => record.wake = None,
+            // Pending 保留上次 wake，供启动恢复后重跑；Running 的重复认领也不清空。
+            _ => {}
+        }
         self.sleeping.remove(id);
         true
     }
@@ -634,6 +673,7 @@ impl TaskTable {
         record.checkpoint = Some(checkpoint);
         if changed {
             record.restarts = 0;
+            record.wake = None;
         }
         true
     }
@@ -711,6 +751,7 @@ impl TaskTable {
         record.outcome = None;
         record.waiting_on = on;
         record.wait_mode = mode;
+        record.wake = None;
         if was_running {
             // 与 Sleep 相同，Running -> Waiting 是新的调度状态，属于持久进展。
             record.restarts = 0;
@@ -755,6 +796,7 @@ impl TaskTable {
         record.checkpoint = None;
         record.until = None;
         record.waiting_on.clear();
+        record.wake = None;
         self.sleeping.remove(id);
         true
     }
@@ -793,6 +835,7 @@ impl TaskTable {
                 record.checkpoint = None;
                 record.until = None;
                 record.waiting_on.clear();
+                record.wake = None;
                 self.sleeping.remove(&id);
                 finalized.push(id);
                 changed = true;
@@ -2197,10 +2240,14 @@ mod tests {
         table.add_pending("task");
         assert!(table.reserve_next(0).is_some());
         table.get_mut("task").unwrap().restarts = 2;
+        table.get_mut("task").unwrap().wake = Some(WakeReason::Tasks {
+            ended: vec!["dep".to_string()],
+        });
 
         let checkpoint = json!({"phase": "request", "attempt": 1});
         assert!(table.commit_checkpoint("task", checkpoint.clone()));
         assert_eq!(table.get("task").unwrap().restarts, 0);
+        assert_eq!(table.get("task").unwrap().wake, None);
         assert_eq!(
             table.get("task").unwrap().checkpoint,
             Some(checkpoint.clone())
@@ -2228,6 +2275,9 @@ mod tests {
         assert!(table.mark_running("task"));
         assert!(table.commit_checkpoint("task", checkpoint.clone()));
         table.get_mut("task").unwrap().restarts = 2;
+        table.get_mut("task").unwrap().wake = Some(WakeReason::Tasks {
+            ended: vec!["dep".to_string()],
+        });
 
         assert!(table.commit_checkpoint("task", checkpoint.clone()));
         assert_eq!(
@@ -2235,6 +2285,7 @@ mod tests {
             2,
             "重复提交同一检查点不算新进展"
         );
+        assert!(table.get("task").unwrap().wake.is_some());
         assert!(!table.commit_checkpoint("task", json!({"attempt": 1})));
         assert!(!table.commit_checkpoint("task", json!({"phase": 1})));
         assert_eq!(

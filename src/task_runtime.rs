@@ -167,7 +167,7 @@ pub async fn drain_ready<E: TaskExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{TaskStatus, DEFAULT_RESTART_LIMIT};
+    use crate::scheduler::{TaskStatus, WakeReason, DEFAULT_RESTART_LIMIT};
     use crate::store::{MemoryStore, Snapshot, StoreTx};
     use serde_json::json;
 
@@ -247,8 +247,10 @@ mod tests {
 
     struct WaitOnceExecutor {
         on: Vec<String>,
+        mode: WaitMode,
         checkpoint: Value,
         resumed_with: Vec<Option<Value>>,
+        wakes: Vec<Option<WakeReason>>,
     }
 
     impl TaskExecutor for WaitOnceExecutor {
@@ -258,10 +260,11 @@ mod tests {
             _progress: &mut TaskProgress<'_>,
         ) -> TaskExecution {
             self.resumed_with.push(task.checkpoint);
+            self.wakes.push(task.wake);
             if self.resumed_with.len() == 1 {
                 TaskExecution::Wait {
                     on: self.on.clone(),
-                    mode: WaitMode::All,
+                    mode: self.mode,
                     checkpoint: self.checkpoint.clone(),
                 }
             } else {
@@ -672,8 +675,10 @@ mod tests {
         let checkpoint = json!({"phase": "join", "attempt": 2});
         let mut executor = WaitOnceExecutor {
             on: vec!["dep".to_string()],
+            mode: WaitMode::All,
             checkpoint: checkpoint.clone(),
             resumed_with: Vec::new(),
+            wakes: Vec::new(),
         };
 
         let waited = drain_ready(&mut tasks, &mut store, &mut executor, 0)
@@ -731,10 +736,92 @@ mod tests {
             }
         );
         assert_eq!(executor.resumed_with, vec![None, Some(checkpoint)]);
+        assert_eq!(
+            executor.wakes,
+            vec![
+                None,
+                Some(WakeReason::Tasks {
+                    ended: vec!["dep".to_string()]
+                })
+            ]
+        );
         let ended = recovered.get("waiter").expect("ended waiter");
         assert_eq!(ended.status, TaskStatus::Terminal);
         assert!(ended.waiting_on.is_empty());
         assert_eq!(ended.checkpoint, None);
+    }
+
+    #[tokio::test]
+    async fn any_wait_wake_lists_only_ended_dependencies_and_survives_reopen() {
+        let mut store = MemoryStore::new();
+        let mut tasks = open_table(&mut store);
+        add_job(&mut tasks, &mut store, "a");
+        add_job(&mut tasks, &mut store, "b");
+        add_job(&mut tasks, &mut store, "waiter");
+        tasks
+            .transact(&mut store, |table| {
+                table.mark_sleeping("a", Some(1_000));
+                table.mark_sleeping("b", Some(1_000));
+            })
+            .expect("persist dependencies");
+        let mut executor = WaitOnceExecutor {
+            on: vec!["a".to_string(), "b".to_string()],
+            mode: WaitMode::Any,
+            checkpoint: json!({"phase": "any-join"}),
+            resumed_with: Vec::new(),
+            wakes: Vec::new(),
+        };
+
+        let waited = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            .await
+            .expect("register any wait");
+        assert_eq!(waited.waits, 1);
+        tasks
+            .transact(&mut store, |table| {
+                table.complete(
+                    "a",
+                    TaskOutcome::Completed {
+                        result: json!({"first": true}),
+                    },
+                )
+            })
+            .expect("finish only a");
+        let claimed = tasks
+            .transact(&mut store, |table| table.reserve_next(0))
+            .expect("persist wake claim")
+            .expect("any waiter is ready");
+        let ended = vec!["a".to_string()];
+        assert_eq!(claimed.status, TaskStatus::Running);
+        assert_eq!(
+            claimed.wake,
+            Some(WakeReason::Tasks {
+                ended: ended.clone()
+            })
+        );
+
+        drop(tasks);
+        let mut recovered = open_table(&mut store);
+        let replayed = recovered.get("waiter").expect("recovered waiter");
+        assert_eq!(replayed.status, TaskStatus::Pending);
+        assert_eq!(replayed.restarts, 1);
+        assert_eq!(
+            replayed.wake,
+            Some(WakeReason::Tasks {
+                ended: ended.clone()
+            })
+        );
+
+        let report = drain_ready(&mut recovered, &mut store, &mut executor, 0)
+            .await
+            .expect("resume with wake");
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(
+            executor.wakes,
+            vec![None, Some(WakeReason::Tasks { ended })]
+        );
+        assert_eq!(recovered.get("b").expect("b").status, TaskStatus::Sleeping);
+        assert_eq!(recovered.get("waiter").expect("waiter").wake, None);
     }
 
     #[tokio::test]
