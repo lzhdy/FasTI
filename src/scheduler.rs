@@ -466,7 +466,7 @@ impl TaskTable {
     }
 
     /// Wait 回执额外把等待图决策遍历到的记录旧值（包括“本地和持久都不存在”）
-    /// 纳入同一 CAS 读集。直接依赖与已加载的传递 waiting_on 边都由调用方提供。
+    /// 纳入同一 CAS 读集。直接/传递 waiting_on 与已发现的 owned children 由调用方提供。
     pub fn transact_wait_for_attempt<R>(
         &mut self,
         store: &mut impl DurableStore,
@@ -1221,8 +1221,8 @@ impl TaskTable {
 
     /// 遍历 ordinary owned live work。遇到后台任务不回报、也不进入其子树；终态中间 owner
     /// 本身不回报，但仍继续向下。visitor 返回 false 时立即停止。用 visited 防止异常 owner
-    /// 环死循环；当前只遍历已完整加载的内存任务表。对齐 pi `#walkDown` / `#ownedLive`
-    /// （`scheduler.ts:1668-1695,1733-1749`）。
+    /// 环死循环；只遍历当前内存表，runtime 的 Wait 回执会先窄导入持久可见的候选 children。
+    /// 对齐 pi `#walkDown` / `#ownedLive`（`scheduler.ts:1668-1695,1733-1749`）。
     fn walk_owned_live(&self, owner: &str, mut visit: impl FnMut(&TaskRecord) -> bool) {
         let mut pending = vec![owner.to_string()];
         let mut visited = HashSet::new();

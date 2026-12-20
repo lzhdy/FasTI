@@ -951,36 +951,97 @@ fn prepare_wait_graph<S: DurableStore>(
     store: &mut S,
     on: &[String],
 ) -> Result<Vec<String>, StoreError> {
+    // 当前没有 pi 的 owned index；每次 Wait 用一次持久快照补反向 owner 候选。
+    // 已知记录不在这里整体覆盖，它们由 CAS 比较旧值并在冲突后窄重载。
+    let persisted = store
+        .task_records()?
+        .into_iter()
+        .map(|record| (record.id.clone(), record))
+        .collect::<HashMap<_, _>>();
+    let mut local_children = HashMap::<String, Vec<String>>::new();
+    for record in tasks.records() {
+        if let Some(owner) = &record.owner {
+            local_children
+                .entry(owner.clone())
+                .or_default()
+                .push(record.id.clone());
+        }
+    }
+    let mut persisted_children = HashMap::<String, Vec<String>>::new();
+    for record in persisted.values() {
+        if let Some(owner) = &record.owner {
+            persisted_children
+                .entry(owner.clone())
+                .or_default()
+                .push(record.id.clone());
+        }
+    }
+
     let mut pending = on.to_vec();
     let mut visited = HashSet::new();
+    let mut owner_walked = HashSet::new();
     let mut read_ids = Vec::new();
-    let mut persisted = None;
+    let mut read_set = HashSet::new();
     while let Some(id) = pending.pop() {
         if !visited.insert(id.clone()) {
             continue;
         }
-        read_ids.push(id.clone());
+        if read_set.insert(id.clone()) {
+            read_ids.push(id.clone());
+        }
         if tasks.get(&id).is_none() {
-            if persisted.is_none() {
-                // 只在图真正遇到未知 id 时读取一次持久快照；已知记录仍不被全量覆盖。
-                persisted = Some(
-                    store
-                        .task_records()?
-                        .into_iter()
-                        .map(|record| (record.id.clone(), record))
-                        .collect::<HashMap<_, _>>(),
-                );
-            }
-            if let Some(record) = persisted.as_ref().and_then(|records| records.get(&id)) {
+            if let Some(record) = persisted.get(&id) {
                 tasks.import_record(record.clone());
             }
         }
         let Some(record) = tasks.get(&id) else {
             continue;
         };
+        if record.status == TaskStatus::Terminal {
+            continue;
+        }
         // 与 wait_cycle 一致：只有非 abort 的 Waiting 记录沿普通显式依赖边前进。
         if record.status == TaskStatus::Waiting && !record.abort_requested {
             pending.extend(record.waiting_on.iter().cloned());
+        }
+
+        // 对应 pi #walkDown：后台 child 不进入；终态中间 owner 可继续向下，
+        // 但只有 live child 自身加入 wait-for 节点队列。
+        let mut owner_pending = vec![id.clone()];
+        while let Some(owner) = owner_pending.pop() {
+            if !owner_walked.insert(owner.clone()) {
+                continue;
+            }
+            let mut child_ids = local_children
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .chain(persisted_children.get(&owner).into_iter().flatten())
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            child_ids.sort_unstable();
+            for child_id in child_ids {
+                if tasks.get(&child_id).is_none() {
+                    if let Some(record) = persisted.get(&child_id) {
+                        tasks.import_record(record.clone());
+                    }
+                }
+                let Some(child) = tasks.get(&child_id) else {
+                    continue;
+                };
+                if child.background {
+                    continue;
+                }
+                if read_set.insert(child_id.clone()) {
+                    read_ids.push(child_id.clone());
+                }
+                owner_pending.push(child_id.clone());
+                if child.status != TaskStatus::Terminal {
+                    pending.push(child_id);
+                }
+            }
         }
     }
     Ok(read_ids)
@@ -2385,6 +2446,173 @@ mod tests {
 
         drop(first);
         drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_imports_external_owned_child_and_rejects_cycle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-owned-child-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("wait-kind", 1).unwrap();
+        first.create_pending("a", "wait-kind").unwrap();
+        first.create_pending("b", "external-kind").unwrap();
+        let old_checkpoint = json!({"phase": "old-checkpoint"});
+        first
+            .transact_checked(|table| {
+                table.get_mut("a").unwrap().checkpoint = Some(old_checkpoint.clone());
+            })
+            .unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second
+            .transact_checked(|table| {
+                table.add_pending_kind("c", "external-kind", Some("b"), false);
+                assert!(table.mark_running("c"));
+                assert!(table.commit_wait(
+                    "c",
+                    json!({"phase": "c-wait"}),
+                    vec!["a".to_string()],
+                    WaitMode::All,
+                ));
+            })
+            .unwrap();
+
+        let mut executor = WaitOnceExecutor {
+            on: vec!["b".to_string()],
+            mode: WaitMode::All,
+            checkpoint: json!({"phase": "new-wait"}),
+            resumed_with: Vec::new(),
+            wakes: Vec::new(),
+        };
+        let error = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("B 的 owned child C 已在等待 A，A -> B -> C -> A 必须被拒绝");
+        assert!(error.to_string().contains("依赖图"), "{error}");
+        assert_eq!(executor.resumed_with.len(), 1);
+        let a = first.task("a").unwrap().unwrap();
+        assert_eq!(a.status, TaskStatus::Running);
+        assert_eq!(a.checkpoint, Some(old_checkpoint));
+        assert!(a.waiting_on.is_empty());
+        let c = first.task("c").unwrap().unwrap();
+        assert_eq!(c.owner.as_deref(), Some("b"));
+        assert_eq!(c.waiting_on, vec!["a"]);
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted_a = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "a")
+            .unwrap();
+        assert_eq!(persisted_a.status, TaskStatus::Running);
+        assert!(persisted_a.waiting_on.is_empty());
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_cas_reloads_owned_child_before_cycle_retry() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-owned-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let old_checkpoint = json!({"phase": "old-checkpoint"});
+        {
+            let mut store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut table = TaskTable::open(&mut store).unwrap();
+            table
+                .transact(&mut store, |table| {
+                    table.add_pending_kind("a", "wait-kind", None, true);
+                    table.add_pending_kind("b", "external-kind", None, true);
+                    table.add_pending_kind("c", "external-kind", Some("b"), false);
+                    table.get_mut("a").unwrap().checkpoint = Some(old_checkpoint.clone());
+                    assert!(table.mark_running("c"));
+                })
+                .unwrap();
+        }
+
+        let first_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let first_table = TaskTable::from_records(first_store.replay().tasks).unwrap();
+        let first = SharedTaskRuntime::new(first_table, first_store);
+        first.register_task("wait-kind", 1).unwrap();
+        let second_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let second_table = TaskTable::from_records(second_store.replay().tasks).unwrap();
+        let second = SharedTaskRuntime::new(second_table, second_store);
+
+        struct ChangeOwnedChildThenWait {
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            calls: usize,
+        }
+
+        impl TaskExecutor for ChangeOwnedChildThenWait {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.external
+                        .transact_checked(|table| {
+                            assert!(table.commit_wait(
+                                "c",
+                                json!({"phase": "c-wait"}),
+                                vec!["a".to_string()],
+                                WaitMode::All,
+                            ));
+                        })
+                        .unwrap();
+                }
+                TaskExecution::Wait {
+                    on: vec!["b".to_string()],
+                    mode: WaitMode::All,
+                    checkpoint: json!({"phase": "new-wait"}),
+                }
+            }
+        }
+
+        let mut executor = ChangeOwnedChildThenWait {
+            external: second,
+            calls: 0,
+        };
+        let error = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("owned child C 的新等待边必须触发 CAS，重载后拒绝成环");
+        assert!(error.to_string().contains("依赖图"), "{error}");
+        assert_eq!(executor.calls, 1);
+        let a = first.task("a").unwrap().unwrap();
+        assert_eq!(a.status, TaskStatus::Running);
+        assert_eq!(a.checkpoint, Some(old_checkpoint));
+        assert!(a.waiting_on.is_empty());
+        assert_eq!(
+            first.task("c").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+
+        drop(first);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
