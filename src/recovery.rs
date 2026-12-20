@@ -463,6 +463,59 @@ mod tests {
     }
 
     #[test]
+    fn non_retryable_hard_class_gives_up() {
+        let mut policy = BoundedRetry::default();
+        let error = ModelError::new(ErrorCode::Quota, "套餐 / 额度耗尽");
+        assert_eq!(policy.recover(&error, 0), RecoveryAction::GiveUp);
+    }
+
+    #[test]
+    fn aborted_gives_up_even_when_override_allows() {
+        let mut policy = BoundedRetry::default();
+        let error =
+            ModelError::new(ErrorCode::Aborted, "调用已取消").with_retry_override(Some(true));
+        assert_eq!(policy.recover(&error, 0), RecoveryAction::GiveUp);
+    }
+
+    #[test]
+    fn retry_after_beyond_max_delay_gives_up_at_boundary() {
+        let mut policy = BoundedRetry::new(RetryConfig {
+            base_delay_ms: 500,
+            max_delay_ms: 10_000,
+            jitter_ratio: 0.0,
+            ..RetryConfig::default()
+        });
+        let over = ModelError::new(ErrorCode::RateLimit, "429").with_retry_after(10_001);
+        assert_eq!(policy.recover(&over, 0), RecoveryAction::GiveUp);
+
+        let at_limit = ModelError::new(ErrorCode::RateLimit, "429").with_retry_after(10_000);
+        assert_eq!(
+            policy.recover(&at_limit, 0),
+            RecoveryAction::Retry {
+                attempt: 1,
+                delay_ms: 10_000,
+            }
+        );
+    }
+
+    #[test]
+    fn first_exponential_backoff_uses_base_delay_without_retry_after() {
+        let mut policy = BoundedRetry::new(RetryConfig {
+            base_delay_ms: 500,
+            jitter_ratio: 0.0,
+            ..RetryConfig::default()
+        });
+        let error = ModelError::new(ErrorCode::Server, "503");
+        assert_eq!(
+            policy.recover(&error, 0),
+            RecoveryAction::Retry {
+                attempt: 1,
+                delay_ms: 500,
+            }
+        );
+    }
+
+    #[test]
     fn usage_overflow_uses_pi_strict_and_99_percent_thresholds() {
         let normal = reply(Stop::Completed);
         let exactly_full = usage(90, 4, Some(10));
