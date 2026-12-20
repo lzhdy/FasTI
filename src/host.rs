@@ -1042,14 +1042,22 @@ impl<S: DurableStore + 'static> Host<S> {
                 let mut discovery_error = false;
                 tokio::select! {
                     _ = driver_wake.notified() => {}
-                    _ = timer => {}
+                    _ = timer => {
+                        if !agent_has_unsettled_input(&agent) {
+                            create_agent_task = false;
+                        }
+                    }
                     _ = async {
                         if let Some(wake) = requeue_wake.as_ref() {
                             wake.notified().await;
                         } else {
                             std::future::pending::<()>().await;
                         }
-                    } => {}
+                    } => {
+                        if !agent_has_unsettled_input(&agent) {
+                            create_agent_task = false;
+                        }
+                    }
                     _ = async {
                         if let Some(interval) = discovery.as_mut() {
                             interval.tick().await;
@@ -1261,6 +1269,11 @@ fn host_agent_task_finished_normally(record: &TaskRecord) -> bool {
             Some(TaskOutcome::Completed { result })
                 if matches!(result.get("end").and_then(|value| value.as_str()), Some("completed" | "max_tokens"))
         )
+}
+
+/// 是否仍有排队或崩溃恢复中的提交；已 Settled 的历史输入不算待处理工作。
+fn agent_has_unsettled_input(agent: &Agent) -> bool {
+    !agent.inbox_projection().unsettled().is_empty()
 }
 
 /// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。

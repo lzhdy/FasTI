@@ -1852,6 +1852,10 @@ async fn task_host_timer_wakes_due_sleep_without_http_submission() {
             }
             assert!(due_terminal, "到期 Sleep 应由 Host 定时器自动认领并终结");
             assert_eq!(calls.get(), 0, "空收件箱不应触发模型请求");
+            assert!(
+                tasks.task("host-agent-drain-1").unwrap().is_none(),
+                "外部 Sleep 到期只应执行已有任务，不得再合成空 agent drain"
+            );
         })
         .await;
 }
@@ -1954,7 +1958,8 @@ async fn failed_task_does_not_auto_retry_follow_up_left_in_turn_queue() {
             }
             assert!(failed, "脚本模型失败应让首个 task 终结");
 
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // 至少跨过一次 quiet discovery：后台轮询也不得把 Failed 自动变成重试。
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
             assert_eq!(calls.get(), 1, "Failed 不得因遗留 follow-up 自动重试");
             assert!(
                 tasks.task("host-agent-drain-1").unwrap().is_none(),
