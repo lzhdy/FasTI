@@ -3288,8 +3288,8 @@ fn webp_frame_matches_canvas(bytes: &[u8]) -> bool {
 }
 
 /// `ALPH` 副 chunk 只在 `VP8X` alpha 标志（bit 4）置位时出现，不能与 `VP8L` 位流共存；
-/// alpha 标志置位后必须先见到 `ALPH`，再出现 `VP8 ` 才合法。遍历越界、长度溢出或前缀不足时保守放行，
-/// 动画 `ANMF` 路径不在本闸范围。
+/// alpha 标志置位后必须先见到 `ALPH`，再出现 `VP8 ` 才合法；`ALPH` 不能为空且压缩方法只取 0/1。
+/// 遍历越界、长度溢出或前缀不足时保守放行，动画 `ANMF` 路径不在本闸范围。
 fn webp_alpha_chunk_valid(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return true;
@@ -3306,6 +3306,17 @@ fn webp_alpha_chunk_valid(bytes: &[u8]) -> bool {
         if fourcc == b"ALPH" {
             if !alpha_flagged {
                 return false;
+            }
+            // ALPH 首字节为 Rsv/P/F/C 标志位，Go 先 ReadFull 该字节，空 chunk 即畸形；
+            // Compression(C，低 2 位) 只允许 0(无压缩)/1(lossless)，其余按 Go readAlpha 默认分支拒绝。
+            // P(预处理) 为提示位、F(过滤) 四种取值全接受，Rsv 读者须忽略，均不拒绝。
+            if size == 0 {
+                return false;
+            }
+            if let Some(&flag) = bytes.get(offset + 8) {
+                if (flag & 0x03) > 1 {
+                    return false;
+                }
             }
             seen_alph = true;
         } else if (fourcc == b"VP8L" && seen_alph)
@@ -9065,6 +9076,51 @@ mod tests {
         let alph_plain_b64 = base64::engine::general_purpose::STANDARD.encode(&alph_plain_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             alph_plain_b64,
+            "image/webp"
+        )]));
+        // VP8X alpha 置位但 ALPH chunk 长度为 0：缺首字节标志，拒绝。
+        let mut alph_empty_webp = small_vp8x_webp.clone();
+        alph_empty_webp[20] = 0x10;
+        alph_empty_webp.extend_from_slice(b"ALPH");
+        alph_empty_webp.extend_from_slice(&0u32.to_le_bytes());
+        alph_empty_webp.extend_from_slice(b"VP8 ");
+        alph_empty_webp.extend_from_slice(&10u32.to_le_bytes());
+        alph_empty_webp.resize(alph_empty_webp.len() + 10, 0);
+        let alph_empty_payload = alph_empty_webp.len() - 10;
+        alph_empty_webp[alph_empty_payload + 3..alph_empty_payload + 6]
+            .copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        alph_empty_webp[alph_empty_payload + 6..alph_empty_payload + 8]
+            .copy_from_slice(&1u16.to_le_bytes());
+        alph_empty_webp[alph_empty_payload + 8..alph_empty_payload + 10]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let alph_empty_b64 = base64::engine::general_purpose::STANDARD.encode(&alph_empty_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            alph_empty_b64,
+            "image/webp"
+        )]));
+        // ALPH 首字节压缩方法(C)为 3：Go 只接受 0/1，拒绝。
+        let mut alph_bad_compression_webp = small_vp8x_webp.clone();
+        alph_bad_compression_webp[20] = 0x10;
+        alph_bad_compression_webp.extend_from_slice(b"ALPH");
+        alph_bad_compression_webp.extend_from_slice(&2u32.to_le_bytes());
+        alph_bad_compression_webp.extend_from_slice(&[0x03u8, 0x00]);
+        alph_bad_compression_webp.extend_from_slice(b"VP8 ");
+        alph_bad_compression_webp.extend_from_slice(&10u32.to_le_bytes());
+        alph_bad_compression_webp.resize(alph_bad_compression_webp.len() + 10, 0);
+        let alph_bad_compression_payload = alph_bad_compression_webp.len() - 10;
+        alph_bad_compression_webp
+            [alph_bad_compression_payload + 3..alph_bad_compression_payload + 6]
+            .copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        alph_bad_compression_webp
+            [alph_bad_compression_payload + 6..alph_bad_compression_payload + 8]
+            .copy_from_slice(&1u16.to_le_bytes());
+        alph_bad_compression_webp
+            [alph_bad_compression_payload + 8..alph_bad_compression_payload + 10]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let alph_bad_compression_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&alph_bad_compression_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            alph_bad_compression_b64,
             "image/webp"
         )]));
         let mut understated_vp8x_webp = small_vp8x_webp.clone();
