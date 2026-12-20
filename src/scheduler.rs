@@ -253,6 +253,10 @@ pub struct TaskRecord {
     /// 是否为后台任务。后台任务自身不参与祖先取消级联，也会阻断取消向其后代传播，
     /// 对齐 pi `TaskRecordBase.background` 与 `#cancellingOwner` 的 background 边界。
     pub background: bool,
+    /// 创建者只在内存中等待、不能在新 Harness 重启后继续的任务。重开时仍 live 的该类
+    /// 任务获得 `abort_reason=Restart`，再按 owner 图级联；不可变，旧记录缺省 false。
+    #[serde(default)]
+    pub abandon_on_restart: bool,
     /// 普通前台 child 的创建代次。Wait 决策已读取 owner 记录，因此新 child 即使尚未
     /// 被逐 id 读集发现，也会通过 owner 的旧值 CAS 暴露。它是 pi `ownedKey` 集合的
     /// 粗粒度替代，不是 child 列表本身；旧记录缺省为 0，import/replay 不递增。
@@ -286,6 +290,7 @@ impl TaskRecord {
             checkpoint: None,
             owner: None,
             background: false,
+            abandon_on_restart: false,
             owned_child_version: 0,
         }
     }
@@ -526,9 +531,11 @@ impl TaskTable {
 
     /// 从持久存储打开调度表，并在一个事务里恢复上次进程留下的图状态。
     /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting
-    /// 本身不被改写；随后执行与 pi reconcile 对应的 owner abort 下传、FailFast 取消和
-    /// Completing 终态化。到上限仍等下一次 reserve 终结，普通 abort 标记和 checkpoint 保留。
-    /// 尚未实现 pi 的 withdrawn queued inputs、未知依赖补边与 extension cleanup 回调。
+    /// 本身不被改写；`abandon_on_restart` 的 live 任务先获得 Restart abort 标记。随后执行
+    /// 与 pi reconcile 对应的 owner abort 下传、FailFast 取消和 Completing 终态化。
+    /// 到上限仍等下一次 reserve 终结，普通 abort 标记和 checkpoint 保留。
+    /// 尚未实现 pi 的 withdrawn queued inputs、未知依赖补边、parked tool owner 的
+    /// keepsAbandoned 例外与 extension cleanup 回调。
     ///
     /// 当前假设单个可写宿主；`replay` 与恢复 commit 之间没有跨进程锁。
     pub fn open(store: &mut impl DurableStore) -> Result<Self, StoreError> {
@@ -536,6 +543,7 @@ impl TaskTable {
         let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
         table.transact(store, |draft| {
             draft.recover_running();
+            draft.recover_abandoned();
             draft.reconcile();
         })?;
         Ok(table)
@@ -1362,6 +1370,33 @@ impl TaskTable {
         ids
     }
 
+    /// 新 Harness 打开后，给创建者已不在、声明 `abandon_on_restart` 的 live 任务补
+    /// Restart 标记；已有普通 abort 不降级，已有 Restart 保持幂等。随后立即向普通前台
+    /// 后代级联。Terminal 不改。出处：pi `open` 收集该集合（`scheduler.ts:497-520`），
+    /// 首轮 reserve 调 `withAbortMark(record, "restart")`（`:1995-2008,3225-3228`）。
+    /// 当前没有 parked tool owner，因此未实现 `keepsAbandoned` 的保留例外。
+    pub fn recover_abandoned(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, record)| {
+                record.abandon_on_restart && record.status != TaskStatus::Terminal
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        for id in &ids {
+            if let Some(record) = self.tasks.get_mut(id) {
+                if !record.abort_requested {
+                    record.abort_requested = true;
+                    record.abort_reason = Some(AbortReason::Restart);
+                }
+            }
+        }
+        self.cascade_abort_marks();
+        ids
+    }
+
     /// 只恢复仍由当前 `attempt` 持有的 Running 记录，供本进程回执冲突耗尽后重新排队。
     /// 不扫描其他任务，避免把其他活跃写者的 Running 误当成进程切断；CAS 与 attempt
     /// guard 仍由调用方的 `transact_for_attempt` 在存储事务内复核。
@@ -1911,9 +1946,11 @@ mod tests {
         let object = value.as_object_mut().unwrap();
         object.remove("owned_child_version");
         object.remove("creation_schedule");
+        object.remove("abandon_on_restart");
         let record: TaskRecord = serde_json::from_value(value).unwrap();
         assert_eq!(record.owned_child_version, 0);
         assert_eq!(record.creation_schedule, None);
+        assert!(!record.abandon_on_restart);
     }
 
     #[test]

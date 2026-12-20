@@ -742,6 +742,57 @@ async fn sqlite_task_host_input_source_and_audience_reach_submission() {
 }
 
 #[tokio::test]
+async fn sqlite_task_host_abandon_on_restart_create_replay_conflict() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let until = {
+                use fasthi_loop::scheduler::Clock;
+                fasthi_loop::scheduler::SystemClock.now_ms() + 60_000
+            };
+            let body = format!(
+                r#"{{"id":"abandon-http","kind":"fasthi.agent-drain","until_ms":{until},"abandon_on_restart":true}}"#
+            );
+            let (status, response) = post_json(port, "/v1/tasks", &body).await;
+            assert_eq!(status, 202, "body={response}");
+            let record: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(record["abandon_on_restart"], true, "{record}");
+            assert!(tasks.task("abandon-http").unwrap().unwrap().abandon_on_restart);
+
+            let (status, replay) = post_json(port, "/v1/tasks", &body).await;
+            assert_eq!(status, 200, "相同创建约束应幂等：{replay}");
+            let omitted = body.replace(",\"abandon_on_restart\":true", "");
+            let (status, replay) = post_json(port, "/v1/tasks", &omitted).await;
+            assert_eq!(status, 200, "省略显式约束的旧调用方仍应兼容：{replay}");
+
+            let changed = body.replace(
+                "\"abandon_on_restart\":true",
+                "\"abandon_on_restart\":false",
+            );
+            let (status, conflict) = post_json(port, "/v1/tasks", &changed).await;
+            assert_eq!(status, 409, "不同 abandon_on_restart 不得静默复用：{conflict}");
+            assert_eq!(
+                conflict,
+                r#"{"error":"task_abandon_on_restart_conflict"}"#
+            );
+            assert_eq!(calls.get(), 0, "未到期任务不应调用模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sqlite_task_host_image_input_reaches_submission() {
     LocalSet::new()
         .run_until(async {

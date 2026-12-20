@@ -1338,6 +1338,9 @@ struct CreateTaskBody {
     /// 是否退出普通 owner idle / abort 传播；省略沿用根后台、owned 前台的默认。
     #[serde(default)]
     background: Option<bool>,
+    /// 创建者是否不能在新 Host 重启后继续等待；省略为 false，同 id 显式异值返回 409。
+    #[serde(default)]
+    abandon_on_restart: Option<bool>,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5258,6 +5261,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 wait_mode,
                 input: parsed.input,
                 background: parsed.background,
+                abandon_on_restart: parsed.abandon_on_restart,
             });
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
@@ -5332,6 +5336,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         409,
                         "Conflict",
                         &error_json("task_background_conflict"),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::AbandonOnRestartConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_abandon_on_restart_conflict"),
                     )
                     .await;
                 }

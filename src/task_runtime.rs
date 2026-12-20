@@ -262,6 +262,9 @@ pub struct CreateTaskRequest {
     /// 仅新建时生效；省略时保留 FastTI 的既有默认：无 owner 根任务为后台，
     /// owned 子任务为前台。显式值在同 id 回放时参与冲突检查。
     pub background: Option<bool>,
+    /// 创建者是否不能在新 Host 重启后继续等待该任务；省略为 false。
+    /// 显式值在同 id 回放时参与冲突检查。
+    pub abandon_on_restart: Option<bool>,
 }
 
 pub(crate) struct CreateTaskCommand {
@@ -288,6 +291,7 @@ pub enum CreateTaskOutcome {
     InputConflict(TaskRecord),
     OwnerConflict(TaskRecord),
     BackgroundConflict(TaskRecord),
+    AbandonOnRestartConflict(TaskRecord),
     CreationScheduleConflict(TaskRecord),
     OwnerRejected {
         owner: String,
@@ -333,6 +337,7 @@ impl TaskCreateHandle {
             wait_mode,
             input: Value::Null,
             background: None,
+            abandon_on_restart: None,
         })
     }
 
@@ -841,6 +846,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             wait_mode,
             input: Value::Null,
             background: None,
+            abandon_on_restart: None,
         })
     }
 
@@ -858,6 +864,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         let wait_mode = request.wait_mode;
         let input = &request.input;
         let background = request.background;
+        let abandon_on_restart = request.abandon_on_restart;
         let creation_schedule = TaskCreationSchedule {
             until_ms,
             waiting_on: waiting_on.clone(),
@@ -893,6 +900,13 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         if let Some(expected_background) = background {
                             if existing.background != expected_background {
                                 return CreateTaskOutcome::BackgroundConflict(existing.clone());
+                            }
+                        }
+                        if let Some(expected_abandon) = abandon_on_restart {
+                            if existing.abandon_on_restart != expected_abandon {
+                                return CreateTaskOutcome::AbandonOnRestartConflict(
+                                    existing.clone(),
+                                );
                             }
                         }
                         if let Some(initial) = existing.creation_schedule.as_ref() {
@@ -946,6 +960,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         let record = table.get_mut(id).expect("刚创建的 Pending task 必须存在");
                         record.input = input.clone();
                         record.creation_schedule = Some(creation_schedule.clone());
+                        record.abandon_on_restart = abandon_on_restart.unwrap_or(false);
                     }
                     if let Some(until_ms) = until_ms {
                         assert!(

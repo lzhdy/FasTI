@@ -674,6 +674,54 @@ mod tests {
     }
 
     #[test]
+    fn open_marks_abandoned_tasks_with_restart_before_any_rerun() {
+        let path = temp_db();
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            let mut root = TaskRecord::pending_with_kind("abandon-root", "job");
+            root.status = TaskStatus::Sleeping;
+            root.until = Some(u64::MAX);
+            let mut child = TaskRecord::pending_with_kind("abandon-child", "job");
+            child.owner = Some(root.id.clone());
+            let keep = TaskRecord::pending_with_kind("keep", "job");
+            let rows = [root, child, keep];
+            store
+                .commit(|tx| {
+                    for record in &rows {
+                        tx.put_task(record.clone())?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            // 模拟由支持 abandonOnRestart 的创建端写入、当前旧版本尚不识别该字段的记录。
+            let mut json: serde_json::Value = serde_json::to_value(&rows[0]).unwrap();
+            json["abandon_on_restart"] = serde_json::Value::Bool(true);
+            store
+                .conn
+                .execute(
+                    "UPDATE tasks SET record_json=?1 WHERE id='abandon-root'",
+                    params![json.to_string()],
+                )
+                .unwrap();
+        }
+
+        let mut store = SqliteStore::open(&path).unwrap();
+        let table = crate::scheduler::TaskTable::open(&mut store).unwrap();
+        let root = table.get("abandon-root").unwrap();
+        assert!(root.abort_requested, "{root:?}");
+        assert_eq!(root.abort_reason, Some(AbortReason::Restart));
+        assert_eq!(root.status, TaskStatus::Sleeping, "标记不应提前执行任务");
+        let child = table.get("abandon-child").unwrap();
+        assert!(child.abort_requested, "restart 应级联到普通前台后代");
+        assert_eq!(child.abort_reason, Some(AbortReason::Restart));
+        assert!(!table.get("keep").unwrap().abort_requested);
+        drop(table);
+        drop(store);
+        cleanup(&path);
+    }
+
+    #[test]
     fn task_records_roundtrip_all_outcomes_and_restart_updates_across_reopen() {
         let path = temp_db();
         let mut expected = Vec::new();
