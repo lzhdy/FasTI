@@ -683,7 +683,8 @@ impl TaskTable {
     }
 
     /// 校验一次等待登记；终端依赖可以存在，但从未写入任务表的 id 不能作为新等待边。
-    /// FailFast 还要求每个依赖都由 waiter 拥有。这里不做完整等待图的成环检测。
+    /// FailFast 还要求每个依赖都由 waiter 拥有。显式等待边不得经现有非 abort Waiting
+    /// 记录回到 waiter；owner 边与未加载记录尚未纳入这次 DFS。
     fn wait_allowed(&self, id: &str, on: &[String], mode: WaitMode) -> bool {
         let Some(record) = self.tasks.get(id) else {
             return false;
@@ -707,7 +708,29 @@ impl TaskTable {
         {
             return false;
         }
-        true
+        !self.explicit_wait_cycle(id, on)
+    }
+
+    /// 只遍历显式 waiting_on 边。abort-marked Waiting 在 pi 中改为只等 owned work，
+    /// 因此不能沿它的普通依赖继续找环； visited 同时容忍旧数据中已经存在的异常环。
+    fn explicit_wait_cycle(&self, waiter: &str, on: &[String]) -> bool {
+        let mut visited = HashSet::new();
+        let mut pending = on.to_vec();
+        while let Some(id) = pending.pop() {
+            if id == waiter {
+                return true;
+            }
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let Some(record) = self.tasks.get(&id) else {
+                continue;
+            };
+            if record.status == TaskStatus::Waiting && !record.abort_requested {
+                pending.extend(record.waiting_on.iter().cloned());
+            }
+        }
+        false
     }
 
     /// 原子地提交 Running checkpoint 并登记等待。任何一项预检失败都在修改记录前返回
@@ -1769,6 +1792,43 @@ mod tests {
         let mut runnable = table.runnable_now(0);
         runnable.sort_unstable();
         assert_eq!(runnable, vec!["empty", "unknown"]);
+    }
+
+    #[test]
+    fn commit_wait_rejects_self_and_explicit_cycles_without_mutation() {
+        let mut table = test_table();
+        table.add_pending("a");
+        table.add_pending("b");
+
+        assert_eq!(table.reserve_next(0).expect("claim a").id, "a");
+        assert!(table.commit_wait("a", json!({"phase": "wait-a"}), ["b"], WaitMode::All));
+        assert_eq!(table.reserve_next(0).expect("claim b").id, "b");
+        let old_checkpoint = json!({"phase": "before-cycle", "attempt": 1});
+        assert!(table.commit_checkpoint("b", old_checkpoint));
+        {
+            let b = table.get_mut("b").expect("b");
+            b.restarts = 3;
+            b.wake = Some(WakeReason::Tasks {
+                ended: vec!["a".to_string()],
+            });
+        }
+        let before_a = table.get("a").expect("a").clone();
+        let before_b = table.get("b").expect("b").clone();
+        let rejected_checkpoint = json!({"phase": "cycle", "attempt": 2});
+
+        assert!(!table.commit_wait("b", rejected_checkpoint.clone(), ["b"], WaitMode::All));
+        assert_eq!(table.get("a"), Some(&before_a));
+        assert_eq!(table.get("b"), Some(&before_b));
+
+        assert!(!table.commit_wait("b", rejected_checkpoint.clone(), ["a"], WaitMode::All));
+        assert_eq!(table.get("a"), Some(&before_a));
+        assert_eq!(table.get("b"), Some(&before_b));
+
+        // abort-marked Waiting 不再沿普通 waiting_on 边等待，因此 a->b 的旧边
+        // 不参与这次 DFS；这与 pi #waitCycle 的 abort 分支一致。
+        table.get_mut("a").expect("a").abort_requested = true;
+        assert!(table.commit_wait("b", rejected_checkpoint, ["a"], WaitMode::All));
+        assert_eq!(table.get("b").expect("b").status, TaskStatus::Waiting);
     }
 
     #[test]
