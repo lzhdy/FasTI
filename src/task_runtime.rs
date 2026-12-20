@@ -14,7 +14,7 @@
 //! mark、再取消活动 invocation，底层信号也可经 [`TaskInvocationCancellation`] 按 task id
 //! 单独发送。可选常驻 HTTP Host 已驱动窄 agent-drain 路径，但对外创建任意任务的入口尚未接入。
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
@@ -317,6 +317,7 @@ pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     query: TaskQueryHandle,
     cancellation: TaskInvocationCancellation,
     abort_requests: TaskAbortHandle,
+    reconcile_pending: Rc<Cell<bool>>,
 }
 
 impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
@@ -327,6 +328,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
             query: self.query.clone(),
             cancellation: self.cancellation.clone(),
             abort_requests: self.abort_requests.clone(),
+            reconcile_pending: Rc::clone(&self.reconcile_pending),
         }
     }
 }
@@ -356,6 +358,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             query,
             cancellation,
             abort_requests: TaskAbortHandle::default(),
+            reconcile_pending: Rc::new(Cell::new(false)),
         }
     }
 
@@ -447,7 +450,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，合并已知
     /// 非终态任务新增的普通 abort，以及外部已经写入的 Terminal 结果。活跃任务的其他
-    /// checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账。
+    /// checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账，失败待办会在
+    /// 后续发现轮次重试。
     /// 返回导入、终态替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -493,12 +497,16 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             (imported, terminal_imported)
         };
         let mut changed = imported + terminal_imported;
+        if terminal_imported > 0 {
+            // 即使后续 abort 合并或 reconcile 失败，也不能丢掉这次终态导入所需的图对账。
+            self.reconcile_pending.set(true);
+        }
         for id in abort_ids {
             if self.abort_external(&id)? {
                 changed += 1;
             }
         }
-        if terminal_imported > 0 {
+        if self.reconcile_pending.get() {
             let result = self.transact_checked(|tasks| tasks.reconcile());
             if let Err(error) = &result {
                 if let Some(conflict_id) = error.conflict_task_id() {
@@ -506,6 +514,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 }
             }
             result?;
+            self.reconcile_pending.set(false);
         }
         Ok(changed)
     }
@@ -2069,6 +2078,92 @@ mod tests {
 
         drop(tasks);
         drop(external_store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_reconcile_conflict_remains_pending_for_next_discovery() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-reconcile-pending-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+                table.add_pending_kind("child", "blocking", Some("root"), false);
+                assert!(table.mark_running("root"));
+                assert!(table.mark_running("child"));
+                assert!(table.complete("root", root_outcome.clone()));
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let records = external_store.task_records().unwrap();
+        let mut external_root = records
+            .iter()
+            .find(|record| record.id == "root")
+            .unwrap()
+            .clone();
+        let mut external_child = records
+            .iter()
+            .find(|record| record.id == "child")
+            .unwrap()
+            .clone();
+        external_root.version = 2;
+        external_child.status = TaskStatus::Terminal;
+        external_child.outcome = Some(TaskOutcome::Completed {
+            result: json!({"child": true}),
+        });
+        external_child.checkpoint = None;
+        external_child.until = None;
+        external_child.waiting_on.clear();
+        external_child.wake = None;
+        external_store
+            .commit(|tx| {
+                tx.put_task(external_root)?;
+                tx.put_task(external_child)
+            })
+            .unwrap();
+
+        let error = tasks.discover_external().unwrap_err();
+        assert_eq!(error.conflict_task_id(), Some("root"));
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Completing);
+        assert_eq!(root.version, 2);
+
+        // child 已在上一轮导入；没有新 Terminal 时，pending 对账仍必须重试。
+        assert_eq!(tasks.discover_external().unwrap(), 0);
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.version, 2);
+        assert_eq!(root.outcome, Some(root_outcome));
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted_root = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "root")
+            .unwrap();
+        assert_eq!(persisted_root.status, TaskStatus::Terminal);
+        assert_eq!(persisted_root.version, 2);
+
+        drop(tasks);
+        drop(external_store);
+        drop(verifier);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
