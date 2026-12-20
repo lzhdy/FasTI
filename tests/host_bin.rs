@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -669,6 +669,153 @@ fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
+}
+
+fn read_task_json(db: &std::path::Path, id: &str) -> Option<serde_json::Value> {
+    use rusqlite::OptionalExtension;
+
+    let connection =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("只读打开任务库");
+    let record: Option<String> = connection
+        .query_row("SELECT record_json FROM tasks WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .expect("读取任务记录");
+    record.map(|json| serde_json::from_str(&json).expect("任务记录应为 JSON"))
+}
+
+fn wait_for_terminal_json(db: &std::path::Path, id: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(record) = read_task_json(db, id) {
+            if record["status"] == "terminal" {
+                return record;
+            }
+            last = Some(record);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等待任务 {id} Terminal 超时，最后记录：{last:?}");
+}
+
+#[test]
+fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fasti-task-host-restart-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let db = dir.join("tasks.sqlite3");
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let until = now + 6_000;
+    {
+        let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+        let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind(
+                    "host-running-recovery",
+                    fasthi_loop::AGENT_DRAIN_KIND,
+                    None,
+                    true,
+                );
+                assert!(table.mark_running("host-running-recovery"));
+                table.add_pending_kind(
+                    "host-sleep-restart",
+                    fasthi_loop::AGENT_DRAIN_KIND,
+                    None,
+                    true,
+                );
+                assert!(table.mark_sleeping("host-sleep-restart", Some(until)));
+            })
+            .unwrap();
+    }
+
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_port = model_listener.local_addr().unwrap().port();
+    model_listener.set_nonblocking(true).unwrap();
+    let stop_model = Arc::new(AtomicBool::new(false));
+    let model_connections = Arc::new(AtomicUsize::new(0));
+    let model_thread = {
+        let stop = stop_model.clone();
+        let connections = model_connections.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if model_listener.accept().is_ok() {
+                    connections.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+
+    let (mut host, _port) = HostProcess::start_with_inner(
+        host_command(),
+        &journal,
+        model_port,
+        &[("FASTI_TASKS_DB", db.to_str().expect("临时路径应为 UTF-8"))],
+        true,
+    );
+
+    let running = wait_for_terminal_json(&db, "host-running-recovery");
+    let startup = wait_for_terminal_json(&db, "host-agent-drain-0");
+    assert!(startup["outcome"].is_object(), "启动排空应有 outcome");
+    assert_eq!(
+        running["restarts"].as_u64(),
+        Some(1),
+        "Running 旧记录应由 TaskTable::open 恢复并计入一次重启：{running}"
+    );
+    let before_due = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        before_due < until,
+        "启动与 Running 恢复应在 Sleep 到期前完成"
+    );
+
+    let sleeping = wait_for_terminal_json(&db, "host-sleep-restart");
+    assert!(sleeping["outcome"].is_object(), "到期 Sleep 应有 outcome");
+    let stderr = host.stop_with_stderr();
+    assert!(
+        !stderr.contains("panicked"),
+        "Host 不应发生线程 panic：{stderr}"
+    );
+    stop_model.store(true, Ordering::Relaxed);
+    model_thread.join().unwrap();
+    assert_eq!(
+        model_connections.load(Ordering::Relaxed),
+        0,
+        "没有 HTTP turn，空 agent-drain 不应连接模型"
+    );
+
+    let reopened = fasthi_loop::SharedTaskRuntime::open(
+        fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap(),
+    )
+    .unwrap();
+    for id in [
+        "host-running-recovery",
+        "host-sleep-restart",
+        "host-agent-drain-0",
+    ] {
+        let record = reopened.task(id).unwrap().unwrap();
+        assert_eq!(record.status, fasthi_loop::scheduler::TaskStatus::Terminal);
+        assert!(record.outcome.is_some(), "{id} 重开后应保留 outcome");
+    }
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn request_raw(
