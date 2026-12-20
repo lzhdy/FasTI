@@ -324,12 +324,15 @@ impl TaskTable {
         Ok(table)
     }
 
-    /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。只接受 Pending / Sleeping：
-    /// 不覆盖同 id 的本地状态，也不导入可能属于其他活动宿主的 Running，或依赖 / owner
-    /// 语义尚未合并的 Waiting / Completing。返回实际导入数；这不是多写者冲突解决。
+    /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。第一趟只接受 Pending /
+    /// Sleeping，第二趟接受全部直接 `waiting_on` id 均已在本地表中的 Waiting，避免把
+    /// “尚未加载的依赖”误当成已结束。不覆盖同 id 的本地状态，也不导入可能属于其他活动
+    /// 宿主的 Running，或 owner / 传递依赖语义尚未合并的 Completing。返回实际导入数；
+    /// 这不是多写者冲突解决，也不保证一趟加载完整传递等待图。
     pub fn import_new(&mut self, records: impl IntoIterator<Item = TaskRecord>) -> usize {
+        let records: Vec<_> = records.into_iter().collect();
         let mut imported = 0;
-        for record in records {
+        for record in &records {
             if self.tasks.contains_key(&record.id)
                 || !matches!(record.status, TaskStatus::Pending | TaskStatus::Sleeping)
             {
@@ -337,6 +340,19 @@ impl TaskTable {
             }
             if record.status == TaskStatus::Sleeping {
                 self.sleeping.insert(record.id.clone());
+            }
+            self.tasks.insert(record.id.clone(), record.clone());
+            imported += 1;
+        }
+        for record in records {
+            if self.tasks.contains_key(&record.id)
+                || record.status != TaskStatus::Waiting
+                || !record
+                    .waiting_on
+                    .iter()
+                    .all(|dependency| self.tasks.contains_key(dependency))
+            {
+                continue;
             }
             self.tasks.insert(record.id.clone(), record);
             imported += 1;
@@ -2267,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    fn import_new_only_adds_unseen_pending_and_sleeping() {
+    fn import_new_adds_waiting_only_with_loaded_direct_dependencies() {
         let mut table = test_table();
         table.add_pending("local");
         assert!(table.mark_running("local"));
@@ -2280,19 +2296,25 @@ mod tests {
         running.status = TaskStatus::Running;
         let mut waiting = TaskRecord::pending_with_kind("new-wait", "task");
         waiting.status = TaskStatus::Waiting;
+        waiting.waiting_on = vec!["new-pending".to_string()];
+        let mut missing_wait = TaskRecord::pending_with_kind("missing-wait", "task");
+        missing_wait.status = TaskStatus::Waiting;
+        missing_wait.waiting_on = vec!["never-loaded".to_string()];
         let imported = table.import_new([
             duplicate,
+            waiting,
+            missing_wait,
             TaskRecord::pending_with_kind("new-pending", "task"),
             sleeping,
             running,
-            waiting,
         ]);
 
-        assert_eq!(imported, 2);
+        assert_eq!(imported, 3);
         assert_eq!(table.get("local").unwrap().status, TaskStatus::Running);
         assert!(table.get("new-pending").is_some());
         assert!(table.get("new-running").is_none());
-        assert!(table.get("new-wait").is_none());
+        assert!(table.get("new-wait").is_some());
+        assert!(table.get("missing-wait").is_none());
         let mut ready = table.runnable_now(100);
         ready.sort();
         assert_eq!(ready, vec!["new-pending", "new-sleep"]);

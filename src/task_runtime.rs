@@ -573,10 +573,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(replaced)
     }
 
-    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping 与 Terminal，
-    /// 合并已知非终态任务新增的普通 abort，以及外部已经写入的 Terminal 结果。活跃任务的
-    /// 其他 checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账，失败待办会在
-    /// 后续发现轮次重试。
+    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping、直接依赖均已
+    /// 加载的 Waiting 与 Terminal，合并已知非终态任务新增的普通 abort，以及外部已经写入
+    /// 的 Terminal 结果。活跃任务的其他 checkpoint / outcome 不整体导入；Terminal 导入后
+    /// 执行本地图对账，失败待办会在后续发现轮次重试。
     /// 返回导入、终态导入 / 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -3777,6 +3777,99 @@ mod tests {
         ));
 
         drop(query);
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_imports_waiting_with_loaded_direct_dependencies() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-waiting-deps-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("z-dep", "blocking", None, true);
+                table.add_pending_kind("a-wait", "blocking", None, true);
+                assert!(table.mark_running("a-wait"));
+                assert!(table.commit_wait(
+                    "a-wait",
+                    json!({"phase": "wait"}),
+                    ["z-dep".to_string()],
+                    WaitMode::All,
+                ));
+
+                // 绕过登记校验，模拟另一个写者留下的、本地尚未加载依赖的 Waiting。
+                let mut unknown = TaskRecord::pending_with_kind("m-missing", "blocking");
+                unknown.status = TaskStatus::Waiting;
+                unknown.waiting_on = vec!["x-never-loaded".to_string()];
+                table.import_record(unknown);
+            })
+            .unwrap();
+
+        assert_eq!(
+            tasks.discover_external().unwrap(),
+            2,
+            "同批 z-dep 与依赖它的 a-wait 都应导入；缺直接依赖的 m-missing 不导入"
+        );
+        assert_eq!(
+            tasks.task("a-wait").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert!(tasks.task("m-missing").unwrap().is_none());
+
+        struct RecordingExecutor {
+            calls: Vec<(String, Option<WakeReason>)>,
+        }
+
+        impl TaskExecutor for RecordingExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls.push((task.id.clone(), task.wake));
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"ok": true}),
+                })
+            }
+        }
+
+        let mut executor = RecordingExecutor { calls: Vec::new() };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 2);
+        assert_eq!(report.receipts, 2);
+        assert_eq!(
+            executor
+                .calls
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z-dep", "a-wait"]
+        );
+        assert!(matches!(
+            &executor.calls[1].1,
+            Some(WakeReason::Tasks { ended }) if ended == &vec!["z-dep".to_string()]
+        ));
+        assert!(tasks.task("m-missing").unwrap().is_none());
+
         drop(tasks);
         drop(external);
         for suffix in ["", "-wal", "-shm"] {
