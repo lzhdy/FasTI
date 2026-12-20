@@ -228,4 +228,38 @@ mod tests {
         let key = deepseek.resolve_api_key(|_| None);
         assert_eq!(key, None);
     }
+
+    #[test]
+    fn multi_env_candidate_skips_blank_and_missing_in_order() {
+        let catalog = Catalog::builtin();
+        // qwen-token-plan 有 team / individual 两个候选，按 env 数组优先级取值。
+        let provider = catalog.get("qwen-token-plan").unwrap();
+        assert_eq!(
+            provider.env,
+            vec!["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]
+        );
+
+        // 两个候选都有值时取第一个（team 优先），不被第二个抢先。
+        let key = provider.resolve_api_key(|name| match name {
+            "QWEN_TOKEN_PLAN_TEAM_API_KEY" => Some("team-key".into()),
+            "QWEN_TOKEN_PLAN_API_KEY" => Some("individual-key".into()),
+            _ => None,
+        });
+        assert_eq!(key.as_deref(), Some("team-key"));
+
+        // 第一个候选缺失（环境未设）时跳到第二个。
+        let key = provider.resolve_api_key(|name| match name {
+            "QWEN_TOKEN_PLAN_API_KEY" => Some("individual-key".into()),
+            _ => None,
+        });
+        assert_eq!(key.as_deref(), Some("individual-key"));
+
+        // 第一个候选是空白时视同未配置，同样跳过到第二个。
+        let key = provider.resolve_api_key(|name| match name {
+            "QWEN_TOKEN_PLAN_TEAM_API_KEY" => Some("   ".into()),
+            "QWEN_TOKEN_PLAN_API_KEY" => Some("individual-key".into()),
+            _ => None,
+        });
+        assert_eq!(key.as_deref(), Some("individual-key"));
+    }
 }
