@@ -499,7 +499,7 @@ impl Agent {
                 turn.request_id,
                 turn.mode,
             )?;
-            self.drain_turns(false).await
+            self.drain_turns(None).await
         }
         .await;
         let outcome = Self::run_result(result);
@@ -513,30 +513,61 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
-        self.run_pending_inner(false, true, false).await
+        self.run_pending_inner(false, true).await
     }
 
-    /// 调度执行器已经由 `TaskInvocationCancellation` 在登记后复位 local token，
-    /// 因此这里不能再次复位；`abort_before_claim` 用于执行前已持久化的 abort 标记。
-    /// 与普通 `run_pending` 不同，本次驱动只处理启动时已在 `next-turn` 队列的输入；
-    /// 运行中新增的后续 turn 留给下一个 task，`next-step` 插话仍按原语义动态认领。
-    pub(crate) async fn run_pending_task(&mut self, abort_before_claim: bool) -> RunOutcome {
-        self.run_pending_inner(abort_before_claim, false, true)
-            .await
+    /// 调度 task 的准备阶段：与普通 drive 一样先恢复并广播 RunStarted，再落账首批
+    /// 跨线程命令、应用撤回，返回此刻 `next-turn` 的内部 submission id。调用方必须在
+    /// 模型调用前持久化或校验这组 id，随后调用 [`Self::drain_prepared_task`]。
+    pub(crate) fn begin_task_run(
+        &mut self,
+        abort_before_claim: bool,
+    ) -> Result<Vec<u64>, RunOutcome> {
+        let result = (|| {
+            // invocation 登记后已由运行时复位 local token，这里不能再次复位，
+            // 否则会清掉登记后刚到达的 abort 信号。
+            self.begin_run_with_reset(false)?;
+            if abort_before_claim {
+                self.cancel.cancel_by(CancelSource::Parent);
+            }
+            self.flush_steer_requests()?;
+            self.apply_withdraw_requests()?;
+            Ok(self.flow.turn.to_vec())
+        })();
+        match result {
+            Ok(turn_ids) => Ok(turn_ids),
+            Err(error) => {
+                let outcome = Self::run_result(Err(error));
+                Err(self.finish_run(outcome))
+            }
+        }
+    }
+
+    /// 驱动已由 [`Self::begin_task_run`] 准备好的 task。只允许 `turn_scope` 内的
+    /// next-turn 成为主输入；运行中新增的 follow-up 留给下一 task，next-step 不冻结。
+    pub(crate) async fn drain_prepared_task(&mut self, turn_scope: HashSet<u64>) -> RunOutcome {
+        let result = self.drain_turns(Some(turn_scope)).await;
+        let outcome = Self::run_result(result);
+        self.finish_run(outcome)
+    }
+
+    /// task 在准备后、模型调用前因 checkpoint 无效或持久化失败退出时，仍闭合本次
+    /// RunStarted 对应的 RunEnded。
+    pub(crate) fn finish_prepared_task(&mut self, outcome: RunOutcome) -> RunOutcome {
+        self.finish_run(outcome)
     }
 
     async fn run_pending_inner(
         &mut self,
         abort_before_claim: bool,
         reset_local: bool,
-        bound_turn_snapshot: bool,
     ) -> RunOutcome {
         let result = async {
             self.begin_run_with_reset(reset_local)?;
             if abort_before_claim {
                 self.cancel.cancel_by(CancelSource::Parent);
             }
-            self.drain_turns(bound_turn_snapshot).await
+            self.drain_turns(None).await
         }
         .await;
         let outcome = Self::run_result(result);
@@ -616,12 +647,13 @@ impl Agent {
     }
 
     /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮失败 / 中止 / 阻塞。
-    /// `bound_turn_snapshot` 为 true 时，在首批跨线程命令落账后固定本轮允许处理的
-    /// `next-turn` id；`next-step` 不设快照，仍可在当前 turn 的步边界动态加入。
-    async fn drain_turns(&mut self, bound_turn_snapshot: bool) -> std::io::Result<RunOutcome> {
+    /// `turn_scope` 为 Some 时只允许集合内的 `next-turn` 成为主输入；`next-step`
+    /// 不受限制，仍可在当前 turn 的步边界动态加入。
+    async fn drain_turns(
+        &mut self,
+        turn_scope: Option<HashSet<u64>>,
+    ) -> std::io::Result<RunOutcome> {
         let mut outcome = RunOutcome::Completed;
-        let mut turn_scope: Option<HashSet<u64>> = None;
-        let mut scope_pending = bound_turn_snapshot;
         loop {
             // 单写者安全点顺序：先把跨线程 Turn 意图落账，再消费排队撤回。运行中（尤其
             // 单步 turn 期间）提交的 follow-up / steer 要到本安全点才成为 Queued；若先撤回，
@@ -632,10 +664,6 @@ impl Agent {
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
-            }
-            if scope_pending {
-                turn_scope = Some(self.flow.turn.iter().copied().collect());
-                scope_pending = false;
             }
             // 收件箱投影为权威（对齐 DSH claim：每个步边界取全部 next-step，需要时再取
             // 一个 next-turn；pi applyBoundary 同构）。有 turn 队首时以它为主输入并带上

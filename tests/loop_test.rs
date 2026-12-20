@@ -4890,7 +4890,63 @@ async fn agent_task_keeps_follow_up_arriving_during_run_for_the_next_task() {
 }
 
 #[tokio::test]
-async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
+async fn agent_task_rejects_invalid_bind_before_calling_model() {
+    let model = ScriptedModel::new(vec![]);
+    let agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    let mut executor = AgentDrainExecutor::new(agent);
+    let mut store = fasthi_loop::store::MemoryStore::new();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    let cases = [
+        (
+            "wrong-phase",
+            serde_json::json!({"phase": "poll"}),
+            "不是 phase=bind",
+        ),
+        (
+            "unknown-turn",
+            serde_json::json!({"phase": "bind", "turn_ids": [999]}),
+            "不在当前 Agent 账本投影",
+        ),
+        (
+            "duplicate-turn",
+            serde_json::json!({"phase": "bind", "turn_ids": [1, 1]}),
+            "含重复 id",
+        ),
+        (
+            "invalid-id",
+            serde_json::json!({"phase": "bind", "turn_ids": ["1"]}),
+            "必须全是无符号整数",
+        ),
+    ];
+    tasks
+        .transact(&mut store, |table| {
+            for (id, checkpoint, _) in &cases {
+                table.add_pending_kind(*id, AGENT_DRAIN_KIND, None, false);
+                table.get_mut(id).unwrap().checkpoint = Some(checkpoint.clone());
+            }
+        })
+        .unwrap();
+
+    let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(report.reserved, cases.len());
+    assert_eq!(report.receipts, cases.len());
+    assert_eq!(model.calls(), 0);
+    for (id, _, message) in cases {
+        let record = tasks.get(id).unwrap();
+        assert_eq!(record.status, TaskStatus::Terminal);
+        let Some(TaskOutcome::Failed { error, .. }) = record.outcome.as_ref() else {
+            panic!("{id} 应为失败回执：{:?}", record.outcome);
+        };
+        assert!(error.message.contains(message), "{error:?}");
+        assert_eq!(error.detail.as_ref().unwrap()["code"], "InvalidRequest");
+    }
+}
+
+#[tokio::test]
+async fn agent_task_lost_terminal_receipt_reuses_turn_bind_on_retry() {
     let journal_path = temp_journal("agent-task-lost-receipt");
     let db_path = journal_path.with_extension("agent-tasks.sqlite");
 
@@ -4899,7 +4955,9 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
         .sleeper(Box::new(NoSleep))
         .journal(&journal_path, "lost-receipt-enqueue")
         .unwrap();
-    agent.enqueue(Turn::new("只执行一次")).unwrap();
+    let fixed_id = agent
+        .enqueue(Turn::new("只执行一次").request_id("fixed-1"))
+        .unwrap();
     drop(agent);
 
     {
@@ -4926,12 +4984,20 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
         .unwrap();
     }
 
-    let model = ScriptedModel::new(vec![Ok(final_reply("已经回答"))]);
+    let steer_handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        steer_handle.clone(),
+        "崩溃重试前到达的后续",
+        "late-turn",
+        vec![Ok(final_reply("已经回答"))],
+    )
+    .into_follow_up();
     let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
     let mut tasks = TaskTable::open(&mut store).unwrap();
     tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
     let agent = Agent::new(Box::new(model.clone()))
         .sleeper(Box::new(NoSleep))
+        .steer_bus(steer_handle)
         .journal(&journal_path, "lost-receipt-first-run")
         .unwrap();
     let mut executor = AgentDrainExecutor::new(agent);
@@ -4945,6 +5011,18 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
         TaskStatus::Running,
         "回执失败后内存表也必须保留 Running"
     );
+    assert_eq!(
+        tasks.get("agent-lost-receipt").unwrap().checkpoint,
+        Some(serde_json::json!({
+            "phase": "bind",
+            "turn_ids": [fixed_id],
+        })),
+        "模型执行前必须持久化首批 next-turn 绑定"
+    );
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["崩溃重试前到达的后续".to_string()]
+    );
     drop(executor);
     drop(tasks);
     drop(store);
@@ -4955,7 +5033,7 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
             .unwrap();
     }
 
-    let retry_model = ScriptedModel::new(vec![]);
+    let retry_model = ScriptedModel::new(vec![Ok(final_reply("后续任务才执行"))]);
     let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
     let mut tasks = TaskTable::open(&mut store).unwrap();
     tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
@@ -4987,6 +5065,42 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
         tasks.get("agent-lost-receipt").unwrap().status,
         TaskStatus::Terminal
     );
+    assert!(matches!(
+        tasks.get("agent-lost-receipt").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["fixed-1"])
+    ));
+    assert_eq!(
+        queued_turn_texts(retry_executor.agent()),
+        vec!["崩溃重试前到达的后续".to_string()],
+        "重试必须复用旧 bind，不能把崩溃后新增的 turn 纳入旧 task"
+    );
+
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("agent-next", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+    let next = drain_ready(
+        &mut tasks,
+        &mut store,
+        &mut retry_executor,
+        &FakeClock::new(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next.reserved, 1);
+    assert_eq!(retry_model.calls(), 1);
+    assert!(queued_turn_texts(retry_executor.agent()).is_empty());
+    assert_eq!(
+        ledger_user_texts(retry_executor.agent()),
+        vec!["只执行一次".to_string(), "崩溃重试前到达的后续".to_string()]
+    );
+    assert!(matches!(
+        tasks.get("agent-next").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["late-turn"])
+    ));
 
     drop(retry_executor);
     drop(tasks);

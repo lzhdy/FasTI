@@ -773,9 +773,14 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
     let startup = wait_for_terminal_json(&db, "host-agent-drain-0");
     assert!(startup["outcome"].is_object(), "启动排空应有 outcome");
     assert_eq!(
+        running["attempt"].as_u64(),
+        Some(2),
+        "Running 旧记录必须先经启动恢复，再以新 attempt 认领：{running}"
+    );
+    assert_eq!(
         running["restarts"].as_u64(),
-        Some(1),
-        "Running 旧记录应由 TaskTable::open 恢复并计入一次重启：{running}"
+        Some(0),
+        "旧记录首次写入 phase=bind 属于新的持久进展，按通用 checkpoint 规则清零重启计数：{running}"
     );
     let before_due = SystemTime::now()
         .duration_since(UNIX_EPOCH)

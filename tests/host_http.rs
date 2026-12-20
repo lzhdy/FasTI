@@ -692,8 +692,11 @@ async fn host_discovers_external_abort_without_merging_other_fields() {
                 .transact(|table| {
                     for id in ["external-abort", "external-restart", "external-preserve"] {
                         table.add_pending_kind(id, fasthi_loop::AGENT_DRAIN_KIND, None, true);
-                        table.get_mut(id).unwrap().checkpoint =
-                            Some(serde_json::json!({"phase": "local"}));
+                        table.get_mut(id).unwrap().checkpoint = if id == "external-abort" {
+                            Some(serde_json::json!({"phase": "bind", "turn_ids": []}))
+                        } else {
+                            Some(serde_json::json!({"phase": "local"}))
+                        };
                         assert!(table.mark_sleeping(id, Some(until)));
                     }
                 })

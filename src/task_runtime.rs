@@ -8,10 +8,11 @@
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立持久 invocation 记录、并发执行、跨进程持久 abort watch / 自动
-//! 信号或真实 Agent checkpoint handler；同一进程的 [`SharedTaskRuntime::abort`] 已能先
-//! 提交持久 abort mark、再取消活动 invocation，底层信号也可经
-//! [`TaskInvocationCancellation`] 按 task id 单独发送。常驻宿主和 HTTP 任务创建入口尚未接入。
+//! 重新排队。当前没有独立持久 invocation 记录、并发执行或跨进程持久 abort watch / 自动
+//! 信号；真实 Agent 只解释 next-turn 的 `phase=bind` checkpoint，尚未实现 request / poll /
+//! retry 等业务 phase handler。同一进程的 [`SharedTaskRuntime::abort`] 已能先提交持久 abort
+//! mark、再取消活动 invocation，底层信号也可经 [`TaskInvocationCancellation`] 按 task id
+//! 单独发送。可选常驻 HTTP Host 已驱动窄 agent-drain 路径，但对外创建任意任务的入口尚未接入。
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet, VecDeque};
