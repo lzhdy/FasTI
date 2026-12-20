@@ -267,12 +267,33 @@ impl TaskTable {
         }
     }
 
-    /// 认领一个现在可运行的任务：候选取自 [`runnable_now`](Self::runnable_now)，认领后置为
-    /// [`TaskStatus::Running`] 并退出睡眠索引，返回该记录副本；无候选返回 `None`。对齐 pi
-    /// `#reserve()` 经 `reserved(record, woke)` 把就绪任务状态置为 `running`
-    ///（`scheduler.ts:2056,3382`）。裁剪：pi 一次认领一批 ready，并过滤已有 invocation、
-    /// completing、等待依赖、仍 asleep 与级联挂起；本仓尚无 invocation 表、依赖图与级联，
-    /// 只做单个认领，批量与这些过滤留待排空相位。候选顺序按集合迭代、不保证稳定。
+    /// 一次认领现在可运行的全部任务：候选取自 [`runnable_now`](Self::runnable_now)，
+    /// 先快照候选 id 再逐个置为 [`TaskStatus::Running`] 并退出睡眠索引，返回认领到的
+    /// 记录副本；无候选返回空 Vec。对齐 pi `#reserve()` 一次遍历 `plan.ready` 批量
+    /// 认领（`scheduler.ts:2024-2062`，逐条 `reserved(record, woke)` 置 running 后
+    /// push 进 reservations）。裁剪：pi 还过滤已有 invocation、completing、等待依赖、
+    /// 仍 asleep 与级联挂起，本仓尚无这些表；候选顺序按集合迭代、不保证稳定。
+    pub fn reserve_all(&mut self, now_ms: u64) -> Vec<TaskRecord> {
+        let ids: Vec<String> = self
+            .runnable_now(now_ms)
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let mut taken = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.mark_running(&id) {
+                if let Some(record) = self.tasks.get(&id).cloned() {
+                    taken.push(record);
+                }
+            }
+        }
+        taken
+    }
+
+    /// 认领一个现在可运行的任务：候选取自 [`runnable_now`](Self::runnable_now)，只认领
+    /// 首个候选，置为 [`TaskStatus::Running`] 并退出睡眠索引；无候选返回 `None`。对齐 pi
+    /// `#reserve()` 经 `reserved()` 置 running（`scheduler.ts:2056,3382`）。注意：本方法
+    /// 一次只认领一个，[`reserve_all`](Self::reserve_all) 才一次排空全部就绪候选。
     pub fn reserve_next(&mut self, now_ms: u64) -> Option<TaskRecord> {
         let id = self.runnable_now(now_ms).into_iter().next()?;
         let id = id.to_string();
@@ -537,5 +558,36 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, ["a", "b"]);
         assert!(table.reserve_next(0).is_none());
+    }
+
+    #[test]
+    fn reserve_all_claims_every_candidate_and_then_empty() {
+        let mut table = TaskTable::new();
+        for id in ["p1", "p2", "due", "undue", "running"] {
+            table.add_pending(id);
+        }
+        table.mark_sleeping("due", Some(5_000));
+        table.mark_sleeping("undue", Some(10_000));
+        table.mark_running("running");
+
+        // 5_000：候选为两个 Pending + 到期睡眠；Running 与未到期睡眠不计入。
+        let mut taken: Vec<String> = table.reserve_all(5_000).into_iter().map(|r| r.id).collect();
+        taken.sort_unstable();
+        assert_eq!(taken, ["due", "p1", "p2"]);
+
+        // 认领到的记录全部落表 Running 并退出睡眠索引。
+        assert_eq!(table.get("p1").unwrap().status, TaskStatus::Running);
+        assert_eq!(table.get("p2").unwrap().status, TaskStatus::Running);
+        assert_eq!(table.get("due").unwrap().status, TaskStatus::Running);
+        assert!(table.due_sleeping(5_000).is_empty());
+        // 未到期睡眠保持 Sleeping，Running 仍是 Running；再次批量为空。
+        assert_eq!(table.get("undue").unwrap().status, TaskStatus::Sleeping);
+        assert!(table.reserve_all(5_000).is_empty());
+    }
+
+    #[test]
+    fn reserve_all_empty_table_returns_empty_vec() {
+        let mut table = TaskTable::new();
+        assert!(table.reserve_all(0).is_empty());
     }
 }
