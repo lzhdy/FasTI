@@ -378,6 +378,12 @@ pub trait DurableStore {
     fn task_records(&self) -> Result<Vec<crate::scheduler::TaskRecord>, StoreError> {
         Ok(self.replay().tasks)
     }
+
+    /// 按 id 读取已提交任务，供单任务查询绕过本地发现快照。
+    /// 默认复用完整任务列表；SQLite 覆盖为主键查询。
+    fn task_record(&self, id: &str) -> Result<Option<crate::scheduler::TaskRecord>, StoreError> {
+        Ok(self.task_records()?.into_iter().find(|task| task.id == id))
+    }
 }
 
 impl<T: DurableStore + ?Sized> DurableStore for &mut T {
@@ -394,6 +400,10 @@ impl<T: DurableStore + ?Sized> DurableStore for &mut T {
 
     fn task_records(&self) -> Result<Vec<crate::scheduler::TaskRecord>, StoreError> {
         (**self).task_records()
+    }
+
+    fn task_record(&self, id: &str) -> Result<Option<crate::scheduler::TaskRecord>, StoreError> {
+        (**self).task_record(id)
     }
 }
 

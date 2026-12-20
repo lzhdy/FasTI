@@ -793,6 +793,78 @@ async fn sqlite_task_host_abandon_on_restart_create_replay_conflict() {
 }
 
 #[tokio::test]
+async fn sqlite_task_host_get_reads_external_commit_before_discovery() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::store::DurableStore;
+
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let db = std::env::temp_dir().join(format!(
+                "fasti-task-get-fresh-{}-{unique}.sqlite3",
+                std::process::id()
+            ));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap(),
+            )
+            .unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let until = {
+                use fasthi_loop::scheduler::Clock;
+                fasthi_loop::scheduler::SystemClock.now_ms() + 60_000
+            };
+            let body =
+                format!(r#"{{"id":"fresh-http","kind":"fasthi.agent-drain","until_ms":{until}}}"#);
+            let (status, response) = post_json(port, "/v1/tasks", &body).await;
+            assert_eq!(status, 202, "body={response}");
+
+            let mut external = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut persisted = tasks.task("fresh-http").unwrap().unwrap();
+            persisted.abort_requested = true;
+            external
+                .commit(|tx| tx.put_task(persisted))
+                .expect("外部写者应能提交任务记录");
+            drop(external);
+
+            let (status, response) = get_json(port, "/v1/tasks/fresh-http").await;
+            assert_eq!(status, 200, "body={response}");
+            let record: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                record["abort_requested"], true,
+                "单任务 GET 应读取已提交的最新持久行，而不是等低频 discovery：{response}"
+            );
+            assert!(
+                !tasks.task("fresh-http").unwrap().unwrap().abort_requested,
+                "只读 GET 不得把外部记录合并进本地调度表"
+            );
+            assert_eq!(calls.get(), 0);
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("Host 应及时停止")
+                .unwrap()
+                .unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sqlite_task_host_image_input_reaches_submission() {
     LocalSet::new()
         .run_until(async {

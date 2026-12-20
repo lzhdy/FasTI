@@ -92,7 +92,7 @@ use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, DurableStore, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{
     CreateTaskOutcome, CreateTaskRequest, OwnerRejection, SharedTaskRuntime, TaskAbortHandle,
-    TaskCreateHandle, TaskQueryHandle,
+    TaskCreateHandle, TaskQueryHandle, TaskReadHandle,
 };
 use crate::types::{CancelSource, ImagePart};
 
@@ -757,6 +757,8 @@ pub struct Host<S: DurableStore = SqliteStore> {
     replays: ReplayTable,
     dirty: DirtyTable,
     handle: HostHandle,
+    /// 只能随 `serve` 留在单写者线程；不放进可移到其他线程的 [`HostHandle`]。
+    task_read: Option<TaskReadHandle>,
 }
 
 /// 构造带 SQLite task runtime 的宿主时，账本投影或任务存储初始化失败。
@@ -919,6 +921,7 @@ impl<S: DurableStore + 'static> Host<S> {
         // 一次性恢复尚未执行，不能直接使用它的空内存投影。
         publish_flow(&state, &replays, &startup_flow, &agent);
         Ok(Self {
+            task_read: tasks.as_ref().map(|tasks| tasks.read_handle()),
             agent,
             tasks,
             next_task_id: 0,
@@ -963,6 +966,7 @@ impl<S: DurableStore + 'static> Host<S> {
             replays,
             dirty,
             handle,
+            task_read,
         } = self;
 
         // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
@@ -1204,10 +1208,11 @@ impl<S: DurableStore + 'static> Host<S> {
                 continue;
             };
             let handle = handle.clone();
+            let task_read = task_read.clone();
             tokio::task::spawn_local(async move {
                 let _permit = permit;
                 // 单连接错误（对端提前断开、超长等）只影响该连接；响应已尽量写出。
-                let _ = handle_connection(stream, handle).await;
+                let _ = handle_connection(stream, handle, task_read).await;
             });
         }
 
@@ -4623,7 +4628,11 @@ fn parse_request_target<'a>(
     parse_absolute_form(target).map(ParsedTarget::Resource)
 }
 
-async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::Result<()> {
+async fn handle_connection(
+    mut sock: TcpStream,
+    handle: HostHandle,
+    task_read: Option<TaskReadHandle>,
+) -> std::io::Result<()> {
     let request_deadline = tokio::time::Instant::now() + HTTP_REQUEST_TIMEOUT;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -5635,7 +5644,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        let Some(query) = handle.task_query.as_ref() else {
+        let Some(read) = task_read.as_ref() else {
             return respond_json(
                 head_request,
                 &mut sock,
@@ -5645,15 +5654,28 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         };
-        let Some(record) = query.get(&task_id) else {
-            return respond_json(
-                head_request,
-                &mut sock,
-                404,
-                "Not Found",
-                &error_json("task_not_found"),
-            )
-            .await;
+        let record = match read.get(&task_id) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    404,
+                    "Not Found",
+                    &error_json("task_not_found"),
+                )
+                .await;
+            }
+            Err(_) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    503,
+                    "Service Unavailable",
+                    &error_json("task_read_failed"),
+                )
+                .await;
+            }
         };
         let body = match serde_json::to_string(&record) {
             Ok(body) => body,
@@ -12025,7 +12047,7 @@ mod tests {
                 let server = tokio::task::spawn_local(async move {
                     for _ in 0..2 {
                         let (stream, _) = listener.accept().await.unwrap();
-                        let _ = handle_connection(stream, handle.clone()).await;
+                        let _ = handle_connection(stream, handle.clone(), None).await;
                     }
                 });
 

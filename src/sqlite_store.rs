@@ -408,6 +408,10 @@ impl DurableStore for SqliteStore {
     fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
         self.load_tasks()
     }
+
+    fn task_record(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        self.load_task(id)
+    }
 }
 
 fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
@@ -418,6 +422,24 @@ fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
 }
 
 impl SqliteStore {
+    fn load_task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT record_json FROM tasks WHERE id=?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let record = row.map(|json| from_json::<TaskRecord>(&json)).transpose()?;
+        if record.as_ref().is_some_and(|record| record.id != id) {
+            return Err(StoreError::Backend(format!(
+                "任务表主键与记录 id 不一致：{id}"
+            )));
+        }
+        Ok(record)
+    }
+
     fn load_tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
         let mut stmt = self
             .conn

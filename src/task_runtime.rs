@@ -378,6 +378,21 @@ impl TaskCreateHandle {
     }
 }
 
+/// 单任务持久读句柄。与跨线程快照不同，它在 Host 的单写者线程上借用存储；
+/// 只能执行短只读查询，不能在模型 / 工具 await 期间持有。
+type TaskReadFn = dyn Fn(&str) -> Result<Option<TaskRecord>, StoreError>;
+
+#[derive(Clone)]
+pub struct TaskReadHandle {
+    read: Rc<TaskReadFn>,
+}
+
+impl TaskReadHandle {
+    pub fn get(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        (self.read)(id)
+    }
+}
+
 /// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务、发现新任务及
 /// attempt 冲突后的单任务重载时刷新，不代表能自动看到外部进程对其他已有记录的修改。
 #[derive(Clone, Default)]
@@ -451,6 +466,19 @@ impl TaskQueryHandle {
                 .map(|record| (record.id.clone(), record.clone())),
         );
     }
+}
+
+fn is_external_abort_request(local: &TaskRecord, external: &TaskRecord) -> bool {
+    matches!(
+        local.status,
+        TaskStatus::Pending
+            | TaskStatus::Sleeping
+            | TaskStatus::Waiting
+            | TaskStatus::Running
+            | TaskStatus::Completing
+    ) && !local.abort_requested
+        && external.abort_requested
+        && external.abort_reason.is_none()
 }
 
 /// 单写者共享的任务表与存储。只在同步事务期间临时借用内部 `RefCell`，因此执行器
@@ -586,6 +614,55 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(table_mut(&mut *tasks).get(id).cloned())
     }
 
+    /// 单任务查询优先读取已提交存储，避免外部写者的修改等待低频 discovery。
+    /// 已知本地任务只应用 discovery 同样接受的 Terminal / Completing / 普通 abort 请求，
+    /// 不直接暴露外部对 version、checkpoint 等字段的任意改写；未知 id 可返回持久原始记录，
+    /// 但不会因此进入调度表。存储中不存在时回退本地表，兼容尚未持久化的内存任务。
+    /// 本方法不合并或覆盖调度表，也不发送 abort 信号；读取失败明确报错，不冒充最新值。
+    pub fn read_task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        let external = self
+            .store
+            .try_borrow()
+            .map_err(|_| {
+                StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
+            })?
+            .task_record(id)?;
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let table = table_mut(&mut *tasks);
+        let Some(local) = table.get(id).cloned() else {
+            return Ok(external);
+        };
+        let Some(external) = external else {
+            return Ok(Some(local));
+        };
+        if local.status != TaskStatus::Terminal && external.status == TaskStatus::Terminal {
+            return Ok(Some(external));
+        }
+        if external.status == TaskStatus::Completing
+            && external.outcome.is_some()
+            && table.can_apply_completing(id)
+        {
+            return Ok(Some(external));
+        }
+        if is_external_abort_request(&local, &external) {
+            let mut view = local;
+            view.abort_requested = true;
+            return Ok(Some(view));
+        }
+        Ok(Some(local))
+    }
+
+    pub fn read_handle(&self) -> TaskReadHandle
+    where
+        S: 'static,
+        T: 'static,
+    {
+        let runtime = self.clone();
+        TaskReadHandle {
+            read: Rc::new(move |id| runtime.read_task(id)),
+        }
+    }
+
     /// 冲突后从已提交存储窄重载一个已知任务。未知 id 不导入，读取失败不改动本地表；
     /// 返回是否实际替换。这不是外部依赖 / owner 图或其他任务的全量同步。
     pub fn reload_task(&self, id: &str) -> Result<bool, StoreError> {
@@ -663,17 +740,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     // 收尾；真实 Running 仍可能属于本进程活动执行，不覆盖。
                     completing_records.push(record.clone());
                 }
-                if matches!(
-                    local.status,
-                    TaskStatus::Pending
-                        | TaskStatus::Sleeping
-                        | TaskStatus::Waiting
-                        | TaskStatus::Running
-                        | TaskStatus::Completing
-                ) && !local.abort_requested
-                    && record.abort_requested
-                    && record.abort_reason.is_none()
-                {
+                if is_external_abort_request(local, record) {
                     abort_ids.push(record.id.clone());
                 }
             }
