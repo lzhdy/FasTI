@@ -3338,6 +3338,25 @@ fn bmp_bitfields_offset_valid(bytes: &[u8], dib_header_size: u32, compression: u
     pixel_offset >= mask_end
 }
 
+/// `BI_BITFIELDS` 掩码必须落在可读前缀内：40 字节头后紧跟三个 DWORD 掩码，
+/// V4/V5 掩码位于扩展头内，头段本身必须完整；前缀不足时拒绝，不按掩码缺失保守放行。
+fn bmp_bitfields_prefix_valid(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
+    if dib_header_size == 12 || compression != 3 {
+        return true;
+    }
+    let Some(header_end) = dib_header_size.checked_add(14) else {
+        return false;
+    };
+    let Some(required_prefix) = (match dib_header_size {
+        40 => header_end.checked_add(12),
+        _ => Some(header_end),
+    }) else {
+        return false;
+    };
+    let declared_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    declared_len >= required_prefix
+}
+
 fn bmp_mask_is_contiguous(mask: u32) -> bool {
     if mask == 0 {
         return true;
@@ -3498,6 +3517,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
         && bmp_color_used_valid(bytes, bit_depth)
         && bmp_palette_offset_valid(bytes, dib_header_size, bit_depth, compression)
         && bmp_bitfields_offset_valid(bytes, dib_header_size, compression)
+        && bmp_bitfields_prefix_valid(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_disjoint(bytes, dib_header_size, compression)
         && bmp_bitfields_masks_contiguous(bytes, dib_header_size, compression)
         && bmp_bitfields_alpha_disjoint_rgb(bytes, dib_header_size, compression)
@@ -9841,12 +9861,16 @@ mod tests {
             top_down_rle_b64,
             "image/bmp"
         )]));
-        let mut top_down_bitfields_bmp = BMP_HEADER;
+        let mut top_down_bitfields_bmp = BMP_HEADER.to_vec();
+        top_down_bitfields_bmp.resize(66, 0);
         top_down_bitfields_bmp[10..14].copy_from_slice(&66u32.to_le_bytes());
         top_down_bitfields_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
         top_down_bitfields_bmp[22..26].copy_from_slice(&(-1i32).to_le_bytes());
         top_down_bitfields_bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
         top_down_bitfields_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        top_down_bitfields_bmp[54..58].copy_from_slice(&0xff0000u32.to_le_bytes());
+        top_down_bitfields_bmp[58..62].copy_from_slice(&0x00ff00u32.to_le_bytes());
+        top_down_bitfields_bmp[62..66].copy_from_slice(&0x0000ffu32.to_le_bytes());
         let top_down_bitfields_b64 =
             base64::engine::general_purpose::STANDARD.encode(top_down_bitfields_bmp);
         assert!(normalize_http_images(&mut [ImagePart::new(
@@ -9862,6 +9886,18 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(bitfields_short_mask_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bitfields_short_mask_b64,
+            "image/bmp"
+        )]));
+        let mut bitfields_truncated_prefix_bmp = BMP_HEADER;
+        bitfields_truncated_prefix_bmp[10..14].copy_from_slice(&66u32.to_le_bytes());
+        bitfields_truncated_prefix_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bitfields_truncated_prefix_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bitfields_truncated_prefix_bmp[28..30].copy_from_slice(&16u16.to_le_bytes());
+        bitfields_truncated_prefix_bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+        let bitfields_truncated_prefix_b64 =
+            base64::engine::general_purpose::STANDARD.encode(bitfields_truncated_prefix_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            bitfields_truncated_prefix_b64,
             "image/bmp"
         )]));
         let mut overlapping_mask_bmp = BMP_HEADER.to_vec();
@@ -10029,11 +10065,23 @@ mod tests {
             )]));
         }
         for valid in [(1u32, 8u16), (2, 4), (3, 16)] {
-            compressed_bmp[28..30].copy_from_slice(&valid.1.to_le_bytes());
-            compressed_bmp[30..34].copy_from_slice(&valid.0.to_le_bytes());
             let pixel_offset = if valid.0 == 3 { 66u32 } else { 54u32 };
-            compressed_bmp[10..14].copy_from_slice(&pixel_offset.to_le_bytes());
-            let valid_b64 = base64::engine::general_purpose::STANDARD.encode(compressed_bmp);
+            let mut valid_bmp = if valid.0 == 3 {
+                let mut bitfields = BMP_HEADER.to_vec();
+                bitfields.resize(66, 0);
+                bitfields[18..22].copy_from_slice(&1u32.to_le_bytes());
+                bitfields[22..26].copy_from_slice(&1u32.to_le_bytes());
+                bitfields[54..58].copy_from_slice(&0x7c00u32.to_le_bytes());
+                bitfields[58..62].copy_from_slice(&0x03e0u32.to_le_bytes());
+                bitfields[62..66].copy_from_slice(&0x001fu32.to_le_bytes());
+                bitfields
+            } else {
+                compressed_bmp.to_vec()
+            };
+            valid_bmp[28..30].copy_from_slice(&valid.1.to_le_bytes());
+            valid_bmp[30..34].copy_from_slice(&valid.0.to_le_bytes());
+            valid_bmp[10..14].copy_from_slice(&pixel_offset.to_le_bytes());
+            let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&valid_bmp);
             assert!(normalize_http_images(&mut [ImagePart::new(
                 valid_b64,
                 "image/bmp"
