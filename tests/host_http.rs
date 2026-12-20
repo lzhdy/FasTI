@@ -781,6 +781,207 @@ async fn task_host_reopens_and_reuses_interrupted_agent_drain() {
         .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn task_host_reopens_after_lost_terminal_receipt_without_model_replay() {
+    use std::sync::atomic::AtomicUsize;
+
+    use fasthi_loop::scheduler::{TaskOutcome, TaskStatus};
+    use fasthi_loop::store::{DurableStore, Snapshot, StoreError, StoreTx};
+
+    const TASK_ID: &str = "host-agent-drain-0";
+
+    struct ArmAfterFirstRequest<M> {
+        inner: M,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl<M: Model> Model for ArmAfterFirstRequest<M> {
+        fn stream<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+            cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            self.armed.store(true, Ordering::SeqCst);
+            self.inner.stream(request, cancel)
+        }
+    }
+
+    struct FailReceiptAfterModel {
+        inner: fasthi_loop::sqlite_store::SqliteStore,
+        armed: Arc<AtomicBool>,
+        injected: Arc<AtomicBool>,
+        injections: Arc<AtomicUsize>,
+        failed: Arc<Notify>,
+    }
+
+    impl DurableStore for FailReceiptAfterModel {
+        fn commit<R>(
+            &mut self,
+            work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+        ) -> Result<R, StoreError> {
+            // bind 与 reserve 都发生在模型调用前；模型返回后的首个任务提交
+            // 就是本次 drain 的终态回执。测试末尾的 Running / bind 断言守住这个前提。
+            if self.armed.load(Ordering::SeqCst) && !self.injected.swap(true, Ordering::SeqCst) {
+                self.injections.fetch_add(1, Ordering::SeqCst);
+                self.failed.notify_one();
+                return Err(StoreError::Backend(
+                    "injected host terminal receipt failure".to_string(),
+                ));
+            }
+            self.inner.commit(work)
+        }
+
+        fn replay(&self) -> Snapshot {
+            self.inner.replay()
+        }
+
+        fn task_records(&self) -> Result<Vec<fasthi_loop::TaskRecord>, StoreError> {
+            self.inner.task_records()
+        }
+    }
+
+    LocalSet::new()
+        .run_until(async {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let journal = std::env::temp_dir().join(format!(
+                "fasti-host-lost-receipt-{}-{unique}.jsonl",
+                std::process::id()
+            ));
+            let db = journal.with_extension("tasks.sqlite");
+
+            {
+                let mut agent = Agent::new(Box::new(CountModel {
+                    calls: Rc::new(Cell::new(0)),
+                }))
+                .journal(&journal, "host-lost-receipt-enqueue")
+                .unwrap();
+                agent
+                    .enqueue(Turn::new("回执丢失不重放").request_id("host-lost-receipt-1"))
+                    .unwrap();
+            }
+
+            let first_calls = Rc::new(Cell::new(0));
+            let armed = Arc::new(AtomicBool::new(false));
+            let injected = Arc::new(AtomicBool::new(false));
+            let injections = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(Notify::new());
+            let first_agent = Agent::new(Box::new(ArmAfterFirstRequest {
+                inner: CountModel {
+                    calls: first_calls.clone(),
+                },
+                armed: armed.clone(),
+            }))
+            .journal(&journal, "host-lost-receipt-first")
+            .unwrap();
+            let first_store = FailReceiptAfterModel {
+                inner: fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap(),
+                armed,
+                injected: injected.clone(),
+                injections: injections.clone(),
+                failed: failed.clone(),
+            };
+            let first_tasks = fasthi_loop::SharedTaskRuntime::open(first_store).unwrap();
+            let first_host = Host::with_task_runtime(first_agent, first_tasks.clone()).unwrap();
+            let first_handle = first_host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first_server = tokio::task::spawn_local(first_host.serve(listener));
+
+            tokio::time::timeout(Duration::from_secs(1), failed.notified())
+                .await
+                .expect("首次模型完成后应精确注入一次终态回执失败");
+            assert_eq!(injections.load(Ordering::SeqCst), 1);
+            assert_eq!(first_calls.get(), 1);
+            let interrupted = first_tasks.task(TASK_ID).unwrap().unwrap();
+            assert_eq!(interrupted.status, TaskStatus::Running);
+            assert!(interrupted.outcome.is_none());
+            assert_eq!(
+                interrupted.checkpoint.as_ref().unwrap()["phase"],
+                serde_json::json!("bind")
+            );
+
+            first_handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(1), first_server)
+                .await
+                .expect("第一个 Host 应在回执失败后正常停止")
+                .expect("第一个 Host 驱动任务不应崩溃")
+                .expect("第一个 Host 正常关闭");
+            drop(first_handle);
+            drop(first_tasks);
+
+            let second_calls = Rc::new(Cell::new(0));
+            let second_agent = Agent::new(Box::new(CountModel {
+                calls: second_calls.clone(),
+            }))
+            .journal(&journal, "host-lost-receipt-reopen")
+            .unwrap();
+            let second_store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let second_tasks = fasthi_loop::SharedTaskRuntime::open(second_store).unwrap();
+            let recovered = second_tasks.task(TASK_ID).unwrap().unwrap();
+            assert_eq!(recovered.status, TaskStatus::Pending);
+            assert_eq!(recovered.restarts, 1);
+            assert_eq!(recovered.attempt, 1);
+
+            let second_host = Host::with_task_runtime(second_agent, second_tasks.clone()).unwrap();
+            let second_handle = second_host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second_server = tokio::task::spawn_local(second_host.serve(listener));
+
+            let record = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    if let Some(record) = second_tasks.task(TASK_ID).unwrap() {
+                        if record.status == TaskStatus::Terminal {
+                            break record;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("第二个 Host 应复用恢复的 drain task 并完成终态回执");
+
+            assert_eq!(record.attempt, 2);
+            assert_eq!(second_calls.get(), 0, "已完成 turn 不得再次请求模型");
+            assert_eq!(first_calls.get() + second_calls.get(), 1);
+            assert!(matches!(
+                record.outcome.as_ref(),
+                Some(TaskOutcome::Completed { result })
+                    if result["request_ids"] == serde_json::json!(["host-lost-receipt-1"])
+            ));
+            assert!(second_tasks.task("host-agent-drain-1").unwrap().is_none());
+
+            second_handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(1), second_server)
+                .await
+                .expect("第二个 Host 应及时停止")
+                .expect("第二个 Host 驱动任务不应崩溃")
+                .expect("第二个 Host 正常关闭");
+            drop(second_handle);
+            drop(second_tasks);
+
+            let ledger = Ledger::open_readonly(&journal).unwrap();
+            let user_records = ledger
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::User(_)))
+                .count();
+            assert_eq!(user_records, 1, "重开与 bind 复用不得重复写 User");
+            drop(ledger);
+
+            for path in [
+                journal,
+                db.clone(),
+                std::path::PathBuf::from(format!("{}-wal", db.display())),
+                std::path::PathBuf::from(format!("{}-shm", db.display())),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
     LocalSet::new()
