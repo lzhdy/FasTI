@@ -4946,6 +4946,136 @@ async fn agent_task_rejects_invalid_bind_before_calling_model() {
 }
 
 #[tokio::test]
+async fn agent_task_bind_checkpoint_failure_blocks_model_and_complete() {
+    let journal_path = temp_journal("agent-task-bind-failure");
+    let db_path = journal_path.with_extension("agent-tasks.sqlite");
+
+    let enqueue_model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(enqueue_model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "bind-failure-enqueue")
+        .unwrap();
+    agent
+        .enqueue(Turn::new("绑定失败不能执行").request_id("bind-failure-1"))
+        .unwrap();
+    drop(agent);
+
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind("agent-bind-failure", AGENT_DRAIN_KIND, None, false);
+            })
+            .unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_first_agent_bind
+             BEFORE UPDATE ON tasks
+             WHEN json_extract(NEW.record_json, '$.checkpoint.phase') = 'bind'
+               AND json_extract(OLD.record_json, '$.checkpoint') IS NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced bind checkpoint failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("不应执行"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    let agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "bind-failure-first-run")
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+
+    let result = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0)).await;
+    assert!(result.is_err(), "bind 写失败必须阻止最终回执");
+    assert_eq!(model.calls(), 0, "bind 持久化前不得调用模型");
+    assert!(ledger_user_texts(executor.agent()).is_empty());
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["绑定失败不能执行".to_string()],
+        "未认领 turn 必须保持 Queued"
+    );
+    let record = tasks.get("agent-bind-failure").unwrap();
+    assert_eq!(record.status, TaskStatus::Running);
+    assert_eq!(record.attempt, 1);
+    assert_eq!(record.checkpoint, None);
+    assert!(record.outcome.is_none());
+    drop(executor);
+    drop(tasks);
+    drop(store);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (status, checkpoint, outcome): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT json_extract(record_json, '$.status'),
+                        json_extract(record_json, '$.checkpoint'),
+                        json_extract(record_json, '$.outcome')
+                 FROM tasks WHERE id = 'agent-bind-failure'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "running");
+        assert_eq!(checkpoint, None);
+        assert_eq!(outcome, None);
+        conn.execute_batch("DROP TRIGGER reject_first_agent_bind;")
+            .unwrap();
+    }
+
+    let retry_model = ScriptedModel::new(vec![Ok(final_reply("恢复后执行"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    assert_eq!(tasks.get("agent-bind-failure").unwrap().restarts, 1);
+    let agent = Agent::new(Box::new(retry_model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "bind-failure-retry")
+        .unwrap();
+    let mut retry_executor = AgentDrainExecutor::new(agent);
+    let report = drain_ready(
+        &mut tasks,
+        &mut store,
+        &mut retry_executor,
+        &FakeClock::new(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.reserved, 1);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(retry_model.calls(), 1);
+    assert_eq!(
+        ledger_user_texts(retry_executor.agent()),
+        vec!["绑定失败不能执行"]
+    );
+    let record = tasks.get("agent-bind-failure").unwrap();
+    assert_eq!(record.status, TaskStatus::Terminal);
+    assert!(record.checkpoint.is_none());
+    assert!(matches!(
+        record.outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["bind-failure-1"])
+    ));
+
+    drop(retry_executor);
+    drop(tasks);
+    drop(store);
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
 async fn agent_task_lost_terminal_receipt_reuses_turn_bind_on_retry() {
     let journal_path = temp_journal("agent-task-lost-receipt");
     let db_path = journal_path.with_extension("agent-tasks.sqlite");
