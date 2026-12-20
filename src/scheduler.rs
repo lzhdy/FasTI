@@ -1191,6 +1191,16 @@ impl TaskTable {
         ids
     }
 
+    /// 只恢复仍由当前 `attempt` 持有的 Running 记录，供本进程回执冲突耗尽后重新排队。
+    /// 不扫描其他任务，避免把其他活跃写者的 Running 误当成进程切断；CAS 与 attempt
+    /// guard 仍由调用方的 `transact_for_attempt` 在存储事务内复核。
+    pub fn recover_running_attempt(&mut self, id: &str, attempt: u64) -> bool {
+        let holds_attempt = self.tasks.get(id).is_some_and(|record| {
+            record.status == TaskStatus::Running && record.attempt == attempt
+        });
+        holds_attempt && self.bump_restart(id)
+    }
+
     /// 通用重启原语：`restarts` 饱和加 1，并回到 [`TaskStatus::Pending`] 重新参与排空，
     /// 同时退出睡眠索引。启动切断恢复应使用只筛选 Running 的 [`TaskTable::recover_running`]；
     /// Completing / Terminal 任务与未知 id 不改动，返回 `false`。是否到上限终结由后续

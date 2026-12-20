@@ -1124,6 +1124,16 @@ fn commit_execution<S: DurableStore>(
             }
             Ok(())
         })();
+        if attempt_index + 1 == MAX_RECEIPT_ATTEMPTS
+            && matches!(&result, Err(error) if error.conflict_task_id().is_some())
+        {
+            // 持久化失败不能把已执行任务自动重跑；只有明确的 CAS 冲突耗尽预算后，
+            // 才把仍属于本次 attempt 的 Running 退回 Pending。若外部已改 owner、状态
+            // 或 attempt，事务 guard 会拒绝，绝不覆盖新写者。原冲突仍返回给调用方。
+            tasks.transact_for_attempt(store, id, attempt, |table| {
+                table.recover_running_attempt(id, attempt)
+            })?;
+        }
         match result {
             Err(error) if attempt_index + 1 < MAX_RECEIPT_ATTEMPTS => {
                 let Some(conflict_id) = error.conflict_task_id() else {
@@ -3039,6 +3049,117 @@ mod tests {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[tokio::test]
+    async fn exhausted_receipt_conflict_requeues_only_same_attempt() {
+        struct ConflictFirstReceipts {
+            inner: MemoryStore,
+            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            remaining: usize,
+            injections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DurableStore for ConflictFirstReceipts {
+            fn commit<R>(
+                &mut self,
+                work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+            ) -> Result<R, StoreError> {
+                if self.armed.load(std::sync::atomic::Ordering::SeqCst) && self.remaining > 0 {
+                    self.remaining -= 1;
+                    self.injections
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(StoreError::Conflict {
+                        task_id: Some("b".to_string()),
+                        message: "injected repeated dependency conflict".to_string(),
+                    });
+                }
+                self.inner.commit(work)
+            }
+
+            fn replay(&self) -> Snapshot {
+                self.inner.replay()
+            }
+
+            fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+                self.inner.task_records()
+            }
+        }
+
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = ConflictFirstReceipts {
+            inner: MemoryStore::new(),
+            armed: armed.clone(),
+            remaining: 3,
+            injections: injections.clone(),
+        };
+        let runtime = SharedTaskRuntime::open(store).unwrap();
+        runtime.register_task("task", 1).unwrap();
+        runtime
+            .transact(|table| {
+                table.add_pending_kind("a", "task", None, true);
+                table.add_pending_kind("b", "task", None, true);
+                assert!(table.mark_sleeping("b", Some(u64::MAX)));
+            })
+            .unwrap();
+        struct ArmingExecutor {
+            inner: WaitOnceExecutor,
+            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl TaskExecutor for ArmingExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.inner.execute(task, progress).await
+            }
+        }
+
+        let mut executor = ArmingExecutor {
+            inner: WaitOnceExecutor {
+                on: vec!["b".to_string()],
+                mode: WaitMode::All,
+                checkpoint: json!({"phase": "wait"}),
+                resumed_with: Vec::new(),
+                wakes: Vec::new(),
+            },
+            armed: armed.clone(),
+        };
+
+        let error = runtime
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("三次回执冲突后仍应向调用方返回原冲突");
+        assert_eq!(error.conflict_task_id(), Some("b"));
+        let requeued = runtime.task("a").unwrap().unwrap();
+        assert_eq!(requeued.status, TaskStatus::Pending);
+        assert_eq!(requeued.attempt, 1, "重新认领前保留旧 fencing token");
+        assert_eq!(requeued.restarts, 1);
+        assert_eq!(injections.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(executor.inner.resumed_with.len(), 1);
+
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        let report = runtime
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect("撤除冲突后下一轮应重新认领");
+        assert_eq!(
+            report,
+            DrainReport {
+                reserved: 1,
+                receipts: 1,
+                sleeps: 0,
+                waits: 0,
+            }
+        );
+        assert_eq!(executor.inner.resumed_with.len(), 2);
+        let ended = runtime.task("a").unwrap().unwrap();
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.attempt, 2);
     }
 
     #[tokio::test]
