@@ -150,6 +150,40 @@ mod tests {
     }
 
     #[test]
+    fn crlf_terminates_lines_and_strips_carriage_return() {
+        // WHATWG 行结束符允许 CRLF；分帧器已在每行剥可选 `\r`，此处锁定该路径。
+        let stream = "data: {\"a\":1}\r\n\r\n";
+        let mut framer = SseFramer::new();
+        assert_eq!(
+            framer.push(stream.as_bytes()),
+            vec![r#"{"a":1}"#.to_string()]
+        );
+    }
+
+    #[test]
+    fn crlf_joins_multiple_data_lines_and_separates_events() {
+        let stream = "data: A\r\ndata: B\r\n\r\ndata: C\r\n\r\n";
+        let mut framer = SseFramer::new();
+        assert_eq!(
+            framer.push(stream.as_bytes()),
+            vec!["A\nB".to_string(), "C".to_string()]
+        );
+    }
+
+    #[test]
+    fn crlf_split_across_chunks_is_reassembled() {
+        // 网络块切在 `\r` 与 `\n` 之间时，仍应剥掉残留在行尾的 `\r`。
+        let stream = "data: {\"t\":\"你好\"}\r\n\r\n";
+        let bytes = stream.as_bytes();
+        let mut framer = SseFramer::new();
+        let mut got = Vec::new();
+        for piece in bytes.chunks(3) {
+            got.extend(framer.push(piece));
+        }
+        assert_eq!(got, vec![r#"{"t":"你好"}"#.to_string()]);
+    }
+
+    #[test]
     fn non_data_fields_do_not_flush_or_pollute_buffer() {
         // event:/id: 行不触发派发，也不进入数据缓冲；随后 data 行仍与下一条 data 归为同一事件。
         let stream = "event: message\nid: 42\ndata: first line\ndata: second line\n\n";
