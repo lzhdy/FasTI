@@ -397,7 +397,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, false, None, None, work)
+        self.transact_inner(store, None, false, &[], None, work)
     }
 
     /// 写入前 CAS：对本次草稿实际修改的每条记录，确认持久值仍等于本地旧快照。
@@ -407,7 +407,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, None, None, work)
+        self.transact_inner(store, None, true, &[], None, work)
     }
 
     /// 认领事务：写入前逐条确认持久记录仍等于本次内存草稿所基于的旧记录。
@@ -430,18 +430,25 @@ impl TaskTable {
         id: &str,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, None, Some(id), work)
+        self.transact_inner(store, None, true, &[], Some(id), work)
     }
 
     /// 创建或按 id 回放前，对目标 id 的“旧记录（可能不存在）”额外做一次持久比较。
-    /// 即使已有记录无需写入，也能发现其他写入者刚刚创建或改变的同 id 任务。
+    /// 真正新建且指定 owner 时，owner 旧值也进入同一读集；同 id 已存在的幂等回放不
+    /// 受本次请求所带 owner 的影响。即使没有字段写入，也能发现外部刚提交的变化。
     pub fn transact_create<R>(
         &mut self,
         store: &mut impl DurableStore,
         id: &str,
+        owner: Option<&str>,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, Some(id), None, work)
+        let owner = owner.filter(|_| !self.tasks.contains_key(id));
+        let mut guarded_ids = vec![id];
+        if let Some(owner) = owner {
+            guarded_ids.push(owner);
+        }
+        self.transact_inner(store, None, true, &guarded_ids, None, work)
     }
 
     /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
@@ -455,7 +462,7 @@ impl TaskTable {
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, Some((id, attempt)), true, None, None, work)
+        self.transact_inner(store, Some((id, attempt)), true, &[], None, work)
     }
 
     fn transact_inner<R>(
@@ -463,7 +470,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         guard: Option<(&str, u64)>,
         compare_before: bool,
-        guarded_id: Option<&str>,
+        guarded_ids: &[&str],
         external_abort_id: Option<&str>,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
@@ -491,7 +498,8 @@ impl TaskTable {
         } else {
             Vec::new()
         };
-        if let Some(id) = guarded_id {
+        for id in guarded_ids {
+            let id = *id;
             if !before.iter().any(|(guarded, _)| guarded == id) {
                 before.push((id.to_string(), self.tasks.get(id).cloned()));
             }
@@ -499,7 +507,7 @@ impl TaskTable {
 
         if !persisted_changes.is_empty()
             || guard.is_some()
-            || guarded_id.is_some()
+            || !guarded_ids.is_empty()
             || external_abort_id.is_some()
         {
             store.commit(move |tx| {

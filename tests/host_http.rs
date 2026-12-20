@@ -643,6 +643,109 @@ async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
 }
 
 #[tokio::test]
+async fn post_tasks_validates_owner_and_preserves_it_on_idempotent_replay() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            tasks
+                .transact(|table| {
+                    for id in ["http-live-owner", "http-terminal-owner", "http-abort-owner"] {
+                        table.add_pending_kind(id, "other-kind", None, true);
+                    }
+                    table.register_task("other-kind", 1);
+                    assert!(table.complete(
+                        "http-terminal-owner",
+                        fasthi_loop::TaskOutcome::Completed {
+                            result: serde_json::json!({"ok": true}),
+                        },
+                    ));
+                    let reserved = table.reserve_all(0);
+                    assert!(reserved.iter().any(|task| task.id == "http-live-owner"));
+                    assert!(reserved.iter().any(|task| task.id == "http-abort-owner"));
+                    assert!(table.request_abort("http-abort-owner"));
+                })
+                .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let create_body = serde_json::json!({
+                "id": "http-owned-child",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "owner": "http-live-owner",
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &create_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let created: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(created.owner.as_deref(), Some("http-live-owner"));
+            assert!(!created.background);
+
+            let replay_body = serde_json::json!({
+                "id": "http-owned-child",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "owner": "missing-owner",
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &replay_body).await;
+            assert_eq!(status, 200, "body={body}");
+            let replayed: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(replayed.owner.as_deref(), Some("http-live-owner"));
+
+            for (owner, expected_status, expected_error, id) in [
+                (
+                    "missing-owner",
+                    400,
+                    "task_owner_not_found",
+                    "http-no-owner",
+                ),
+                (
+                    "http-terminal-owner",
+                    409,
+                    "task_owner_not_live",
+                    "http-terminal-child",
+                ),
+                (
+                    "http-abort-owner",
+                    409,
+                    "task_owner_abort_requested",
+                    "http-abort-child",
+                ),
+            ] {
+                let request = serde_json::json!({
+                    "id": id,
+                    "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                    "owner": owner,
+                })
+                .to_string();
+                let (status, body) = post_json(port, "/v1/tasks", &request).await;
+                assert_eq!(status, expected_status, "body={body}");
+                assert_eq!(body, format!(r#"{{"error":"{expected_error}"}}"#));
+                assert!(tasks.task(id).unwrap().is_none(), "拒绝后不得落 task");
+            }
+
+            let blank_owner = serde_json::json!({
+                "id": "http-blank-owner-child",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "owner": "  ",
+            })
+            .to_string();
+            let (status, _) = post_json(port, "/v1/tasks", &blank_owner).await;
+            assert_eq!(status, 400);
+            assert!(tasks.task("http-blank-owner-child").unwrap().is_none());
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
     LocalSet::new()
         .run_until(async {

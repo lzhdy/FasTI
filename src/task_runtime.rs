@@ -251,7 +251,17 @@ impl TaskAbortHandle {
 pub(crate) struct CreateTaskCommand {
     pub(crate) id: String,
     pub(crate) kind: String,
+    pub(crate) owner: Option<String>,
     pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
+}
+
+/// owner 不允许承接新后代的原因。新建 id 尚不存在，因此自引用 / 环等同于未知 owner。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerRejection {
+    Unknown,
+    Completing,
+    Terminal,
+    AbortRequested,
 }
 
 /// 外部创建任务的事务结果。`Existing` 是同 id 同 kind 的幂等回放；
@@ -261,6 +271,10 @@ pub enum CreateTaskOutcome {
     Created(TaskRecord),
     Existing(TaskRecord),
     KindConflict(TaskRecord),
+    OwnerRejected {
+        owner: String,
+        reason: OwnerRejection,
+    },
 }
 
 /// 可跨线程投递的 task 创建意图。与 abort 一样，生产者不直接接触任务表；
@@ -276,6 +290,7 @@ impl TaskCreateHandle {
         &self,
         id: impl Into<String>,
         kind: impl Into<String>,
+        owner: Option<String>,
     ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
         let (sender, receiver) = oneshot::channel();
         self.pending
@@ -284,6 +299,7 @@ impl TaskCreateHandle {
             .push_back(CreateTaskCommand {
                 id: id.into(),
                 kind: kind.into(),
+                owner,
                 receipt: Some(sender),
             });
         self.wake.notify_one();
@@ -645,13 +661,24 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         self.create_requests.clone()
     }
 
-    /// 以显式 id 创建后台 Pending task；同 id 同 kind 幂等回放，异 kind 返回原记录。
-    /// 目标 id 的持久旧记录（包括“不存在”）参与 CAS，冲突后窄重载并重试一次。
     pub fn create_pending(&self, id: &str, kind: &str) -> Result<CreateTaskOutcome, StoreError> {
+        self.create_pending_owned(id, kind, None)
+    }
+
+    /// 以显式 id 创建 Pending task。无 owner 的根任务为后台任务；有 owner 的子任务按 pi
+    /// 规则保持前台，使 abort 能继续沿 owner 图传播。owner 必须在同一决策快照中 live 且
+    /// 未打 abort；目标 id 与 owner 的旧值都参与 CAS，冲突后只窄重载这些 id 并重试一次。
+    /// 同 id 同 kind 直接回放，不校验也不修改本次传入的 owner。
+    pub fn create_pending_owned(
+        &self,
+        id: &str,
+        kind: &str,
+        owner: Option<&str>,
+    ) -> Result<CreateTaskOutcome, StoreError> {
         for attempt in 0..2 {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
-            let result = table_mut(&mut *tasks).transact_create(&mut *store, id, |table| {
+            let result = table_mut(&mut *tasks).transact_create(&mut *store, id, owner, |table| {
                 if let Some(existing) = table.get(id) {
                     return if existing.kind == kind {
                         CreateTaskOutcome::Existing(existing.clone())
@@ -659,7 +686,28 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         CreateTaskOutcome::KindConflict(existing.clone())
                     };
                 }
-                table.add_pending_kind(id.to_string(), kind.to_string(), None, true);
+                if let Some(owner_id) = owner {
+                    let rejection = match table.get(owner_id) {
+                        None => Some(OwnerRejection::Unknown),
+                        Some(parent) if parent.status == TaskStatus::Terminal => {
+                            Some(OwnerRejection::Terminal)
+                        }
+                        Some(parent) if parent.status == TaskStatus::Completing => {
+                            Some(OwnerRejection::Completing)
+                        }
+                        Some(parent) if parent.abort_requested => {
+                            Some(OwnerRejection::AbortRequested)
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(reason) = rejection {
+                        return CreateTaskOutcome::OwnerRejected {
+                            owner: owner_id.to_string(),
+                            reason,
+                        };
+                    }
+                }
+                table.add_pending_kind(id.to_string(), kind.to_string(), owner, owner.is_none());
                 let record = table
                     .get(id)
                     .expect("刚创建的 Pending task 必须存在")
@@ -672,10 +720,12 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     return Ok(outcome);
                 }
                 Err(error) if attempt == 0 && error.conflict_task_id().is_some() => {
-                    let conflict_id = error.conflict_task_id().unwrap().to_string();
                     drop(store);
                     drop(tasks);
-                    self.reload_task_for_create(&conflict_id)?;
+                    self.reload_task_for_create(id)?;
+                    if let Some(owner) = owner {
+                        self.reload_task_for_create(owner)?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
@@ -1487,6 +1537,219 @@ mod tests {
         let _ = std::fs::remove_file(&db);
         let _ = std::fs::remove_file(format!("{}-wal", db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    }
+
+    #[test]
+    fn owned_create_rejects_unknown_terminal_completing_and_aborted_owner() {
+        let tasks = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
+        let completed = || TaskOutcome::Completed {
+            result: json!({"ok": true}),
+        };
+
+        let outcome = tasks
+            .create_pending_owned("orphan", "kind", Some("missing"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerRejected {
+                ref owner,
+                reason: OwnerRejection::Unknown
+            } if owner == "missing"
+        ));
+        assert!(tasks.task("orphan").unwrap().is_none());
+
+        tasks.create_pending("terminal-root", "kind").unwrap();
+        tasks
+            .transact_checked(|table| table.complete("terminal-root", completed()))
+            .unwrap();
+        let outcome = tasks
+            .create_pending_owned("after-terminal", "kind", Some("terminal-root"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerRejected {
+                reason: OwnerRejection::Terminal,
+                ..
+            }
+        ));
+        assert!(tasks.task("after-terminal").unwrap().is_none());
+
+        // 已存在的同 id 记录优先做幂等回放；新增请求里的无效 owner 不得改动原记录。
+        let outcome = tasks
+            .create_pending_owned("terminal-root", "kind", Some("missing"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::Existing(record)
+                if record.id == "terminal-root" && record.owner.is_none()
+        ));
+
+        tasks.create_pending("completing-root", "kind").unwrap();
+        assert!(matches!(
+            tasks
+                .create_pending_owned("first-child", "kind", Some("completing-root"))
+                .unwrap(),
+            CreateTaskOutcome::Created(_)
+        ));
+        tasks
+            .transact_checked(|table| table.complete("completing-root", completed()))
+            .unwrap();
+        assert_eq!(
+            tasks.task("completing-root").unwrap().unwrap().status,
+            TaskStatus::Completing
+        );
+        let outcome = tasks
+            .create_pending_owned("second-child", "kind", Some("completing-root"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerRejected {
+                reason: OwnerRejection::Completing,
+                ..
+            }
+        ));
+        assert!(tasks.task("second-child").unwrap().is_none());
+
+        tasks.create_pending("abort-root", "kind").unwrap();
+        assert!(tasks.abort("abort-root").unwrap());
+        let outcome = tasks
+            .create_pending_owned("after-abort", "kind", Some("abort-root"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerRejected {
+                reason: OwnerRejection::AbortRequested,
+                ..
+            }
+        ));
+        assert!(tasks.task("after-abort").unwrap().is_none());
+    }
+
+    #[test]
+    fn owned_create_imports_external_owner_and_reloads_its_abort_mark() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-create-owner-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        second.create_pending("external-live", "kind").unwrap();
+        let outcome = first
+            .create_pending_owned("external-child", "kind", Some("external-live"))
+            .unwrap();
+        assert!(matches!(outcome, CreateTaskOutcome::Created(_)));
+        let child = first.task("external-child").unwrap().unwrap();
+        assert_eq!(child.owner.as_deref(), Some("external-live"));
+        assert!(!child.background);
+
+        second.create_pending("external-abort", "kind").unwrap();
+        assert!(first.discover_external().unwrap() >= 1);
+        assert!(second.abort("external-abort").unwrap());
+        let outcome = first
+            .create_pending_owned("rejected-child", "kind", Some("external-abort"))
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::OwnerRejected {
+                reason: OwnerRejection::AbortRequested,
+                ..
+            }
+        ));
+        assert!(first.task("rejected-child").unwrap().is_none());
+
+        drop(first);
+        drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_parent_abort_reaches_grandchildren_without_reversing_direction() {
+        let tasks = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
+        tasks.register_task("agent", 1).unwrap();
+        for (id, owner) in [
+            ("parent", None),
+            ("child", Some("parent")),
+            ("grandchild", Some("child")),
+            ("other-parent", None),
+            ("up-child", Some("other-parent")),
+        ] {
+            let outcome = tasks
+                .create_pending_owned(id, "agent", owner)
+                .expect("create owned task");
+            assert!(matches!(outcome, CreateTaskOutcome::Created(_)));
+        }
+        assert!(tasks.task("parent").unwrap().unwrap().background);
+        assert!(!tasks.task("child").unwrap().unwrap().background);
+        assert!(!tasks.task("grandchild").unwrap().unwrap().background);
+
+        assert!(tasks.abort("parent").unwrap());
+        assert!(tasks.abort("up-child").unwrap());
+        assert!(!tasks.task("other-parent").unwrap().unwrap().abort_requested);
+
+        struct AbortAwareExecutor {
+            executed: Vec<String>,
+        }
+
+        impl TaskExecutor for AbortAwareExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.executed.push(task.id);
+                if task.abort_requested {
+                    TaskExecution::Complete(TaskOutcome::Aborted {
+                        reason: Some(format!("{:?}", CancelSource::Parent)),
+                        result: None,
+                    })
+                } else {
+                    TaskExecution::Complete(TaskOutcome::Completed {
+                        result: json!({"ok": true}),
+                    })
+                }
+            }
+        }
+
+        let mut executor = AbortAwareExecutor {
+            executed: Vec::new(),
+        };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert!(report.receipts >= 4);
+        for id in ["parent", "child", "grandchild"] {
+            let record = tasks.task(id).unwrap().unwrap();
+            assert_eq!(record.status, TaskStatus::Terminal, "{id}");
+            assert!(matches!(record.outcome, Some(TaskOutcome::Aborted { .. })));
+        }
+        let position = |id: &str| {
+            executor
+                .executed
+                .iter()
+                .position(|executed| executed == id)
+                .unwrap()
+        };
+        assert!(position("grandchild") < position("child"));
+        assert!(position("child") < position("parent"));
+        let other_parent = tasks.task("other-parent").unwrap().unwrap();
+        assert!(!other_parent.abort_requested);
+        let up_child = tasks.task("up-child").unwrap().unwrap();
+        assert_eq!(up_child.status, TaskStatus::Terminal);
+        assert!(matches!(
+            up_child.outcome,
+            Some(TaskOutcome::Aborted { .. })
+        ));
     }
 
     #[tokio::test]

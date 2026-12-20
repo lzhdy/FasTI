@@ -28,8 +28,8 @@
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks`（可选 task runtime 的
 //! 最近已发布记录列表，支持 kind / status / after_id / limit）、
-//! `POST /v1/tasks`（仅接受显式 id 与 `fasthi.agent-drain`；202 新建、200 同 id 同 kind
-//! 幂等回放、409 同 id 异 kind，提交后唤醒）、
+//! `POST /v1/tasks`（仅接受显式 id、`fasthi.agent-drain` 与可选 owner；202 新建、
+//! 200 同 id 同 kind 幂等回放、409 同 id 异 kind 或 owner 已不可承接新后代，提交后唤醒）、
 //! `GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
 //! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
@@ -89,7 +89,8 @@ use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{
-    CreateTaskOutcome, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle, TaskQueryHandle,
+    CreateTaskOutcome, OwnerRejection, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle,
+    TaskQueryHandle,
 };
 use crate::types::{CancelSource, ImagePart};
 
@@ -976,7 +977,11 @@ impl Host {
                     loop {
                         tokio::select! {
                             mut command = commands.wait() => {
-                                let result = tasks.create_pending(&command.id, &command.kind);
+                                let result = tasks.create_pending_owned(
+                                    &command.id,
+                                    &command.kind,
+                                    command.owner.as_deref(),
+                                );
                                 let should_wake = result.is_ok();
                                 if let Some(receipt) = command.receipt.take() {
                                     let response = match result {
@@ -1282,6 +1287,8 @@ fn ensure_host_agent_task(
 struct CreateTaskBody {
     id: String,
     kind: String,
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5112,6 +5119,20 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
+            if parsed
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.trim().is_empty() || owner.contains('\0'))
+            {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("owner_id 不能为空或包含 NUL"),
+                )
+                .await;
+            }
             if parsed.kind != AGENT_DRAIN_KIND {
                 return respond_json(
                     head_request,
@@ -5132,7 +5153,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             };
-            let receipt = create.request_create_with_receipt(parsed.id, parsed.kind);
+            let receipt = create.request_create_with_receipt(parsed.id, parsed.kind, parsed.owner);
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
                 Ok(Ok(Err(_))) => {
@@ -5176,6 +5197,25 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         409,
                         "Conflict",
                         &error_json("task_kind_conflict"),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::OwnerRejected { reason, .. } => {
+                    let (status, status_text, code) = match reason {
+                        OwnerRejection::Unknown => (400, "Bad Request", "task_owner_not_found"),
+                        OwnerRejection::Completing | OwnerRejection::Terminal => {
+                            (409, "Conflict", "task_owner_not_live")
+                        }
+                        OwnerRejection::AbortRequested => {
+                            (409, "Conflict", "task_owner_abort_requested")
+                        }
+                    };
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        status,
+                        status_text,
+                        &error_json(code),
                     )
                     .await;
                 }
