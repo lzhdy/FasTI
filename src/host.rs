@@ -3338,6 +3338,15 @@ fn bmp_bitfields_offset_valid(bytes: &[u8], dib_header_size: u32, compression: u
     pixel_offset >= mask_end
 }
 
+/// DIB 头段本身必须完整可读：前缀至少 14 字节文件头 + infoLen 字节 DIB 头；
+/// 截断的头段按畸形拒绝，对齐成熟解码器先读完整个头段再解释字段的口径。
+fn bmp_dib_header_prefix_valid(bytes: &[u8], dib_header_size: u32) -> bool {
+    let Some(header_end) = dib_header_size.checked_add(14) else {
+        return false;
+    };
+    u32::try_from(bytes.len()).unwrap_or(u32::MAX) >= header_end
+}
+
 /// `BI_BITFIELDS` 掩码必须落在可读前缀内：40 字节头后紧跟三个 DWORD 掩码，
 /// V4/V5 掩码位于扩展头内，头段本身必须完整；前缀不足时拒绝，不按掩码缺失保守放行。
 fn bmp_bitfields_prefix_valid(bytes: &[u8], dib_header_size: u32, compression: u32) -> bool {
@@ -3512,6 +3521,7 @@ fn looks_like_bmp(bytes: &[u8]) -> bool {
     };
     planes == 1
         && valid_bit_depth
+        && bmp_dib_header_prefix_valid(bytes, dib_header_size)
         && bmp_compression_valid(bytes, dib_header_size, bit_depth)
         && bmp_top_down_compression_valid(bytes, dib_header_size, compression)
         && bmp_color_used_valid(bytes, bit_depth)
@@ -9768,9 +9778,9 @@ mod tests {
             "iVBORw0KGgo=",
             "image/jpeg"
         )]));
-        const BMP_HEADER: [u8; 34] = [
+        const BMP_HEADER: [u8; 54] = [
             b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            1, 0, 24, 0, 0, 0, 0, 0,
+            1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert!(!normalize_http_images(&mut [ImagePart::new(
             "Qk0=",
@@ -9898,6 +9908,18 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(bitfields_truncated_prefix_bmp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             bitfields_truncated_prefix_b64,
+            "image/bmp"
+        )]));
+        let mut truncated_header_bmp = BMP_HEADER.to_vec();
+        truncated_header_bmp.resize(40, 0);
+        truncated_header_bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        truncated_header_bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        truncated_header_bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        truncated_header_bmp[30..34].copy_from_slice(&0u32.to_le_bytes());
+        let truncated_header_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&truncated_header_bmp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            truncated_header_b64,
             "image/bmp"
         )]));
         let mut overlapping_mask_bmp = BMP_HEADER.to_vec();
