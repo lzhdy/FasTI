@@ -385,14 +385,32 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         result
     }
 
-    fn transact_reserve<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
+    fn transact_checked<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
         let mut store = borrow_runtime(&self.store)?;
-        let result = table_mut(&mut *tasks).transact_reserve(&mut *store, work);
+        let result = table_mut(&mut *tasks).transact_checked(&mut *store, work);
         if result.is_ok() {
             self.query.replace(table_mut(&mut *tasks));
         }
         result
+    }
+
+    fn transact_external_abort<R>(
+        &self,
+        id: &str,
+        work: impl FnOnce(&mut TaskTable) -> R,
+    ) -> Result<R, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let mut store = borrow_runtime(&self.store)?;
+        let result = table_mut(&mut *tasks).transact_external_abort(&mut *store, id, work);
+        if result.is_ok() {
+            self.query.replace(table_mut(&mut *tasks));
+        }
+        result
+    }
+
+    fn transact_reserve<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
+        self.transact_checked(work)
     }
 
     /// 读取一条任务记录；若当前正处于同步事务，返回后端忙错误而不是 panic。
@@ -462,7 +480,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         };
         let mut changed = imported;
         for id in abort_ids {
-            if self.abort(&id)? {
+            if self.abort_external(&id)? {
                 changed += 1;
             }
         }
@@ -478,7 +496,26 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 先持久提交普通 abort mark，成功后才向活动 invocation 发信号。
     /// 未知 / 终态任务返回 false，不发信号；存储事务失败时保留旧表且不发信号。
     pub fn abort(&self, id: &str) -> Result<bool, StoreError> {
-        let accepted = self.transact(|tasks| tasks.request_abort(id))?;
+        self.abort_inner(id, false)
+    }
+
+    /// 外部写者已经持久化目标 abort 时，只合并本地状态与级联，不回写目标整行。
+    fn abort_external(&self, id: &str) -> Result<bool, StoreError> {
+        self.abort_inner(id, true)
+    }
+
+    fn abort_inner(&self, id: &str, external: bool) -> Result<bool, StoreError> {
+        let result = if external {
+            self.transact_external_abort(id, |tasks| tasks.request_abort(id))
+        } else {
+            self.transact_checked(|tasks| tasks.request_abort(id))
+        };
+        if let Err(error) = &result {
+            if let Some(conflict_id) = error.conflict_task_id() {
+                let _ = self.reload_task(conflict_id);
+            }
+        }
+        let accepted = result?;
         if accepted {
             self.cancellation.abort_running(id);
         }
@@ -1626,6 +1663,81 @@ mod tests {
         }
     }
 
+    #[test]
+    fn abort_cas_reloads_external_checkpoint_and_preserves_it_on_retry() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-abort-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("blocking", 1).unwrap();
+        first
+            .transact(|table| {
+                table.add_pending_kind("job", "blocking", None, true);
+            })
+            .unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second.register_task("blocking", 1).unwrap();
+        second
+            .transact(|table| {
+                table.get_mut("job").unwrap().checkpoint =
+                    Some(json!({"phase": "external-progress"}));
+            })
+            .unwrap();
+
+        let error = first
+            .abort("job")
+            .expect_err("旧快照 abort 不得整记录覆盖外部 checkpoint");
+        assert_eq!(error.conflict_task_id(), Some("job"));
+        let reloaded = first.task("job").unwrap().unwrap();
+        assert!(!reloaded.abort_requested);
+        assert_eq!(
+            reloaded.checkpoint,
+            Some(json!({"phase": "external-progress"}))
+        );
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "job")
+            .unwrap();
+        assert!(!persisted.abort_requested);
+        assert_eq!(
+            persisted.checkpoint,
+            Some(json!({"phase": "external-progress"}))
+        );
+
+        assert!(first.abort("job").unwrap(), "窄重载后重试应成功");
+        let persisted = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "job")
+            .unwrap();
+        assert!(persisted.abort_requested);
+        assert_eq!(
+            persisted.checkpoint,
+            Some(json!({"phase": "external-progress"}))
+        );
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     #[tokio::test]
     async fn external_abort_releases_waiting_without_importing_dependency_changes() {
         let unique = std::time::SystemTime::now()
@@ -1666,6 +1778,7 @@ mod tests {
         join.abort_reason = None;
         join.waiting_on = vec!["forged-external-dependency".to_string()];
         join.wait_mode = WaitMode::Any;
+        join.checkpoint = Some(json!({"phase": "external-must-not-merge"}));
         external.commit(|tx| tx.put_task(join)).unwrap();
         drop(external);
 
@@ -1674,7 +1787,23 @@ mod tests {
         assert!(joined.abort_requested);
         assert_eq!(joined.waiting_on, vec!["dep".to_string()]);
         assert_eq!(joined.wait_mode, WaitMode::All);
+        assert_eq!(joined.checkpoint, Some(json!({"phase": "wait"})));
         assert_eq!(joined.status, TaskStatus::Waiting);
+        {
+            let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let persisted = verifier
+                .task_records()
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == "join")
+                .unwrap();
+            assert_eq!(
+                persisted.checkpoint,
+                Some(json!({"phase": "external-must-not-merge"})),
+                "外部 abort 合并不得把本地旧 checkpoint 整行写回"
+            );
+            assert_eq!(persisted.waiting_on, vec!["forged-external-dependency"]);
+        }
         assert_eq!(
             tasks.task("dep").unwrap().unwrap().status,
             TaskStatus::Running

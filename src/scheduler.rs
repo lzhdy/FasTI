@@ -391,7 +391,17 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, false, work)
+        self.transact_inner(store, None, false, None, work)
+    }
+
+    /// 写入前 CAS：对本次草稿实际修改的每条记录，确认持久值仍等于本地旧快照。
+    /// abort 级联等整记录写回同样需要它，避免用陈旧 JSON 覆盖外部 checkpoint / outcome。
+    pub fn transact_checked<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        self.transact_inner(store, None, true, None, work)
     }
 
     /// 认领事务：写入前逐条确认持久记录仍等于本次内存草稿所基于的旧记录。
@@ -402,7 +412,19 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, work)
+        self.transact_checked(store, work)
+    }
+
+    /// 合并“其他写者已经提交”的普通 abort：目标行不再整记录回写，避免覆盖其同时
+    /// 写入的 checkpoint / 依赖字段；存储事务只验证目标 abort 标记仍在，并对本地
+    /// owner 级联产生的其他修改执行旧记录 CAS 后落盘。
+    pub fn transact_external_abort<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        id: &str,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        self.transact_inner(store, None, true, Some(id), work)
     }
 
     /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
@@ -415,7 +437,7 @@ impl TaskTable {
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, Some((id, attempt)), false, work)
+        self.transact_inner(store, Some((id, attempt)), false, None, work)
     }
 
     fn transact_inner<R>(
@@ -423,6 +445,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         guard: Option<(&str, u64)>,
         compare_before: bool,
+        external_abort_id: Option<&str>,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         let mut draft = self.clone();
@@ -433,8 +456,12 @@ impl TaskTable {
             .filter(|(id, record)| self.tasks.get(*id) != Some(*record))
             .map(|(_, record)| record.clone())
             .collect();
+        let persisted_changes: Vec<TaskRecord> = changed
+            .into_iter()
+            .filter(|record| Some(record.id.as_str()) != external_abort_id)
+            .collect();
         let before = if compare_before {
-            changed
+            persisted_changes
                 .iter()
                 .map(|record| {
                     let id = record.id.clone();
@@ -446,8 +473,22 @@ impl TaskTable {
             Vec::new()
         };
 
-        if !changed.is_empty() || guard.is_some() {
+        if !persisted_changes.is_empty() || guard.is_some() || external_abort_id.is_some() {
             store.commit(move |tx| {
+                if let Some(id) = external_abort_id {
+                    let current = tx.task_record(id)?;
+                    let valid = current.as_ref().is_some_and(|record| {
+                        record.abort_requested && record.abort_reason.is_none()
+                    });
+                    if !valid {
+                        return Err(StoreError::Conflict {
+                            task_id: Some(id.to_string()),
+                            message: format!(
+                                "任务 {id} 的外部普通 abort 标记在合并前已不存在"
+                            ),
+                        });
+                    }
+                }
                 if compare_before {
                     for (id, expected) in &before {
                         let current = tx.task_record(id)?;
@@ -466,7 +507,7 @@ impl TaskTable {
                             return Err(StoreError::Conflict {
                                 task_id: Some(id.clone()),
                                 message: format!(
-                                    "任务 {id} 在认领前已被其他写入者推进（本地快照：{}；持久记录：{}）",
+                                    "任务 {id} 在本次写入前已被其他写入者推进（本地快照：{}；持久记录：{}）",
                                     describe(expected.as_ref()),
                                     describe(current.as_ref())
                                 ),
@@ -492,7 +533,7 @@ impl TaskTable {
                         });
                     }
                 }
-                for record in changed {
+                for record in persisted_changes {
                     tx.put_task(record)?;
                 }
                 Ok(())
