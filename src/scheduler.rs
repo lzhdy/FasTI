@@ -683,8 +683,8 @@ impl TaskTable {
     }
 
     /// 校验一次等待登记；终端依赖可以存在，但从未写入任务表的 id 不能作为新等待边。
-    /// FailFast 还要求每个依赖都由 waiter 拥有。显式等待边不得经现有非 abort Waiting
-    /// 记录回到 waiter；owner 边与未加载记录尚未纳入这次 DFS。
+    /// FailFast 还要求每个依赖都由 waiter 拥有。等待图 DFS 覆盖非 abort 显式依赖边与
+    /// ordinary owned work；未加载的 owner 链和 conversation / fork 边尚未纳入。
     fn wait_allowed(&self, id: &str, on: &[String], mode: WaitMode) -> bool {
         let Some(record) = self.tasks.get(id) else {
             return false;
@@ -708,14 +708,23 @@ impl TaskTable {
         {
             return false;
         }
-        !self.explicit_wait_cycle(id, on)
+        !self.wait_cycle(id, on)
     }
 
-    /// 只遍历显式 waiting_on 边。abort-marked Waiting 在 pi 中改为只等 owned work，
-    /// 因此不能沿它的普通依赖继续找环； visited 同时容忍旧数据中已经存在的异常环。
-    fn explicit_wait_cycle(&self, waiter: &str, on: &[String]) -> bool {
+    /// 检查本次等待是否会沿“未 abort 的 waiting_on”或“ordinary owned work”回到 waiter。
+    /// 直接由 waiter 拥有的 live child 不增加新边：owner 关系本来就在阻止 waiter 收尾。
+    /// abort-marked Waiting 只保留 owner 边；visited 同时容忍旧数据中已有的异常环。
+    fn wait_cycle(&self, waiter: &str, on: &[String]) -> bool {
         let mut visited = HashSet::new();
-        let mut pending = on.to_vec();
+        let mut pending = on
+            .iter()
+            .filter(|id| {
+                self.tasks.get(*id).is_some_and(|record| {
+                    record.status != TaskStatus::Terminal && record.owner.as_deref() != Some(waiter)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         while let Some(id) = pending.pop() {
             if id == waiter {
                 return true;
@@ -726,9 +735,16 @@ impl TaskTable {
             let Some(record) = self.tasks.get(&id) else {
                 continue;
             };
+            if record.status == TaskStatus::Terminal {
+                continue;
+            }
             if record.status == TaskStatus::Waiting && !record.abort_requested {
                 pending.extend(record.waiting_on.iter().cloned());
             }
+            self.walk_owned_live(&id, |child| {
+                pending.push(child.id.clone());
+                true
+            });
         }
         false
     }
@@ -928,11 +944,11 @@ impl TaskTable {
             .is_some_and(|record| record.status != TaskStatus::Terminal)
     }
 
-    /// owner 是否还有会阻止其 abort 收尾的普通前台后代。对齐 pi `#ownedLive` /
-    /// `#hasOwnedLive`（`scheduler.ts:1733-1758`）：不把 owner 自身算入；遇到后台任务不计数，
-    /// 也不进入其子树；终态中间 owner 本身不计数，但仍可继续向下找到 live 后代；用 visited
-    /// 防止异常 owner 环死循环。当前只遍历已完整加载的内存任务表。
-    fn has_owned_live(&self, owner: &str) -> bool {
+    /// 遍历 ordinary owned live work。遇到后台任务不回报、也不进入其子树；终态中间 owner
+    /// 本身不回报，但仍继续向下。visitor 返回 false 时立即停止。用 visited 防止异常 owner
+    /// 环死循环；当前只遍历已完整加载的内存任务表。对齐 pi `#walkDown` / `#ownedLive`
+    /// （`scheduler.ts:1668-1695,1733-1749`）。
+    fn walk_owned_live(&self, owner: &str, mut visit: impl FnMut(&TaskRecord) -> bool) {
         let mut pending = vec![owner.to_string()];
         let mut visited = HashSet::new();
         while let Some(current) = pending.pop() {
@@ -947,13 +963,21 @@ impl TaskTable {
                 if child.background {
                     continue;
                 }
-                if child.status != TaskStatus::Terminal {
-                    return true;
+                if child.status != TaskStatus::Terminal && !visit(child) {
+                    return;
                 }
                 pending.push(child.id.clone());
             }
         }
-        false
+    }
+
+    fn has_owned_live(&self, owner: &str) -> bool {
+        let mut found = false;
+        self.walk_owned_live(owner, |_| {
+            found = true;
+            false
+        });
+        found
     }
 
     /// Waiting 记录是否仍被依赖阻塞。对齐 pi `#waitingOn(record, true)`：All / FailFast
@@ -1829,6 +1853,38 @@ mod tests {
         table.get_mut("a").expect("a").abort_requested = true;
         assert!(table.commit_wait("b", rejected_checkpoint, ["a"], WaitMode::All));
         assert_eq!(table.get("b").expect("b").status, TaskStatus::Waiting);
+    }
+
+    #[test]
+    fn commit_wait_rejects_owned_work_cycles_but_skips_background_subtrees() {
+        let mut table = test_table();
+        table.add_pending("a");
+        table.add_pending_scoped("middle", Some("a"), false);
+        table.add_pending_scoped("b", Some("middle"), false);
+        table.add_pending("c");
+        // 持久图可能由恢复得到“中间 owner 已终结、live 后代仍在”的形态；
+        // owner DFS 必须穿过 middle，而不是只看直接孩子。
+        table.get_mut("middle").expect("middle").status = TaskStatus::Terminal;
+
+        assert!(table.mark_running("b"));
+        assert!(table.commit_wait("b", json!({"phase": "b-waits-c"}), ["c"], WaitMode::All));
+        assert!(table.mark_running("c"));
+        let before_a = table.get("a").expect("a").clone();
+        let before_b = table.get("b").expect("b").clone();
+        let before_c = table.get("c").expect("c").clone();
+        let checkpoint = json!({"phase": "c-waits-a"});
+
+        // 新边 c -> a；a 的 ordinary owned work 中有 b，而 b 正等 c，形成回路。
+        assert!(!table.commit_wait("c", checkpoint.clone(), ["a"], WaitMode::All));
+        assert_eq!(table.get("a"), Some(&before_a));
+        assert_eq!(table.get("b"), Some(&before_b));
+        assert_eq!(table.get("c"), Some(&before_c));
+
+        // b 成为后台任务后，a 的 owner walk 不回报也不进入 b；同一条 c -> a 可登记。
+        table.get_mut("b").expect("b").background = true;
+        assert!(table.commit_wait("c", checkpoint, ["a"], WaitMode::All));
+        assert_eq!(table.get("c").expect("c").status, TaskStatus::Waiting);
+        assert_eq!(table.get("c").expect("c").waiting_on, vec!["a"]);
     }
 
     #[test]
