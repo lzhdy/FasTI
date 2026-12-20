@@ -998,7 +998,7 @@ impl Host {
                         }
                     } => {
                         if let Some(tasks) = tasks.as_ref() {
-                            match tasks.discover_new() {
+                            match tasks.discover_external() {
                                 Ok(0) => create_agent_task = false,
                                 Ok(_) => {}
                                 Err(_) => {

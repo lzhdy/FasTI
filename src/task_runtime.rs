@@ -389,19 +389,43 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(table_mut(&mut *tasks).get(id).cloned())
     }
 
-    /// 读取存储中的任务并导入本进程尚未见过的 Pending / Sleeping 记录。
-    /// 只读发现本身不写库；后续认领 / 回执仍走正常事务。不会覆盖已有同 id 状态。
-    pub fn discover_new(&self) -> Result<usize, StoreError> {
+    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，且只合并
+    /// 已知 Pending / Sleeping 上新增的普通 abort（`abort_reason=None`）。不覆盖其他
+    /// 已有字段；返回导入与接受 abort 的总数。这不是多写者冲突解决或实时 watch。
+    pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
             let store = borrow_runtime(&self.store)?;
             store.task_records()?
         };
-        let mut tasks = borrow_runtime(&self.tasks)?;
-        let imported = table_mut(&mut *tasks).import_new(records);
-        if imported > 0 {
-            self.query.replace(table_mut(&mut *tasks));
+        let mut abort_ids = Vec::new();
+        let imported = {
+            let mut tasks = borrow_runtime(&self.tasks)?;
+            let table = table_mut(&mut *tasks);
+            for record in &records {
+                let Some(local) = table.get(&record.id) else {
+                    continue;
+                };
+                if matches!(local.status, TaskStatus::Pending | TaskStatus::Sleeping)
+                    && !local.abort_requested
+                    && record.abort_requested
+                    && record.abort_reason.is_none()
+                {
+                    abort_ids.push(record.id.clone());
+                }
+            }
+            let imported = table.import_new(records);
+            if imported > 0 {
+                self.query.replace(table);
+            }
+            imported
+        };
+        let mut changed = imported;
+        for id in abort_ids {
+            if self.abort(&id)? {
+                changed += 1;
+            }
         }
-        Ok(imported)
+        Ok(changed)
     }
 
     /// 最早仍未到期的 Sleeping 时刻；只持有同步任务表借用，不访问存储或跨 await。

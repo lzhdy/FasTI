@@ -668,6 +668,120 @@ async fn host_discovers_external_pending_task_without_http_wake() {
 }
 
 #[tokio::test]
+async fn host_discovers_external_abort_without_merging_other_fields() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::store::DurableStore;
+
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let db = std::env::temp_dir().join(format!(
+                "fasti-external-abort-discovery-{}-{unique}.sqlite3",
+                std::process::id()
+            ));
+            let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let until = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 60_000;
+            tasks
+                .transact(|table| {
+                    for id in ["external-abort", "external-restart", "external-preserve"] {
+                        table.add_pending_kind(id, fasthi_loop::AGENT_DRAIN_KIND, None, true);
+                        table.get_mut(id).unwrap().checkpoint =
+                            Some(serde_json::json!({"phase": "local"}));
+                        assert!(table.mark_sleeping(id, Some(until)));
+                    }
+                })
+                .unwrap();
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let mut external = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut records = external.task_records().unwrap();
+            for record in &mut records {
+                match record.id.as_str() {
+                    "external-abort" => {
+                        record.abort_requested = true;
+                        record.abort_reason = None;
+                    }
+                    "external-restart" => {
+                        record.abort_requested = true;
+                        record.abort_reason = Some(fasthi_loop::scheduler::AbortReason::Restart);
+                    }
+                    "external-preserve" => {
+                        record.version = 99;
+                        record.checkpoint =
+                            Some(serde_json::json!({"phase": "external-must-not-merge"}));
+                    }
+                    _ => {}
+                }
+            }
+            external
+                .commit(|tx| {
+                    for record in records {
+                        tx.put_task(record)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            drop(external);
+
+            let mut aborted = None;
+            for _ in 0..100 {
+                let (status, body) = get_json(port, "/v1/tasks/external-abort").await;
+                assert_eq!(status, 200, "body={body}");
+                let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                if value["status"] == "terminal" {
+                    aborted = Some(value);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let aborted = aborted.expect("外部普通 abort 应在原截止时间前被发现并执行");
+            assert_eq!(aborted["outcome"]["aborted"]["reason"], "Parent");
+            assert_eq!(calls.get(), 0);
+
+            for id in ["external-restart", "external-preserve"] {
+                let (status, body) = get_json(port, &format!("/v1/tasks/{id}")).await;
+                assert_eq!(status, 200, "body={body}");
+                let task: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    task["status"], "sleeping",
+                    "未允许的外部更新不得放行：{task}"
+                );
+                assert_eq!(task["abort_requested"], false);
+                assert_eq!(task["version"], 1);
+                assert_eq!(task["checkpoint"]["phase"], "local");
+            }
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("Host 应及时停止")
+                .unwrap()
+                .unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_list_filters_sorts_and_paginates_snapshot() {
     LocalSet::new()
         .run_until(async {
