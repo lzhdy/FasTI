@@ -1150,4 +1150,98 @@ mod tests {
             opaque_bytes.div_ceil(4)
         );
     }
+
+    #[test]
+    fn ledger_event_bytes_counts_only_visible_dialogue() {
+        // Event 侧估算（usage 之后的尾随消息）：可见对话与上下文按 UTF-8 字节计入，
+        // 中止回复与控制 / 计量 / 边界事件不计入上下文体量。
+        let visible: &[(Event, u64)] = &[
+            (Event::User("ab".into()), 2),
+            (
+                Event::UserParts {
+                    text: "ab".into(),
+                    images: vec![ImagePart::new("", "image/png")],
+                },
+                2 + ESTIMATED_IMAGE_BYTES,
+            ),
+            (
+                Event::Assistant {
+                    text: Some("ab".into()),
+                    calls: Vec::new(),
+                    stop: Stop::Completed,
+                    reasoning: Vec::new(),
+                },
+                2,
+            ),
+            (
+                Event::ToolResult {
+                    call_id: String::new(),
+                    is_error: false,
+                    content: "ccc".into(),
+                },
+                3,
+            ),
+            (
+                Event::RuntimeContext {
+                    turn: 1,
+                    text: "d".into(),
+                },
+                1,
+            ),
+            (
+                Event::InjectedContext {
+                    turn: 1,
+                    text: "e".into(),
+                },
+                1,
+            ),
+        ];
+        for (event, expected) in visible {
+            assert_eq!(
+                ledger_event_bytes(event),
+                *expected,
+                "可见事件 {event:?} 应计入尾随字节"
+            );
+        }
+
+        let control: &[Event] = &[
+            Event::Assistant {
+                text: Some("ab".into()),
+                calls: Vec::new(),
+                stop: Stop::Aborted,
+                reasoning: Vec::new(),
+            },
+            Event::ToolStarted {
+                call_id: "c1".into(),
+            },
+            Event::TurnStarted { turn: 1 },
+            Event::StepStarted { turn: 1, step: 1 },
+            Event::ModelUsage {
+                assistant_seq: 1,
+                usage: Usage::default(),
+            },
+            Event::Compaction {
+                up_to_seq: 3,
+                summary: "旧历史".into(),
+            },
+            Event::ToolCatalogChanged {
+                turn: 1,
+                step: 1,
+                added: vec![],
+                removed: vec![],
+            },
+            Event::RetryScheduled {
+                attempt: 1,
+                delay_ms: 0,
+                code: crate::types::ErrorCode::Server,
+            },
+        ];
+        for event in control {
+            assert_eq!(
+                ledger_event_bytes(event),
+                0,
+                "控制 / 中止事件 {event:?} 不应计入尾随字节"
+            );
+        }
+    }
 }
