@@ -499,7 +499,7 @@ impl Agent {
                 turn.request_id,
                 turn.mode,
             )?;
-            self.drain_turns().await
+            self.drain_turns(false).await
         }
         .await;
         let outcome = Self::run_result(result);
@@ -513,26 +513,30 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
-        self.run_pending_inner(false, true).await
+        self.run_pending_inner(false, true, false).await
     }
 
     /// 调度执行器已经由 `TaskInvocationCancellation` 在登记后复位 local token，
     /// 因此这里不能再次复位；`abort_before_claim` 用于执行前已持久化的 abort 标记。
+    /// 与普通 `run_pending` 不同，本次驱动只处理启动时已在 `next-turn` 队列的输入；
+    /// 运行中新增的后续 turn 留给下一个 task，`next-step` 插话仍按原语义动态认领。
     pub(crate) async fn run_pending_task(&mut self, abort_before_claim: bool) -> RunOutcome {
-        self.run_pending_inner(abort_before_claim, false).await
+        self.run_pending_inner(abort_before_claim, false, true)
+            .await
     }
 
     async fn run_pending_inner(
         &mut self,
         abort_before_claim: bool,
         reset_local: bool,
+        bound_turn_snapshot: bool,
     ) -> RunOutcome {
         let result = async {
             self.begin_run_with_reset(reset_local)?;
             if abort_before_claim {
                 self.cancel.cancel_by(CancelSource::Parent);
             }
-            self.drain_turns().await
+            self.drain_turns(bound_turn_snapshot).await
         }
         .await;
         let outcome = Self::run_result(result);
@@ -612,8 +616,12 @@ impl Agent {
     }
 
     /// 从收件箱投影队首逐条认领并执行，直到队列空或本轮失败 / 中止 / 阻塞。
-    async fn drain_turns(&mut self) -> std::io::Result<RunOutcome> {
+    /// `bound_turn_snapshot` 为 true 时，在首批跨线程命令落账后固定本轮允许处理的
+    /// `next-turn` id；`next-step` 不设快照，仍可在当前 turn 的步边界动态加入。
+    async fn drain_turns(&mut self, bound_turn_snapshot: bool) -> std::io::Result<RunOutcome> {
         let mut outcome = RunOutcome::Completed;
+        let mut turn_scope: Option<HashSet<u64>> = None;
+        let mut scope_pending = bound_turn_snapshot;
         loop {
             // 单写者安全点顺序：先把跨线程 Turn 意图落账，再消费排队撤回。运行中（尤其
             // 单步 turn 期间）提交的 follow-up / steer 要到本安全点才成为 Queued；若先撤回，
@@ -625,11 +633,19 @@ impl Agent {
                 outcome = self.aborted(String::new());
                 break;
             }
+            if scope_pending {
+                turn_scope = Some(self.flow.turn.iter().copied().collect());
+                scope_pending = false;
+            }
             // 收件箱投影为权威（对齐 DSH claim：每个步边界取全部 next-step，需要时再取
             // 一个 next-turn；pi applyBoundary 同构）。有 turn 队首时以它为主输入并带上
             // 当前全部 steer；没有 turn 但有 steer（空闲插话）时，最早一条 steer 开轮，
             // 其余 steer 同批并入。两者皆空才结束本次排空。
-            let turn_head = self.flow.turn.first().copied();
+            let turn_head = self.flow.turn.first().copied().filter(|id| {
+                turn_scope
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(id))
+            });
             let step_head = self.flow.step.first().copied();
             let Some(primary) = turn_head.or(step_head) else {
                 break;

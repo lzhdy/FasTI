@@ -4238,6 +4238,8 @@ struct SteerOnFirstCall {
     rid: String,
     /// 首次调用时用同一 request_id 再投一条，验证跨线程重复投递幂等。
     duplicate_same_id: bool,
+    /// 投到 next-turn 而非 next-step，用于验证 task 的 turn 快照边界。
+    follow_up: bool,
     fired: Cell<bool>,
 }
 
@@ -4254,12 +4256,18 @@ impl SteerOnFirstCall {
             text: text.to_string(),
             rid: rid.to_string(),
             duplicate_same_id: false,
+            follow_up: false,
             fired: Cell::new(false),
         }
     }
 
     fn duplicate(mut self) -> Self {
         self.duplicate_same_id = true;
+        self
+    }
+
+    fn into_follow_up(mut self) -> Self {
+        self.follow_up = true;
         self
     }
 
@@ -4276,11 +4284,9 @@ impl Model for SteerOnFirstCall {
     ) -> Result<ModelStream<'a>, ModelError> {
         if !self.fired.get() {
             self.fired.set(true);
-            self.handle.send(
-                Turn::new(self.text.clone())
-                    .steer()
-                    .request_id(self.rid.clone()),
-            );
+            let turn = Turn::new(self.text.clone()).request_id(self.rid.clone());
+            let turn = if self.follow_up { turn } else { turn.steer() };
+            self.handle.send(turn);
             if self.duplicate_same_id {
                 // 同 rid 但不同文本：以首次提交为准，第二条不得入账。
                 self.handle.send(
@@ -4812,6 +4818,75 @@ async fn agent_drain_task_recovers_running_claim_and_persists_terminal_outcome()
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
+async fn agent_task_keeps_follow_up_arriving_during_run_for_the_next_task() {
+    let handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        handle.clone(),
+        "运行中新增后续",
+        "late-turn",
+        vec![Ok(final_reply("第一条完成")), Ok(final_reply("第二条完成"))],
+    )
+    .into_follow_up();
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .steer_bus(handle);
+    agent
+        .enqueue(Turn::new("固定第一条").request_id("fixed-1"))
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let mut store = fasthi_loop::store::MemoryStore::new();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("agent-1", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+
+    let first = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(first.reserved, 1);
+    assert_eq!(model.calls(), 1);
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["运行中新增后续".to_string()]
+    );
+    assert_eq!(
+        ledger_user_texts(executor.agent()),
+        vec!["固定第一条".to_string()]
+    );
+    let first_record = tasks.get("agent-1").unwrap();
+    assert!(matches!(
+        first_record.outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["fixed-1"])
+    ));
+
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("agent-2", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+    let second = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(second.reserved, 1);
+    assert_eq!(model.calls(), 2);
+    assert!(queued_turn_texts(executor.agent()).is_empty());
+    assert_eq!(
+        ledger_user_texts(executor.agent()),
+        vec!["固定第一条".to_string(), "运行中新增后续".to_string()]
+    );
+    let second_record = tasks.get("agent-2").unwrap();
+    assert!(matches!(
+        second_record.outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["late-turn"])
+    ));
 }
 
 #[tokio::test]

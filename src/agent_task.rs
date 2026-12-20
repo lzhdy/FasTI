@@ -10,9 +10,10 @@ use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
 
-/// 一次执行驱动一次 [`Agent::run_pending`]：任务对应“当前收件箱队列的一轮排空”，
-/// 不对应固定 submission 集合。pi 的 GenerationTask 同样使用空输入，并把 run 输入
-/// 保存在会话 LiveDoc（`harness/generation.ts:72,182-189`）。
+/// 一次执行驱动一次 `Agent::run_pending_task`：task 固定启动时已有的 next-turn
+/// 集合，运行中新增的后续 turn 留给下一 task；next-step 插话仍可加入当前轮。
+/// 绑定目前只是进程内快照，尚未写入 task checkpoint。pi 的 GenerationTask 使用空输入，
+/// 并把单次 run 的输入保存在会话 LiveDoc（`harness/generation.ts:72,182-189`）。
 pub const AGENT_DRAIN_KIND: &str = "fasthi.agent-drain";
 pub const AGENT_DRAIN_VERSION: u32 = 1;
 
@@ -32,11 +33,16 @@ impl<A: std::borrow::BorrowMut<Agent>> AgentDrainExecutor<A> {
     }
 
     fn changed_request_ids(agent: &Agent, before: &HashMap<u64, FlowStatus>) -> Vec<String> {
+        // 执行期间新提交但仍 Queued 的 follow-up / steer 属于后续 task，
+        // 不能仅因“新出现在 after 快照”就计入本次 outcome。
         let mut changed: Vec<(u64, &str)> = agent
             .inbox_projection()
             .submissions
             .iter()
-            .filter(|(id, submission)| before.get(id) != Some(&submission.status))
+            .filter(|(id, submission)| {
+                before.get(id) != Some(&submission.status)
+                    && (before.contains_key(id) || !matches!(submission.status, FlowStatus::Queued))
+            })
             .map(|(id, submission)| (*id, submission.request_id.as_str()))
             .collect();
         changed.sort_by_key(|(id, _)| *id);
