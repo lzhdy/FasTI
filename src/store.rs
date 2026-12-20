@@ -318,6 +318,19 @@ pub trait DurableStore {
     fn replay(&self) -> Snapshot;
 }
 
+impl<T: DurableStore + ?Sized> DurableStore for &mut T {
+    fn commit<R>(
+        &mut self,
+        work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        (**self).commit(work)
+    }
+
+    fn replay(&self) -> Snapshot {
+        (**self).replay()
+    }
+}
+
 /// 进程内事务实现：在 [`Snapshot`] 副本上跑事务，成功才替换。
 #[derive(Debug, Default)]
 pub struct MemoryStore {

@@ -4975,6 +4975,7 @@ async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
 struct CancelDuringFirstModelCall {
     started: Rc<Cell<bool>>,
     calls: Rc<Cell<usize>>,
+    token: Rc<RefCell<Option<CancelToken>>>,
     reply: ScriptedModel,
 }
 
@@ -4991,6 +4992,7 @@ impl Model for CancelDuringFirstModelCall {
         }
 
         let started = self.started.clone();
+        *self.token.borrow_mut() = Some(cancel.clone());
         let cancel = cancel.clone();
         Ok(stream::once(async move {
             started.set(true);
@@ -5011,6 +5013,7 @@ async fn agent_task_invocation_cancellation_stops_running_model_and_is_removed_a
     let model = CancelDuringFirstModelCall {
         started: started.clone(),
         calls: calls.clone(),
+        token: Rc::new(RefCell::new(None)),
         reply: ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]),
     };
     let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
@@ -5089,4 +5092,121 @@ async fn agent_task_invocation_cancellation_stops_running_model_and_is_removed_a
         tasks.get("next-agent").unwrap().outcome.as_ref(),
         Some(TaskOutcome::Completed { .. })
     ));
+}
+
+#[tokio::test]
+async fn shared_runtime_abort_commits_before_signalling_running_invocation() {
+    let db_path = temp_journal("agent-persistent-abort").with_extension("agent-tasks.sqlite");
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind("persistent-abort-agent", AGENT_DRAIN_KIND, None, false);
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_first_abort_mark
+             BEFORE UPDATE ON tasks
+             WHEN json_extract(NEW.record_json, '$.abort_requested') = 1
+              AND json_extract(OLD.record_json, '$.abort_requested') = 0
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced abort mark failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let started = Rc::new(Cell::new(false));
+    let calls = Rc::new(Cell::new(0));
+    let cancel_token = Rc::new(RefCell::new(None));
+    let model = CancelDuringFirstModelCall {
+        started: started.clone(),
+        calls: calls.clone(),
+        token: cancel_token.clone(),
+        reply: ScriptedModel::new(vec![]),
+    };
+    let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
+    agent.enqueue(Turn::new("持久取消先提交")).unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let runtime = SharedTaskRuntime::open(store).unwrap();
+    runtime
+        .register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION)
+        .unwrap();
+    let commands = runtime.clone();
+    let command_calls = calls.clone();
+    let command_db_path = db_path.clone();
+    let clock = FakeClock::new(0);
+
+    let (report, ()) =
+        futures_util::join!(runtime.drain_ready(&mut executor, &clock), async move {
+            while !started.get() {
+                tokio::task::yield_now().await;
+            }
+
+            let failed = commands.abort("persistent-abort-agent");
+            assert!(failed.is_err(), "trigger 必须拒绝 abort mark 提交");
+            assert!(
+                !commands
+                    .task("persistent-abort-agent")
+                    .unwrap()
+                    .unwrap()
+                    .abort_requested,
+                "失败事务不得替换内存任务表"
+            );
+            assert_eq!(command_calls.get(), 1);
+            assert!(
+                !cancel_token
+                    .borrow()
+                    .as_ref()
+                    .expect("模型已经取得取消令牌")
+                    .is_cancelled(),
+                "abort 事务失败时不得向活动 invocation 发信号"
+            );
+
+            let conn = rusqlite::Connection::open(&command_db_path).unwrap();
+            conn.execute_batch("DROP TRIGGER reject_first_abort_mark;")
+                .unwrap();
+            drop(conn);
+
+            assert!(commands.abort("persistent-abort-agent").unwrap());
+            assert!(
+                cancel_token
+                    .borrow()
+                    .as_ref()
+                    .expect("模型已经取得取消令牌")
+                    .is_cancelled(),
+                "abort 事务成功后必须立即同步发出取消信号"
+            );
+            assert!(
+                commands
+                    .task("persistent-abort-agent")
+                    .unwrap()
+                    .unwrap()
+                    .abort_requested,
+                "发出运行中信号前必须已能读到持久 abort mark"
+            );
+        });
+
+    let report = report.unwrap();
+    assert_eq!(report.reserved, 1);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(calls.get(), 1);
+    let record = runtime.task("persistent-abort-agent").unwrap().unwrap();
+    assert_eq!(record.status, TaskStatus::Terminal);
+    assert!(matches!(
+        record.outcome.as_ref(),
+        Some(TaskOutcome::Aborted { .. })
+    ));
+
+    drop(executor);
+    drop(runtime);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }

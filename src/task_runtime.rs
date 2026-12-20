@@ -8,12 +8,15 @@
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立持久 invocation 记录、并发执行、持久 abort watch / 自动信号
-//! 或真实 Agent checkpoint handler；运行中可经 [`TaskInvocationCancellation`] 按 task id
-//! 发送易失取消，也尚未接入常驻宿主和 HTTP 任务创建入口。
+//! 重新排队。当前没有独立持久 invocation 记录、并发执行、跨进程持久 abort watch / 自动
+//! 信号或真实 Agent checkpoint handler；同一进程的 [`SharedTaskRuntime::abort`] 已能先
+//! 提交持久 abort mark、再取消活动 invocation，底层信号也可经
+//! [`TaskInvocationCancellation`] 按 task id 单独发送。常驻宿主和 HTTP 任务创建入口尚未接入。
 
+use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -35,17 +38,9 @@ pub struct TaskProgress<'a> {
 }
 
 impl<'a> TaskProgress<'a> {
-    fn new<S: DurableStore>(
-        id: String,
-        tasks: &'a mut TaskTable,
-        store: &'a mut S,
-    ) -> TaskProgress<'a> {
-        let checkpoint_id = id;
-        let commit_checkpoint = Box::new(move |checkpoint: Value| {
-            tasks.transact(&mut *store, |table| {
-                table.commit_checkpoint(&checkpoint_id, checkpoint)
-            })
-        });
+    fn with_commit(
+        commit_checkpoint: Box<dyn FnMut(Value) -> Result<bool, StoreError> + 'a>,
+    ) -> Self {
         TaskProgress {
             commit_checkpoint,
             failure: None,
@@ -175,6 +170,138 @@ pub struct DrainReport {
     pub waits: usize,
 }
 
+/// 单写者共享的任务表与存储。只在同步事务期间临时借用内部 `RefCell`，因此执行器
+/// await 模型 / 工具时，同一线程仍可通过 clone 句柄提交 checkpoint 之外的 abort 等命令。
+/// 不是多线程存储；跨线程只可使用 [`TaskInvocationCancellation`] 的取消信号。
+pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
+    tasks: Rc<RefCell<T>>,
+    store: Rc<RefCell<S>>,
+    cancellation: TaskInvocationCancellation,
+}
+
+impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
+    fn clone(&self) -> Self {
+        Self {
+            tasks: self.tasks.clone(),
+            store: self.store.clone(),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+}
+
+impl<S: DurableStore> SharedTaskRuntime<S, TaskTable> {
+    /// 打开任务表并恢复切断的 Running 记录；kind 注册仍须在每次启动时重新发布。
+    pub fn open(mut store: S) -> Result<Self, StoreError> {
+        let tasks = TaskTable::open(&mut store)?;
+        Ok(Self::new(tasks, store))
+    }
+
+    pub fn new(tasks: TaskTable, store: S) -> Self {
+        Self::with_cancellation(tasks, store, TaskInvocationCancellation::new())
+    }
+}
+
+impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S, T> {
+    /// 复用外部取消表；供旧调用方把命令句柄与 drain 指向同一运行时。
+    /// `T` 可以是 TaskTable 或 `&mut TaskTable`，后者用于保留旧函数的所有权签名。
+    pub fn with_cancellation(tasks: T, store: S, cancellation: TaskInvocationCancellation) -> Self {
+        Self {
+            tasks: Rc::new(RefCell::new(tasks)),
+            store: Rc::new(RefCell::new(store)),
+            cancellation,
+        }
+    }
+
+    /// 注册 kind/version；这是内存配置，不写持久任务事务。
+    pub fn register_task(
+        &self,
+        kind: impl Into<String>,
+        version: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        Ok(table_mut(&mut *tasks).register_task(kind, version))
+    }
+
+    /// 执行一次短事务；返回值在提交成功后才交给调用方。不得在闭包内 await。
+    pub fn transact<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let mut store = borrow_runtime(&self.store)?;
+        table_mut(&mut *tasks).transact(&mut *store, work)
+    }
+
+    /// 读取一条任务记录；若当前正处于同步事务，返回后端忙错误而不是 panic。
+    pub fn task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        Ok(table_mut(&mut *tasks).get(id).cloned())
+    }
+
+    /// 先持久提交普通 abort mark，成功后才向活动 invocation 发信号。
+    /// 未知 / 终态任务返回 false，不发信号；存储事务失败时保留旧表且不发信号。
+    pub fn abort(&self, id: &str) -> Result<bool, StoreError> {
+        let accepted = self.transact(|tasks| tasks.request_abort(id))?;
+        if accepted {
+            self.cancellation.abort_running(id);
+        }
+        Ok(accepted)
+    }
+
+    /// 与 [`drain_ready_with_cancellation`] 相同，但在每次事务之间释放共享借用，
+    /// 允许同一线程的命令 future 在执行器 await 期间调用 [`Self::abort`]。
+    pub async fn drain_ready<E: TaskExecutor>(
+        &self,
+        executor: &mut E,
+        clock: &impl Clock,
+    ) -> Result<DrainReport, StoreError> {
+        let mut report = DrainReport::default();
+        loop {
+            let task = self.transact(|tasks| tasks.reserve_next(clock.now_ms()))?;
+            let Some(task) = task else { break };
+            report.reserved += 1;
+            let id = task.id.clone();
+            let task_cell = self.tasks.clone();
+            let store_cell = self.store.clone();
+            let checkpoint_id = id.clone();
+            let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
+                let mut tasks = borrow_runtime(&task_cell)?;
+                let mut store = borrow_runtime(&store_cell)?;
+                table_mut(&mut *tasks).transact(&mut *store, |table| {
+                    table.commit_checkpoint(&checkpoint_id, checkpoint)
+                })
+            }));
+            let execution = {
+                let _active = self
+                    .cancellation
+                    .activate(id.clone(), executor.cancellation_token());
+                executor.execute(task, &mut progress).await
+            };
+            if let Some(error) = progress.failure.take() {
+                return Err(error);
+            }
+            drop(progress);
+
+            let mut tasks = borrow_runtime(&self.tasks)?;
+            let mut store = borrow_runtime(&self.store)?;
+            commit_execution(
+                table_mut(&mut *tasks),
+                &mut *store,
+                &id,
+                execution,
+                &mut report,
+            )?;
+        }
+        Ok(report)
+    }
+}
+
+fn borrow_runtime<'a, T>(cell: &'a RefCell<T>) -> Result<RefMut<'a, T>, StoreError> {
+    cell.try_borrow_mut()
+        .map_err(|_| StoreError::Backend("任务运行时正在执行同步事务或被只读借用".to_string()))
+}
+
+fn table_mut<T: std::borrow::BorrowMut<TaskTable>>(tasks: &mut T) -> &mut TaskTable {
+    tasks.borrow_mut()
+}
+
 /// 串行认领并执行当前全部可运行任务，直到没有可立即认领的候选。
 ///
 /// 每次认领和回执分别提交，避免在用户执行器运行期间占用数据库事务。每轮认领前重新读取
@@ -205,61 +332,57 @@ pub async fn drain_ready_with_cancellation<E: TaskExecutor>(
     clock: &impl Clock,
     cancellation: &TaskInvocationCancellation,
 ) -> Result<DrainReport, StoreError> {
-    let mut report = DrainReport::default();
-    while let Some(task) = tasks.transact(store, |table| table.reserve_next(clock.now_ms()))? {
-        report.reserved += 1;
-        let id = task.id.clone();
-        let mut progress = TaskProgress::new(id.clone(), tasks, store);
-        let execution = {
-            let _active = cancellation.activate(id.clone(), executor.cancellation_token());
-            executor.execute(task, &mut progress).await
-        };
-        if let Some(error) = progress.failure.take() {
-            return Err(error);
+    let runtime = SharedTaskRuntime::with_cancellation(tasks, store, cancellation.clone());
+    runtime.drain_ready(executor, clock).await
+}
+
+fn commit_execution<S: DurableStore>(
+    tasks: &mut TaskTable,
+    store: &mut S,
+    id: &str,
+    execution: TaskExecution,
+    report: &mut DrainReport,
+) -> Result<(), StoreError> {
+    match execution {
+        TaskExecution::Complete(outcome) => {
+            let accepted = tasks.transact(store, |table| table.complete(id, outcome))?;
+            if !accepted {
+                return Err(StoreError::Backend(format!(
+                    "任务 {id} 的完成回执无法被当前状态接受"
+                )));
+            }
+            report.receipts += 1;
         }
-        drop(progress);
-        match execution {
-            TaskExecution::Complete(outcome) => {
-                let accepted = tasks.transact(store, |table| table.complete(&id, outcome))?;
-                if !accepted {
-                    return Err(StoreError::Backend(format!(
-                        "任务 {id} 的完成回执无法被当前状态接受"
-                    )));
-                }
-                report.receipts += 1;
+        TaskExecution::Sleep {
+            until_ms,
+            checkpoint,
+        } => {
+            let accepted = tasks.transact(store, |table| {
+                table.commit_checkpoint(id, checkpoint) && table.mark_sleeping(id, Some(until_ms))
+            })?;
+            if !accepted {
+                return Err(StoreError::Backend(format!(
+                    "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
+                )));
             }
-            TaskExecution::Sleep {
-                until_ms,
-                checkpoint,
-            } => {
-                let accepted = tasks.transact(store, |table| {
-                    table.commit_checkpoint(&id, checkpoint)
-                        && table.mark_sleeping(&id, Some(until_ms))
-                })?;
-                if !accepted {
-                    return Err(StoreError::Backend(format!(
-                        "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
-                    )));
-                }
-                report.sleeps += 1;
+            report.sleeps += 1;
+        }
+        TaskExecution::Wait {
+            on,
+            mode,
+            checkpoint,
+        } => {
+            let accepted =
+                tasks.transact(store, |table| table.commit_wait(id, checkpoint, on, mode))?;
+            if !accepted {
+                return Err(StoreError::Backend(format!(
+                    "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
+                )));
             }
-            TaskExecution::Wait {
-                on,
-                mode,
-                checkpoint,
-            } => {
-                let accepted =
-                    tasks.transact(store, |table| table.commit_wait(&id, checkpoint, on, mode))?;
-                if !accepted {
-                    return Err(StoreError::Backend(format!(
-                        "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
-                    )));
-                }
-                report.waits += 1;
-            }
+            report.waits += 1;
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(test)]
