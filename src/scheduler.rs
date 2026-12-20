@@ -1,10 +1,10 @@
 //! 005 持久调度内核的最小骨架（对齐 pi durable scheduler 的时钟、睡眠到期判定与内存任务表）。
 //!
 //! 本模块只放与具体循环、模型、前端解耦的调度基础件：可注入时钟、“睡眠任务是否到期”
-//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联及 abort 后等待
-//! 普通前台子工作退出已接入候选 / 认领判定；checkpoint（phase/attempt）、completing 与
-//! outcome 终态收尾、到期排空唤醒执行和持久化留待后续相位，当前不接 [`crate::agent`]、
-//! 不写账本、不依赖真实模型。
+//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联、abort 后等待
+//! 普通前台子工作退出，以及 outcome 先 held 在 completing、子工作清空后再 terminal 的
+//! 两阶段收尾已接入候选 / 认领判定；checkpoint（phase/attempt）、到期排空唤醒执行和
+//! 持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
 //! 毫秒、`#runsNow(now)` / `#asleep(record, now)` 判定睡眠是否到期；`#sleeping` 集合只
@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
 
 /// 可注入时钟：生产实现取墙上时钟毫秒，测试注入固定值以离线锁定到期判定。
 pub trait Clock {
@@ -69,8 +71,8 @@ pub fn sleep_due(now_ms: u64, until: Option<u64>) -> bool {
     matches!(until, Some(until) if now_ms >= until)
 }
 
-/// 任务所处的调度阶段（对齐 pi `TaskState.status`：pending/running/waiting/sleeping，
-/// terminal 为本仓终态汇总）。此处只描述记录在内存表中的调度阶段，不绑定 Agent 运行状态。
+/// 任务所处的调度阶段（对齐 pi `TaskState.status`：pending/running/waiting/sleeping/
+/// completing/terminal）。此处只描述记录在内存表中的调度阶段，不绑定 Agent 运行状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     /// 已入表、等待被调度（pi pending）。
@@ -81,7 +83,9 @@ pub enum TaskStatus {
     Waiting,
     /// 睡眠到 `until` 或只等信号（pi sleeping）。
     Sleeping,
-    /// 已终结，不再参与排空。
+    /// 结果已决定，但仍在等普通前台 owned work 清空；不再执行代码或参与认领。
+    Completing,
+    /// 已终结，保留持久结果回执，不再参与排空。
     Terminal,
 }
 
@@ -96,12 +100,33 @@ pub fn restart_limit_reached(restarts: u32, limit: u32) -> bool {
     restarts >= limit
 }
 
-/// 任务终结原因（对齐 pi faulted 的 `error.detail.reason`）。当前只建模到上限终结；
-/// abortReason / 正常完成原因随中止标记在后续相位补入。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskEndReason {
-    /// 连续被切断达到重启上限，且该种类不自行收尾，由调度终结（pi `restart_limit`）。
-    RestartLimit,
+/// 持久化的任务错误快照，对齐 pi `TaskOutcomeError`：不保存运行时异常对象。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutcomeError {
+    pub message: String,
+    pub detail: Option<Value>,
+}
+
+/// 任务结束时决定的持久结果，对齐 pi `TaskOutcome` 五种状态。结果使用 JSON 值，
+/// 等 B4 接存储时可直接序列化；当前只在内存中保存与转移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskOutcome {
+    /// 正常完成，`result` 为任务实现给出的 JSON 结果（显式 null 与无结果不同）。
+    Completed { result: Value },
+    /// 任务实现明确提交的可预期失败，可携带部分结果。
+    Failed {
+        error: TaskOutcomeError,
+        result: Option<Value>,
+    },
+    /// 任务 abort 协议已显式处理取消，可携带原因与部分结果。
+    Aborted {
+        reason: Option<String>,
+        result: Option<Value>,
+    },
+    /// 定义或迁移不可用，无法恢复执行。
+    Orphaned { reason: String },
+    /// 运行时检测到的契约失败，例如未捕获异常或没有持久进展。
+    Faulted { error: TaskOutcomeError },
 }
 
 /// 等待依赖的满足方式。对齐 pi `state.policy` 的就绪判定：`All` 对应 `allSettled` /
@@ -120,7 +145,8 @@ pub enum WaitMode {
 /// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
 /// `kind` 对齐 pi `TaskRecord.kind`：任务种类，供 `limitsRestarts` 回调判断该种类到上限
-/// 时是否由自身收尾（`scheduler.ts:2032,250`）；缺省 `"task"`。
+/// 时是否由自身收尾（`scheduler.ts:2032,250`）；缺省 `"task"`。`outcome` 从进入
+/// [`TaskStatus::Completing`] 起保留，到 [`TaskStatus::Terminal`] 不变；其他状态为 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
     pub id: String,
@@ -130,8 +156,8 @@ pub struct TaskRecord {
     pub until: Option<u64>,
     /// 连续被切断重启的次数；新入表为 0。
     pub restarts: u32,
-    /// 终结原因；非终态为 `None`。
-    pub end_reason: Option<TaskEndReason>,
+    /// 已决定的结果；仅 [`TaskStatus::Completing`] / [`TaskStatus::Terminal`] 有值。
+    pub outcome: Option<TaskOutcome>,
     /// [`TaskStatus::Waiting`] 时等待的依赖任务 id；离开等待态后清空。
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
@@ -161,7 +187,7 @@ impl TaskRecord {
             kind: kind.into(),
             until: None,
             restarts: 0,
-            end_reason: None,
+            outcome: None,
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
             abort_requested: false,
@@ -317,20 +343,29 @@ impl TaskTable {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
         };
+        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            return false;
+        }
         record.status = TaskStatus::Sleeping;
         record.until = until;
+        record.outcome = None;
         record.waiting_on.clear();
         self.sleeping.insert(id.to_string());
         true
     }
 
-    /// 把任务移出睡眠索引并置为给定状态；`until` 与等待依赖一并清空。返回是否存在该任务。
+    /// 把任务移出睡眠索引并置为给定状态；`until`、outcome 与等待依赖一并清空。
+    /// 未知 id，或任务已处于 Completing / Terminal 时返回 `false`。
     fn leave_sleeping(&mut self, id: &str, status: TaskStatus) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
         };
+        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            return false;
+        }
         record.status = status;
         record.until = None;
+        record.outcome = None;
         record.waiting_on.clear();
         self.sleeping.remove(id);
         true
@@ -351,33 +386,115 @@ impl TaskTable {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
         };
+        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            return false;
+        }
         record.status = TaskStatus::Waiting;
         record.until = None;
+        record.outcome = None;
         record.waiting_on = on.into_iter().map(Into::into).collect();
         record.wait_mode = mode;
         self.sleeping.remove(id);
         true
     }
 
-    pub fn mark_terminal(&mut self, id: &str) -> bool {
-        self.leave_sleeping(id, TaskStatus::Terminal)
+    /// 写入执行器或调度器已经决定的 outcome。若仍有普通前台 owned work，则先进入
+    /// [`TaskStatus::Completing`] 并保留结果；否则直接 [`TaskStatus::Terminal`]。随后自动
+    /// 收尾因此释放的祖先。重复结束 Completing / Terminal 或未知 id 返回 `false`。
+    ///
+    /// 对齐 pi `#commitState` / `#terminate`：terminal next 在 `#hasOwnedLive` 非空时改写为
+    /// completing，outcome 不变（`scheduler.ts:2577-2607`）；completing 不再被 reservation
+    /// 认领（`:2128-2135`）。本仓尚未执行 pi 的 faulted / orphaned Harness cleanup 回调。
+    pub fn complete(&mut self, id: &str, outcome: TaskOutcome) -> bool {
+        if !self.set_outcome(id, outcome) {
+            return false;
+        }
+        self.finalize_ready();
+        true
+    }
+
+    fn set_outcome(&mut self, id: &str, outcome: TaskOutcome) -> bool {
+        let Some(record) = self.tasks.get(id) else {
+            return false;
+        };
+        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            return false;
+        }
+        let held = self.has_owned_live(id);
+        let record = self.tasks.get_mut(id).expect("前面已确认任务存在");
+        record.status = if held {
+            TaskStatus::Completing
+        } else {
+            TaskStatus::Terminal
+        };
+        record.outcome = Some(outcome);
+        record.until = None;
+        record.waiting_on.clear();
+        self.sleeping.remove(id);
+        true
+    }
+
+    /// 把已经没有普通前台 owned work 的 Completing 任务转为 Terminal，并重复扫描以释放
+    /// 其祖先。返回本次由 Completing 新转为 Terminal 的 id（顺序不保证稳定）。
+    ///
+    /// 对齐 pi `#finalize` / `#planRound`：每轮只检查 candidates，无 live ordinary owned
+    /// work 时写 `{status:"terminal", outcome}`，再把上方被释放的 completing owner 作为下一轮
+    /// candidates（`scheduler.ts:1221-1285`）。当前是全量内存表上的同步循环；接持久化后
+    /// 还需由 open / reconcile 恢复 `finalizeChecks`，并在最终 commit 执行结果清理。
+    pub fn finalize_ready(&mut self) -> Vec<String> {
+        let mut finalized = Vec::new();
+        loop {
+            let candidates: Vec<String> = self
+                .tasks
+                .values()
+                .filter(|record| record.status == TaskStatus::Completing)
+                .map(|record| record.id.clone())
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let mut changed = false;
+            for id in candidates {
+                if self.has_owned_live(&id) {
+                    continue;
+                }
+                let Some(record) = self.tasks.get_mut(&id) else {
+                    continue;
+                };
+                if record.status != TaskStatus::Completing {
+                    continue;
+                }
+                record.status = TaskStatus::Terminal;
+                record.until = None;
+                record.waiting_on.clear();
+                self.sleeping.remove(&id);
+                finalized.push(id);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        finalized
     }
 
     /// 任务在上次运行中被切断、本次重开：`restarts` 饱和加 1，并回到 [`TaskStatus::Pending`]
     /// 重新参与排空，同时退出睡眠索引。对齐 pi `open()` 把 `running` 回退 `pending` 并
-    /// `restarts = (restarts ?? 0) + 1`（`scheduler.ts:513-514`）。终态任务与未知 id 不改动，
-    /// 返回 `false`。裁剪：pi 只对 `running` 计数，本仓不区分被切断前的状态，由恢复路径在
-    /// 确属“运行中被切断”时调用；是否到上限终结由后续 reserve 相位结合 [`restart_limit_reached`] 判定。
+    /// `restarts = (restarts ?? 0) + 1`（`scheduler.ts:513-514`）。Completing / Terminal
+    /// 任务与未知 id 不改动，返回 `false`。裁剪：pi 只对 `running` 计数，本仓不区分被
+    /// 切断前的 Pending / Running / Waiting / Sleeping，由恢复路径在确属“运行中被切断”
+    /// 时调用；是否到上限终结由后续 reserve 相位结合 [`restart_limit_reached`] 判定。
     pub fn bump_restart(&mut self, id: &str) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
         };
-        if record.status == TaskStatus::Terminal {
+        if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
             return false;
         }
         record.restarts = record.restarts.saturating_add(1);
         record.status = TaskStatus::Pending;
         record.until = None;
+        record.outcome = None;
         record.waiting_on.clear();
         self.sleeping.remove(id);
         true
@@ -449,13 +566,13 @@ impl TaskTable {
     }
 
     /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期或已请求 abort
-    /// 的可跑，`Waiting` 中依赖已满足或已请求 abort 的可跑；`Running`/`Terminal`、依赖未
-    /// 满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通睡眠 / `waiting_on`
-    /// 依赖，但若仍有普通前台后代处于 live，则继续等待其收尾；对齐 pi `asleep()` 的
-    /// `!abortRequested` 与 `#waitingOn(record, true)` 的 abort 分支
+    /// 的可跑，`Waiting` 中依赖已满足或已请求 abort 的可跑；`Running` / `Completing` /
+    /// `Terminal`、依赖未满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通
+    /// 睡眠 / `waiting_on` 依赖，但若仍有普通前台后代处于 live，则继续等待其收尾；对齐 pi
+    /// `asleep()` 的 `!abortRequested` 与 `#waitingOn(record, true)` 的 abort 分支
     /// （`scheduler.ts:2167-2169,3368-3375`）。owner 取消级联已在
-    /// [`request_abort`](Self::request_abort) 与新建后代时派生；`completing` / outcome、
-    /// conversation / fork 边和注册表 / 定义缺失阻塞留待后续切片。
+    /// [`request_abort`](Self::request_abort) 与新建后代时派生；conversation / fork 边和
+    /// 注册表 / 定义缺失阻塞留待后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
@@ -514,18 +631,26 @@ impl TaskTable {
             && (record.abort_requested || !(self.limits_restarts)(&record.kind))
     }
 
-    /// 到上限终结：置 [`TaskStatus::Terminal`]、记 [`TaskEndReason::RestartLimit`]、
-    /// 退出睡眠索引。对齐 pi `#terminate(tx, record, { status: "faulted", error: {
-    /// detail: { reason: "restart_limit" } } })`（`scheduler.ts:2036-2039`）。
+    /// 到上限终结：若仍有普通前台 owned work，先进入 Completing，否则置 Terminal；
+    /// outcome 为 `Faulted`，错误明细保留 `reason="restart_limit"`。退出睡眠索引。
+    /// 对齐 pi `#terminate(tx, record, { status: "faulted", error: { message, detail:
+    /// { reason: "restart_limit" } } })`（`scheduler.ts:2032-2039,2577-2585`）。
     fn terminate_limit(&mut self, id: &str) -> bool {
-        let Some(record) = self.tasks.get_mut(id) else {
-            return false;
+        let message = self
+            .tasks
+            .get(id)
+            .map(|record| format!("task {} was cut off at the restart limit", record.id))
+            .unwrap_or_else(|| "task was cut off at the restart limit".to_string());
+        let outcome = TaskOutcome::Faulted {
+            error: TaskOutcomeError {
+                message,
+                detail: Some(json!({ "reason": "restart_limit" })),
+            },
         };
-        record.status = TaskStatus::Terminal;
-        record.end_reason = Some(TaskEndReason::RestartLimit);
-        record.until = None;
-        record.waiting_on.clear();
-        self.sleeping.remove(id);
+        if !self.set_outcome(id, outcome) {
+            return false;
+        }
+        self.finalize_ready();
         true
     }
 
@@ -553,8 +678,8 @@ impl TaskTable {
     /// 并退出睡眠索引，返回认领到的记录副本；无候选返回空 Vec。对齐 pi `#reserve()`
     /// 一次遍历 `plan.ready` 批量认领（`scheduler.ts:2024-2062`，逐条 `reserved(record,
     /// woke)` 置 running 后 push 进 reservations；到上限者 `faulted.push` 后 `continue`，
-    /// `scheduler.ts:2036-2040`）。裁剪：pi 还过滤已有 invocation、completing、等待依赖、
-    /// 仍 asleep 与级联挂起，本仓尚无这些表；候选顺序按集合迭代、不保证稳定。
+    /// `scheduler.ts:2036-2040`）。pi 的 invocation 在跑去重、异步 cascade reconcile 与
+    /// 注册表解析仍未建模；本仓以 Running 状态覆盖单进程在跑去重。候选顺序不保证稳定。
     pub fn reserve_all(&mut self, now_ms: u64) -> Vec<TaskRecord> {
         let ids: Vec<String> = self
             .runnable_now(now_ms)
@@ -589,6 +714,22 @@ impl Default for TaskTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finish(table: &mut TaskTable, id: &str) -> bool {
+        table.complete(
+            id,
+            TaskOutcome::Completed {
+                result: Value::Null,
+            },
+        )
+    }
+
+    fn assert_restart_limit(record: &TaskRecord) {
+        let Some(TaskOutcome::Faulted { error }) = &record.outcome else {
+            panic!("restart limit must be a faulted outcome");
+        };
+        assert_eq!(error.detail, Some(json!({ "reason": "restart_limit" })));
+    }
 
     #[test]
     fn fake_clock_set_and_advance_is_monotonic() {
@@ -674,9 +815,9 @@ mod tests {
         // 未知 id 的各状态转移返回 false。
         assert!(!table.mark_running("ghost"));
         assert!(!table.mark_waiting("ghost", ["dep"], WaitMode::All));
-        assert!(!table.mark_terminal("ghost"));
+        assert!(!finish(&mut table, "ghost"));
         // b 终结后也退出索引。
-        assert!(table.mark_terminal("b"));
+        assert!(finish(&mut table, "b"));
         assert!(table.due_sleeping(2_000).is_empty());
         assert_eq!(table.get("b").unwrap().status, TaskStatus::Terminal);
     }
@@ -689,7 +830,7 @@ mod tests {
         }
         table.mark_running("r");
         table.mark_waiting("w", ["r"], WaitMode::All);
-        table.mark_terminal("t");
+        finish(&mut table, "t");
         table.mark_sleeping("sd", Some(5_000));
         table.mark_sleeping("sn", Some(10_000));
         table.mark_sleeping("ss", None);
@@ -756,7 +897,7 @@ mod tests {
         table.add_pending("dead");
         table.mark_running("run");
         table.mark_sleeping("nap", Some(1_000));
-        table.mark_terminal("dead");
+        finish(&mut table, "dead");
 
         // 运行中被切断：计数 +1 并回到 Pending。
         assert!(table.bump_restart("run"));
@@ -887,7 +1028,7 @@ mod tests {
         assert!(table.reserve_next(0).is_none());
         let ended = table.get("a").unwrap();
         assert_eq!(ended.status, TaskStatus::Terminal);
-        assert_eq!(ended.end_reason, Some(TaskEndReason::RestartLimit));
+        assert_restart_limit(ended);
         // 终态不再进候选，再次认领仍为空。
         assert!(table.reserve_next(0).is_none());
     }
@@ -906,7 +1047,7 @@ mod tests {
         let taken = table.reserve_next(0).expect("可自收尾种类应被认领");
         assert_eq!(taken.id, "b");
         assert_eq!(taken.status, TaskStatus::Running);
-        assert_eq!(taken.end_reason, None);
+        assert_eq!(taken.outcome, None);
     }
 
     #[test]
@@ -923,7 +1064,7 @@ mod tests {
         assert_eq!(taken, vec!["ok"]);
         let failed = table.get("fail").unwrap();
         assert_eq!(failed.status, TaskStatus::Terminal);
-        assert_eq!(failed.end_reason, Some(TaskEndReason::RestartLimit));
+        assert_restart_limit(failed);
         assert_eq!(table.get("ok").unwrap().status, TaskStatus::Running);
     }
 
@@ -945,10 +1086,7 @@ mod tests {
         assert_eq!(taken, vec!["near"]);
         assert_eq!(table.get("near").unwrap().status, TaskStatus::Running);
         assert_eq!(table.get("hit").unwrap().status, TaskStatus::Terminal);
-        assert_eq!(
-            table.get("hit").unwrap().end_reason,
-            Some(TaskEndReason::RestartLimit)
-        );
+        assert_restart_limit(table.get("hit").unwrap());
     }
 
     #[test]
@@ -963,9 +1101,9 @@ mod tests {
 
         // 两个依赖仍 Running：join 不可运行。
         assert!(table.runnable_now(0).is_empty());
-        table.mark_terminal("a");
+        finish(&mut table, "a");
         assert!(table.runnable_now(0).is_empty());
-        table.mark_terminal("b");
+        finish(&mut table, "b");
 
         // 全部依赖离开 live 后自动成为候选，无需手工改 join 状态。
         assert_eq!(table.runnable_now(0), vec!["join"]);
@@ -987,7 +1125,7 @@ mod tests {
         assert!(table.runnable_now(0).is_empty());
 
         // 任一依赖终结即满足 Any，即使另一个仍 Running。
-        table.mark_terminal("a");
+        finish(&mut table, "a");
         assert_eq!(table.runnable_now(0), vec!["join"]);
         assert_eq!(table.get("b").unwrap().status, TaskStatus::Running);
     }
@@ -1026,7 +1164,7 @@ mod tests {
         assert!(taken.abort_requested);
         // 重复请求幂等；终态与未知 id 不再接受 abort。
         assert!(table.request_abort("s"));
-        assert!(table.mark_terminal("s"));
+        assert!(finish(&mut table, "s"));
         assert!(!table.request_abort("s"));
         assert!(!table.request_abort("ghost"));
     }
@@ -1065,7 +1203,7 @@ mod tests {
         assert!(table.reserve_next(0).is_none());
         let ended = table.get("a").unwrap();
         assert_eq!(ended.status, TaskStatus::Terminal);
-        assert_eq!(ended.end_reason, Some(TaskEndReason::RestartLimit));
+        assert_restart_limit(ended);
     }
 
     #[test]
@@ -1133,13 +1271,13 @@ mod tests {
         assert_eq!(taken.id, "grandchild");
         assert!(table.reserve_next(0).is_none());
 
-        assert!(table.mark_terminal("grandchild"));
+        assert!(finish(&mut table, "grandchild"));
         assert_eq!(table.runnable_now(0), vec!["child"]);
         assert!(table.reserve_next(0).is_some());
         assert!(table.reserve_next(0).is_none());
 
         // child 终结后 root 才进入 abort 收尾。
-        assert!(table.mark_terminal("child"));
+        assert!(finish(&mut table, "child"));
         assert_eq!(table.runnable_now(0), vec!["root"]);
         let root = table.reserve_next(0).expect("root 应在后代清空后可认领");
         assert_eq!(root.id, "root");
@@ -1154,7 +1292,10 @@ mod tests {
         table.add_pending_scoped("background-child", Some("background"), false);
         table.add_pending_scoped("closed-middle", Some("root"), false);
         table.add_pending_scoped("leaf", Some("closed-middle"), false);
-        assert!(table.mark_terminal("closed-middle"));
+        assert!(finish(&mut table, "closed-middle"));
+        // 本用例专门构造“中间 owner 已 terminal、其下仍有已加载 live leaf”的持久图；
+        // 正常 complete 会先让有 live 后代的 middle 留在 completing，因此这里显式置位。
+        table.get_mut("closed-middle").unwrap().status = TaskStatus::Terminal;
 
         assert!(table.request_abort("root"));
         assert!(!table.get("background").unwrap().abort_requested);
@@ -1163,12 +1304,107 @@ mod tests {
         // 已终结的中间 owner 不计数，但它下面的 live leaf 仍要阻挡 root；后台分支不阻挡。
         assert!(!table.runnable_now(0).contains(&"root"));
 
-        assert!(table.mark_terminal("leaf"));
+        assert!(finish(&mut table, "leaf"));
         assert!(table.runnable_now(0).contains(&"root"));
         assert_eq!(table.get("background").unwrap().status, TaskStatus::Pending);
         assert_eq!(
             table.get("background-child").unwrap().status,
             TaskStatus::Pending
         );
+    }
+
+    #[test]
+    fn complete_holds_outcome_until_last_owned_child_ends() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        assert!(table.mark_running("root"));
+        let outcome = TaskOutcome::Completed {
+            result: json!({ "answer": 42 }),
+        };
+
+        assert!(table.complete("root", outcome.clone()));
+        let completing = table.get("root").unwrap();
+        assert_eq!(completing.status, TaskStatus::Completing);
+        assert_eq!(completing.outcome, Some(outcome.clone()));
+        assert!(!table.runnable_now(0).contains(&"root"));
+        // outcome 已决定：不能重新运行、累加重启或被另一份回执覆盖。
+        assert!(!table.mark_running("root"));
+        assert!(!table.bump_restart("root"));
+        assert!(!table.complete(
+            "root",
+            TaskOutcome::Aborted {
+                reason: Some("duplicate".into()),
+                result: None,
+            }
+        ));
+
+        // root 退出候选后，child 仍可被认领并结束。
+        let child = table.reserve_next(0).expect("child 应可认领");
+        assert_eq!(child.id, "child");
+        assert!(finish(&mut table, "child"));
+
+        // child 的 terminal 释放 root；原 outcome 原样保留。
+        let root = table.get("root").unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.outcome, Some(outcome));
+        assert!(root.waiting_on.is_empty());
+        assert_eq!(root.until, None);
+        assert!(!table.request_abort("root"));
+    }
+
+    #[test]
+    fn finalize_cascades_bottom_up_and_ignores_background_work() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("middle", Some("root"), false);
+        table.add_pending_scoped("leaf", Some("middle"), false);
+        table.add_pending_scoped("background", Some("root"), true);
+        for id in ["root", "middle", "leaf"] {
+            assert!(table.mark_running(id));
+        }
+
+        assert!(finish(&mut table, "root"));
+        assert!(table.complete(
+            "middle",
+            TaskOutcome::Failed {
+                error: TaskOutcomeError {
+                    message: "expected failure".into(),
+                    detail: None,
+                },
+                result: Some(json!("partial")),
+            }
+        ));
+        assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+        assert_eq!(table.get("middle").unwrap().status, TaskStatus::Completing);
+
+        assert!(finish(&mut table, "leaf"));
+        // leaf 终结后，middle 与 root 在后续扫描中依次释放；
+        // background 仍 Pending，但按 pi 的边界不阻挡普通 owner 收尾。
+        assert_eq!(table.get("middle").unwrap().status, TaskStatus::Terminal);
+        assert!(matches!(
+            table.get("middle").unwrap().outcome,
+            Some(TaskOutcome::Failed { .. })
+        ));
+        assert_eq!(table.get("root").unwrap().status, TaskStatus::Terminal);
+        assert_eq!(table.get("background").unwrap().status, TaskStatus::Pending);
+    }
+
+    #[test]
+    fn finalize_ready_rechecks_loaded_completing_records() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        assert!(table.mark_running("root"));
+        assert!(finish(&mut table, "root"));
+        assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+
+        // 模拟重开后已加载的后代 terminal 事实：本轮没有新的 complete 回执，
+        // open/reconcile 仍可通过显式扫描释放遗留的 completing owner。
+        table.get_mut("child").expect("child 应存在").status = TaskStatus::Terminal;
+        let finalized = table.finalize_ready();
+        assert_eq!(finalized, vec!["root"]);
+        assert_eq!(table.get("root").unwrap().status, TaskStatus::Terminal);
+        assert!(table.finalize_ready().is_empty());
     }
 }

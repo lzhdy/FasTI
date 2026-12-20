@@ -43,8 +43,8 @@ pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
 pub use scheduler::{
-    restart_limit_reached, sleep_due, Clock, FakeClock, SystemClock, TaskEndReason, TaskRecord,
-    TaskStatus, TaskTable, WaitMode, WakeDecision, DEFAULT_RESTART_LIMIT,
+    restart_limit_reached, sleep_due, Clock, FakeClock, SystemClock, TaskOutcome, TaskOutcomeError,
+    TaskRecord, TaskStatus, TaskTable, WaitMode, WakeDecision, DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
 pub use tools::{ReadFile, RootedReadFile};
