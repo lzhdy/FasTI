@@ -445,23 +445,28 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(replaced)
     }
 
-    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，且只合并
-    /// 已知 Pending / Sleeping / Waiting / Running 上新增的普通 abort（`abort_reason=None`）。
-    /// 不覆盖其他已有字段；返回导入与接受 abort 的总数。Running abort 成功提交后会
-    /// 通知当前 invocation。这不是多写者冲突解决或实时 watch。
+    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，合并已知
+    /// 非终态任务新增的普通 abort，以及外部已经写入的 Terminal 结果。活跃任务的其他
+    /// checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账。
+    /// 返回导入、终态替换与接受 abort 的总数。Running abort 成功提交后会通知当前
+    /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
             let store = borrow_runtime(&self.store)?;
             store.task_records()?
         };
         let mut abort_ids = Vec::new();
-        let imported = {
+        let mut terminal_records = Vec::new();
+        let (imported, terminal_imported) = {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let table = table_mut(&mut *tasks);
             for record in &records {
                 let Some(local) = table.get(&record.id) else {
                     continue;
                 };
+                if local.status != TaskStatus::Terminal && record.status == TaskStatus::Terminal {
+                    terminal_records.push(record.clone());
+                }
                 if matches!(
                     local.status,
                     TaskStatus::Pending
@@ -475,17 +480,32 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     abort_ids.push(record.id.clone());
                 }
             }
+            let mut terminal_imported = 0;
+            for record in terminal_records {
+                if table.replace_known(record) {
+                    terminal_imported += 1;
+                }
+            }
             let imported = table.import_new(records);
-            if imported > 0 {
+            if imported > 0 || terminal_imported > 0 {
                 self.query.replace(table);
             }
-            imported
+            (imported, terminal_imported)
         };
-        let mut changed = imported;
+        let mut changed = imported + terminal_imported;
         for id in abort_ids {
             if self.abort_external(&id)? {
                 changed += 1;
             }
+        }
+        if terminal_imported > 0 {
+            let result = self.transact_checked(|tasks| tasks.reconcile());
+            if let Err(error) = &result {
+                if let Some(conflict_id) = error.conflict_task_id() {
+                    let _ = self.reload_task(conflict_id);
+                }
+            }
+            result?;
         }
         Ok(changed)
     }
@@ -1735,6 +1755,99 @@ mod tests {
         drop(first);
         drop(second);
         drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn external_terminal_dependency_releases_waiting_task() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-terminal-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("dep", "blocking", None, true);
+                table.add_pending_kind("join", "blocking", None, true);
+                assert!(table.mark_running("dep"));
+                assert!(table.mark_running("join"));
+                assert!(table.commit_wait(
+                    "join",
+                    json!({"phase": "wait"}),
+                    vec!["dep".to_string()],
+                    WaitMode::All,
+                ));
+            })
+            .unwrap();
+
+        let external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let external_table = TaskTable::from_records(external_store.replay().tasks).unwrap();
+        let external = SharedTaskRuntime::new(external_table, external_store);
+        external
+            .transact_checked(|table| {
+                assert!(table.complete(
+                    "dep",
+                    TaskOutcome::Completed {
+                        result: json!({"ok": true}),
+                    }
+                ));
+            })
+            .unwrap();
+
+        assert_eq!(
+            tasks.discover_external().unwrap(),
+            1,
+            "已知依赖的外部 Terminal 变化也应被发现"
+        );
+        assert_eq!(
+            tasks.task("dep").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
+
+        struct JoinExecutor {
+            calls: Vec<(String, Vec<String>)>,
+        }
+
+        impl TaskExecutor for JoinExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                let ended = match task.wake {
+                    Some(WakeReason::Tasks { ended }) => ended,
+                    _ => Vec::new(),
+                };
+                self.calls.push((task.id, ended));
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"ok": true}),
+                })
+            }
+        }
+
+        let mut executor = JoinExecutor { calls: Vec::new() };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(
+            executor.calls,
+            vec![("join".to_string(), vec!["dep".to_string()])]
+        );
+
+        drop(tasks);
+        drop(external);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
