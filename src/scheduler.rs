@@ -236,6 +236,11 @@ pub struct TaskRecord {
     /// 是否为后台任务。后台任务自身不参与祖先取消级联，也会阻断取消向其后代传播，
     /// 对齐 pi `TaskRecordBase.background` 与 `#cancellingOwner` 的 background 边界。
     pub background: bool,
+    /// 普通前台 child 的创建代次。Wait 决策已读取 owner 记录，因此新 child 即使尚未
+    /// 被逐 id 读集发现，也会通过 owner 的旧值 CAS 暴露。它是 pi `ownedKey` 集合的
+    /// 粗粒度替代，不是 child 列表本身；旧记录缺省为 0，import/replay 不递增。
+    #[serde(default)]
+    pub owned_child_version: u64,
 }
 
 impl TaskRecord {
@@ -262,6 +267,7 @@ impl TaskRecord {
             checkpoint: None,
             owner: None,
             background: false,
+            owned_child_version: 0,
         }
     }
 }
@@ -680,6 +686,12 @@ impl TaskTable {
         record.version = version;
         record.owner = owner.map(str::to_string);
         record.background = background;
+        if !background {
+            // 必须在插入前查找 owner：owner == 新 id 时不能把新任务自己当父任务。
+            if let Some(parent) = owner.and_then(|owner| self.tasks.get_mut(owner)) {
+                parent.owned_child_version = parent.owned_child_version.saturating_add(1);
+            }
+        }
         self.tasks.insert(id.clone(), record);
         if !background {
             if let Some(reason) = self.abort_ancestor_reason(&id) {
@@ -1710,6 +1722,34 @@ mod tests {
         assert_eq!(table.get("a").unwrap().status, TaskStatus::Running);
         // 未知 id 查询为 None。
         assert!(table.get("nope").is_none());
+    }
+
+    #[test]
+    fn legacy_task_record_without_child_generation_defaults_to_zero() {
+        let mut value = serde_json::to_value(TaskRecord::pending("legacy")).unwrap();
+        value.as_object_mut().unwrap().remove("owned_child_version");
+        let record: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(record.owned_child_version, 0);
+    }
+
+    #[test]
+    fn foreground_child_creation_bumps_only_direct_owner_generation() {
+        let mut table = test_table();
+        table.add_pending("owner");
+        table.add_pending_scoped("child", Some("owner"), false);
+        assert_eq!(table.get("owner").unwrap().owned_child_version, 1);
+
+        table.add_pending_scoped("child", Some("owner"), false);
+        assert_eq!(table.get("owner").unwrap().owned_child_version, 1);
+        table.add_pending_scoped("background", Some("owner"), true);
+        assert_eq!(table.get("owner").unwrap().owned_child_version, 1);
+
+        table.add_pending_scoped("grandchild", Some("child"), false);
+        assert_eq!(table.get("owner").unwrap().owned_child_version, 1);
+        assert_eq!(table.get("child").unwrap().owned_child_version, 1);
+
+        table.add_pending_scoped("orphan", Some("missing"), false);
+        assert_eq!(table.get("orphan").unwrap().owned_child_version, 0);
     }
 
     #[test]

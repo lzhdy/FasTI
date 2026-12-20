@@ -2453,6 +2453,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_detects_phantom_owned_child_after_graph_snapshot() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-phantom-child-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let old_checkpoint = json!({"phase": "old-checkpoint"});
+        {
+            let mut store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut table = TaskTable::open(&mut store).unwrap();
+            table
+                .transact(&mut store, |table| {
+                    table.add_pending_kind("a", "wait-kind", None, true);
+                    table.add_pending_kind("b", "external-kind", None, true);
+                    table.get_mut("a").unwrap().checkpoint = Some(old_checkpoint.clone());
+                })
+                .unwrap();
+        }
+
+        let second_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let second_table = TaskTable::from_records(second_store.replay().tasks).unwrap();
+        let second = SharedTaskRuntime::new(second_table, second_store);
+
+        struct PhantomChildStore {
+            inner: crate::sqlite_store::SqliteStore,
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            inject: std::cell::Cell<bool>,
+        }
+
+        impl DurableStore for PhantomChildStore {
+            fn commit<R>(
+                &mut self,
+                work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+            ) -> Result<R, StoreError> {
+                self.inner.commit(work)
+            }
+
+            fn replay(&self) -> Snapshot {
+                self.inner.replay()
+            }
+
+            fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+                let records = self.inner.task_records()?;
+                if self.inject.replace(false) {
+                    self.external
+                        .transact_checked(|table| {
+                            table.add_pending_kind("c", "external-kind", Some("b"), false);
+                            assert!(table.mark_running("c"));
+                            assert!(table.commit_wait(
+                                "c",
+                                json!({"phase": "c-wait"}),
+                                vec!["a".to_string()],
+                                WaitMode::All,
+                            ));
+                        })
+                        .unwrap();
+                }
+                Ok(records)
+            }
+        }
+
+        let first_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let first_table = TaskTable::from_records(first_store.replay().tasks).unwrap();
+        let wrapper = PhantomChildStore {
+            inner: first_store,
+            external: second,
+            inject: std::cell::Cell::new(true),
+        };
+        let first = SharedTaskRuntime::new(first_table, wrapper);
+        first.register_task("wait-kind", 1).unwrap();
+
+        let mut executor = WaitOnceExecutor {
+            on: vec!["b".to_string()],
+            mode: WaitMode::All,
+            checkpoint: json!({"phase": "new-wait"}),
+            resumed_with: Vec::new(),
+            wakes: Vec::new(),
+        };
+        let error = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("快照后新建的 B 前台 child C 正在等待 A，A→B 必须被 CAS 阻止");
+        assert!(error.to_string().contains("依赖图"), "{error}");
+        assert_eq!(executor.resumed_with.len(), 1);
+        let a = first.task("a").unwrap().unwrap();
+        assert_eq!(a.status, TaskStatus::Running);
+        assert_eq!(a.checkpoint, Some(old_checkpoint));
+        assert!(a.waiting_on.is_empty());
+        assert_eq!(first.task("c").unwrap().unwrap().waiting_on, vec!["a"]);
+
+        drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
     async fn wait_imports_external_owned_child_and_rejects_cycle() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
