@@ -129,9 +129,9 @@ pub enum TaskOutcome {
     Faulted { error: TaskOutcomeError },
 }
 
-/// 等待依赖的满足方式。对齐 pi `state.policy` 的就绪判定：`All` 对应 `allSettled` /
-/// `failFast` 的“所有依赖都离开 live 表后才唤醒”，`Any` 对应任一依赖结束即唤醒。
-/// 本切片只实现依赖存活性，不实现 `failFast` 的失败结果传播与提前终结。
+/// 等待依赖的满足方式。对齐 pi `state.policy`：`All` 对应 `allSettled`，全部依赖离开
+/// live 后才唤醒；`Any` 任一依赖结束即唤醒；`FailFast` 同样等全部依赖收尾，但任一依赖
+/// 的 outcome 不是 `completed` 时，会 abort 其余仍 live 的依赖。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WaitMode {
     /// 所有列出的依赖都不再处于非终态时才可运行。
@@ -139,6 +139,8 @@ pub enum WaitMode {
     All,
     /// 任一依赖不再处于非终态即可运行；全部仍存活时才阻塞。
     Any,
+    /// 像 All 一样等待全部依赖，但失败结果会触发其余依赖的取消级联。
+    FailFast,
 }
 
 /// 当前注册版本不能接管任务的原因。对齐 pi `BlockedReason` 的 `missing_task` /
@@ -452,26 +454,42 @@ impl TaskTable {
         self.leave_sleeping(id, TaskStatus::Running)
     }
 
-    /// 标记为 Waiting 并登记依赖；未知 id 返回 `false`。依赖是否结束由
+    /// 标记为 Waiting 并登记依赖；未知 id 或任务已结束返回 `false`。依赖是否结束由
     /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
-    /// 终结时手动唤醒。
+    /// 终结时手动唤醒。FailFast 对齐 pi `#checkWait`：每个依赖都必须是当前 waiter 已拥有
+    /// 的、已加载任务，否则拒绝登记，避免对非自有任务发起失败取消（`scheduler.ts:2675-2680`）。
     pub fn mark_waiting<I, S>(&mut self, id: &str, on: I, mode: WaitMode) -> bool
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let Some(record) = self.tasks.get_mut(id) else {
+        let on: Vec<String> = on.into_iter().map(Into::into).collect();
+        let Some(record) = self.tasks.get(id) else {
             return false;
         };
         if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
             return false;
         }
+        if mode == WaitMode::FailFast
+            && on.iter().any(|dependency| {
+                !self
+                    .tasks
+                    .get(dependency)
+                    .is_some_and(|member| member.owner.as_deref() == Some(id))
+            })
+        {
+            return false;
+        }
+        let record = self.tasks.get_mut(id).expect("前面已确认任务存在");
         record.status = TaskStatus::Waiting;
         record.until = None;
         record.outcome = None;
-        record.waiting_on = on.into_iter().map(Into::into).collect();
+        record.waiting_on = on;
         record.wait_mode = mode;
         self.sleeping.remove(id);
+        if mode == WaitMode::FailFast {
+            self.reconcile_fail_fast();
+        }
         true
     }
 
@@ -552,6 +570,7 @@ impl TaskTable {
                 break;
             }
         }
+        self.reconcile_fail_fast();
         finalized
     }
 
@@ -625,8 +644,8 @@ impl TaskTable {
         false
     }
 
-    /// Waiting 记录是否仍被依赖阻塞。对齐 pi `#waitingOn(record, true)`：All 任一依赖仍
-    /// live 即等待；Any 只要有一个依赖已结束就不再等待；空依赖列表不阻塞。
+    /// Waiting 记录是否仍被依赖阻塞。对齐 pi `#waitingOn(record, true)`：All / FailFast
+    /// 任一依赖仍 live 即等待；Any 只要有一个依赖已结束就不再等待；空依赖列表不阻塞。
     fn waiting_blocked(&self, record: &TaskRecord) -> bool {
         if record.waiting_on.is_empty() {
             return false;
@@ -637,9 +656,67 @@ impl TaskTable {
             .filter(|id| self.dependency_is_live(id))
             .count();
         match record.wait_mode {
-            WaitMode::All => live > 0,
+            WaitMode::All | WaitMode::FailFast => live > 0,
             WaitMode::Any => live == record.waiting_on.len(),
         }
+    }
+
+    /// pi `failedOutcome`：Completing / Terminal 已持有非 completed 结果即算失败；
+    /// 因此失败的 owner 还在等 owned children 收尾时，failFast 已可取消其他依赖。
+    /// 未知 / 非终态记录与 `Completed` 都不触发（`scheduler.ts:3248-3252`）。
+    fn failed_outcome(record: &TaskRecord) -> bool {
+        matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
+            && record
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| !matches!(outcome, TaskOutcome::Completed { .. }))
+    }
+
+    /// 检查所有 FailFast waiter；只要任一依赖已有非 completed outcome，就对 `on` 中
+    /// 其余尚未失败、仍 live 且未取消的依赖调用 [`request_abort`](Self::request_abort)，
+    /// 由既有 owner 级联传播。waiter 自身不被直接 abort，仍按 All 口径等全部依赖离开
+    /// live。返回本次直接打上 abort 标记的依赖 id（不含级联后代），顺序不保证稳定。
+    ///
+    /// 对齐 pi `#planMarks` 的 failFast 分支（`scheduler.ts:1188-1205`）。当前是全量内存
+    /// 同步扫描，没有 `#failFastChecks` 集合、异步 Storage 补边或 wait-for 环检测；
+    /// 但登记时已强制 FailFast 依赖为 waiter 自有，正常路径不会形成跨 owner 等待环。
+    pub fn reconcile_fail_fast(&mut self) -> Vec<String> {
+        let waiters: Vec<Vec<String>> = self
+            .tasks
+            .values()
+            .filter(|record| {
+                record.status == TaskStatus::Waiting && record.wait_mode == WaitMode::FailFast
+            })
+            .map(|record| record.waiting_on.clone())
+            .collect();
+        let mut aborted = Vec::new();
+        for on in waiters {
+            let failed = on
+                .iter()
+                .any(|id| self.tasks.get(id).is_some_and(Self::failed_outcome));
+            if !failed {
+                continue;
+            }
+            let targets: Vec<String> = on
+                .iter()
+                .filter(|id| {
+                    self.tasks.get(id.as_str()).is_some_and(|member| {
+                        member.status != TaskStatus::Terminal
+                            && !Self::failed_outcome(member)
+                            && !member.abort_requested
+                    })
+                })
+                .cloned()
+                .collect();
+            for id in targets {
+                if self.request_abort(&id) {
+                    aborted.push(id);
+                }
+            }
+        }
+        aborted.sort();
+        aborted.dedup();
+        aborted
     }
 
     /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期或已请求 abort
@@ -760,6 +837,7 @@ impl TaskTable {
     /// `scheduler.ts:2036-2040`）。pi 的 invocation 在跑去重、异步 cascade reconcile 与
     /// 注册表解析仍未建模；本仓以 Running 状态覆盖单进程在跑去重。候选顺序不保证稳定。
     pub fn reserve_all(&mut self, now_ms: u64) -> Vec<TaskRecord> {
+        self.reconcile_fail_fast();
         let ids: Vec<String> = self
             .runnable_now(now_ms)
             .iter()
@@ -779,6 +857,7 @@ impl TaskTable {
     /// `#reserve()` 经 `reserved()` 置 running（`scheduler.ts:2056,3382`）。注意：本方法
     /// 一次只认领一个，[`reserve_all`](Self::reserve_all) 才一次排空全部就绪候选。
     pub fn reserve_next(&mut self, now_ms: u64) -> Option<TaskRecord> {
+        self.reconcile_fail_fast();
         let id = self.runnable_now(now_ms).into_iter().next()?.to_string();
         self.claim_or_fail(&id)
     }
@@ -1549,5 +1628,84 @@ mod tests {
         assert_eq!(claimed.id, "orphan");
         assert!(claimed.abort_requested);
         assert_eq!(claimed.status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn fail_fast_aborts_peers_but_waits_for_every_dependency() {
+        let mut table = test_table();
+        table.add_pending("waiter");
+        table.add_pending_scoped("failed", Some("waiter"), false);
+        table.add_pending_scoped("peer", Some("waiter"), false);
+        table.add_pending_scoped("grandchild", Some("failed"), false);
+        assert!(table.mark_running("waiter"));
+        assert!(table.mark_waiting("waiter", ["failed", "peer"], WaitMode::FailFast));
+
+        assert!(table.complete(
+            "failed",
+            TaskOutcome::Failed {
+                error: TaskOutcomeError {
+                    message: "boom".to_string(),
+                    detail: None,
+                },
+                result: None,
+            }
+        ));
+        assert_eq!(table.get("failed").unwrap().status, TaskStatus::Completing);
+        assert!(
+            table.get("peer").unwrap().abort_requested,
+            "失败结果进入 Completing 时就应取消其他 live 依赖"
+        );
+        assert!(!table.get("waiter").unwrap().abort_requested);
+        assert!(
+            !table.runnable_now(0).contains(&"waiter"),
+            "FailFast 不是 Any：失败后仍须等 peer 离开 live"
+        );
+
+        assert!(finish(&mut table, "grandchild"));
+        assert_eq!(table.get("failed").unwrap().status, TaskStatus::Terminal);
+        assert!(
+            !table.runnable_now(0).contains(&"waiter"),
+            "peer 尚未收尾，waiter 不能提前放行"
+        );
+        let peer = table.reserve_next(0).expect("被取消的 peer 应可认领");
+        assert_eq!(peer.id, "peer");
+        assert!(finish(&mut table, "peer"));
+        assert_eq!(table.runnable_now(0), vec!["waiter"]);
+    }
+
+    #[test]
+    fn completed_dependency_does_not_trigger_fail_fast_cancellation() {
+        let mut table = test_table();
+        table.add_pending("waiter");
+        table.add_pending_scoped("a", Some("waiter"), false);
+        table.add_pending_scoped("b", Some("waiter"), false);
+        assert!(table.mark_running("waiter"));
+        assert!(table.mark_waiting("waiter", ["a", "b"], WaitMode::FailFast));
+
+        assert!(finish(&mut table, "a"));
+        assert!(!table.get("b").unwrap().abort_requested);
+        assert!(!table.runnable_now(0).contains(&"waiter"));
+        assert!(finish(&mut table, "b"));
+        assert_eq!(table.runnable_now(0), vec!["waiter"]);
+    }
+
+    #[test]
+    fn fail_fast_only_accepts_existing_owned_dependencies() {
+        let mut table = test_table();
+        table.add_pending("waiter");
+        table.add_pending("foreign");
+        assert!(table.mark_running("waiter"));
+
+        assert!(!table.mark_waiting("waiter", ["foreign"], WaitMode::FailFast));
+        assert_eq!(table.get("waiter").unwrap().status, TaskStatus::Running);
+        assert!(table.get("waiter").unwrap().waiting_on.is_empty());
+        assert!(!table.mark_waiting("waiter", ["missing"], WaitMode::FailFast));
+
+        table.add_pending_scoped("owned", Some("waiter"), false);
+        assert!(table.mark_waiting("waiter", ["owned"], WaitMode::FailFast));
+        assert_eq!(
+            table.get("waiter").unwrap().waiting_on,
+            vec!["owned".to_string()]
+        );
     }
 }
