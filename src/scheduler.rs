@@ -135,6 +135,9 @@ pub struct TaskRecord {
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
     pub wait_mode: WaitMode,
+    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行，绕过普通睡眠与依赖等待；
+    /// abortReason 与子工作等待图留待后续相位。对齐 pi `TaskRecord.abortRequested`。
+    pub abort_requested: bool,
 }
 
 impl TaskRecord {
@@ -153,6 +156,7 @@ impl TaskRecord {
             end_reason: None,
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
+            abort_requested: false,
         }
     }
 }
@@ -211,6 +215,21 @@ impl TaskTable {
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut TaskRecord> {
         self.tasks.get_mut(id)
+    }
+
+    /// 请求中止一个非终态任务，保留其当前 Sleeping / Waiting / Pending 状态与依赖信息，
+    /// 由候选判定按 abort 模式提前放行；重复请求幂等。终态或未知 id 返回 `false`。
+    /// 对齐 pi `abortConversation` 经 `withAbortMark` 置 `abortRequested`，而不是直接把
+    /// 任务改成终态（`scheduler.ts:649-670,710-724`）。
+    pub fn request_abort(&mut self, id: &str) -> bool {
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        if record.status == TaskStatus::Terminal {
+            return false;
+        }
+        record.abort_requested = true;
+        true
     }
 
     /// 标记任务为 Sleeping 并登记到睡眠索引。`until` 为 `None` 只等信号。
@@ -322,18 +341,19 @@ impl TaskTable {
         }
     }
 
-    /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期的可跑，
-    /// `Waiting` 中依赖已满足的可跑；`Running`/`Terminal`、依赖未满足的 Waiting 与仍在
-    /// 睡眠的任务不计入。对齐 pi `#runsNow(now)` 与 `#planReservation` 的 `#waitingOn`
-    /// 过滤（`scheduler.ts:593-615,2128-2135`）。abort 级联与注册表 / 定义缺失阻塞留待
-    /// 后续切片。
+    /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期或已请求 abort
+    /// 的可跑，`Waiting` 中依赖已满足或已请求 abort 的可跑；`Running`/`Terminal`、依赖未
+    /// 满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通睡眠 / 依赖，对齐
+    /// pi `asleep()` 的 `!abortRequested` 与 `#waitingOn()` 对 abort 改等 owned live work
+    /// 的分支（`scheduler.ts:2167-2169,3368-3375`）；本仓尚无 owned 子工作图，因此 abort
+    /// 的子工作等待未建模。父级联与注册表 / 定义缺失阻塞留待后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
             .filter(|record| match record.status {
                 TaskStatus::Pending => true,
-                TaskStatus::Sleeping => sleep_due(now_ms, record.until),
-                TaskStatus::Waiting => !self.waiting_blocked(record),
+                TaskStatus::Sleeping => record.abort_requested || sleep_due(now_ms, record.until),
+                TaskStatus::Waiting => record.abort_requested || !self.waiting_blocked(record),
                 _ => false,
             })
             .map(|record| record.id.as_str())
@@ -348,7 +368,7 @@ impl TaskTable {
             let Some(record) = self.tasks.get(id) else {
                 continue;
             };
-            if record.status != TaskStatus::Sleeping {
+            if record.status != TaskStatus::Sleeping || record.abort_requested {
                 continue;
             }
             let Some(until) = record.until else { continue };
@@ -371,13 +391,12 @@ impl TaskTable {
         }
     }
 
-    /// 是否因达到重启上限而应由调度终结：到上限且该种类不在“可自行收尾”名单内。
-    /// 对齐 pi `cutOff && (mode === "abort" || !this.#limitsRestarts(record.kind))`
-    ///（`scheduler.ts:2030-2032`）；本步裁剪掉 `abortRequested` 的 abort 模式分支，
-    /// 留中止标记相位补入。
+    /// 是否因达到重启上限而应由调度终结：到上限，且处于 abort 模式或该种类不在
+    /// “可自行收尾”名单内。对齐 pi `cutOff && (mode === "abort" ||
+    /// !this.#limitsRestarts(record.kind))`（`scheduler.ts:2030-2032`）。
     fn should_fail_limit(&self, record: &TaskRecord) -> bool {
         restart_limit_reached(record.restarts, self.restart_limit)
-            && !(self.limits_restarts)(&record.kind)
+            && (record.abort_requested || !(self.limits_restarts)(&record.kind))
     }
 
     /// 到上限终结：置 [`TaskStatus::Terminal`]、记 [`TaskEndReason::RestartLimit`]、
@@ -869,5 +888,68 @@ mod tests {
         let mut runnable = table.runnable_now(0);
         runnable.sort_unstable();
         assert_eq!(runnable, vec!["empty", "unknown"]);
+    }
+
+    #[test]
+    fn abort_request_wakes_sleeping_task_before_deadline() {
+        let mut table = TaskTable::new();
+        table.add_pending("s");
+        table.mark_sleeping("s", Some(10_000));
+        let sleeping = table.wake(0);
+        assert!(!sleeping.active);
+        assert_eq!(sleeping.next_wake, Some(10_000));
+
+        assert!(table.request_abort("s"));
+        assert!(table.get("s").unwrap().abort_requested);
+        // abort 后立即活跃，且不再按原截止时间安排下一次普通唤醒。
+        let aborted = table.wake(0);
+        assert!(aborted.active);
+        assert_eq!(aborted.next_wake, None);
+
+        let taken = table.reserve_next(0).expect("abort 任务应可认领");
+        assert_eq!(taken.status, TaskStatus::Running);
+        assert!(taken.abort_requested);
+        // 重复请求幂等；终态与未知 id 不再接受 abort。
+        assert!(table.request_abort("s"));
+        assert!(table.mark_terminal("s"));
+        assert!(!table.request_abort("s"));
+        assert!(!table.request_abort("ghost"));
+    }
+
+    #[test]
+    fn abort_request_bypasses_live_dependency_wait() {
+        let mut table = TaskTable::new();
+        for id in ["dep", "join"] {
+            table.add_pending(id);
+        }
+        table.mark_running("dep");
+        table.mark_waiting("join", ["dep"], WaitMode::All);
+        assert!(table.runnable_now(0).is_empty());
+
+        assert!(table.request_abort("join"));
+        assert_eq!(table.runnable_now(0), vec!["join"]);
+        let taken = table.reserve_next(0).expect("abort 应绕过普通依赖");
+        assert_eq!(taken.id, "join");
+        assert!(taken.abort_requested);
+        assert!(taken.waiting_on.is_empty());
+        assert_eq!(table.get("dep").unwrap().status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn abort_mode_at_restart_limit_faults_even_for_self_ending_kind() {
+        let mut table = TaskTable::new();
+        table.set_limits_restarts(|kind| kind == "builtin");
+        table.add_pending("a");
+        {
+            let record = table.get_mut("a").unwrap();
+            record.kind = "builtin".to_string();
+            record.restarts = DEFAULT_RESTART_LIMIT;
+        }
+        table.request_abort("a");
+
+        assert!(table.reserve_next(0).is_none());
+        let ended = table.get("a").unwrap();
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.end_reason, Some(TaskEndReason::RestartLimit));
     }
 }
