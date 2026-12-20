@@ -104,6 +104,14 @@ impl TaskRecord {
     }
 }
 
+/// 调度决策快照（对齐 pi `wake()` 返回的 `{ active, at }`）：现在是否有可运行任务，
+/// 以及最早仍未到期睡眠的唤醒时刻；`next_wake` 为 `None` 表示没有按时间等待的睡眠。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeDecision {
+    pub active: bool,
+    pub next_wake: Option<u64>,
+}
+
 /// 内存任务表：镜像非终结任务，并为睡眠任务维护专用索引（对齐 pi `#live` + `#sleeping`），
 /// 到期排空只遍历睡眠索引，不扫全表。当前纯内存，不接账本与 Agent。
 #[derive(Debug, Default)]
@@ -173,6 +181,52 @@ impl TaskTable {
             .filter(|r| matches!(r.status, TaskStatus::Sleeping) && sleep_due(now_ms, r.until))
             .map(|r| r.id.as_str())
             .collect()
+    }
+
+    /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期的可跑；
+    /// `Running`/`Waiting`/`Terminal` 与仍在睡眠的任务不计入。对齐 pi `#runsNow(now)`
+    /// 的候选口径（依赖图阻塞、abort 阻塞、注册表阻塞留待后续相位）。
+    pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
+        self.tasks
+            .values()
+            .filter(|r| match r.status {
+                TaskStatus::Pending => true,
+                TaskStatus::Sleeping => sleep_due(now_ms, r.until),
+                _ => false,
+            })
+            .map(|r| r.id.as_str())
+            .collect()
+    }
+
+    /// 最早仍未到期睡眠的时刻；只遍历睡眠索引，`until` 缺省只等信号不计入，已到期的也不计入。
+    /// 对齐 pi `wake()` 汇总的 `at`：取未到期睡眠 `until` 的最小值。
+    pub fn next_wake(&self, now_ms: u64) -> Option<u64> {
+        let mut at: Option<u64> = None;
+        for id in &self.sleeping {
+            let Some(record) = self.tasks.get(id) else {
+                continue;
+            };
+            if record.status != TaskStatus::Sleeping {
+                continue;
+            }
+            let Some(until) = record.until else { continue };
+            if sleep_due(now_ms, Some(until)) {
+                continue;
+            }
+            at = Some(match at {
+                None => until,
+                Some(current) => current.min(until),
+            });
+        }
+        at
+    }
+
+    /// 排空决策：`active` 表示现在有可运行任务；`next_wake` 为下次按时间唤醒的最早时刻。
+    pub fn wake(&self, now_ms: u64) -> WakeDecision {
+        WakeDecision {
+            active: !self.runnable_now(now_ms).is_empty(),
+            next_wake: self.next_wake(now_ms),
+        }
     }
 }
 
@@ -269,5 +323,61 @@ mod tests {
         assert!(table.mark_terminal("b"));
         assert!(table.due_sleeping(2_000).is_empty());
         assert_eq!(table.get("b").unwrap().status, TaskStatus::Terminal);
+    }
+
+    #[test]
+    fn runnable_now_includes_pending_and_due_sleeping_only() {
+        let mut table = TaskTable::new();
+        for id in ["p", "r", "w", "t", "sd", "sn", "ss"] {
+            table.add_pending(id);
+        }
+        table.mark_running("r");
+        table.mark_waiting("w");
+        table.mark_terminal("t");
+        table.mark_sleeping("sd", Some(5_000));
+        table.mark_sleeping("sn", Some(10_000));
+        table.mark_sleeping("ss", None);
+
+        let mut runnable = table.runnable_now(5_000);
+        runnable.sort_unstable();
+        assert_eq!(runnable, vec!["p", "sd"]);
+    }
+
+    #[test]
+    fn next_wake_picks_earliest_until_skips_due_and_signal() {
+        let mut table = TaskTable::new();
+        for id in ["later", "far", "signal", "due"] {
+            table.add_pending(id);
+        }
+        table.mark_sleeping("later", Some(10_000));
+        table.mark_sleeping("far", Some(20_000));
+        table.mark_sleeping("signal", None);
+        table.mark_sleeping("due", Some(3_000));
+        // now=5_000：due 已到期不计入，signal 只等信号不计入，取 later/far 最早 10_000。
+        assert_eq!(table.next_wake(5_000), Some(10_000));
+        // 10_000 时 later 也到期，只剩 far 未到期。
+        assert_eq!(table.next_wake(10_000), Some(20_000));
+        // 全部到期或只等信号：无按时间等待的睡眠。
+        assert_eq!(table.next_wake(20_000), None);
+    }
+
+    #[test]
+    fn wake_reports_active_and_next_wake() {
+        let table = TaskTable::new();
+        let idle = table.wake(0);
+        assert!(!idle.active);
+        assert_eq!(idle.next_wake, None);
+
+        let mut table = TaskTable::new();
+        table.add_pending("p");
+        let with_pending = table.wake(1_000);
+        assert!(with_pending.active);
+        assert_eq!(with_pending.next_wake, None);
+
+        table.add_pending("s");
+        table.mark_sleeping("s", Some(8_000));
+        let decision = table.wake(1_000);
+        assert!(decision.active);
+        assert_eq!(decision.next_wake, Some(8_000));
     }
 }
