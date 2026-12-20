@@ -513,8 +513,21 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
+        self.run_pending_inner(false).await
+    }
+
+    /// 调度任务在认领前已带 abort 标记时，本次 drive 从一开始就处于取消状态。
+    /// 取消发生在 `begin_run` 清理上一轮 local token 之后，因此不会粘到下一任务。
+    pub(crate) async fn run_pending_with_task_abort(&mut self) -> RunOutcome {
+        self.run_pending_inner(true).await
+    }
+
+    async fn run_pending_inner(&mut self, abort_before_claim: bool) -> RunOutcome {
         let result = async {
             self.begin_run()?;
+            if abort_before_claim {
+                self.cancel.cancel_by(CancelSource::Parent);
+            }
             self.drain_turns().await
         }
         .await;

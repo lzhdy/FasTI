@@ -60,9 +60,14 @@ impl AgentDrainExecutor {
 impl TaskExecutor for AgentDrainExecutor {
     async fn execute(
         &mut self,
-        _task: TaskRecord,
+        task: TaskRecord,
         _progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
-        TaskExecution::Complete(Self::outcome(self.agent.run_pending().await))
+        let outcome = if task.abort_requested {
+            self.agent.run_pending_with_task_abort().await
+        } else {
+            self.agent.run_pending().await
+        };
+        TaskExecution::Complete(Self::outcome(outcome))
     }
 }

@@ -4921,3 +4921,52 @@ async fn agent_task_lost_terminal_receipt_does_not_replay_completed_turn() {
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[tokio::test]
+async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    agent.enqueue(Turn::new("保留到下一任务")).unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let mut store = fasthi_loop::store::MemoryStore::new();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("abort-agent", AGENT_DRAIN_KIND, None, false);
+            assert!(table.request_abort("abort-agent"));
+        })
+        .unwrap();
+
+    let aborted = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(aborted.reserved, 1);
+    assert_eq!(model.calls(), 0);
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["保留到下一任务".to_string()]
+    );
+    assert!(matches!(
+        tasks.get("abort-agent").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Aborted { .. })
+    ));
+
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("normal-agent", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+    let normal = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+
+    assert_eq!(normal.reserved, 1);
+    assert_eq!(model.calls(), 1, "下一 task 必须清除上一轮 local cancel");
+    assert!(queued_turn_texts(executor.agent()).is_empty());
+    assert!(matches!(
+        tasks.get("normal-agent").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Completed { .. })
+    ));
+}
