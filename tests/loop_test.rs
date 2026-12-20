@@ -4737,3 +4737,79 @@ async fn late_steer_claimed_then_cancelled_before_open_is_returned_to_queue() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn agent_drain_task_recovers_running_claim_and_persists_terminal_outcome() {
+    let journal_path = temp_journal("agent-task-drain");
+    let db_path = journal_path.with_extension("agent-tasks.sqlite");
+
+    // 只持久化 Queued 输入，再把 task 推成 Running，模拟“认领后、执行前”崩溃。
+    let enqueue_model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(enqueue_model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "task-enqueue")
+        .unwrap();
+    agent.enqueue(Turn::new("由持久任务驱动")).unwrap();
+    drop(agent);
+
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind("agent-1", AGENT_DRAIN_KIND, None, false);
+            })
+            .unwrap();
+        let claimed = tasks
+            .transact(&mut store, |table| table.reserve_next(0))
+            .unwrap();
+        assert_eq!(claimed.map(|task| task.id).as_deref(), Some("agent-1"));
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("任务完成"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    assert_eq!(tasks.get("agent-1").unwrap().restarts, 1);
+    let agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "task-recover")
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+
+    let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(report.reserved, 1);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(model.calls(), 1);
+    assert_eq!(tasks.get("agent-1").unwrap().status, TaskStatus::Terminal);
+    assert!(matches!(
+        tasks.get("agent-1").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Completed { result }) if result["end"] == "completed"
+    ));
+
+    let second = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(second.reserved, 0);
+    assert_eq!(model.calls(), 1, "成功回执后的 terminal task 不得重跑");
+    drop(executor);
+    drop(tasks);
+    drop(store);
+
+    let mut reopened_store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let reopened = TaskTable::open(&mut reopened_store).unwrap();
+    let record = reopened.get("agent-1").unwrap();
+    assert_eq!(record.status, TaskStatus::Terminal);
+    assert!(matches!(
+        record.outcome,
+        Some(TaskOutcome::Completed { .. })
+    ));
+
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
