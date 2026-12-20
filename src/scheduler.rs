@@ -95,26 +95,46 @@ pub fn restart_limit_reached(restarts: u32, limit: u32) -> bool {
     restarts >= limit
 }
 
+/// 任务终结原因（对齐 pi faulted 的 `error.detail.reason`）。当前只建模到上限终结；
+/// abortReason / 正常完成原因随中止标记在后续相位补入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskEndReason {
+    /// 连续被切断达到重启上限，且该种类不自行收尾，由调度终结（pi `restart_limit`）。
+    RestartLimit,
+}
+
 /// 内存调度任务记录。只保留当前被表与到期索引使用的字段；checkpoint（phase/attempt）、
 /// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
+/// `kind` 对齐 pi `TaskRecord.kind`：任务种类，供 `limitsRestarts` 回调判断该种类到上限
+/// 时是否由自身收尾（`scheduler.ts:2032,250`）；缺省 `"task"`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
     pub id: String,
     pub status: TaskStatus,
+    pub kind: String,
     /// 仅 [`TaskStatus::Sleeping`] 有意义；`None` 表示只等信号、不按时间到期。
     pub until: Option<u64>,
     /// 连续被切断重启的次数；新入表为 0。
     pub restarts: u32,
+    /// 终结原因；非终态为 `None`。
+    pub end_reason: Option<TaskEndReason>,
 }
 
 impl TaskRecord {
     pub fn pending(id: impl Into<String>) -> Self {
+        Self::pending_with_kind(id, "task")
+    }
+
+    /// 以指定任务种类入表；种类标识由调度 / 编排层在创建任务时给出。
+    pub fn pending_with_kind(id: impl Into<String>, kind: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             status: TaskStatus::Pending,
+            kind: kind.into(),
             until: None,
             restarts: 0,
+            end_reason: None,
         }
     }
 }
@@ -129,15 +149,34 @@ pub struct WakeDecision {
 
 /// 内存任务表：镜像非终结任务，并为睡眠任务维护专用索引（对齐 pi `#live` + `#sleeping`），
 /// 到期排空只遍历睡眠索引，不扫全表。当前纯内存，不接账本与 Agent。
-#[derive(Debug, Default)]
 pub struct TaskTable {
     tasks: HashMap<String, TaskRecord>,
     sleeping: HashSet<String>,
+    restart_limit: u32,
+    /// 按任务种类判断到上限时是否由该种类自行收尾（对齐 pi `limitsRestarts(kind)`，
+    /// `scheduler.ts:250`）。返回 `true` 的种类到上限仍可被认领、由其自身收尾；返回
+    /// `false`（默认）的种类到上限由调度终结。
+    limits_restarts: fn(&str) -> bool,
 }
 
 impl TaskTable {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tasks: HashMap::new(),
+            sleeping: HashSet::new(),
+            restart_limit: DEFAULT_RESTART_LIMIT,
+            limits_restarts: |_: &str| false,
+        }
+    }
+
+    /// 覆盖重启上限；配置合法性（`>= 1`）由调用方保证，纯判定函数不校验。
+    pub fn set_restart_limit(&mut self, limit: u32) {
+        self.restart_limit = limit;
+    }
+
+    /// 覆盖“可自行收尾”种类判定回调。
+    pub fn set_limits_restarts(&mut self, f: fn(&str) -> bool) {
+        self.limits_restarts = f;
     }
 
     /// 入表一个 Pending 任务；已存在则保持既有状态（幂等，不覆盖）。
@@ -267,11 +306,54 @@ impl TaskTable {
         }
     }
 
+    /// 是否因达到重启上限而应由调度终结：到上限且该种类不在“可自行收尾”名单内。
+    /// 对齐 pi `cutOff && (mode === "abort" || !this.#limitsRestarts(record.kind))`
+    ///（`scheduler.ts:2030-2032`）；本步裁剪掉 `abortRequested` 的 abort 模式分支，
+    /// 留中止标记相位补入。
+    fn should_fail_limit(&self, record: &TaskRecord) -> bool {
+        restart_limit_reached(record.restarts, self.restart_limit)
+            && !(self.limits_restarts)(&record.kind)
+    }
+
+    /// 到上限终结：置 [`TaskStatus::Terminal`]、记 [`TaskEndReason::RestartLimit`]、
+    /// 退出睡眠索引。对齐 pi `#terminate(tx, record, { status: "faulted", error: {
+    /// detail: { reason: "restart_limit" } } })`（`scheduler.ts:2036-2039`）。
+    fn terminate_limit(&mut self, id: &str) -> bool {
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        record.status = TaskStatus::Terminal;
+        record.end_reason = Some(TaskEndReason::RestartLimit);
+        record.until = None;
+        self.sleeping.remove(id);
+        true
+    }
+
+    /// 认领单个候选：先跑上限终结判定，命中则终结且**不认领**；否则置 Running 返回副本。
+    /// 未知 id 返回 `None`。
+    fn claim_or_fail(&mut self, id: &str) -> Option<TaskRecord> {
+        let fail = self
+            .tasks
+            .get(id)
+            .map(|record| self.should_fail_limit(record))
+            .unwrap_or(false);
+        if fail {
+            self.terminate_limit(id);
+            return None;
+        }
+        if self.mark_running(id) {
+            self.tasks.get(id).cloned()
+        } else {
+            None
+        }
+    }
+
     /// 一次认领现在可运行的全部任务：候选取自 [`runnable_now`](Self::runnable_now)，
-    /// 先快照候选 id 再逐个置为 [`TaskStatus::Running`] 并退出睡眠索引，返回认领到的
-    /// 记录副本；无候选返回空 Vec。对齐 pi `#reserve()` 一次遍历 `plan.ready` 批量
-    /// 认领（`scheduler.ts:2024-2062`，逐条 `reserved(record, woke)` 置 running 后
-    /// push 进 reservations）。裁剪：pi 还过滤已有 invocation、completing、等待依赖、
+    /// 先快照候选 id；命中上限终结的任务被终结排除，其余逐个置为 [`TaskStatus::Running`]
+    /// 并退出睡眠索引，返回认领到的记录副本；无候选返回空 Vec。对齐 pi `#reserve()`
+    /// 一次遍历 `plan.ready` 批量认领（`scheduler.ts:2024-2062`，逐条 `reserved(record,
+    /// woke)` 置 running 后 push 进 reservations；到上限者 `faulted.push` 后 `continue`，
+    /// `scheduler.ts:2036-2040`）。裁剪：pi 还过滤已有 invocation、completing、等待依赖、
     /// 仍 asleep 与级联挂起，本仓尚无这些表；候选顺序按集合迭代、不保证稳定。
     pub fn reserve_all(&mut self, now_ms: u64) -> Vec<TaskRecord> {
         let ids: Vec<String> = self
@@ -281,24 +363,26 @@ impl TaskTable {
             .collect();
         let mut taken = Vec::with_capacity(ids.len());
         for id in ids {
-            if self.mark_running(&id) {
-                if let Some(record) = self.tasks.get(&id).cloned() {
-                    taken.push(record);
-                }
+            if let Some(record) = self.claim_or_fail(&id) {
+                taken.push(record);
             }
         }
         taken
     }
 
     /// 认领一个现在可运行的任务：候选取自 [`runnable_now`](Self::runnable_now)，只认领
-    /// 首个候选，置为 [`TaskStatus::Running`] 并退出睡眠索引；无候选返回 `None`。对齐 pi
+    /// 首个候选；命中上限终结则终结返回 `None`，否则置 Running 退出睡眠索引。对齐 pi
     /// `#reserve()` 经 `reserved()` 置 running（`scheduler.ts:2056,3382`）。注意：本方法
     /// 一次只认领一个，[`reserve_all`](Self::reserve_all) 才一次排空全部就绪候选。
     pub fn reserve_next(&mut self, now_ms: u64) -> Option<TaskRecord> {
-        let id = self.runnable_now(now_ms).into_iter().next()?;
-        let id = id.to_string();
-        self.mark_running(&id);
-        self.tasks.get(&id).cloned()
+        let id = self.runnable_now(now_ms).into_iter().next()?.to_string();
+        self.claim_or_fail(&id)
+    }
+}
+
+impl Default for TaskTable {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -589,5 +673,81 @@ mod tests {
     fn reserve_all_empty_table_returns_empty_vec() {
         let mut table = TaskTable::new();
         assert!(table.reserve_all(0).is_empty());
+    }
+
+    #[test]
+    fn reserve_next_fails_task_at_default_limit() {
+        let mut table = TaskTable::new();
+        table.add_pending("a");
+        {
+            let record = table.get_mut("a").unwrap();
+            record.restarts = DEFAULT_RESTART_LIMIT;
+        }
+        // 到上限且默认种类不可自收尾：认领时终结，不返回运行副本。
+        assert!(table.reserve_next(0).is_none());
+        let ended = table.get("a").unwrap();
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.end_reason, Some(TaskEndReason::RestartLimit));
+        // 终态不再进候选，再次认领仍为空。
+        assert!(table.reserve_next(0).is_none());
+    }
+
+    #[test]
+    fn reserve_next_keeps_limit_task_when_kind_self_ends() {
+        let mut table = TaskTable::new();
+        table.add_pending("b");
+        {
+            let record = table.get_mut("b").unwrap();
+            record.kind = "builtin".to_string();
+            record.restarts = DEFAULT_RESTART_LIMIT;
+        }
+        // 该种类到上限由自身收尾：调度不终结，照常认领运行。
+        table.set_limits_restarts(|kind| kind == "builtin");
+        let taken = table.reserve_next(0).expect("可自收尾种类应被认领");
+        assert_eq!(taken.id, "b");
+        assert_eq!(taken.status, TaskStatus::Running);
+        assert_eq!(taken.end_reason, None);
+    }
+
+    #[test]
+    fn reserve_all_filters_failed_task_and_keeps_runnable() {
+        let mut table = TaskTable::new();
+        table.add_pending("fail");
+        table.add_pending("ok");
+        {
+            let record = table.get_mut("fail").unwrap();
+            record.restarts = DEFAULT_RESTART_LIMIT;
+        }
+        let mut taken: Vec<String> = table.reserve_all(0).into_iter().map(|r| r.id).collect();
+        taken.sort_unstable();
+        assert_eq!(taken, vec!["ok"]);
+        let failed = table.get("fail").unwrap();
+        assert_eq!(failed.status, TaskStatus::Terminal);
+        assert_eq!(failed.end_reason, Some(TaskEndReason::RestartLimit));
+        assert_eq!(table.get("ok").unwrap().status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn set_restart_limit_controls_threshold() {
+        let mut table = TaskTable::new();
+        table.set_restart_limit(2);
+        table.add_pending("near");
+        table.add_pending("hit");
+        {
+            let near = table.get_mut("near").unwrap();
+            near.restarts = 1;
+            let hit = table.get_mut("hit").unwrap();
+            hit.restarts = 2;
+        }
+        let mut taken: Vec<String> = table.reserve_all(0).into_iter().map(|r| r.id).collect();
+        taken.sort_unstable();
+        // 1 < 2 不到上限照常认领；2 >= 2 到上限终结排除。
+        assert_eq!(taken, vec!["near"]);
+        assert_eq!(table.get("near").unwrap().status, TaskStatus::Running);
+        assert_eq!(table.get("hit").unwrap().status, TaskStatus::Terminal);
+        assert_eq!(
+            table.get("hit").unwrap().end_reason,
+            Some(TaskEndReason::RestartLimit)
+        );
     }
 }
