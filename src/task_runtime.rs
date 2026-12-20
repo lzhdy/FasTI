@@ -390,7 +390,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     }
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，且只合并
-    /// 已知 Pending / Sleeping / Running 上新增的普通 abort（`abort_reason=None`）。
+    /// 已知 Pending / Sleeping / Waiting / Running 上新增的普通 abort（`abort_reason=None`）。
     /// 不覆盖其他已有字段；返回导入与接受 abort 的总数。Running abort 成功提交后会
     /// 通知当前 invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -408,7 +408,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 };
                 if matches!(
                     local.status,
-                    TaskStatus::Pending | TaskStatus::Sleeping | TaskStatus::Running
+                    TaskStatus::Pending
+                        | TaskStatus::Sleeping
+                        | TaskStatus::Waiting
+                        | TaskStatus::Running
                 ) && !local.abort_requested
                     && record.abort_requested
                     && record.abort_reason.is_none()
@@ -1216,6 +1219,109 @@ mod tests {
                 }
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn external_abort_releases_waiting_without_importing_dependency_changes() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-waiting-abort-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let tasks = SharedTaskRuntime::open(store).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("dep", "blocking", None, true);
+                table.add_pending_kind("join", "blocking", None, true);
+                assert!(table.mark_running("dep"));
+                assert!(table.mark_running("join"));
+                assert!(table.commit_wait(
+                    "join",
+                    json!({"phase": "wait"}),
+                    vec!["dep".to_string()],
+                    WaitMode::All,
+                ));
+            })
+            .unwrap();
+
+        let mut external = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let mut join = external
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "join")
+            .unwrap();
+        assert_eq!(join.status, TaskStatus::Waiting);
+        join.abort_requested = true;
+        join.abort_reason = None;
+        join.waiting_on = vec!["forged-external-dependency".to_string()];
+        join.wait_mode = WaitMode::Any;
+        external.commit(|tx| tx.put_task(join)).unwrap();
+        drop(external);
+
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        let joined = tasks.task("join").unwrap().unwrap();
+        assert!(joined.abort_requested);
+        assert_eq!(joined.waiting_on, vec!["dep".to_string()]);
+        assert_eq!(joined.wait_mode, WaitMode::All);
+        assert_eq!(joined.status, TaskStatus::Waiting);
+        assert_eq!(
+            tasks.task("dep").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+
+        struct AbortAwareExecutor {
+            executed: Vec<String>,
+        }
+
+        impl TaskExecutor for AbortAwareExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.executed.push(task.id);
+                if task.abort_requested {
+                    TaskExecution::Complete(TaskOutcome::Aborted {
+                        reason: Some(format!("{:?}", CancelSource::Parent)),
+                        result: None,
+                    })
+                } else {
+                    TaskExecution::Complete(TaskOutcome::Completed {
+                        result: json!({"ok": true}),
+                    })
+                }
+            }
+        }
+
+        let mut executor = AbortAwareExecutor {
+            executed: Vec::new(),
+        };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(executor.executed, vec!["join".to_string()]);
+        let ended = tasks.task("join").unwrap().unwrap();
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert!(matches!(ended.outcome, Some(TaskOutcome::Aborted { .. })));
+        assert_eq!(
+            tasks.task("dep").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+
+        drop(tasks);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[tokio::test]
