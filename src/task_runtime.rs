@@ -398,6 +398,7 @@ pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     cancellation: TaskInvocationCancellation,
     abort_requests: TaskAbortHandle,
     create_requests: TaskCreateHandle,
+    requeue_wake: Arc<Notify>,
     reconcile_pending: Rc<Cell<bool>>,
 }
 
@@ -410,6 +411,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
             cancellation: self.cancellation.clone(),
             abort_requests: self.abort_requests.clone(),
             create_requests: self.create_requests.clone(),
+            requeue_wake: Arc::clone(&self.requeue_wake),
             reconcile_pending: Rc::clone(&self.reconcile_pending),
         }
     }
@@ -441,6 +443,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             cancellation,
             abort_requests: TaskAbortHandle::default(),
             create_requests: TaskCreateHandle::default(),
+            requeue_wake: Arc::new(Notify::new()),
             reconcile_pending: Rc::new(Cell::new(false)),
         }
     }
@@ -448,6 +451,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 取得可跨线程读取本运行时已发布任务快照的句柄。
     pub fn query_handle(&self) -> TaskQueryHandle {
         self.query.clone()
+    }
+
+    /// 回执冲突耗尽且当前 attempt 成功重排后发出的一次性进程内唤醒。
+    pub fn requeue_wake(&self) -> &Arc<Notify> {
+        &self.requeue_wake
     }
 
     /// 注册 kind/version；这是内存配置，不写持久任务事务。
@@ -881,6 +889,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
+            let mut requeued = false;
             let receipt = commit_execution(
                 table_mut(&mut *tasks),
                 &mut *store,
@@ -888,12 +897,16 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 attempt,
                 execution,
                 &mut report,
+                &mut requeued,
             );
             if let Err(error) = receipt {
                 drop(store);
                 drop(tasks);
                 if matches!(error, StoreError::Conflict { .. }) {
                     let _ = self.reload_task(&id);
+                }
+                if requeued {
+                    self.requeue_wake.notify_one();
                 }
                 return Err(error);
             }
@@ -1054,7 +1067,9 @@ fn commit_execution<S: DurableStore>(
     attempt: u64,
     execution: TaskExecution,
     report: &mut DrainReport,
+    requeued: &mut bool,
 ) -> Result<(), StoreError> {
+    *requeued = false;
     let wait_on = match &execution {
         TaskExecution::Wait { on, .. } => Some(on.clone()),
         _ => None,
@@ -1130,9 +1145,12 @@ fn commit_execution<S: DurableStore>(
             // 持久化失败不能把已执行任务自动重跑；只有明确的 CAS 冲突耗尽预算后，
             // 才把仍属于本次 attempt 的 Running 退回 Pending。若外部已改 owner、状态
             // 或 attempt，事务 guard 会拒绝，绝不覆盖新写者。原冲突仍返回给调用方。
-            tasks.transact_for_attempt(store, id, attempt, |table| {
+            let recovered = tasks.transact_for_attempt(store, id, attempt, |table| {
                 table.recover_running_attempt(id, attempt)
             })?;
+            if recovered {
+                *requeued = true;
+            }
         }
         match result {
             Err(error) if attempt_index + 1 < MAX_RECEIPT_ATTEMPTS => {
@@ -1312,6 +1330,68 @@ mod tests {
                 mode: WaitMode::All,
                 checkpoint: self.checkpoint.clone(),
             }
+        }
+    }
+
+    struct ArmOnExecute<E> {
+        inner: E,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl<E: TaskExecutor> TaskExecutor for ArmOnExecute<E> {
+        async fn execute(
+            &mut self,
+            task: TaskRecord,
+            progress: &mut TaskProgress<'_>,
+        ) -> TaskExecution {
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner.execute(task, progress).await
+        }
+    }
+
+    struct ConflictFirstReceipts {
+        inner: MemoryStore,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        remaining: usize,
+        injections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        conflict_id: &'static str,
+        fail_recovery: bool,
+        fail_next_commit: bool,
+    }
+
+    impl DurableStore for ConflictFirstReceipts {
+        fn commit<R>(
+            &mut self,
+            work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+        ) -> Result<R, StoreError> {
+            if self.fail_next_commit {
+                self.fail_next_commit = false;
+                return Err(StoreError::Conflict {
+                    task_id: Some("a".to_string()),
+                    message: "injected recovery conflict".to_string(),
+                });
+            }
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) && self.remaining > 0 {
+                self.remaining -= 1;
+                self.injections
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.remaining == 0 && self.fail_recovery {
+                    self.fail_next_commit = true;
+                }
+                return Err(StoreError::Conflict {
+                    task_id: Some(self.conflict_id.to_string()),
+                    message: "injected repeated dependency conflict".to_string(),
+                });
+            }
+            self.inner.commit(work)
+        }
+
+        fn replay(&self) -> Snapshot {
+            self.inner.replay()
+        }
+
+        fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+            self.inner.task_records()
         }
     }
 
@@ -1542,6 +1622,34 @@ mod tests {
         assert_eq!(
             recovered.get("job").expect("ended").status,
             TaskStatus::Terminal
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_receipt_failure_does_not_notify_requeue() {
+        let mut memory = MemoryStore::new();
+        let mut table = TaskTable::open(&mut memory).unwrap();
+        table.register_task("task", 1);
+        table.add_pending_kind("job", "task", None, true);
+        let store = FailCommitAt {
+            inner: memory,
+            fail_at: 2,
+            commits: 0,
+        };
+        let runtime = SharedTaskRuntime::new(table, store);
+        let wake = std::sync::Arc::clone(runtime.requeue_wake());
+        let mut executor = FakeExecutor::default();
+
+        let error = runtime
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("receipt commit must fail");
+        assert!(matches!(error, StoreError::Backend(_)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), wake.notified(),)
+                .await
+                .is_err(),
+            "普通存储失败仍需等待外部驱动，不得进入立即重排循环"
         );
     }
 
@@ -3053,39 +3161,6 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_receipt_conflict_requeues_only_same_attempt() {
-        struct ConflictFirstReceipts {
-            inner: MemoryStore,
-            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            remaining: usize,
-            injections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        }
-
-        impl DurableStore for ConflictFirstReceipts {
-            fn commit<R>(
-                &mut self,
-                work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
-            ) -> Result<R, StoreError> {
-                if self.armed.load(std::sync::atomic::Ordering::SeqCst) && self.remaining > 0 {
-                    self.remaining -= 1;
-                    self.injections
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    return Err(StoreError::Conflict {
-                        task_id: Some("b".to_string()),
-                        message: "injected repeated dependency conflict".to_string(),
-                    });
-                }
-                self.inner.commit(work)
-            }
-
-            fn replay(&self) -> Snapshot {
-                self.inner.replay()
-            }
-
-            fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
-                self.inner.task_records()
-            }
-        }
-
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let injections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let store = ConflictFirstReceipts {
@@ -3093,6 +3168,9 @@ mod tests {
             armed: armed.clone(),
             remaining: 3,
             injections: injections.clone(),
+            conflict_id: "b",
+            fail_recovery: false,
+            fail_next_commit: false,
         };
         let runtime = SharedTaskRuntime::open(store).unwrap();
         runtime.register_task("task", 1).unwrap();
@@ -3103,23 +3181,7 @@ mod tests {
                 assert!(table.mark_sleeping("b", Some(u64::MAX)));
             })
             .unwrap();
-        struct ArmingExecutor {
-            inner: WaitOnceExecutor,
-            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        impl TaskExecutor for ArmingExecutor {
-            async fn execute(
-                &mut self,
-                task: TaskRecord,
-                progress: &mut TaskProgress<'_>,
-            ) -> TaskExecution {
-                self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-                self.inner.execute(task, progress).await
-            }
-        }
-
-        let mut executor = ArmingExecutor {
+        let mut executor = ArmOnExecute {
             inner: WaitOnceExecutor {
                 on: vec!["b".to_string()],
                 mode: WaitMode::All,
@@ -3129,6 +3191,7 @@ mod tests {
             },
             armed: armed.clone(),
         };
+        let requeue_wake = std::sync::Arc::clone(runtime.requeue_wake());
 
         let error = runtime
             .drain_ready(&mut executor, &FakeClock::new(0))
@@ -3141,6 +3204,12 @@ mod tests {
         assert_eq!(requeued.restarts, 1);
         assert_eq!(injections.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(executor.inner.resumed_with.len(), 1);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            requeue_wake.notified(),
+        )
+        .await
+        .expect("成功重排后应留下 Host 唤醒许可");
 
         armed.store(false, std::sync::atomic::Ordering::SeqCst);
         let report = runtime
@@ -3160,6 +3229,59 @@ mod tests {
         let ended = runtime.task("a").unwrap().unwrap();
         assert_eq!(ended.status, TaskStatus::Terminal);
         assert_eq!(ended.attempt, 2);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                requeue_wake.notified(),
+            )
+            .await
+            .is_err(),
+            "正常完成回执不得发出重排唤醒"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_requeue_recovery_does_not_notify() {
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = ConflictFirstReceipts {
+            inner: MemoryStore::new(),
+            armed: armed.clone(),
+            remaining: 3,
+            injections: injections.clone(),
+            conflict_id: "a",
+            fail_recovery: true,
+            fail_next_commit: false,
+        };
+        let runtime = SharedTaskRuntime::open(store).unwrap();
+        runtime.register_task("task", 1).unwrap();
+        runtime
+            .transact(|table| table.add_pending_kind("a", "task", None, true))
+            .unwrap();
+        let mut executor = ArmOnExecute {
+            inner: FakeExecutor::default(),
+            armed,
+        };
+        let wake = std::sync::Arc::clone(runtime.requeue_wake());
+
+        let error = runtime
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("恢复事务本身失败时必须返回错误");
+        assert!(matches!(
+            error,
+            StoreError::Conflict { message, .. } if message == "injected recovery conflict"
+        ));
+        assert_eq!(injections.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let task = runtime.task("a").unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Running);
+        assert_eq!(task.restarts, 0);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), wake.notified(),)
+                .await
+                .is_err(),
+            "恢复未提交时不得发出立即重跑信号"
+        );
     }
 
     #[tokio::test]

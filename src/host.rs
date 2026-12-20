@@ -966,6 +966,9 @@ impl Host {
         // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
         wake.notify_one();
         let driver_wake = wake.clone();
+        let requeue_wake = tasks
+            .as_ref()
+            .map(|runtime| Arc::clone(runtime.requeue_wake()));
         let mut driver_shutdown = handle.shutdown.subscribe();
         let driver_handle = handle.clone();
         let create_worker = match (tasks.as_ref(), driver_handle.task_create.clone()) {
@@ -1034,6 +1037,13 @@ impl Host {
                 tokio::select! {
                     _ = driver_wake.notified() => {}
                     _ = timer => {}
+                    _ = async {
+                        if let Some(wake) = requeue_wake.as_ref() {
+                            wake.notified().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                     _ = async {
                         if let Some(interval) = discovery.as_mut() {
                             interval.tick().await;
