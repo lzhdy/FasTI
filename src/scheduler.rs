@@ -1,9 +1,9 @@
 //! 005 持久调度内核的最小骨架（对齐 pi durable scheduler 的时钟、睡眠到期判定与内存任务表）。
 //!
 //! 本模块只放与具体循环、模型、前端解耦的调度基础件：可注入时钟、“睡眠任务是否到期”
-//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、checkpoint（phase/attempt）、
-//! 中止标记、到期排空唤醒执行与持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、
-//! 不依赖真实模型。
+//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort 及 owner 级联已接入候选 /
+//! 认领判定；checkpoint（phase/attempt）、owned live children 收尾等待、到期排空唤醒执行
+//! 与持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
 //! 毫秒、`#runsNow(now)` / `#asleep(record, now)` 判定睡眠是否到期；`#sleeping` 集合只
@@ -135,9 +135,15 @@ pub struct TaskRecord {
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
     pub wait_mode: WaitMode,
-    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行，绕过普通睡眠与依赖等待；
-    /// abortReason 与子工作等待图留待后续相位。对齐 pi `TaskRecord.abortRequested`。
+    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行，绕过普通睡眠与依赖等待。
+    /// 对齐 pi `TaskRecord.abortRequested`。
     pub abort_requested: bool,
+    /// 所属父任务；`None` 表示会话根任务。创建后不变，对齐 pi `TaskRecordBase.owner`。
+    /// 当前只建模任务间拥有关系，未建模 conversation / fork 边。
+    pub owner: Option<String>,
+    /// 是否为后台任务。后台任务自身不参与祖先取消级联，也会阻断取消向其后代传播，
+    /// 对齐 pi `TaskRecordBase.background` 与 `#cancellingOwner` 的 background 边界。
+    pub background: bool,
 }
 
 impl TaskRecord {
@@ -157,6 +163,8 @@ impl TaskRecord {
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
             abort_requested: false,
+            owner: None,
+            background: false,
         }
     }
 }
@@ -201,11 +209,33 @@ impl TaskTable {
         self.limits_restarts = f;
     }
 
-    /// 入表一个 Pending 任务；已存在则保持既有状态（幂等，不覆盖）。
+    /// 入表一个 Pending 根任务；已存在则保持既有状态（幂等，不覆盖）。
     pub fn add_pending(&mut self, id: impl Into<String>) {
+        self.add_pending_scoped(id, None, false);
+    }
+
+    /// 入表一个带创建期作用域的 Pending 任务：`owner` 为父任务 id，`background` 表示是否
+    /// 为后台任务。已存在的 id 不覆盖原 owner / background。若创建时已有可波及的取消祖先，
+    /// 新的前台后代立即继承 abort 标记，对齐 pi 提交观察器对“取消 owner 下后来新建工作”
+    /// 的补标记（`scheduler.ts:909-912`）。
+    pub fn add_pending_scoped(
+        &mut self,
+        id: impl Into<String>,
+        owner: Option<&str>,
+        background: bool,
+    ) {
         let id = id.into();
-        if !self.tasks.contains_key(&id) {
-            self.tasks.insert(id.clone(), TaskRecord::pending(id));
+        if self.tasks.contains_key(&id) {
+            return;
+        }
+        let mut record = TaskRecord::pending(id.clone());
+        record.owner = owner.map(str::to_string);
+        record.background = background;
+        self.tasks.insert(id.clone(), record);
+        if !background && self.abort_ancestor_requested(&id) {
+            if let Some(record) = self.tasks.get_mut(&id) {
+                record.abort_requested = true;
+            }
         }
     }
 
@@ -218,9 +248,11 @@ impl TaskTable {
     }
 
     /// 请求中止一个非终态任务，保留其当前 Sleeping / Waiting / Pending 状态与依赖信息，
-    /// 由候选判定按 abort 模式提前放行；重复请求幂等。终态或未知 id 返回 `false`。
-    /// 对齐 pi `abortConversation` 经 `withAbortMark` 置 `abortRequested`，而不是直接把
-    /// 任务改成终态（`scheduler.ts:649-670,710-724`）。
+    /// 由候选判定按 abort 模式提前放行；重复请求幂等。随后把取消意图级联到普通前台后代。
+    /// 终态或未知 id 返回 `false`。对齐 pi `abortConversation` 经 `withAbortMark` 置
+    /// `abortRequested`（`scheduler.ts:649-670,710-724`），再由 reconcile `#marks()` 沿
+    /// owner 图传播（`:1137-1187`）；本仓在同一内存操作内完成等价派生，尚未建模异步
+    /// reconcile、conversation / fork 边与 abortReason=restart。
     pub fn request_abort(&mut self, id: &str) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
@@ -229,7 +261,52 @@ impl TaskTable {
             return false;
         }
         record.abort_requested = true;
+        self.cascade_abort_marks();
         true
+    }
+
+    /// 把现存取消 owner 的意图派生到所有可达的非终态前台后代。后台任务本身不标记，且其
+    /// 子树以该后台 owner 为边界，不再向更高祖先寻找取消；终态 owner 不贡献取消意图，
+    /// 但遍历可继续穿过它。对齐 pi `#cancellingOwner`（`scheduler.ts:1778-1799`）与
+    /// `#planMarks` 的 live / background 过滤（`:1180-1187`）。
+    fn cascade_abort_marks(&mut self) {
+        let ids: Vec<String> = self.tasks.keys().cloned().collect();
+        for id in ids {
+            let eligible = self.tasks.get(&id).is_some_and(|record| {
+                record.status != TaskStatus::Terminal
+                    && !record.abort_requested
+                    && !record.background
+            });
+            if eligible && self.abort_ancestor_requested(&id) {
+                if let Some(record) = self.tasks.get_mut(&id) {
+                    record.abort_requested = true;
+                }
+            }
+        }
+    }
+
+    /// 沿 owner 链寻找仍存活且已请求 abort 的祖先；遇到后台 owner 即终止并返回 false。
+    /// 未知 owner 与环都视为当前没有已加载的取消链，避免全内存表遍历死循环；接持久化
+    /// 未加载边后，“未知”必须按 pi 的 unknown edge 语义返回“暂不能判定”，不能等同无取消。
+    fn abort_ancestor_requested(&self, id: &str) -> bool {
+        let mut owner_id = self.tasks.get(id).and_then(|record| record.owner.clone());
+        let mut visited = HashSet::new();
+        while let Some(id) = owner_id {
+            if !visited.insert(id.clone()) {
+                return false;
+            }
+            let Some(owner) = self.tasks.get(&id) else {
+                return false;
+            };
+            if owner.status != TaskStatus::Terminal && owner.abort_requested {
+                return true;
+            }
+            if owner.background {
+                return false;
+            }
+            owner_id = owner.owner.clone();
+        }
+        false
     }
 
     /// 标记任务为 Sleeping 并登记到睡眠索引。`until` 为 `None` 只等信号。
@@ -346,7 +423,8 @@ impl TaskTable {
     /// 满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通睡眠 / 依赖，对齐
     /// pi `asleep()` 的 `!abortRequested` 与 `#waitingOn()` 对 abort 改等 owned live work
     /// 的分支（`scheduler.ts:2167-2169,3368-3375`）；本仓尚无 owned 子工作图，因此 abort
-    /// 的子工作等待未建模。父级联与注册表 / 定义缺失阻塞留待后续切片。
+    /// 的子工作等待未建模。owner 取消级联已在 [`request_abort`](Self::request_abort) 与
+    /// 新建后代时派生；注册表 / 定义缺失阻塞留待后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
@@ -951,5 +1029,55 @@ mod tests {
         let ended = table.get("a").unwrap();
         assert_eq!(ended.status, TaskStatus::Terminal);
         assert_eq!(ended.end_reason, Some(TaskEndReason::RestartLimit));
+    }
+
+    #[test]
+    fn abort_cascades_to_foreground_descendants_but_not_through_background_owner() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        table.add_pending_scoped("grandchild", Some("child"), false);
+        table.add_pending_scoped("background", Some("root"), true);
+        table.add_pending_scoped("background-child", Some("background"), false);
+        table.add_pending("other-root");
+
+        table.mark_sleeping("child", Some(10_000));
+        table.mark_running("other-root");
+        table.add_pending("dep");
+        table.mark_running("dep");
+        table.mark_waiting("grandchild", ["dep"], WaitMode::All);
+        assert!(!table.runnable_now(0).contains(&"child"));
+        assert!(!table.runnable_now(0).contains(&"grandchild"));
+
+        assert!(table.request_abort("root"));
+        assert!(table.get("root").unwrap().abort_requested);
+        assert!(table.get("child").unwrap().abort_requested);
+        assert!(table.get("grandchild").unwrap().abort_requested);
+        assert!(!table.get("background").unwrap().abort_requested);
+        // 即使 background-child 自身是前台，也不能越过其后台 owner 被根取消。
+        assert!(!table.get("background-child").unwrap().abort_requested);
+        assert!(!table.get("other-root").unwrap().abort_requested);
+        assert!(table.runnable_now(0).contains(&"child"));
+        assert!(table.runnable_now(0).contains(&"grandchild"));
+        assert_eq!(table.get("child").unwrap().owner.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn child_abort_does_not_reach_parent_or_sibling_and_late_child_inherits() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        table.add_pending_scoped("sibling", Some("root"), false);
+
+        assert!(table.request_abort("child"));
+        assert!(table.get("child").unwrap().abort_requested);
+        assert!(!table.get("root").unwrap().abort_requested);
+        assert!(!table.get("sibling").unwrap().abort_requested);
+
+        // 取消后才创建的前台后代也要继承；兄弟分支新建任务不受影响。
+        table.add_pending_scoped("late-grandchild", Some("child"), false);
+        table.add_pending_scoped("late-nephew", Some("sibling"), false);
+        assert!(table.get("late-grandchild").unwrap().abort_requested);
+        assert!(!table.get("late-nephew").unwrap().abort_requested);
     }
 }
