@@ -557,4 +557,37 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn context_tokens_sum_input_output_and_cache_without_reasoning() {
+        // reasoning 通常已包含在 output 中，不重复相加；缓存读写都计入请求总量。
+        let usage = Usage {
+            input_tokens: 100,
+            output_tokens: 10,
+            reasoning_tokens: Some(999),
+            cache_read_tokens: Some(20),
+            cache_write_tokens: Some(30),
+        };
+        assert_eq!(usage.context_tokens(), 160);
+    }
+
+    #[test]
+    fn context_tokens_treat_missing_cache_as_zero() {
+        let usage = Usage {
+            input_tokens: 50,
+            output_tokens: 5,
+            ..Usage::default()
+        };
+        assert_eq!(usage.context_tokens(), 55);
+    }
+
+    #[test]
+    fn context_tokens_does_not_overflow_on_extreme_totals() {
+        let usage = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 1,
+            ..Usage::default()
+        };
+        assert_eq!(usage.context_tokens(), u64::MAX);
+    }
 }
