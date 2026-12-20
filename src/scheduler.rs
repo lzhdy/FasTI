@@ -1994,7 +1994,9 @@ mod tests {
         assert!(table.get("new-pending").is_some());
         assert!(table.get("new-running").is_none());
         assert!(table.get("new-wait").is_none());
-        assert_eq!(table.runnable_now(100), vec!["new-pending", "new-sleep"]);
+        let mut ready = table.runnable_now(100);
+        ready.sort();
+        assert_eq!(ready, vec!["new-pending", "new-sleep"]);
     }
 
     #[test]

@@ -390,8 +390,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     }
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，且只合并
-    /// 已知 Pending / Sleeping 上新增的普通 abort（`abort_reason=None`）。不覆盖其他
-    /// 已有字段；返回导入与接受 abort 的总数。这不是多写者冲突解决或实时 watch。
+    /// 已知 Pending / Sleeping / Running 上新增的普通 abort（`abort_reason=None`）。
+    /// 不覆盖其他已有字段；返回导入与接受 abort 的总数。Running abort 成功提交后会
+    /// 通知当前 invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
             let store = borrow_runtime(&self.store)?;
@@ -405,8 +406,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 let Some(local) = table.get(&record.id) else {
                     continue;
                 };
-                if matches!(local.status, TaskStatus::Pending | TaskStatus::Sleeping)
-                    && !local.abort_requested
+                if matches!(
+                    local.status,
+                    TaskStatus::Pending | TaskStatus::Sleeping | TaskStatus::Running
+                ) && !local.abort_requested
                     && record.abort_requested
                     && record.abort_reason.is_none()
                 {
@@ -491,6 +494,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         clock: &impl Clock,
     ) -> Result<DrainReport, StoreError> {
         let mut report = DrainReport::default();
+        let mut discovery = tokio::time::interval(std::time::Duration::from_secs(1));
+        discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        discovery.reset_after(std::time::Duration::from_secs(1));
         loop {
             self.flush_abort_requests()?;
             let task = self.transact(|tasks| tasks.reserve_next(clock.now_ms()))?;
@@ -513,27 +519,42 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 result
             }));
             let mut abort_error = None;
+            let mut discovery_error = None;
             let execution = {
                 let _active = self
                     .cancellation
                     .activate(id.clone(), executor.cancellation_token());
                 let mut execution = Box::pin(executor.execute(task, &mut progress));
                 loop {
-                    if abort_error.is_some() {
+                    if abort_error.is_some() || discovery_error.is_some() {
                         break execution.await;
                     }
-                    match futures_util::future::select(
-                        execution,
-                        Box::pin(self.abort_requests.wait()),
-                    )
-                    .await
-                    {
+                    let events = async {
+                        tokio::select! {
+                            command = self.abort_requests.wait() => {
+                                futures_util::future::Either::Left(command)
+                            }
+                            _ = discovery.tick() => {
+                                futures_util::future::Either::Right(self.discover_external())
+                            }
+                        }
+                    };
+                    match futures_util::future::select(execution, Box::pin(events)).await {
                         futures_util::future::Either::Left((outcome, _)) => break outcome,
-                        futures_util::future::Either::Right((command, remaining)) => {
+                        futures_util::future::Either::Right((event, remaining)) => {
                             execution = remaining;
-                            let result = self.abort(&command.id);
-                            if let Err(error) = self.settle_abort_command(command, result) {
-                                abort_error = Some(error);
+                            match event {
+                                futures_util::future::Either::Left(command) => {
+                                    let result = self.abort(&command.id);
+                                    if let Err(error) = self.settle_abort_command(command, result) {
+                                        abort_error = Some(error);
+                                    }
+                                }
+                                futures_util::future::Either::Right(result) => {
+                                    if let Err(error) = result {
+                                        discovery_error = Some(error);
+                                    }
+                                }
                             }
                         }
                     }
@@ -543,6 +564,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 return Err(error);
             }
             if let Some(error) = abort_error {
+                return Err(error);
+            }
+            if let Some(error) = discovery_error {
                 return Err(error);
             }
             drop(progress);
@@ -1099,6 +1123,99 @@ mod tests {
         assert_eq!(pending.status, TaskStatus::Pending);
         assert_eq!(pending.restarts, 1);
         assert_eq!(pending.checkpoint, Some(first));
+    }
+
+    #[tokio::test]
+    async fn external_abort_cancels_running_executor_during_await() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use crate::store::DurableStore;
+
+                let unique = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let db = std::env::temp_dir().join(format!(
+                    "fasti-running-abort-{}-{unique}.sqlite3",
+                    std::process::id()
+                ));
+                let store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+                let tasks = SharedTaskRuntime::open(store).unwrap();
+                tasks.register_task("blocking", 1).unwrap();
+                tasks
+                    .transact(|table| {
+                        table.add_pending_kind("job", "blocking", None, true);
+                    })
+                    .unwrap();
+
+                struct BlockingExecutor {
+                    token: CancelToken,
+                    started: Option<oneshot::Sender<()>>,
+                }
+
+                impl TaskExecutor for BlockingExecutor {
+                    fn cancellation_token(&self) -> Option<CancelToken> {
+                        Some(self.token.clone())
+                    }
+
+                    async fn execute(
+                        &mut self,
+                        _task: TaskRecord,
+                        _progress: &mut TaskProgress<'_>,
+                    ) -> TaskExecution {
+                        self.started.take().unwrap().send(()).unwrap();
+                        self.token.cancelled().await;
+                        TaskExecution::Complete(TaskOutcome::Aborted {
+                            reason: Some(format!("{:?}", CancelSource::Parent)),
+                            result: None,
+                        })
+                    }
+                }
+
+                let token = CancelToken::default();
+                let (started_tx, started_rx) = oneshot::channel();
+                let mut executor = BlockingExecutor {
+                    token,
+                    started: Some(started_tx),
+                };
+                let runtime = tasks.clone();
+                let drain = tokio::task::spawn_local(async move {
+                    runtime.drain_ready(&mut executor, &FakeClock::new(0)).await
+                });
+                started_rx.await.unwrap();
+
+                let mut external = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+                let mut record = external
+                    .task_records()
+                    .unwrap()
+                    .into_iter()
+                    .find(|record| record.id == "job")
+                    .unwrap();
+                assert_eq!(record.status, TaskStatus::Running);
+                record.abort_requested = true;
+                record.abort_reason = None;
+                external.commit(|tx| tx.put_task(record)).unwrap();
+                drop(external);
+
+                let report = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+                    .await
+                    .expect("外部 abort 应在发现后轮询并取消执行器")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(report.reserved, 1);
+                assert_eq!(report.receipts, 1);
+                let ended = tasks.task("job").unwrap().unwrap();
+                assert_eq!(ended.status, TaskStatus::Terminal);
+                assert!(ended.abort_requested);
+                assert!(matches!(ended.outcome, Some(TaskOutcome::Aborted { .. })));
+
+                drop(tasks);
+                for suffix in ["", "-wal", "-shm"] {
+                    let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+                    let _ = std::fs::remove_file(path);
+                }
+            })
+            .await;
     }
 
     #[tokio::test]
