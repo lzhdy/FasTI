@@ -8,15 +8,20 @@
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、retry 状态回执
-//! 或真实 Agent kind handler；也尚未接入常驻宿主和 `Agent::run_pending`。
+//! 重新排队。当前没有独立持久 invocation 记录、并发执行、持久 abort watch / 自动信号
+//! 或真实 Agent checkpoint handler；运行中可经 [`TaskInvocationCancellation`] 按 task id
+//! 发送易失取消，也尚未接入常驻宿主和 HTTP 任务创建入口。
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use crate::ports::CancelToken;
 use crate::scheduler::{Clock, TaskOutcome, TaskRecord, TaskTable, WaitMode};
 use crate::store::{DurableStore, StoreError};
+use crate::types::CancelSource;
 
 /// 执行器在一次 invocation 中可使用的持久进展句柄。
 ///
@@ -77,10 +82,81 @@ pub enum TaskExecution {
     },
 }
 
+/// 按 task id 定位当前运行中 invocation 的易失取消表。
+///
+/// 一张表应只服务一个串行 drain 所有者；登记发生在执行器 future 运行前，执行结束立即
+/// 移除。`abort_running` 只发取消信号，不写持久 `abort_requested`：没有活动 invocation
+/// 时返回 false，调用方应先持久化 abort 标记，让之后的认领走 abort 语义。
+#[derive(Clone, Default)]
+pub struct TaskInvocationCancellation {
+    active: Arc<Mutex<HashMap<String, CancelToken>>>,
+}
+
+impl TaskInvocationCancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 中断指定 task 的当前执行，以 `Parent` 来源通知模型 / 工具等待。
+    /// 返回 false 表示该 task 当前没有已登记的 invocation，本调用不会预取消下一次执行。
+    pub fn abort_running(&self, task_id: &str) -> bool {
+        let token = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.get(task_id).cloned()
+        };
+        token.is_some_and(|token| {
+            token.cancel_by(CancelSource::Parent);
+            true
+        })
+    }
+
+    fn activate(&self, task_id: String, token: Option<CancelToken>) -> Option<ActiveInvocation> {
+        let token = token?;
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.insert(task_id.clone(), token.clone());
+        // 在共享表可见后、执行器 future 启动前清理上一轮 local 取消。abort_running 必须
+        // 先取得同一把锁才能 clone token，因此不会出现“信号已返回 true 又被启动复位清掉”。
+        token.reset_local();
+        drop(active);
+        Some(ActiveInvocation {
+            task_id,
+            cancellation: self.clone(),
+        })
+    }
+}
+
+struct ActiveInvocation {
+    task_id: String,
+    cancellation: TaskInvocationCancellation,
+}
+
+impl Drop for ActiveInvocation {
+    fn drop(&mut self) {
+        self.cancellation
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.task_id);
+    }
+}
+
 /// 具体 kind 的离线执行端口。实现者负责解释 `kind`、`version` 和启动时传入的
 /// `checkpoint`，并把业务失败映射为 [`TaskOutcome::Failed`] / [`TaskOutcome::Faulted`]；
 /// 持久进展只能经 `progress` 提交，不直接持有调度表或存储。
 pub trait TaskExecutor {
+    /// 当前执行器使用的本次 drive local 取消层。返回 None 的 kind 不接受运行中信号。
+    /// [`drain_ready`] 在登记后、`execute` 前复位一次该 token；`execute` 不得再次复位，
+    /// 否则会清掉登记后刚到达的取消。
+    fn cancellation_token(&self) -> Option<CancelToken> {
+        None
+    }
+
     fn execute(
         &mut self,
         task: TaskRecord,
@@ -111,12 +187,33 @@ pub async fn drain_ready<E: TaskExecutor>(
     executor: &mut E,
     clock: &impl Clock,
 ) -> Result<DrainReport, StoreError> {
+    drain_ready_with_cancellation(
+        tasks,
+        store,
+        executor,
+        clock,
+        &TaskInvocationCancellation::default(),
+    )
+    .await
+}
+
+/// 与 [`drain_ready`] 相同，并把执行器的 invocation 取消 token 登记到共享表。
+pub async fn drain_ready_with_cancellation<E: TaskExecutor>(
+    tasks: &mut TaskTable,
+    store: &mut impl DurableStore,
+    executor: &mut E,
+    clock: &impl Clock,
+    cancellation: &TaskInvocationCancellation,
+) -> Result<DrainReport, StoreError> {
     let mut report = DrainReport::default();
     while let Some(task) = tasks.transact(store, |table| table.reserve_next(clock.now_ms()))? {
         report.reserved += 1;
         let id = task.id.clone();
         let mut progress = TaskProgress::new(id.clone(), tasks, store);
-        let execution = executor.execute(task, &mut progress).await;
+        let execution = {
+            let _active = cancellation.activate(id.clone(), executor.cancellation_token());
+            executor.execute(task, &mut progress).await
+        };
         if let Some(error) = progress.failure.take() {
             return Err(error);
         }

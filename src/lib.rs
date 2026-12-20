@@ -51,7 +51,10 @@ pub use scheduler::{
     WakeReason, DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
-pub use task_runtime::{drain_ready, DrainReport, TaskExecution, TaskExecutor, TaskProgress};
+pub use task_runtime::{
+    drain_ready, drain_ready_with_cancellation, DrainReport, TaskExecution, TaskExecutor,
+    TaskInvocationCancellation, TaskProgress,
+};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,

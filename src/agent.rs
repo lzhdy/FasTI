@@ -513,18 +513,22 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
-        self.run_pending_inner(false).await
+        self.run_pending_inner(false, true).await
     }
 
-    /// 调度任务在认领前已带 abort 标记时，本次 drive 从一开始就处于取消状态。
-    /// 取消发生在 `begin_run` 清理上一轮 local token 之后，因此不会粘到下一任务。
-    pub(crate) async fn run_pending_with_task_abort(&mut self) -> RunOutcome {
-        self.run_pending_inner(true).await
+    /// 调度执行器已经由 `TaskInvocationCancellation` 在登记后复位 local token，
+    /// 因此这里不能再次复位；`abort_before_claim` 用于执行前已持久化的 abort 标记。
+    pub(crate) async fn run_pending_task(&mut self, abort_before_claim: bool) -> RunOutcome {
+        self.run_pending_inner(abort_before_claim, false).await
     }
 
-    async fn run_pending_inner(&mut self, abort_before_claim: bool) -> RunOutcome {
+    async fn run_pending_inner(
+        &mut self,
+        abort_before_claim: bool,
+        reset_local: bool,
+    ) -> RunOutcome {
         let result = async {
-            self.begin_run()?;
+            self.begin_run_with_reset(reset_local)?;
             if abort_before_claim {
                 self.cancel.cancel_by(CancelSource::Parent);
             }
@@ -577,9 +581,16 @@ impl Agent {
 
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
     fn begin_run(&mut self) -> std::io::Result<()> {
-        // 每次驱动对应一个新的易失“本次运行”取消层：上一次用户停止不粘到下一次；
-        // builder 注入的父 / 宿主令牌在父链上，reset_local 不会清除它。
-        self.cancel.reset_local();
+        self.begin_run_with_reset(true)
+    }
+
+    fn begin_run_with_reset(&mut self, reset_local: bool) -> std::io::Result<()> {
+        // 每次普通驱动对应一个新的易失“本次运行”取消层：上一次用户停止不粘到下一次；
+        // builder 注入的父 / 宿主令牌在父链上，reset_local 不会清除它。task drain 会在
+        // invocation 登记后统一复位，并传入 false，避免清掉登记后刚到达的 abort 信号。
+        if reset_local {
+            self.cancel.reset_local();
+        }
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
         self.recover_once()
     }

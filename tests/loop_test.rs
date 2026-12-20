@@ -4970,3 +4970,123 @@ async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
         Some(TaskOutcome::Completed { .. })
     ));
 }
+
+/// 首次模型流启动后一直等待取消；第二次调用交给脚本模型，验证下一 task 的正常驱动。
+struct CancelDuringFirstModelCall {
+    started: Rc<Cell<bool>>,
+    calls: Rc<Cell<usize>>,
+    reply: ScriptedModel,
+}
+
+impl Model for CancelDuringFirstModelCall {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call > 1 {
+            return self.reply.stream(request, cancel);
+        }
+
+        let started = self.started.clone();
+        let cancel = cancel.clone();
+        Ok(stream::once(async move {
+            started.set(true);
+            cancel.cancelled().await;
+            ModelEvent::Error {
+                term: ErrorTerm::Aborted,
+                error: ModelError::new(ErrorCode::Aborted, "执行中取消"),
+            }
+        })
+        .boxed_local())
+    }
+}
+
+#[tokio::test]
+async fn agent_task_invocation_cancellation_stops_running_model_and_is_removed_afterwards() {
+    let started = Rc::new(Cell::new(false));
+    let calls = Rc::new(Cell::new(0));
+    let model = CancelDuringFirstModelCall {
+        started: started.clone(),
+        calls: calls.clone(),
+        reply: ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]),
+    };
+    let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
+    agent.enqueue(Turn::new("执行中取消")).unwrap();
+    agent.enqueue(Turn::new("下一任务正常")).unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let aborts = TaskInvocationCancellation::new();
+    let signal = aborts.clone();
+    let mut store = fasthi_loop::store::MemoryStore::new();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("running-agent", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+
+    let (first, ()) = futures_util::join!(
+        async {
+            drain_ready_with_cancellation(
+                &mut tasks,
+                &mut store,
+                &mut executor,
+                &FakeClock::new(0),
+                &aborts,
+            )
+            .await
+            .unwrap()
+        },
+        async move {
+            while !started.get() {
+                tokio::task::yield_now().await;
+            }
+            assert!(signal.abort_running("running-agent"));
+        }
+    );
+
+    assert_eq!(first.reserved, 1);
+    assert_eq!(calls.get(), 1);
+    assert!(matches!(
+        tasks.get("running-agent").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Aborted { .. })
+    ));
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["下一任务正常".to_string()]
+    );
+    assert!(
+        !aborts.abort_running("running-agent"),
+        "invocation 结束后必须移除登记"
+    );
+
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("next-agent", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+    assert!(
+        !aborts.abort_running("next-agent"),
+        "未运行 task 的取消请求不得预取消下一次 drive"
+    );
+    let second = drain_ready_with_cancellation(
+        &mut tasks,
+        &mut store,
+        &mut executor,
+        &FakeClock::new(0),
+        &aborts,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(second.reserved, 1);
+    assert_eq!(calls.get(), 2, "下一 task 必须清除上一轮 local cancel");
+    assert!(queued_turn_texts(executor.agent()).is_empty());
+    assert!(matches!(
+        tasks.get("next-agent").unwrap().outcome.as_ref(),
+        Some(TaskOutcome::Completed { .. })
+    ));
+}

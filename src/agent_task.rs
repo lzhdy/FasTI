@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use crate::agent::{Agent, RunOutcome};
+use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
 
@@ -58,16 +59,16 @@ impl AgentDrainExecutor {
 }
 
 impl TaskExecutor for AgentDrainExecutor {
+    fn cancellation_token(&self) -> Option<CancelToken> {
+        Some(self.agent.cancellation())
+    }
+
     async fn execute(
         &mut self,
         task: TaskRecord,
         _progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
-        let outcome = if task.abort_requested {
-            self.agent.run_pending_with_task_abort().await
-        } else {
-            self.agent.run_pending().await
-        };
+        let outcome = self.agent.run_pending_task(task.abort_requested).await;
         TaskExecution::Complete(Self::outcome(outcome))
     }
 }
