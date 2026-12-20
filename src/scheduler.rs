@@ -465,6 +465,20 @@ impl TaskTable {
         self.transact_inner(store, Some((id, attempt)), true, &[], None, work)
     }
 
+    /// Wait 回执额外把依赖记录的旧值（包括“本地和持久都不存在”）纳入同一 CAS 读集。
+    /// 依赖在执行器返回后被外部创建、终结或推进时，不能依据陈旧快照登记等待图。
+    pub fn transact_wait_for_attempt<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        id: &str,
+        attempt: u64,
+        dependencies: &[String],
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        let guarded_ids = dependencies.iter().map(String::as_str).collect::<Vec<_>>();
+        self.transact_inner(store, Some((id, attempt)), true, &guarded_ids, None, work)
+    }
+
     fn transact_inner<R>(
         &mut self,
         store: &mut impl DurableStore,

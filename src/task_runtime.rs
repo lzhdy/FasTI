@@ -954,7 +954,23 @@ fn commit_execution<S: DurableStore>(
     execution: TaskExecution,
     report: &mut DrainReport,
 ) -> Result<(), StoreError> {
+    let wait_on = match &execution {
+        TaskExecution::Wait { on, .. } => Some(on.clone()),
+        _ => None,
+    };
     for retry in 0..2 {
+        if let Some(on) = &wait_on {
+            if on.iter().any(|dependency| tasks.get(dependency).is_none()) {
+                // pi #validateWait 会向 Storage 读取本地缺失的 on；持久仍缺失才拒绝。
+                // 这里只导入执行器刚命名且本地未知的 id，不用全量 replay 覆盖已知记录。
+                let records = store.task_records()?;
+                for record in records {
+                    if on.contains(&record.id) && tasks.get(&record.id).is_none() {
+                        tasks.import_record(record);
+                    }
+                }
+            }
+        }
         let result = (|| -> Result<(), StoreError> {
             match execution.clone() {
                 TaskExecution::Complete(outcome) => {
@@ -966,7 +982,6 @@ fn commit_execution<S: DurableStore>(
                             "任务 {id} 的完成回执无法被当前状态接受"
                         )));
                     }
-                    report.receipts += 1;
                 }
                 TaskExecution::Sleep {
                     until_ms,
@@ -981,22 +996,27 @@ fn commit_execution<S: DurableStore>(
                             "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
                         )));
                     }
-                    report.sleeps += 1;
                 }
                 TaskExecution::Wait {
                     on,
                     mode,
                     checkpoint,
                 } => {
-                    let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
-                        table.commit_wait_for_attempt(id, attempt, checkpoint, on, mode)
-                    })?;
+                    let accepted =
+                        tasks.transact_wait_for_attempt(store, id, attempt, &on, |table| {
+                            table.commit_wait_for_attempt(
+                                id,
+                                attempt,
+                                checkpoint,
+                                on.iter().cloned(),
+                                mode,
+                            )
+                        })?;
                     if !accepted {
                         return Err(StoreError::Backend(format!(
                             "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
                         )));
                     }
-                    report.waits += 1;
                 }
             }
             Ok(())
@@ -1008,6 +1028,9 @@ fn commit_execution<S: DurableStore>(
                 };
                 let mut reload_ids = HashSet::new();
                 reload_ids.insert(conflict_id.to_string());
+                if let Some(on) = &wait_on {
+                    reload_ids.extend(on.iter().cloned());
+                }
                 let mut visited = HashSet::new();
                 let mut next = Some(id.to_string());
                 while let Some(current_id) = next {
@@ -1033,7 +1056,17 @@ fn commit_execution<S: DurableStore>(
                     return Err(error);
                 }
             }
-            result => return result,
+            result => {
+                if result.is_ok() {
+                    // 只有存储事务成功返回后才计数，CAS 冲突的回滚尝试不能重复累计。
+                    match execution {
+                        TaskExecution::Complete(_) => report.receipts += 1,
+                        TaskExecution::Sleep { .. } => report.sleeps += 1,
+                        TaskExecution::Wait { .. } => report.waits += 1,
+                    }
+                }
+                return result;
+            }
         }
     }
     unreachable!("回执重试循环最多两次")
@@ -2243,6 +2276,162 @@ mod tests {
         drop(first);
         drop(second);
         drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_imports_missing_external_dependency_and_resumes_after_terminal() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-import-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("wait-kind", 1).unwrap();
+        first.create_pending("waiter", "wait-kind").unwrap();
+        second
+            .create_pending("external-dep", "external-kind")
+            .unwrap();
+
+        let checkpoint = json!({"phase": "join", "attempt": 1});
+        let mut executor = WaitOnceExecutor {
+            on: vec!["external-dep".to_string()],
+            mode: WaitMode::All,
+            checkpoint: checkpoint.clone(),
+            resumed_with: Vec::new(),
+            wakes: Vec::new(),
+        };
+        let report = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect("外部已存在的依赖应先从持久存储导入");
+        assert_eq!(report.waits, 1);
+        let waiting = first.task("waiter").unwrap().unwrap();
+        assert_eq!(waiting.status, TaskStatus::Waiting);
+        assert_eq!(waiting.waiting_on, vec!["external-dep".to_string()]);
+        assert_eq!(waiting.checkpoint, Some(checkpoint));
+        assert!(first.task("external-dep").unwrap().is_some());
+
+        second
+            .transact_checked(|table| {
+                table.complete(
+                    "external-dep",
+                    TaskOutcome::Completed {
+                        result: json!({"ok": true}),
+                    },
+                )
+            })
+            .unwrap();
+        assert!(first.discover_external().unwrap() >= 1);
+        let resumed = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(resumed.receipts, 1);
+        let waiter = first.task("waiter").unwrap().unwrap();
+        assert_eq!(waiter.status, TaskStatus::Terminal);
+        assert_eq!(
+            executor.wakes[1],
+            Some(WakeReason::Tasks {
+                ended: vec!["external-dep".to_string()]
+            })
+        );
+
+        drop(first);
+        drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_cas_reloads_external_dependency_terminal_before_retry() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("wait-kind", 1).unwrap();
+        first.create_pending("waiter", "wait-kind").unwrap();
+        second.create_pending("dep", "external-kind").unwrap();
+        assert!(first.discover_external().unwrap() >= 1);
+
+        struct CompleteDepThenWait {
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            calls: usize,
+        }
+
+        impl TaskExecutor for CompleteDepThenWait {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                assert_eq!(task.id, "waiter");
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.external
+                        .transact_checked(|table| {
+                            table.complete(
+                                "dep",
+                                TaskOutcome::Completed {
+                                    result: json!({"ok": true}),
+                                },
+                            )
+                        })
+                        .unwrap();
+                    TaskExecution::Wait {
+                        on: vec!["dep".to_string()],
+                        mode: WaitMode::All,
+                        checkpoint: json!({"phase": "join"}),
+                    }
+                } else {
+                    TaskExecution::Complete(TaskOutcome::Completed {
+                        result: json!({"resumed": true}),
+                    })
+                }
+            }
+        }
+
+        let mut executor = CompleteDepThenWait {
+            external: second.clone(),
+            calls: 0,
+        };
+        let report = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect("依赖 CAS 冲突后应窄重载并用同一 Wait 回执重试");
+        assert_eq!(report.waits, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(executor.calls, 2, "Wait 成功后依赖已 Terminal，应重新调度");
+        assert_eq!(
+            first.task("dep").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
+        assert_eq!(
+            first.task("waiter").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
+
+        drop(first);
+        drop(second);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
