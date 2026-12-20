@@ -107,6 +107,14 @@ pub struct TaskOutcomeError {
     pub detail: Option<Value>,
 }
 
+/// 非用户主动 abort 的原因。当前只有 pi 的 `restart`：任务在重启后被遗弃并等待
+/// abort handler；它与普通 abort 的调度差别是不能绕过任务定义 fit。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortReason {
+    /// 任务因宿主重启 / 崩溃恢复被遗弃，而不是收到普通取消请求。
+    Restart,
+}
+
 /// 任务结束时决定的持久结果，对齐 pi `TaskOutcome` 五种状态。结果使用 JSON 值，
 /// 等 B4 接存储时可直接序列化；当前只在内存中保存与转移。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +194,9 @@ pub struct TaskRecord {
     /// 依赖，但必须等其普通前台后代均离开 live，以实现自底向上的取消收尾。
     /// 对齐 pi `TaskRecord.abortRequested` 与 `#waitingOn` 的 abort 分支。
     pub abort_requested: bool,
+    /// abort 标记的非普通来源；`None` 表示用户 / 父级普通取消。对齐 pi
+    /// `TaskRecordBase.abortReason`，当前仅建模 `restart`。普通 abort 请求会清除它。
+    pub abort_reason: Option<AbortReason>,
     /// 所属父任务；`None` 表示会话根任务。创建后不变，对齐 pi `TaskRecordBase.owner`。
     /// 当前只建模任务间拥有关系，未建模 conversation / fork 边。
     pub owner: Option<String>,
@@ -212,6 +223,7 @@ impl TaskRecord {
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
             abort_requested: false,
+            abort_reason: None,
             owner: None,
             background: false,
         }
@@ -275,9 +287,9 @@ impl TaskTable {
     }
 
     /// 返回记录当前的定义阻塞原因。Running / Completing / Terminal 已被执行或已有结果，
-    /// 不再做 fit；普通 abort 标记需要进入 abort handler 或 orphan 收尾，因此绕过注册表。
-    /// 对齐 pi `blockedReason`（`scheduler.ts:544-559`），但当前尚无 `abortReason` 字段，
-    /// 所以还不能表达 pi 中 `abortReason="restart"` 必须等待定义的分支。
+    /// 不再做 fit；普通 abort（`abortReason=None`）需要进入 abort handler 或 orphan 收尾，
+    /// 因此绕过注册表；`abortReason=Restart` 仍等待定义，不能借 abort 名义绕过迁移。
+    /// 对齐 pi `blockedReason`（`scheduler.ts:544-559`）。
     pub fn blocked_reason(&self, record: &TaskRecord) -> Option<TaskBlockReason> {
         if matches!(
             record.status,
@@ -285,7 +297,7 @@ impl TaskTable {
         ) {
             return None;
         }
-        if record.abort_requested {
+        if record.abort_requested && record.abort_reason.is_none() {
             return None;
         }
         let Some(&definition_version) = self.task_versions.get(&record.kind) else {
@@ -339,9 +351,12 @@ impl TaskTable {
         record.owner = owner.map(str::to_string);
         record.background = background;
         self.tasks.insert(id.clone(), record);
-        if !background && self.abort_ancestor_requested(&id) {
-            if let Some(record) = self.tasks.get_mut(&id) {
-                record.abort_requested = true;
+        if !background {
+            if let Some(reason) = self.abort_ancestor_reason(&id) {
+                if let Some(record) = self.tasks.get_mut(&id) {
+                    record.abort_requested = true;
+                    record.abort_reason = reason;
+                }
             }
         }
     }
@@ -354,12 +369,11 @@ impl TaskTable {
         self.tasks.get_mut(id)
     }
 
-    /// 请求中止一个非终态任务，保留其当前 Sleeping / Waiting / Pending 状态与依赖信息，
-    /// 由候选判定按 abort 模式提前放行；重复请求幂等。随后把取消意图级联到普通前台后代。
-    /// 终态或未知 id 返回 `false`。对齐 pi `abortConversation` 经 `withAbortMark` 置
-    /// `abortRequested`（`scheduler.ts:649-670,710-724`），再由 reconcile `#marks()` 沿
-    /// owner 图传播（`:1137-1187`）；本仓在同一内存操作内完成等价派生，尚未建模异步
-    /// reconcile、conversation / fork 边与 abortReason=restart。
+    /// 请求普通中止一个非终态任务，保留当前 Sleeping / Waiting / Pending 状态与依赖信息，
+    /// 由候选判定按 abort 模式提前放行；重复请求幂等。若目标带有 `abortReason=Restart`，
+    /// 普通请求会清除该原因，并把它覆盖到级联范围内的 restart 后代。随后把取消意图级联
+    /// 到普通前台后代。终态或未知 id 返回 `false`。对齐 pi `abort()` 对 restart 标记的
+    /// 升级与发布后的 reason 变化（`scheduler.ts:649-670,871-872,1168-1187`）。
     pub fn request_abort(&mut self, id: &str) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
@@ -368,52 +382,96 @@ impl TaskTable {
             return false;
         }
         record.abort_requested = true;
+        record.abort_reason = None;
         self.cascade_abort_marks();
         true
     }
 
-    /// 把现存取消 owner 的意图派生到所有可达的非终态前台后代。后台任务本身不标记，且其
-    /// 子树以该后台 owner 为边界，不再向更高祖先寻找取消；终态 owner 不贡献取消意图，
-    /// 但遍历可继续穿过它。对齐 pi `#cancellingOwner`（`scheduler.ts:1778-1799`）与
-    /// `#planMarks` 的 live / background 过滤（`:1180-1187`）。
+    /// 为恢复时确定遗弃的任务打 `restart` abort 标记。只给尚未普通取消的记录补该原因；
+    /// 已有普通 abort 的更强语义不被降级，已有 restart 标记保持幂等。随后按 owner 图传播
+    /// 同一原因。对齐 pi `withAbortMark(record, "restart")` 与 `#planMarks` 的
+    /// `reason="restart"` 分支（`scheduler.ts:1172-1186,3225-3228`）。
+    pub fn mark_restart_abort(&mut self, id: &str) -> bool {
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        if record.status == TaskStatus::Terminal {
+            return false;
+        }
+        if !record.abort_requested {
+            record.abort_requested = true;
+            record.abort_reason = Some(AbortReason::Restart);
+        }
+        self.cascade_abort_marks();
+        true
+    }
+
+    /// 把现存取消 owner 的意图派生到所有可达的非终态前台后代。后台任务本身不参与普通
+    /// 祖先传播，且其 owner 边界阻止继续向更高祖先寻找取消；终态 owner 不贡献取消意图，
+    /// 但遍历可继续穿过它。restart 只能给未标记后代补原因；更高祖先的普通 abort 可把
+    /// restart 升级为 `None`，但不能把已有普通标记降级为 restart。对齐 pi
+    /// `#cancellingOwner`（`scheduler.ts:1778-1799`）与 `#planMarks` 的 mark 合并规则
+    /// （`:1172-1187`）。
     fn cascade_abort_marks(&mut self) {
         let ids: Vec<String> = self.tasks.keys().cloned().collect();
         for id in ids {
-            let eligible = self.tasks.get(&id).is_some_and(|record| {
-                record.status != TaskStatus::Terminal
-                    && !record.abort_requested
-                    && !record.background
-            });
-            if eligible && self.abort_ancestor_requested(&id) {
+            let should_visit = self
+                .tasks
+                .get(&id)
+                .is_some_and(|record| record.status != TaskStatus::Terminal && !record.background);
+            if !should_visit {
+                continue;
+            }
+            let Some(reason) = self.abort_ancestor_reason(&id) else {
+                continue;
+            };
+            let upgrade_to_ordinary = reason.is_none()
+                && self.tasks.get(&id).is_some_and(|record| {
+                    record.abort_requested && record.abort_reason == Some(AbortReason::Restart)
+                });
+            let unmarked = self
+                .tasks
+                .get(&id)
+                .is_some_and(|record| !record.abort_requested);
+            if unmarked || upgrade_to_ordinary {
                 if let Some(record) = self.tasks.get_mut(&id) {
                     record.abort_requested = true;
+                    record.abort_reason = reason;
                 }
             }
         }
     }
 
-    /// 沿 owner 链寻找仍存活且已请求 abort 的祖先；遇到后台 owner 即终止并返回 false。
+    /// 沿 owner 链寻找仍存活且已请求 abort 的最近祖先，返回其原因；`Some(None)` 是普通
+    /// abort，`Some(Some(Restart))` 是 restart。遇到后台 owner 即停止向更高祖先查找。
     /// 未知 owner 与环都视为当前没有已加载的取消链，避免全内存表遍历死循环；接持久化
     /// 未加载边后，“未知”必须按 pi 的 unknown edge 语义返回“暂不能判定”，不能等同无取消。
-    fn abort_ancestor_requested(&self, id: &str) -> bool {
+    fn abort_ancestor_reason(&self, id: &str) -> Option<Option<AbortReason>> {
         let mut owner_id = self.tasks.get(id).and_then(|record| record.owner.clone());
         let mut visited = HashSet::new();
         while let Some(id) = owner_id {
             if !visited.insert(id.clone()) {
-                return false;
+                return None;
             }
-            let Some(owner) = self.tasks.get(&id) else {
-                return false;
-            };
+            let owner = self.tasks.get(&id)?;
             if owner.status != TaskStatus::Terminal && owner.abort_requested {
-                return true;
+                let reason = if owner.abort_reason == Some(AbortReason::Restart)
+                    && Self::failed_outcome(owner)
+                {
+                    // pi 只让未持有失败 outcome 的 restart owner 把 restart 原因传下去；
+                    // 失败 outcome 的取消意图按普通 mark 处理（`scheduler.ts:1182-1185`）。
+                    None
+                } else {
+                    owner.abort_reason
+                };
+                return Some(reason);
             }
             if owner.background {
-                return false;
+                return None;
             }
             owner_id = owner.owner.clone();
         }
-        false
+        None
     }
 
     /// 标记任务为 Sleeping 并登记到睡眠索引。`until` 为 `None` 只等信号。
@@ -1707,5 +1765,66 @@ mod tests {
             table.get("waiter").unwrap().waiting_on,
             vec!["owned".to_string()]
         );
+    }
+
+    #[test]
+    fn restart_abort_waits_for_definition_until_ordinary_abort_upgrades_it() {
+        let mut table = test_table();
+        table.add_pending_kind("restore", "removed", None, false);
+        table.unregister_task("removed");
+        assert!(table.mark_restart_abort("restore"));
+        assert_eq!(
+            table.get("restore").unwrap().abort_reason,
+            Some(AbortReason::Restart)
+        );
+        assert_eq!(
+            table.blocked_reason(table.get("restore").unwrap()),
+            Some(TaskBlockReason::MissingTask),
+            "restart abort 不能像普通 abort 一样绕过定义"
+        );
+        assert!(table.runnable_now(0).is_empty());
+        assert!(!table.wake(0).active);
+
+        assert!(table.request_abort("restore"));
+        assert_eq!(table.get("restore").unwrap().abort_reason, None);
+        assert_eq!(table.blocked_reason(table.get("restore").unwrap()), None);
+        assert_eq!(table.runnable_now(0), vec!["restore"]);
+    }
+
+    #[test]
+    fn abort_reason_cascades_and_never_downgrades_ordinary_marks() {
+        let mut table = test_table();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        table.add_pending_scoped("grandchild", Some("child"), false);
+
+        assert!(table.mark_restart_abort("root"));
+        for id in ["root", "child", "grandchild"] {
+            let record = table.get(id).unwrap();
+            assert!(record.abort_requested);
+            assert_eq!(record.abort_reason, Some(AbortReason::Restart));
+        }
+
+        assert!(table.request_abort("child"));
+        assert_eq!(table.get("child").unwrap().abort_reason, None);
+        assert_eq!(table.get("grandchild").unwrap().abort_reason, None);
+        assert!(table.mark_restart_abort("root"));
+        assert_eq!(
+            table.get("child").unwrap().abort_reason,
+            None,
+            "restart 不得把已有普通 abort 降级"
+        );
+        assert_eq!(table.get("grandchild").unwrap().abort_reason, None);
+
+        table.add_pending_scoped("late", Some("root"), false);
+        assert_eq!(
+            table.get("late").unwrap().abort_reason,
+            Some(AbortReason::Restart),
+            "晚建后代应继承 restart 原因"
+        );
+        assert!(table.request_abort("root"));
+        for id in ["root", "child", "grandchild", "late"] {
+            assert_eq!(table.get(id).unwrap().abort_reason, None);
+        }
     }
 }
