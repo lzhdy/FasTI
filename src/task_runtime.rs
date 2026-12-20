@@ -2131,6 +2131,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn waiting_create_retries_after_dependency_cas_conflict() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-create-wait-conflict-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let first_table = TaskTable::from_records(first_store.replay().tasks).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        external
+            .create_pending("external-dependency", "kind")
+            .unwrap();
+
+        struct ConflictOnceCreateStore {
+            inner: crate::sqlite_store::SqliteStore,
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            injections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl DurableStore for ConflictOnceCreateStore {
+            fn commit<R>(
+                &mut self,
+                work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+            ) -> Result<R, StoreError> {
+                if self
+                    .injections
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    self.external
+                        .transact_checked(|table| {
+                            table.get_mut("external-dependency").unwrap().checkpoint =
+                                Some(json!({"external_revision": 1}));
+                        })
+                        .unwrap();
+                }
+                self.inner.commit(work)
+            }
+
+            fn replay(&self) -> Snapshot {
+                self.inner.replay()
+            }
+
+            fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+                self.inner.task_records()
+            }
+        }
+
+        let injections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = ConflictOnceCreateStore {
+            inner: first_store,
+            external,
+            injections: injections.clone(),
+        };
+        let first = SharedTaskRuntime::new(first_table, store);
+        let outcome = first
+            .create_task_wait_owned(
+                "conflicted-waiter",
+                "kind",
+                None,
+                None,
+                &["external-dependency".to_string()],
+                WaitMode::All,
+            )
+            .expect("依赖 CAS 冲突后应窄重载并重试成功");
+        assert!(matches!(outcome, CreateTaskOutcome::Created(_)));
+        assert_eq!(
+            injections.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "只有首次创建提交前推进外部依赖"
+        );
+        let dependency = first.task("external-dependency").unwrap().unwrap();
+        assert_eq!(dependency.checkpoint, Some(json!({"external_revision": 1})));
+        let waiter = first.task("conflicted-waiter").unwrap().unwrap();
+        assert_eq!(waiter.status, TaskStatus::Waiting);
+        assert_eq!(waiter.waiting_on, vec!["external-dependency"]);
+        assert_eq!(waiter.checkpoint, None);
+
+        drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     #[tokio::test]
     async fn owned_parent_abort_reaches_grandchildren_without_reversing_direction() {
         let tasks = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
