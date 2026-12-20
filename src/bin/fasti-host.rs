@@ -115,7 +115,10 @@ fn optional_nonempty(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn acquire_task_db_lock(path: &str) -> Result<File, String> {
+fn acquire_task_db_lock(path: &str) -> Result<Option<File>, String> {
+    if path == ":memory:" {
+        return Ok(None);
+    }
     let db_path = std::path::Path::new(path);
     // 先确保目标存在，才能 canonicalize 后覆盖同一 DB 的相对路径变体；不读写数据库内容。
     OpenOptions::new()
@@ -142,7 +145,7 @@ fn acquire_task_db_lock(path: &str) -> Result<File, String> {
         }
         return Err(format!("锁定 SQLite 任务库失败：{error}"));
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 fn positive_u64_env(name: &str) -> Result<Option<u64>, String> {
@@ -255,7 +258,7 @@ async fn run() -> Result<(), String> {
     // 运维先看到“已监听”后又立即退出。这里仍不执行会追加恢复事件的 Agent 冷恢复。
     // 必须在 SqliteStore::open 的 Running→Pending 恢复之前取得；guard 随 run 一直持有。
     let _tasks_db_lock = match config.tasks_db.as_deref() {
-        Some(path) => Some(acquire_task_db_lock(path)?),
+        Some(path) => acquire_task_db_lock(path)?,
         None => None,
     };
     let host = if let Some(path) = config.tasks_db.as_deref() {
@@ -372,6 +375,18 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("超出 read_file 允许目录"), "{error}");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn memory_task_db_does_not_create_database_file() {
+        let path = std::path::Path::new(":memory:");
+        let existed = path.exists();
+        let guard = acquire_task_db_lock(":memory:").unwrap();
+        assert!(guard.is_none(), "内存任务库没有可跨进程共享的文件锁");
+        if !existed {
+            assert!(!path.exists(), "内存任务库不得创建同名磁盘文件");
+        }
+        drop(guard);
     }
 
     #[test]
