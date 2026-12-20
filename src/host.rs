@@ -1332,7 +1332,7 @@ struct CreateTaskBody {
     waiting_on: Option<Vec<String>>,
     #[serde(default)]
     wait_mode: Option<WaitMode>,
-    /// 不可变任务输入；agent-drain 接受 text 及可选 source / audience，省略或 null 排空既有队列。
+    /// 不可变任务输入；agent-drain 接受 text/images 及可选 source / audience，省略或 null 排空既有队列。
     #[serde(default)]
     input: serde_json::Value,
     /// 是否退出普通 owner idle / abort 传播；省略沿用根后台、owned 前台的默认。
@@ -4175,6 +4175,32 @@ fn map_audience(value: AudienceWire) -> Result<Audience, String> {
     }
 }
 
+/// 任务 input 是 kind 自己解释的不可变 JSON；agent-drain 的图片在创建时复用
+/// `/v1/turns` 的数量、base64、MIME、字节预算与文件头校验，并把规范 MIME 写回。
+fn normalize_agent_drain_images(input: &mut serde_json::Value) -> Result<(), String> {
+    let Some(value) = input.get_mut("images") else {
+        return Ok(());
+    };
+    let raw: Vec<HttpImagePart> = serde_json::from_value(value.clone()).map_err(|error| {
+        format!("invalid_task_input: agent-drain input.images 元素非法：{error}")
+    })?;
+    if raw.len() > MAX_IMAGES_PER_MESSAGE {
+        return Err(format!(
+            "invalid_task_input: images 数量不能超过 {MAX_IMAGES_PER_MESSAGE}"
+        ));
+    }
+    let mut images: Vec<ImagePart> = raw.into_iter().map(ImagePart::from).collect();
+    if !normalize_http_images(&mut images) {
+        return Err(
+            "invalid_task_input: images 的 data_b64 必须是非空标准 base64，且常见图片格式与文件头一致"
+                .to_string(),
+        );
+    }
+    *value = serde_json::to_value(images)
+        .map_err(|error| format!("invalid_task_input: images 序列化失败：{error}"))?;
+    Ok(())
+}
+
 /// 解析一个 Content-Length 字段；允许标准为兼容代理而重复的相同十进制值，
 /// 但拒绝正负号、空项、溢出以及同一字段内不一致的逗号列表。
 fn parse_content_length(value: &str) -> Option<usize> {
@@ -5126,19 +5152,20 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
-            let parsed: CreateTaskBody = match serde_json::from_slice(&buf[body_start..body_end]) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return respond_json(
-                        head_request,
-                        &mut sock,
-                        400,
-                        "Bad Request",
-                        &error_json(&format!("JSON 解析失败：{error}")),
-                    )
-                    .await;
-                }
-            };
+            let mut parsed: CreateTaskBody =
+                match serde_json::from_slice(&buf[body_start..body_end]) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        return respond_json(
+                            head_request,
+                            &mut sock,
+                            400,
+                            "Bad Request",
+                            &error_json(&format!("JSON 解析失败：{error}")),
+                        )
+                        .await;
+                    }
+                };
             if parsed.id.trim().is_empty() || parsed.id.contains('\0') {
                 return respond_json(
                     head_request,
@@ -5170,6 +5197,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                     400,
                     "Bad Request",
                     &error_json("unsupported_task_kind"),
+                )
+                .await;
+            }
+            if let Err(error) = normalize_agent_drain_images(&mut parsed.input) {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&error),
                 )
                 .await;
             }

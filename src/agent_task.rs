@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, RunOutcome, Turn};
@@ -10,7 +11,7 @@ use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
-use crate::types::ErrorCode;
+use crate::types::{ErrorCode, ImagePart};
 
 /// 一次执行驱动一次 `Agent` task drive：首次运行前把 next-turn 内部 id 集合持久化为
 /// `phase=bind`，重试复用同一集合；运行中新增 follow-up 留给下一 task，next-step 不冻结。
@@ -21,32 +22,57 @@ pub const AGENT_DRAIN_VERSION: u32 = 1;
 
 pub struct AgentDrainInput<'a> {
     pub text: &'a str,
+    pub images: Vec<ImagePart>,
     pub source: InputSource,
     pub audience: Audience,
 }
 
-/// agent-drain 只接受文本及已有提交来源 / 定向；Null 表示排空既有队列。
-/// 未知字段、图片、mode、request_id 和 actor 均显式拒绝，避免误以为已经接线。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTaskImage {
+    data_b64: String,
+    mime_type: String,
+}
+
+/// agent-drain 接受文本、内联图片及已有提交来源 / 定向；Null 表示排空既有队列。
+/// 未知字段、mode、request_id 和 actor 均显式拒绝，避免误以为已经接线。
 pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'_>>, String> {
     if input.is_null() {
         return Ok(None);
     }
     let object = input
         .as_object()
-        .ok_or_else(|| "agent-drain input 必须是 null 或包含 text 的对象".to_string())?;
+        .ok_or_else(|| "agent-drain input 必须是 null 或包含 text/images 的对象".to_string())?;
     for key in object.keys() {
-        if !matches!(key.as_str(), "text" | "source" | "audience") {
+        if !matches!(key.as_str(), "text" | "images" | "source" | "audience") {
             return Err(format!(
-                "agent-drain input 不允许字段 {key}；当前只允许 text、source、audience"
+                "agent-drain input 不允许字段 {key}；当前只允许 text、images、source、audience"
             ));
         }
     }
-    let text = object
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "agent-drain input.text 必须是字符串".to_string())?;
-    if text.trim().is_empty() {
-        return Err("agent-drain input.text 不能为空白".to_string());
+    let text = match object.get("text") {
+        None => "",
+        Some(Value::String(text)) => text.as_str(),
+        Some(_) => return Err("agent-drain input.text 必须是字符串".to_string()),
+    };
+    let images = match object.get("images") {
+        None => Vec::new(),
+        Some(value) => {
+            let values = value
+                .as_array()
+                .ok_or_else(|| "agent-drain input.images 必须是数组".to_string())?;
+            values
+                .iter()
+                .map(|value| {
+                    let image = serde_json::from_value::<AgentTaskImage>(value.clone())
+                        .map_err(|error| format!("agent-drain input.images 元素非法：{error}"))?;
+                    Ok(ImagePart::new(image.data_b64, image.mime_type))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        }
+    };
+    if text.trim().is_empty() && images.is_empty() {
+        return Err("agent-drain input.text 与 images 不能同时为空".to_string());
     }
     let source = match object.get("source") {
         None => InputSource::UserText,
@@ -74,6 +100,7 @@ pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'
     };
     Ok(Some(AgentDrainInput {
         text,
+        images,
         source,
         audience,
     }))
@@ -257,6 +284,7 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                 let request_id = format!("fasthi-agent-task-input:{}", task.id);
                 let enqueued = self.agent.borrow_mut().enqueue(
                     Turn::new(text.to_string())
+                        .images(input.images.clone())
                         .request_id(request_id.clone())
                         .source(input.source)
                         .audience(input.audience.clone()),
@@ -268,6 +296,7 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                             agent.inbox_projection().submissions.get(&id).is_some_and(
                                 |submission| {
                                     let mut expected = NewSubmission::user_text(&request_id, text);
+                                    expected.input.images = input.images.clone();
                                     expected.source = input.source;
                                     expected.audience = input.audience;
                                     expected.input.flow_id = Some(id);
