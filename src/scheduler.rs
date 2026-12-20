@@ -454,10 +454,10 @@ impl TaskTable {
         true
     }
 
-    /// 本地哪些快照允许被远端失败 Completing 窄替换。Pending / Sleeping / Waiting 没有
+    /// 本地哪些快照允许被远端 Completing 窄替换。Pending / Sleeping / Waiting 没有
     /// 活动 invocation；Running 只有经 owner 链导入、明确没有本地执行的图节点才允许。
-    /// 调用方仍须检查远端记录确实满足 [`Self::failed_outcome`]。
-    pub(crate) fn can_apply_failed_completing(&self, id: &str) -> bool {
+    /// 调用方仍须检查远端记录已经持有 outcome，避免导入残缺的 Completing 快照。
+    pub(crate) fn can_apply_completing(&self, id: &str) -> bool {
         let Some(record) = self.tasks.get(id) else {
             return false;
         };
@@ -1425,7 +1425,7 @@ impl TaskTable {
     /// pi `failedOutcome`：Completing / Terminal 已持有非 completed 结果即算失败；
     /// 因此失败的 owner 还在等 owned children 收尾时，failFast 已可取消其他依赖。
     /// 未知 / 非终态记录与 `Completed` 都不触发（`scheduler.ts:3248-3252`）。
-    pub(crate) fn failed_outcome(record: &TaskRecord) -> bool {
+    fn failed_outcome(record: &TaskRecord) -> bool {
         matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal)
             && record
                 .outcome
@@ -2452,7 +2452,7 @@ mod tests {
 
         assert_eq!(imported, 3);
         assert_eq!(table.get("root").unwrap().status, TaskStatus::Running);
-        assert!(table.can_apply_failed_completing("root"));
+        assert!(table.can_apply_completing("root"));
         assert_eq!(table.get("mid").unwrap().owner.as_deref(), Some("root"));
         assert_eq!(table.get("child").unwrap().owner.as_deref(), Some("mid"));
         assert!(table.get("unrelated-running").is_none());
@@ -2461,7 +2461,7 @@ mod tests {
         table.add_pending("real-running");
         assert!(table.mark_running("real-running"));
         assert!(
-            !table.can_apply_failed_completing("real-running"),
+            !table.can_apply_completing("real-running"),
             "非 owner 链导入的 Running 可能有本地 invocation，不得被 discovery 覆盖"
         );
 

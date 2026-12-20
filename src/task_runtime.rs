@@ -596,10 +596,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping、直接依赖均已
     /// 加载的 Waiting 与 Terminal，并为候选递归补齐缺失 owner 祖先；仅作为 owner 图节点
     /// 导入的外部 Running 可在远端 Waiting 且依赖齐全时窄升级。已知 Pending / Sleeping /
-    /// Waiting 以及 `graph_only_running` 可窄升级为外部失败 Completing，以及时参与 FailFast；
-    /// 已知非终态任务新增的普通 abort、外部已经写入的 Terminal 结果也会合并。其他活跃
-    /// checkpoint / outcome 不整体导入。Terminal / 失败 Completing 导入后执行本地图对账，
-    /// 失败待办会在后续发现轮次重试。
+    /// Waiting 以及 `graph_only_running` 可窄升级为已持有 outcome 的外部 Completing，以及时
+    /// 参与 FailFast / owner 收尾；已知非终态任务新增的普通 abort、外部已经写入的 Terminal
+    /// 结果也会合并。其他活跃 checkpoint / outcome 不整体导入。Terminal / Completing 导入后
+    /// 执行本地图对账，失败待办会在后续发现轮次重试。
     /// 返回导入、终态 / Completing 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -626,11 +626,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     terminal_records.push(record.clone());
                 }
                 if record.status == TaskStatus::Completing
-                    && TaskTable::failed_outcome(record)
-                    && table.can_apply_failed_completing(&record.id)
+                    && record.outcome.is_some()
+                    && table.can_apply_completing(&record.id)
                 {
-                    // 无本地 invocation 的快照可提前获得失败 outcome，以触发 FailFast；
-                    // 真实 Running 仍可能属于本进程活动执行，不覆盖。
+                    // 无本地 invocation 的快照可提前获得 outcome，以触发 FailFast / owner
+                    // 收尾；真实 Running 仍可能属于本进程活动执行，不覆盖。
                     completing_records.push(record.clone());
                 }
                 if matches!(
@@ -4572,6 +4572,86 @@ mod tests {
         assert!(
             external.task("p-peer").unwrap().unwrap().abort_requested,
             "FailFast abort 必须已持久化"
+        );
+
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_completed_completing_owner_finalizes_after_terminal_child() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-completed-owner-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+            })
+            .unwrap();
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        external
+            .create_pending_owned("child", "blocking", Some("root"))
+            .unwrap();
+
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        external
+            .transact_checked(|table| {
+                assert!(table.mark_running("root"));
+                assert!(table.mark_running("child"));
+                assert!(table.complete("root", root_outcome.clone()));
+                assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        // 直接写入 child Terminal，模拟另一个提交只发布 child 终态、尚未替 root 做收尾。
+        let mut external_child = external.task("child").unwrap().unwrap();
+        external_child.status = TaskStatus::Terminal;
+        external_child.outcome = Some(TaskOutcome::Completed {
+            result: json!({"child": true}),
+        });
+        external_child.checkpoint = None;
+        external_child.until = None;
+        external_child.waiting_on.clear();
+        external_child.wake = None;
+        external
+            .transact_checked(|table| table.import_record(external_child))
+            .unwrap();
+
+        assert_eq!(
+            tasks.task("root").unwrap().unwrap().status,
+            TaskStatus::Pending,
+            "前置条件：本地没有手动 reload root 的 Completing 快照"
+        );
+        tasks.discover_external().unwrap();
+        assert_eq!(
+            tasks.task("child").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.outcome, Some(root_outcome));
+        assert_eq!(root.checkpoint, None);
+        external.reload_task("root").unwrap();
+        assert_eq!(
+            external.task("root").unwrap().unwrap().status,
+            TaskStatus::Terminal,
+            "本地 finalize 必须已持久化，而不是只改查询快照"
         );
 
         drop(tasks);
