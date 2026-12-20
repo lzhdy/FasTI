@@ -988,4 +988,27 @@ mod tests {
         assert_eq!(sparse.cache_read_tokens, None);
         assert_eq!(sparse.input_tokens, 100);
     }
+
+    #[test]
+    fn fallback_tool_id_is_stable_alphanumeric_and_distinct() {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        // 同一下标两次派生应一致（确定性），且固定 9 个字母表字符。
+        for index in [0u64, 1, 2, 7, 1000] {
+            let a = fallback_tool_id(index);
+            let b = fallback_tool_id(index);
+            assert_eq!(a, b);
+            assert_eq!(a.len(), 9);
+            assert!(a.bytes().all(|c| ALPHABET.contains(&c)));
+        }
+        // 不同厂商下标应得到不同兜底 id（区分度）。
+        let ids: Vec<String> = [0u64, 1, 2, 7, 1000]
+            .into_iter()
+            .map(fallback_tool_id)
+            .collect();
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j]);
+            }
+        }
+    }
 }
