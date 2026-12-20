@@ -3879,6 +3879,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discover_converges_transitive_waiting_chain_in_one_pass() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-waiting-chain-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("z-dep", "blocking", None, true);
+                for id in ["b-wait", "a-wait"] {
+                    table.add_pending_kind(id, "blocking", None, true);
+                    assert!(table.mark_running(id));
+                }
+                assert!(table.commit_wait(
+                    "b-wait",
+                    json!({"phase": "wait-b"}),
+                    ["z-dep".to_string()],
+                    WaitMode::All,
+                ));
+                assert!(table.commit_wait(
+                    "a-wait",
+                    json!({"phase": "wait-a"}),
+                    ["b-wait".to_string()],
+                    WaitMode::All,
+                ));
+
+                table.add_pending_kind("r-running", "blocking", None, true);
+                assert!(table.mark_running("r-running"));
+                table.add_pending_kind("n-running-wait", "blocking", None, true);
+                assert!(table.mark_running("n-running-wait"));
+                assert!(table.commit_wait(
+                    "n-running-wait",
+                    json!({"phase": "wait-running"}),
+                    ["r-running".to_string()],
+                    WaitMode::All,
+                ));
+
+                let mut unknown = TaskRecord::pending_with_kind("m-missing", "blocking");
+                unknown.status = TaskStatus::Waiting;
+                unknown.waiting_on = vec!["x-never-loaded".to_string()];
+                table.import_record(unknown);
+            })
+            .unwrap();
+
+        // SQLite 按 id 读取：a-wait 先于 b-wait；单趟第二遍会漏掉 a。
+        assert_eq!(tasks.discover_external().unwrap(), 3);
+        for id in ["z-dep", "b-wait", "a-wait"] {
+            assert!(tasks.task(id).unwrap().is_some(), "{id} 应在同一轮导入");
+        }
+        assert_eq!(
+            tasks.task("b-wait").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert_eq!(
+            tasks.task("a-wait").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert!(tasks.task("m-missing").unwrap().is_none());
+        assert!(
+            tasks.task("n-running-wait").unwrap().is_none(),
+            "依赖仍是未导入的 Running 时，不能把 waiter 当成依赖已加载"
+        );
+
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
     async fn discover_unknown_terminal_child_finalizes_known_completing_owner() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

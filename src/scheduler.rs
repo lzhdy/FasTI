@@ -325,10 +325,10 @@ impl TaskTable {
     }
 
     /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。第一趟只接受 Pending /
-    /// Sleeping，第二趟接受全部直接 `waiting_on` id 均已在本地表中的 Waiting，避免把
-    /// “尚未加载的依赖”误当成已结束。不覆盖同 id 的本地状态，也不导入可能属于其他活动
-    /// 宿主的 Running，或 owner / 传递依赖语义尚未合并的 Completing。返回实际导入数；
-    /// 这不是多写者冲突解决，也不保证一趟加载完整传递等待图。
+    /// Sleeping；随后迭代接受全部直接 `waiting_on` id 均已在本地表中的 Waiting，直到没有
+    /// 新增，因此不依赖 Waiting 链的记录顺序，也不会把“尚未加载的依赖”误当成已结束。
+    /// 不覆盖同 id 的本地状态，也不导入可能属于其他活动宿主的 Running，或 owner /
+    /// 传递依赖语义尚未合并的 Completing。返回实际导入数；这不是多写者冲突解决。
     pub fn import_new(&mut self, records: impl IntoIterator<Item = TaskRecord>) -> usize {
         let records: Vec<_> = records.into_iter().collect();
         let mut imported = 0;
@@ -344,18 +344,25 @@ impl TaskTable {
             self.tasks.insert(record.id.clone(), record.clone());
             imported += 1;
         }
-        for record in records {
-            if self.tasks.contains_key(&record.id)
-                || record.status != TaskStatus::Waiting
-                || !record
-                    .waiting_on
-                    .iter()
-                    .all(|dependency| self.tasks.contains_key(dependency))
-            {
-                continue;
+        loop {
+            let mut progress = false;
+            for record in &records {
+                if self.tasks.contains_key(&record.id)
+                    || record.status != TaskStatus::Waiting
+                    || !record
+                        .waiting_on
+                        .iter()
+                        .all(|dependency| self.tasks.contains_key(dependency))
+                {
+                    continue;
+                }
+                self.tasks.insert(record.id.clone(), record.clone());
+                imported += 1;
+                progress = true;
             }
-            self.tasks.insert(record.id.clone(), record);
-            imported += 1;
+            if !progress {
+                break;
+            }
         }
         imported
     }
