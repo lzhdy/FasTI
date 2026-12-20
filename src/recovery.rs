@@ -516,6 +516,40 @@ mod tests {
     }
 
     #[test]
+    fn backoff_cap_doubles_caps_and_saturates_overflow() {
+        // 档位倍增：base * 2^(attempt-1)，对齐 pi `0.5 * 2 ** retryIndex`。
+        assert_eq!(backoff_cap_ms(1, 500, 10_000), 500);
+        assert_eq!(backoff_cap_ms(2, 500, 10_000), 1_000);
+        assert_eq!(backoff_cap_ms(3, 500, 10_000), 2_000);
+        // 档位超过 max_delay 时封顶到 max，不取放大后的值。
+        assert_eq!(backoff_cap_ms(6, 500, 10_000), 10_000);
+        // base 本身已超 max 时直接取 max。
+        assert_eq!(backoff_cap_ms(1, 50_000, 10_000), 10_000);
+        // 极大 attempt：shift 钳位 10、saturating_mul 防溢出，仍封顶不 panic。
+        assert_eq!(backoff_cap_ms(u32::MAX, 500, 10_000), 10_000);
+    }
+
+    #[test]
+    fn exhausted_retries_give_up_without_more_backoff() {
+        let mut policy = BoundedRetry::new(RetryConfig {
+            max_retries: 2,
+            jitter_ratio: 0.0,
+            ..RetryConfig::default()
+        });
+        let error = ModelError::new(ErrorCode::Server, "503");
+        // 已用满 max_retries=2，再失败直接 GiveUp，不再进入退避计算。
+        assert_eq!(policy.recover(&error, 2), RecoveryAction::GiveUp);
+        // 未到上限仍重试，attempt 为 retries_done+1。
+        assert_eq!(
+            policy.recover(&error, 1),
+            RecoveryAction::Retry {
+                attempt: 2,
+                delay_ms: 1_000,
+            }
+        );
+    }
+
+    #[test]
     fn usage_overflow_uses_pi_strict_and_99_percent_thresholds() {
         let normal = reply(Stop::Completed);
         let exactly_full = usage(90, 4, Some(10));
