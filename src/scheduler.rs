@@ -84,14 +84,28 @@ pub enum TaskStatus {
     Terminal,
 }
 
-/// 内存调度任务记录。只保留当前被表与到期索引使用的字段；`restarts`、checkpoint
-/// （phase/attempt）、abortReason 随重启计数与中止标记在后续相位补入。
+/// 连续被崩溃 / 驱逐 / 复位切断的次数上限默认值。对齐 pi `DEFAULT_RESTART_LIMIT = 5`
+///（`packages/durable/src/harness/agent.ts:61`）；配置非法时由调用方回退到此值，纯判定函数
+/// 本身不做配置校验。
+pub const DEFAULT_RESTART_LIMIT: u32 = 5;
+
+/// 是否已达到重启上限：`restarts >= limit` 即不可再被保留运行。对齐 pi `#reserve()`
+/// 的 `record.restarts >= this.#restartLimit()` 判定（`scheduler.ts:2030`）。
+pub fn restart_limit_reached(restarts: u32, limit: u32) -> bool {
+    restarts >= limit
+}
+
+/// 内存调度任务记录。只保留当前被表与到期索引使用的字段；checkpoint（phase/attempt）、
+/// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
+///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
     pub id: String,
     pub status: TaskStatus,
     /// 仅 [`TaskStatus::Sleeping`] 有意义；`None` 表示只等信号、不按时间到期。
     pub until: Option<u64>,
+    /// 连续被切断重启的次数；新入表为 0。
+    pub restarts: u32,
 }
 
 impl TaskRecord {
@@ -100,6 +114,7 @@ impl TaskRecord {
             id: id.into(),
             status: TaskStatus::Pending,
             until: None,
+            restarts: 0,
         }
     }
 }
@@ -137,6 +152,10 @@ impl TaskTable {
         self.tasks.get(id)
     }
 
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut TaskRecord> {
+        self.tasks.get_mut(id)
+    }
+
     /// 标记任务为 Sleeping 并登记到睡眠索引。`until` 为 `None` 只等信号。
     /// 未知 id 返回 `false`，不静默新建记录。
     pub fn mark_sleeping(&mut self, id: &str, until: Option<u64>) -> bool {
@@ -170,6 +189,25 @@ impl TaskTable {
 
     pub fn mark_terminal(&mut self, id: &str) -> bool {
         self.leave_sleeping(id, TaskStatus::Terminal)
+    }
+
+    /// 任务在上次运行中被切断、本次重开：`restarts` 饱和加 1，并回到 [`TaskStatus::Pending`]
+    /// 重新参与排空，同时退出睡眠索引。对齐 pi `open()` 把 `running` 回退 `pending` 并
+    /// `restarts = (restarts ?? 0) + 1`（`scheduler.ts:513-514`）。终态任务与未知 id 不改动，
+    /// 返回 `false`。裁剪：pi 只对 `running` 计数，本仓不区分被切断前的状态，由恢复路径在
+    /// 确属“运行中被切断”时调用；是否到上限终结由后续 reserve 相位结合 [`restart_limit_reached`] 判定。
+    pub fn bump_restart(&mut self, id: &str) -> bool {
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        if record.status == TaskStatus::Terminal {
+            return false;
+        }
+        record.restarts = record.restarts.saturating_add(1);
+        record.status = TaskStatus::Pending;
+        record.until = None;
+        self.sleeping.remove(id);
+        true
     }
 
     /// 遍历睡眠索引，返回 `now_ms` 已到期的任务 id（`until` 缺省只等信号，不计入）。
@@ -379,5 +417,63 @@ mod tests {
         let decision = table.wake(1_000);
         assert!(decision.active);
         assert_eq!(decision.next_wake, Some(8_000));
+    }
+
+    #[test]
+    fn restart_limit_reached_compares_at_or_above_limit() {
+        assert!(!restart_limit_reached(0, DEFAULT_RESTART_LIMIT));
+        assert!(!restart_limit_reached(4, 5));
+        // 相等即达到上限（pi `>=` 判定）。
+        assert!(restart_limit_reached(5, 5));
+        assert!(restart_limit_reached(6, 5));
+        // 上限为 0 时非负计数恒达到；调用方应保证 limit >= 1。
+        assert!(restart_limit_reached(0, 0));
+    }
+
+    #[test]
+    fn bump_restart_counts_moves_back_to_pending_and_skips_terminal() {
+        let mut table = TaskTable::new();
+        table.add_pending("run");
+        table.add_pending("nap");
+        table.add_pending("dead");
+        table.mark_running("run");
+        table.mark_sleeping("nap", Some(1_000));
+        table.mark_terminal("dead");
+
+        // 运行中被切断：计数 +1 并回到 Pending。
+        assert!(table.bump_restart("run"));
+        let run = table.get("run").unwrap();
+        assert_eq!(run.status, TaskStatus::Pending);
+        assert_eq!(run.restarts, 1);
+
+        // 睡眠中被切断：退出睡眠索引并回到 Pending，计数累加。
+        assert!(table.bump_restart("nap"));
+        let nap = table.get("nap").unwrap();
+        assert_eq!(nap.status, TaskStatus::Pending);
+        assert_eq!(nap.until, None);
+        assert_eq!(nap.restarts, 1);
+        assert!(table.due_sleeping(2_000).is_empty());
+
+        // 连续累加，到上限前不终结。
+        assert!(table.bump_restart("run"));
+        assert_eq!(table.get("run").unwrap().restarts, 2);
+
+        // 终态任务不计数、不回退；未知 id 返回 false。
+        assert!(!table.bump_restart("dead"));
+        assert_eq!(table.get("dead").unwrap().restarts, 0);
+        assert!(!table.bump_restart("ghost"));
+    }
+
+    #[test]
+    fn bump_restart_saturates_at_max() {
+        let mut table = TaskTable::new();
+        table.add_pending("m");
+        {
+            let record = table.get_mut("m").unwrap();
+            record.restarts = u32::MAX;
+        }
+        // 已到上限再累加不回绕。
+        assert!(table.bump_restart("m"));
+        assert_eq!(table.get("m").unwrap().restarts, u32::MAX);
     }
 }
