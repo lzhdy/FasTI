@@ -3213,6 +3213,80 @@ fn webp_vp8x_unique(bytes: &[u8]) -> bool {
     true
 }
 
+/// 读取顶层 `VP8 ` 帧头声明的宽高；负载不足或 start code 非法返回 `None`。
+fn webp_vp8_frame_dim(payload: &[u8]) -> Option<(u32, u32)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    if payload[3..6] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let width = u16::from_le_bytes(payload[6..8].try_into().ok()?) as u32 & 0x3fff;
+    let height = u16::from_le_bytes(payload[8..10].try_into().ok()?) as u32 & 0x3fff;
+    Some((width, height))
+}
+
+/// 读取顶层 `VP8L` 头声明的宽高；签名 / 版本位非法或负载不足返回 `None`。
+fn webp_vp8l_frame_dim(payload: &[u8]) -> Option<(u32, u32)> {
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return None;
+    }
+    let bits = u32::from_le_bytes(payload[1..5].try_into().ok()?);
+    if (bits >> 29) & 0b111 != 0 {
+        return None;
+    }
+    Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+}
+
+/// 存在 `VP8X` 画布头时，顶层位流 chunk（`VP8 `/`VP8L`）声明的帧尺寸必须与画布一致；
+/// 遍历找不到顶层位流 chunk 或负载不可读时保守放行，动画 `ANMF` 帧不在本闸范围。
+fn webp_frame_matches_canvas(bytes: &[u8]) -> bool {
+    if bytes.len() < 30 || &bytes[12..16] != b"VP8X" {
+        return true;
+    }
+    let canvas = (webp_u24(bytes, 24) + 1, webp_u24(bytes, 27) + 1);
+    let mut offset = 30usize;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let Ok(size_bytes) = bytes[offset + 4..offset + 8].try_into() else {
+            return true;
+        };
+        let size = u32::from_le_bytes(size_bytes);
+        let payload_start = offset + 8;
+        if fourcc == b"VP8 " || fourcc == b"VP8L" {
+            let Some(payload_end) = payload_start.checked_add(size as usize) else {
+                return true;
+            };
+            let Some(payload) = bytes.get(payload_start..payload_end) else {
+                return true;
+            };
+            let frame = if fourcc == b"VP8 " {
+                webp_vp8_frame_dim(payload)
+            } else {
+                webp_vp8l_frame_dim(payload)
+            };
+            return match frame {
+                Some(frame) => frame == canvas,
+                None => true,
+            };
+        }
+        let Some(payload_padded) = size.checked_add(size & 1) else {
+            return true;
+        };
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(payload_padded as usize))
+        else {
+            return true;
+        };
+        if next <= offset || next > bytes.len() {
+            return true;
+        }
+        offset = next;
+    }
+    true
+}
+
 fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
     let mut offset = 33;
     while offset + 8 <= bytes.len() {
@@ -3587,6 +3661,7 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         && &bytes[..4] == b"RIFF"
         && &bytes[8..12] == b"WEBP"
         && webp_vp8x_unique(bytes)
+        && webp_frame_matches_canvas(bytes)
         && webp_dimensions_within_limits(bytes)
     {
         Some("image/webp")
@@ -8831,6 +8906,53 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&duplicate_vp8x_webp);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             duplicate_vp8x_b64,
+            "image/webp"
+        )]));
+        // VP8X 画布包裹同尺寸 VP8 帧：顶层静态图尺寸一致，放行。
+        let mut vp8x_matching_vp8 = small_vp8x_webp.clone();
+        vp8x_matching_vp8.extend_from_slice(b"VP8 ");
+        vp8x_matching_vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_matching_vp8.resize(vp8x_matching_vp8.len() + 10, 0);
+        let matching_payload = vp8x_matching_vp8.len() - 10;
+        vp8x_matching_vp8[matching_payload + 3..matching_payload + 6]
+            .copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        vp8x_matching_vp8[matching_payload + 6..matching_payload + 8]
+            .copy_from_slice(&1u16.to_le_bytes());
+        vp8x_matching_vp8[matching_payload + 8..matching_payload + 10]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let vp8x_matching_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&vp8x_matching_vp8);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            vp8x_matching_vp8_b64,
+            "image/webp"
+        )]));
+        // VP8X 画布 1x1 包裹声明 2x2 的 VP8 帧：尺寸不一致，拒绝。
+        let mut vp8x_mismatch_vp8 = vp8x_matching_vp8.clone();
+        let mismatch_payload = vp8x_mismatch_vp8.len() - 10;
+        vp8x_mismatch_vp8[mismatch_payload + 6..mismatch_payload + 8]
+            .copy_from_slice(&2u16.to_le_bytes());
+        vp8x_mismatch_vp8[mismatch_payload + 8..mismatch_payload + 10]
+            .copy_from_slice(&2u16.to_le_bytes());
+        let vp8x_mismatch_vp8_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&vp8x_mismatch_vp8);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            vp8x_mismatch_vp8_b64,
+            "image/webp"
+        )]));
+        // VP8X 画布 1x1 包裹声明 2x2 的 VP8L 帧：尺寸不一致，拒绝。
+        let mut vp8x_mismatch_vp8l = small_vp8x_webp.clone();
+        vp8x_mismatch_vp8l.extend_from_slice(b"VP8L");
+        vp8x_mismatch_vp8l.extend_from_slice(&5u32.to_le_bytes());
+        vp8x_mismatch_vp8l.resize(vp8x_mismatch_vp8l.len() + 5, 0);
+        let vp8l_payload = vp8x_mismatch_vp8l.len() - 5;
+        vp8x_mismatch_vp8l[vp8l_payload] = 0x2f;
+        let vp8l_bits = 1u32 | (1u32 << 14);
+        vp8x_mismatch_vp8l[vp8l_payload + 1..vp8l_payload + 5]
+            .copy_from_slice(&vp8l_bits.to_le_bytes());
+        let vp8x_mismatch_vp8l_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&vp8x_mismatch_vp8l);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            vp8x_mismatch_vp8l_b64,
             "image/webp"
         )]));
         let mut understated_vp8x_webp = small_vp8x_webp.clone();
