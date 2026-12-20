@@ -1,25 +1,74 @@
 //! 持久任务的单进程串行执行端口与一轮排空。
 //!
-//! 本切片只证明“认领先落库、执行后回执”的闭环：每次从 [`TaskTable::reserve_next`]
-//! 认领一个任务，经同一 [`DurableStore`] 事务写入 Running，再调用 [`TaskExecutor`]，
-//! 最后用事务提交 [`TaskTable::complete`] 回执。执行期间不持有存储事务。
+//! 每次从 [`TaskTable::reserve_next`] 认领一个任务，经同一 [`DurableStore`] 事务写入
+//! Running，再调用 [`TaskExecutor`]；执行器可通过 [`TaskProgress::checkpoint`] 提交
+//! Running 进展，最后用事务提交 [`TaskTable::complete`] 回执。执行期间不持有跨 await
+//! 的存储事务。
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立 invocation 表、并发执行、执行中 checkpoint 上报、取消
-//! 中断、重试延迟回执或真实 Agent kind handler；也尚未接入常驻宿主和
-//! `Agent::run_pending`。
+//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、Waiting / Sleeping /
+//! 重试状态回执或真实 Agent kind handler；也尚未接入常驻宿主和 `Agent::run_pending`。
 
 use std::future::Future;
+
+use serde_json::Value;
 
 use crate::scheduler::{TaskOutcome, TaskRecord, TaskTable};
 use crate::store::{DurableStore, StoreError};
 
-/// 具体 kind 的离线执行端口。实现者负责解释 `kind`、`version` 和 `checkpoint`，
-/// 并把业务失败映射为 [`TaskOutcome::Failed`] / [`TaskOutcome::Faulted`]；端口本身
-/// 不负责推进任务状态或写持久存储。
+/// 执行器在一次 invocation 中可使用的持久进展句柄。
+///
+/// 只开放 checkpoint，不允许 kind handler 直接改依赖、取消或终态。每次调用都是一个
+/// 短事务；返回 `Ok(false)` 表示 checkpoint 缺少字符串 `phase` 或任务已不是 Running，
+/// 没有记录被修改。一旦存储提交失败，错误会粘滞在句柄中，之后的 checkpoint 直接返回
+/// 原错误，[`drain_ready`] 也不会再写最终 complete 回执。
+pub struct TaskProgress<'a> {
+    commit_checkpoint: Box<dyn FnMut(Value) -> Result<bool, StoreError> + 'a>,
+    failure: Option<StoreError>,
+}
+
+impl<'a> TaskProgress<'a> {
+    fn new<S: DurableStore>(
+        id: String,
+        tasks: &'a mut TaskTable,
+        store: &'a mut S,
+    ) -> TaskProgress<'a> {
+        let checkpoint_id = id;
+        let commit_checkpoint = Box::new(move |checkpoint: Value| {
+            tasks.transact(&mut *store, |table| {
+                table.commit_checkpoint(&checkpoint_id, checkpoint)
+            })
+        });
+        TaskProgress {
+            commit_checkpoint,
+            failure: None,
+        }
+    }
+
+    /// 持久保存当前 Running 任务的 checkpoint。不同值会清零 `restarts`，相同值保留
+    /// 原计数；相同记录经 `transact` diff 后不会产生数据库写入。
+    pub fn checkpoint(&mut self, checkpoint: Value) -> Result<bool, StoreError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let result = (self.commit_checkpoint)(checkpoint);
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+}
+
+/// 具体 kind 的离线执行端口。实现者负责解释 `kind`、`version` 和启动时传入的
+/// `checkpoint`，并把业务失败映射为 [`TaskOutcome::Failed`] / [`TaskOutcome::Faulted`]；
+/// 持久进展只能经 `progress` 提交，不直接持有调度表或存储。
 pub trait TaskExecutor {
-    fn execute(&mut self, task: TaskRecord) -> impl Future<Output = TaskOutcome>;
+    fn execute(
+        &mut self,
+        task: TaskRecord,
+        progress: &mut TaskProgress<'_>,
+    ) -> impl Future<Output = TaskOutcome>;
 }
 
 /// 一轮 [`drain_ready`] 的计数。`reserved` 是实际置为 Running 并交给执行器的次数；
@@ -46,7 +95,12 @@ pub async fn drain_ready<E: TaskExecutor>(
     while let Some(task) = tasks.transact(store, |table| table.reserve_next(now_ms))? {
         report.reserved += 1;
         let id = task.id.clone();
-        let outcome = executor.execute(task).await;
+        let mut progress = TaskProgress::new(id.clone(), tasks, store);
+        let outcome = executor.execute(task, &mut progress).await;
+        if let Some(error) = progress.failure.take() {
+            return Err(error);
+        }
+        drop(progress);
         let accepted = tasks.transact(store, |table| table.complete(&id, outcome))?;
         if !accepted {
             return Err(StoreError::Backend(format!(
@@ -71,8 +125,41 @@ mod tests {
     }
 
     impl TaskExecutor for FakeExecutor {
-        async fn execute(&mut self, task: TaskRecord) -> TaskOutcome {
+        async fn execute(
+            &mut self,
+            task: TaskRecord,
+            _progress: &mut TaskProgress<'_>,
+        ) -> TaskOutcome {
             self.calls.push((task.id, task.restarts));
+            TaskOutcome::Completed {
+                result: json!({"ok": true}),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct CheckpointExecutor {
+        checkpoints: Vec<Value>,
+        error: Option<StoreError>,
+    }
+
+    impl TaskExecutor for CheckpointExecutor {
+        async fn execute(
+            &mut self,
+            task: TaskRecord,
+            progress: &mut TaskProgress<'_>,
+        ) -> TaskOutcome {
+            assert_eq!(task.id, "job");
+            for checkpoint in self.checkpoints.clone() {
+                match progress.checkpoint(checkpoint) {
+                    Ok(true) => {}
+                    Ok(false) => panic!("valid running checkpoint was rejected"),
+                    Err(error) => {
+                        self.error = Some(error);
+                        break;
+                    }
+                }
+            }
             TaskOutcome::Completed {
                 result: json!({"ok": true}),
             }
@@ -92,7 +179,7 @@ mod tests {
         ) -> Result<R, StoreError> {
             self.commits += 1;
             if self.commits == self.fail_at {
-                return Err(StoreError::Backend("injected receipt failure".into()));
+                return Err(StoreError::Backend("injected commit failure".into()));
             }
             self.inner.commit(work)
         }
@@ -252,7 +339,7 @@ mod tests {
             .await
             .expect_err("receipt commit must fail");
         assert!(
-            matches!(error, StoreError::Backend(message) if message == "injected receipt failure")
+            matches!(error, StoreError::Backend(message) if message == "injected commit failure")
         );
         assert_eq!(executor.calls, vec![("job".to_string(), 0)]);
         let running = tasks.get("job").expect("job remains in memory");
@@ -289,5 +376,88 @@ mod tests {
             recovered.get("job").expect("ended").status,
             TaskStatus::Terminal
         );
+    }
+
+    #[tokio::test]
+    async fn same_checkpoint_keeps_restart_count_and_completes() {
+        let mut store = MemoryStore::new();
+        let mut tasks = open_table(&mut store);
+        add_job(&mut tasks, &mut store, "job");
+        let checkpoint = json!({"phase": "request", "attempt": 1});
+        tasks
+            .transact(&mut store, |table| {
+                let record = table.get_mut("job").expect("job");
+                record.checkpoint = Some(checkpoint.clone());
+                record.restarts = 4;
+            })
+            .expect("seed checkpoint and restarts");
+        let mut executor = CheckpointExecutor {
+            checkpoints: vec![checkpoint],
+            error: None,
+        };
+
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            .await
+            .expect("drain");
+        assert_eq!(
+            report,
+            DrainReport {
+                reserved: 1,
+                receipts: 1
+            }
+        );
+        assert!(executor.error.is_none());
+        let ended = tasks.get("job").expect("ended");
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.restarts, 4, "相同 checkpoint 不算新进展");
+        assert_eq!(ended.checkpoint, None, "终态清空 checkpoint");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_is_persisted_before_a_later_commit_failure_blocks_receipt() {
+        let mut memory = MemoryStore::new();
+        let mut tasks = open_table(&mut memory);
+        add_job(&mut tasks, &mut memory, "job");
+        let first = json!({"phase": "request", "attempt": 1});
+        let second = json!({"phase": "poll", "attempt": 1});
+        let mut store = FailCommitAt {
+            inner: memory,
+            fail_at: 3,
+            commits: 0,
+        };
+        let mut executor = CheckpointExecutor {
+            checkpoints: vec![first.clone(), second],
+            error: None,
+        };
+
+        let error = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            .await
+            .expect_err("second checkpoint commit must fail");
+        assert!(
+            matches!(error, StoreError::Backend(message) if message == "injected commit failure")
+        );
+        assert!(executor.error.is_some(), "执行器应收到持久化错误");
+        let running = tasks.get("job").expect("job remains running");
+        assert_eq!(running.status, TaskStatus::Running);
+        assert_eq!(running.checkpoint, Some(first.clone()));
+        assert_eq!(running.restarts, 0, "首个不同 checkpoint 已算进展");
+        assert_eq!(running.outcome, None, "checkpoint 失败后不得写 complete");
+        let persisted = store
+            .inner
+            .replay()
+            .tasks
+            .into_iter()
+            .find(|task| task.id == "job")
+            .expect("persisted job");
+        assert_eq!(persisted.status, TaskStatus::Running);
+        assert_eq!(persisted.checkpoint, Some(first.clone()));
+        assert_eq!(persisted.outcome, None);
+
+        drop(tasks);
+        let recovered = TaskTable::open(&mut store).expect("reopen after checkpoint failure");
+        let pending = recovered.get("job").expect("recovered job");
+        assert_eq!(pending.status, TaskStatus::Pending);
+        assert_eq!(pending.restarts, 1);
+        assert_eq!(pending.checkpoint, Some(first));
     }
 }
