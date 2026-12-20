@@ -1384,13 +1384,19 @@ fn killed_running_turn_is_settled_interrupted_without_model_replay() {
     let dir = std::env::temp_dir().join(unique);
     std::fs::create_dir(&dir).unwrap();
     let journal = dir.join("journal.jsonl");
+    let tasks_db = dir.join("tasks.sqlite3");
+    let task_env = [(
+        "FASTI_TASKS_DB",
+        tasks_db.to_str().expect("临时任务库路径应为 UTF-8"),
+    )];
     let (model, gate) = MockModel::start_blocking_first();
 
     let first_body = serde_json::json!({
         "text": "kill-during-model",
         "request_id": "killed-turn"
     });
-    let (mut host, first_port) = HostProcess::start(&journal, model.port);
+    let (mut host, first_port) =
+        HostProcess::start_with(host_command(), &journal, model.port, &task_env);
     let (status, accepted) = request_json(first_port, "POST", "/v1/turns", Some(&first_body));
     assert_eq!(status, 202, "{accepted}");
     gate.wait_until_entered();
@@ -1402,10 +1408,49 @@ fn killed_running_turn_is_settled_interrupted_without_model_replay() {
     host.stop();
     gate.release();
 
-    let (mut restarted, second_port) = HostProcess::start(&journal, model.port);
+    let task_connection = rusqlite::Connection::open_with_flags(
+        &tasks_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("只读查找在途 task");
+    let task_id: String = task_connection
+        .query_row(
+            "SELECT id FROM tasks
+             WHERE json_extract(record_json, '$.status') = 'running'
+             ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("模型在途时应有 Running agent-drain task");
+    drop(task_connection);
+    let interrupted_task = read_task_json(&tasks_db, &task_id).unwrap();
+    assert_eq!(interrupted_task["status"], "running");
+    assert_eq!(
+        interrupted_task["checkpoint"]["phase"], "bind",
+        "崩溃窗口必须落在 bind 之后、模型响应完成之前"
+    );
+    assert_eq!(
+        interrupted_task["checkpoint"]["turn_ids"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let (mut restarted, second_port) =
+        HostProcess::start_with(host_command(), &journal, model.port, &task_env);
     let interrupted = wait_for_status(second_port, "killed-turn", "unanswered");
     assert_eq!(interrupted["detail"], "interrupted", "{interrupted}");
     assert!(interrupted["result"].is_null(), "{interrupted}");
+
+    let recovered_task = wait_for_terminal_json(&tasks_db, &task_id);
+    assert_eq!(
+        recovered_task["outcome"]["completed"]["result"]["end"], "completed",
+        "旧 turn 的 interrupted 结算应让 task 正常收尾，而不是重放模型请求"
+    );
+    assert_eq!(
+        recovered_task["outcome"]["completed"]["result"]["request_ids"],
+        serde_json::json!(["killed-turn"])
+    );
 
     // 恢复补的 TurnEnded / Settled 与历史发布可能分属同一驱动的不同安全点，
     // 因此轮询到完整事件，而不是假设状态和 events 同一次锁发布。
