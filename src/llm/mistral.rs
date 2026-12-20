@@ -912,4 +912,21 @@ mod tests {
             assert_eq!(reasoning_effort(level), want);
         }
     }
+
+    #[test]
+    fn finish_reason_maps_to_done_reason() {
+        // 对齐 pi `mistral-conversations.ts:891-900` `mapChatStopReason`：
+        // stop→stop，length/model_length→length，tool_calls→toolUse，其余→error。
+        let cases = [
+            ("stop", Some(DoneReason::Stop)),
+            ("length", Some(DoneReason::Length)),
+            ("model_length", Some(DoneReason::Length)),
+            ("tool_calls", Some(DoneReason::ToolUse)),
+        ];
+        for (reason, want) in cases {
+            assert_eq!(map_finish_reason(reason).ok(), want);
+        }
+        let err = map_finish_reason("error").unwrap_err();
+        assert!(err.contains("error"));
+    }
 }
