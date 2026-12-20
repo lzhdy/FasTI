@@ -298,10 +298,11 @@ impl TaskTable {
         Ok(table)
     }
 
-    /// 从持久存储打开调度表，并在一个事务里恢复上次进程切断的 Running 任务。
-    /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting /
-    /// Completing 不在这里擅自推进；到上限仍等下一次 reserve 终结。普通 abort 标记和
-    /// checkpoint 保留。failFast 重扫、Completing 终态化与 owner 级联由后续恢复流程负责。
+    /// 从持久存储打开调度表，并在一个事务里恢复上次进程留下的图状态。
+    /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting
+    /// 本身不被改写；随后执行与 pi reconcile 对应的 owner abort 下传、FailFast 取消和
+    /// Completing 终态化。到上限仍等下一次 reserve 终结，普通 abort 标记和 checkpoint 保留。
+    /// 尚未实现 pi 的 withdrawn queued inputs、未知依赖补边与 extension cleanup 回调。
     ///
     /// 当前假设单个可写宿主；`replay` 与恢复 commit 之间没有跨进程锁。
     pub fn open(store: &mut impl DurableStore) -> Result<Self, StoreError> {
@@ -309,8 +310,19 @@ impl TaskTable {
         let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
         table.transact(store, |draft| {
             draft.recover_running();
+            draft.reconcile();
         })?;
         Ok(table)
+    }
+
+    /// 幂等修复已持久化记录所蕴含的图效果：先把 owner 的取消意图派生到后代，再传播
+    /// FailFast 失败取消，最后把已无普通前台 live 后代的 Completing 转为 Terminal。
+    /// [`finalize_ready`](Self::finalize_ready) 末尾还会再扫一次 FailFast，以处理新释放的
+    /// 失败依赖。通常在 open 或一批依赖 / outcome 变更后通过 [`TaskTable::transact`] 调用。
+    pub fn reconcile(&mut self) {
+        self.cascade_abort_marks();
+        self.reconcile_fail_fast();
+        self.finalize_ready();
     }
 
     /// 在内存草稿上执行一次任务状态转移，只把发生变化的记录交给存储事务；commit 成功后
@@ -1130,6 +1142,82 @@ mod tests {
             .transact(&mut store, |draft| draft.add_pending("created"))
             .unwrap();
         assert_eq!(store.replay().tasks.len(), 4);
+    }
+
+    #[test]
+    fn open_reconciles_cascade_fail_fast_and_completing_records() {
+        let mut store = crate::store::MemoryStore::new();
+
+        let mut completing = TaskRecord::pending("completing");
+        completing.status = TaskStatus::Completing;
+        completing.outcome = Some(TaskOutcome::Completed {
+            result: json!(null),
+        });
+
+        let mut root = TaskRecord::pending("root");
+        root.abort_requested = true;
+        let mut child = TaskRecord::pending("child");
+        child.owner = Some("root".into());
+
+        let mut failed = TaskRecord::pending("failed");
+        failed.status = TaskStatus::Terminal;
+        failed.outcome = Some(TaskOutcome::Failed {
+            error: TaskOutcomeError {
+                message: "boom".into(),
+                detail: None,
+            },
+            result: None,
+        });
+
+        let mut peer = TaskRecord::pending("peer");
+        peer.owner = Some("waiter".into());
+        let mut waiter = TaskRecord::pending("waiter");
+        waiter.status = TaskStatus::Waiting;
+        waiter.wait_mode = WaitMode::FailFast;
+        waiter.waiting_on = vec!["failed".into(), "peer".into()];
+
+        store
+            .commit(|tx| {
+                for record in [completing, root, child, failed, peer, waiter] {
+                    tx.put_task(record)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let table = TaskTable::open(&mut store).unwrap();
+        assert_eq!(
+            table.get("completing").unwrap().status,
+            TaskStatus::Terminal
+        );
+        assert!(table.get("child").unwrap().abort_requested);
+        assert!(table.get("peer").unwrap().abort_requested);
+        assert!(!table.get("waiter").unwrap().abort_requested);
+
+        let snapshot = store.replay();
+        assert_eq!(snapshot.tasks.len(), 6);
+        for (id, status, aborted) in [
+            ("completing", TaskStatus::Terminal, false),
+            ("child", TaskStatus::Pending, true),
+            ("peer", TaskStatus::Pending, true),
+        ] {
+            let record = snapshot
+                .tasks
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert_eq!(record.status, status, "{id}");
+            assert_eq!(record.abort_requested, aborted, "{id}");
+        }
+
+        let reopened = TaskTable::open(&mut store).unwrap();
+        assert_eq!(
+            reopened.get("completing").unwrap().status,
+            TaskStatus::Terminal
+        );
+        assert!(reopened.get("child").unwrap().abort_requested);
+        assert!(reopened.get("peer").unwrap().abort_requested);
+        assert_eq!(store.replay().tasks.len(), 6);
     }
 
     #[test]
