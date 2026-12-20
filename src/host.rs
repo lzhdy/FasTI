@@ -79,7 +79,7 @@ use crate::agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSIO
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
-use crate::scheduler::{SystemClock, TaskStatus};
+use crate::scheduler::{Clock, SystemClock, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::SharedTaskRuntime;
@@ -954,13 +954,24 @@ impl Host {
         let mut storage_warning_emitted = false;
         let mut task_warning_emitted = false;
         let mut last_agent_task: Option<String> = None;
+        let mut next_wake_ms: Option<u64> = None;
         let driver = tokio::task::spawn_local(async move {
             loop {
                 if *driver_shutdown.borrow_and_update() {
                     break;
                 }
+                let timer = async move {
+                    if let Some(at) = next_wake_ms {
+                        let wait_ms = at.saturating_sub(SystemClock.now_ms());
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(timer);
                 tokio::select! {
                     _ = driver_wake.notified() => {}
+                    _ = timer => {}
                     changed = driver_shutdown.changed() => {
                         if changed.is_err() || *driver_shutdown.borrow_and_update() {
                             break;
@@ -972,9 +983,9 @@ impl Host {
                 if *driver_shutdown.borrow() {
                     break;
                 }
-                // 一次排空到无 turn / step。若因取消 / 失败提前结束，不在这里忙等
-                // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
-                // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
+                // 一次排空到无 turn / step。Agent 取消 / 失败不在这里忙等自动重跑：
+                // 未开步提交退回 Queued，等下一次 submit / kick；持久 Sleep 的最早到期
+                // 则由本轮末尾计算的 next_wake_ms 定时唤醒。
                 let task_result = if let Some(tasks) = tasks.as_ref() {
                     let ensured =
                         ensure_host_agent_task(tasks, &mut last_agent_task, &mut next_task_id);
@@ -992,13 +1003,23 @@ impl Host {
                     agent.run_pending().await;
                     Ok(())
                 };
-                if task_result.is_err() && !task_warning_emitted {
+                let mut task_failed = task_result.is_err();
+                if let Some(tasks) = tasks.as_ref() {
+                    match tasks.next_wake(SystemClock.now_ms()) {
+                        Ok(wake) => next_wake_ms = wake,
+                        Err(_) => {
+                            next_wake_ms = None;
+                            task_failed = true;
+                        }
+                    }
+                }
+                if task_failed && !task_warning_emitted {
                     task_warning_emitted = true;
                     let mut stderr = std::io::stderr().lock();
                     let _ = std::io::Write::write_fmt(
                         &mut stderr,
                         format_args!(
-                            "fasti-host: 持久任务调度失败；本轮未完成，等待下一次唤醒重试\n"
+                            "fasti-host: 持久任务调度失败；本轮未完成，等待唤醒或下次到期重试\n"
                         ),
                     );
                 }

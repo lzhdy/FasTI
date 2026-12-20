@@ -287,6 +287,12 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(table_mut(&mut *tasks).get(id).cloned())
     }
 
+    /// 最早仍未到期的 Sleeping 时刻；只持有同步任务表借用，不访问存储或跨 await。
+    pub fn next_wake(&self, now_ms: u64) -> Result<Option<u64>, StoreError> {
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        Ok(table_mut(&mut *tasks).next_wake(now_ms))
+    }
+
     /// 先持久提交普通 abort mark，成功后才向活动 invocation 发信号。
     /// 未知 / 终态任务返回 false，不发信号；存储事务失败时保留旧表且不发信号。
     pub fn abort(&self, id: &str) -> Result<bool, StoreError> {

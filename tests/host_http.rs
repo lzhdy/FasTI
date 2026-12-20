@@ -479,6 +479,71 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
 }
 
 #[tokio::test]
+async fn task_host_timer_wakes_due_sleep_without_http_submission() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{Clock, SystemClock, TaskStatus};
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let store = fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+
+            let now = SystemClock.now_ms();
+            let until = now + 5_000;
+            tasks
+                .transact(|table| {
+                    table.add_pending_kind(
+                        "host-sleep-0",
+                        fasthi_loop::AGENT_DRAIN_KIND,
+                        None,
+                        true,
+                    );
+                    assert!(table.mark_sleeping("host-sleep-0", Some(until)));
+                })
+                .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tokio::task::spawn_local(host.serve(listener));
+
+            // 先等启动排空结束，确认它看到未到期 Sleep 后仍保持 Sleeping。
+            let mut initial_drain_terminal = false;
+            for _ in 0..200 {
+                if let Some(record) = tasks.task("host-agent-drain-0").unwrap() {
+                    if record.status == TaskStatus::Terminal {
+                        initial_drain_terminal = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(initial_drain_terminal, "启动 agent-drain 应先正常终结");
+            let sleeping = tasks.task("host-sleep-0").unwrap().unwrap();
+            assert_eq!(sleeping.status, TaskStatus::Sleeping);
+            assert!(
+                SystemClock.now_ms() < until,
+                "启动排空不应耗尽 5 秒测试窗口"
+            );
+
+            let mut due_terminal = false;
+            for _ in 0..600 {
+                let record = tasks.task("host-sleep-0").unwrap().unwrap();
+                if record.status == TaskStatus::Terminal {
+                    due_terminal = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(due_terminal, "到期 Sleep 应由 Host 定时器自动认领并终结");
+            assert_eq!(calls.get(), 0, "空收件箱不应触发模型请求");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn automatic_request_id_new_submission_returns_202_and_runs() {
     LocalSet::new()
         .run_until(async {

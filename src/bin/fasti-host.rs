@@ -11,7 +11,8 @@
 //!   锁文件可保留，`Ledger` 释放或进程退出 / 被 kill 后锁由 OS 释放。
 //! - `FASTI_TASKS_DB`：可选 SQLite 任务库路径；设置后 Host 唤醒经持久
 //!   `fasthi.agent-drain` task 驱动同一个 Agent。未设置时保留直接排空的旧路径。
-//!   当前只在 Host 唤醒时排空，尚无独立定时扫描、HTTP task 管理或跨进程 abort watch。
+//!   已由 Host 唤醒与最早 Sleep 到期定时器驱动，尚无跨进程定时选举 / 全局扫描、
+//!   HTTP task 管理或跨进程 abort watch。
 //! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，启用请求前
 //!   投影估算阈值压缩，并按响应 usage 识别静默超长 / 零输出 length 截断、触发一次压缩重试。
 //!   自定义兼容端点的模型 id 不足以可靠推断窗口，因此未设置时关闭这些窗口相关判定。
@@ -250,7 +251,7 @@ async fn run() -> Result<(), String> {
     }
     if config.tasks_db.is_some() {
         eprintln!(
-            "fasti-host 已启用 SQLite agent-drain task；当前由宿主唤醒驱动，尚无独立定时扫描"
+            "fasti-host 已启用 SQLite agent-drain task；由输入唤醒与 Sleep 到期定时器驱动，尚无跨进程定时选举"
         );
     }
 
