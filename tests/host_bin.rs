@@ -325,6 +325,73 @@ fn second_host_using_same_journal_exits_and_lock_releases_after_stop() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn second_host_using_same_task_db_exits_and_lock_releases_after_stop() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fasti_host_task_db_lock_{}_{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let first_journal = dir.join("first.jsonl");
+    let third_journal = dir.join("third.jsonl");
+    let db = dir.join("tasks.sqlite3");
+    let model_port = free_port();
+    let task_env = [("FASTI_TASKS_DB", db.to_str().expect("临时路径应为 UTF-8"))];
+
+    let (mut first, _) =
+        HostProcess::start_with(host_command(), &first_journal, model_port, &task_env);
+
+    let mut second = host_command()
+        .env_clear()
+        .env("FASTI_API_KEY", "offline-not-a-real-key")
+        .env("FASTI_MODEL", "offline-test-model")
+        .env(
+            "FASTI_BASE_URL",
+            format!("http://127.0.0.1:{model_port}/v1"),
+        )
+        .env("FASTI_ADDR", "127.0.0.1:0")
+        .env("FASTI_TASKS_DB", &db)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动第二个 fasti-host");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if second.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if !exited {
+        let _ = second.kill();
+        let output = second.wait_with_output().unwrap();
+        panic!("第二个宿主没有因同一任务库锁退出：{}", stderr(&output));
+    }
+
+    let output = second.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let text = stderr(&output);
+    assert!(text.contains("任务库") && text.contains("锁"), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+
+    first.stop();
+    drop(first);
+
+    let (mut third, _) =
+        HostProcess::start_with(host_command(), &third_journal, model_port, &task_env);
+    third.stop();
+    drop(third);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[derive(Default)]
 struct FirstRequestGate {
     state: Mutex<(bool, bool)>,

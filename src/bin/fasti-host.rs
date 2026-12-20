@@ -39,7 +39,10 @@
 //! 自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
 //! 不声称已完成真机模型联调。
 
+use std::fs::{File, OpenOptions};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fs2::FileExt;
 
 use fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS;
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
@@ -110,6 +113,36 @@ fn optional_nonempty(name: &str) -> Result<Option<String>, String> {
             Err(format!("环境变量 {name} 不是合法 Unicode 文本"))
         }
     }
+}
+
+fn acquire_task_db_lock(path: &str) -> Result<File, String> {
+    let db_path = std::path::Path::new(path);
+    // 先确保目标存在，才能 canonicalize 后覆盖同一 DB 的相对路径变体；不读写数据库内容。
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(db_path)
+        .map_err(|error| format!("打开 SQLite 任务库失败：{error}"))?;
+    let canonical = std::fs::canonicalize(db_path)
+        .map_err(|error| format!("解析 SQLite 任务库路径失败：{error}"))?;
+    let mut lock_path = canonical.into_os_string();
+    lock_path.push(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|error| format!("打开任务库锁文件失败：{error}"))?;
+    if let Err(error) = file.try_lock_exclusive() {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Err("SQLite 任务库已被其他 fasti-host 独占锁定".to_string());
+        }
+        return Err(format!("锁定 SQLite 任务库失败：{error}"));
+    }
+    Ok(file)
 }
 
 fn positive_u64_env(name: &str) -> Result<Option<u64>, String> {
@@ -220,6 +253,11 @@ async fn run() -> Result<(), String> {
 
     // 先完成收件箱投影等启动校验，再占用端口或宣称已监听；损坏账本不应让
     // 运维先看到“已监听”后又立即退出。这里仍不执行会追加恢复事件的 Agent 冷恢复。
+    // 必须在 SqliteStore::open 的 Running→Pending 恢复之前取得；guard 随 run 一直持有。
+    let _tasks_db_lock = match config.tasks_db.as_deref() {
+        Some(path) => Some(acquire_task_db_lock(path)?),
+        None => None,
+    };
     let host = if let Some(path) = config.tasks_db.as_deref() {
         let store = SqliteStore::open(path).map_err(|e| format!("打开 SQLite 任务库失败：{e}"))?;
         Host::with_task_store(agent, store)
