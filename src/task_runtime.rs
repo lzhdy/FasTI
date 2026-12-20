@@ -219,12 +219,40 @@ impl TaskAbortHandle {
     }
 }
 
+/// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务后刷新，
+/// 不代表能自动看到其他进程或外部 SQLite 连接随后提交的修改。
+#[derive(Clone, Default)]
+pub struct TaskQueryHandle {
+    records: Arc<Mutex<HashMap<String, TaskRecord>>>,
+}
+
+impl TaskQueryHandle {
+    pub fn get(&self, id: &str) -> Option<TaskRecord> {
+        self.records
+            .lock()
+            .expect("任务查询快照锁中毒")
+            .get(id)
+            .cloned()
+    }
+
+    fn replace(&self, table: &TaskTable) {
+        let mut records = self.records.lock().expect("任务查询快照锁中毒");
+        records.clear();
+        records.extend(
+            table
+                .records()
+                .map(|record| (record.id.clone(), record.clone())),
+        );
+    }
+}
+
 /// 单写者共享的任务表与存储。只在同步事务期间临时借用内部 `RefCell`，因此执行器
 /// await 模型 / 工具时，同一线程仍可通过 clone 句柄提交 checkpoint / abort 等命令；
 /// 其他线程只可通过 [`TaskAbortHandle`] 投递 id，不能直接访问 `Rc<RefCell<_>>`。
 pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     tasks: Rc<RefCell<T>>,
     store: Rc<RefCell<S>>,
+    query: TaskQueryHandle,
     cancellation: TaskInvocationCancellation,
     abort_requests: TaskAbortHandle,
 }
@@ -234,6 +262,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
         Self {
             tasks: self.tasks.clone(),
             store: self.store.clone(),
+            query: self.query.clone(),
             cancellation: self.cancellation.clone(),
             abort_requests: self.abort_requests.clone(),
         }
@@ -256,12 +285,21 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 复用外部取消表；供旧调用方把命令句柄与 drain 指向同一运行时。
     /// `T` 可以是 TaskTable 或 `&mut TaskTable`，后者用于保留旧函数的所有权签名。
     pub fn with_cancellation(tasks: T, store: S, cancellation: TaskInvocationCancellation) -> Self {
+        let tasks = Rc::new(RefCell::new(tasks));
+        let query = TaskQueryHandle::default();
+        query.replace(table_mut(&mut *tasks.borrow_mut()));
         Self {
-            tasks: Rc::new(RefCell::new(tasks)),
+            tasks,
             store: Rc::new(RefCell::new(store)),
+            query,
             cancellation,
             abort_requests: TaskAbortHandle::default(),
         }
+    }
+
+    /// 取得可跨线程读取本运行时已发布任务快照的句柄。
+    pub fn query_handle(&self) -> TaskQueryHandle {
+        self.query.clone()
     }
 
     /// 注册 kind/version；这是内存配置，不写持久任务事务。
@@ -278,7 +316,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     pub fn transact<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
         let mut store = borrow_runtime(&self.store)?;
-        table_mut(&mut *tasks).transact(&mut *store, work)
+        let result = table_mut(&mut *tasks).transact(&mut *store, work);
+        if result.is_ok() {
+            self.query.replace(table_mut(&mut *tasks));
+        }
+        result
     }
 
     /// 读取一条任务记录；若当前正处于同步事务，返回后端忙错误而不是 panic。
@@ -334,13 +376,18 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let id = task.id.clone();
             let task_cell = self.tasks.clone();
             let store_cell = self.store.clone();
+            let query = self.query.clone();
             let checkpoint_id = id.clone();
             let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
                 let mut tasks = borrow_runtime(&task_cell)?;
                 let mut store = borrow_runtime(&store_cell)?;
-                table_mut(&mut *tasks).transact(&mut *store, |table| {
+                let result = table_mut(&mut *tasks).transact(&mut *store, |table| {
                     table.commit_checkpoint(&checkpoint_id, checkpoint)
-                })
+                });
+                if result.is_ok() {
+                    query.replace(table_mut(&mut *tasks));
+                }
+                result
             }));
             let mut abort_error = None;
             let execution = {
@@ -386,6 +433,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 execution,
                 &mut report,
             )?;
+            self.query.replace(table_mut(&mut *tasks));
         }
         Ok(report)
     }

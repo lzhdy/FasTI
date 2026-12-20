@@ -479,6 +479,107 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
 }
 
 #[tokio::test]
+async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{Clock, SystemClock};
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let until = SystemClock.now_ms() + 60_000;
+            tasks
+                .transact(|table| {
+                    table.add_pending_kind(
+                        "host-query-sleep",
+                        fasthi_loop::AGENT_DRAIN_KIND,
+                        None,
+                        true,
+                    );
+                    assert!(table.mark_sleeping("host-query-sleep", Some(until)));
+                    table.add_pending_kind(
+                        "host-query-done",
+                        fasthi_loop::AGENT_DRAIN_KIND,
+                        None,
+                        true,
+                    );
+                    assert!(table.complete(
+                        "host-query-done",
+                        fasthi_loop::scheduler::TaskOutcome::Completed {
+                            result: serde_json::json!({"ok": true}),
+                        },
+                    ));
+                })
+                .unwrap();
+
+            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = get_json(port, "/v1/tasks/host-query-sleep").await;
+            assert_eq!(status, 200, "body={body}");
+            let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(record["id"], "host-query-sleep");
+            assert_eq!(record["kind"], fasthi_loop::AGENT_DRAIN_KIND);
+            assert_eq!(record["status"], "sleeping");
+            assert_eq!(record["until"], until);
+            assert_eq!(record["abort_requested"], false);
+
+            let (status, body) = get_json(port, "/v1/tasks/host-query-done").await;
+            assert_eq!(status, 200, "body={body}");
+            let done: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(done["status"], "terminal");
+            assert_eq!(done["outcome"]["completed"]["result"]["ok"], true);
+
+            let (status, body) = get_json(port, "/v1/tasks/missing-task").await;
+            assert_eq!(status, 404, "body={body}");
+            assert_eq!(body, r#"{"error":"task_not_found"}"#);
+
+            let mut startup_agent = None;
+            for _ in 0..100 {
+                let (status, body) = get_json(port, "/v1/tasks/host-agent-drain-0").await;
+                if status == 200 {
+                    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    if value["status"] == "terminal" {
+                        startup_agent = Some(value);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let startup_agent = startup_agent.expect("查询快照应刷新启动 task 的最终回执");
+            assert!(startup_agent["outcome"].is_object());
+
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/tasks/host-query-sleep HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (head_lines, head_body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(head_lines.starts_with("HTTP/1.1 200"), "{head_lines}");
+            assert!(head_body.is_empty(), "HEAD 不应返回任务 JSON：{head_body}");
+
+            let disabled_agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let disabled_host = Host::new(disabled_agent).unwrap();
+            let disabled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let disabled_port = disabled_listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(disabled_host.serve(disabled_listener));
+            let (status, body) = get_json(disabled_port, "/v1/tasks/host-query-sleep").await;
+            assert_eq!(status, 503, "body={body}");
+            assert_eq!(body, r#"{"error":"tasks_disabled"}"#);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_host_timer_wakes_due_sleep_without_http_submission() {
     LocalSet::new()
         .run_until(async {

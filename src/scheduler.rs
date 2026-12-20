@@ -473,6 +473,11 @@ impl TaskTable {
         self.tasks.get(id)
     }
 
+    /// 当前已加载的全部任务；调用方不得据此绕过事务直接修改。
+    pub fn records(&self) -> impl Iterator<Item = &TaskRecord> {
+        self.tasks.values()
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut TaskRecord> {
         self.tasks.get_mut(id)
     }

@@ -26,7 +26,8 @@
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
-//! `Last-Event-ID` 作为排他账本游标）、`POST /v1/withdraw`（撤回排队）、
+//! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
+//! 最近已发布记录快照；未启用时 503）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
@@ -82,7 +83,7 @@ use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::scheduler::{Clock, SystemClock, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
-use crate::task_runtime::SharedTaskRuntime;
+use crate::task_runtime::{SharedTaskRuntime, TaskQueryHandle};
 use crate::types::{CancelSource, ImagePart};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -538,6 +539,7 @@ pub struct HostHandle {
     /// 与账本共享的故障位；追加失败后立即拒绝新的持久写入意图，不影响已发布读模型。
     storage_failed: Arc<AtomicBool>,
     state: StateTable,
+    task_query: Option<TaskQueryHandle>,
     replays: ReplayTable,
     global_events: SharedEvents,
     entries: EntryTable,
@@ -887,6 +889,7 @@ impl Host {
             submit_send_barriers: None,
             storage_failed,
             state: state.clone(),
+            task_query: tasks.as_ref().map(|tasks| tasks.query_handle()),
             replays: replays.clone(),
             global_events,
             entries,
@@ -4946,6 +4949,85 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             .await;
         }
         return get_submission(&mut sock, &handle, &rid, head_request).await;
+    }
+
+    if let Some(rest) = path.strip_prefix("/v1/tasks/") {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        if rest.is_empty() || rest.contains('/') {
+            return respond_json(
+                head_request,
+                &mut sock,
+                404,
+                "Not Found",
+                &error_json("未知任务子资源"),
+            )
+            .await;
+        }
+        let task_id = match decode_path_segment(rest) {
+            Ok(task_id) => task_id,
+            Err(()) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("task_id 路径编码无效"),
+                )
+                .await;
+            }
+        };
+        if let Err(message) = reject_unknown_query(raw_query, &[]) {
+            return respond_json(
+                head_request,
+                &mut sock,
+                400,
+                "Bad Request",
+                &error_json(&message),
+            )
+            .await;
+        }
+        let Some(query) = handle.task_query.as_ref() else {
+            return respond_json(
+                head_request,
+                &mut sock,
+                503,
+                "Service Unavailable",
+                &error_json("tasks_disabled"),
+            )
+            .await;
+        };
+        let Some(record) = query.get(&task_id) else {
+            return respond_json(
+                head_request,
+                &mut sock,
+                404,
+                "Not Found",
+                &error_json("task_not_found"),
+            )
+            .await;
+        };
+        let body = match serde_json::to_string(&record) {
+            Ok(body) => body,
+            Err(_) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    500,
+                    "Internal Server Error",
+                    &error_json("task_snapshot_serialize_failed"),
+                )
+                .await;
+            }
+        };
+        return respond_json(head_request, &mut sock, 200, "OK", &body).await;
     }
 
     if path == "/v1/withdraw" {
