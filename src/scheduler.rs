@@ -103,6 +103,18 @@ pub enum TaskEndReason {
     RestartLimit,
 }
 
+/// 等待依赖的满足方式。对齐 pi `state.policy` 的就绪判定：`All` 对应 `allSettled` /
+/// `failFast` 的“所有依赖都离开 live 表后才唤醒”，`Any` 对应任一依赖结束即唤醒。
+/// 本切片只实现依赖存活性，不实现 `failFast` 的失败结果传播与提前终结。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitMode {
+    /// 所有列出的依赖都不再处于非终态时才可运行。
+    #[default]
+    All,
+    /// 任一依赖不再处于非终态即可运行；全部仍存活时才阻塞。
+    Any,
+}
+
 /// 内存调度任务记录。只保留当前被表与到期索引使用的字段；checkpoint（phase/attempt）、
 /// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
@@ -119,6 +131,10 @@ pub struct TaskRecord {
     pub restarts: u32,
     /// 终结原因；非终态为 `None`。
     pub end_reason: Option<TaskEndReason>,
+    /// [`TaskStatus::Waiting`] 时等待的依赖任务 id；离开等待态后清空。
+    pub waiting_on: Vec<String>,
+    /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
+    pub wait_mode: WaitMode,
 }
 
 impl TaskRecord {
@@ -135,6 +151,8 @@ impl TaskRecord {
             until: None,
             restarts: 0,
             end_reason: None,
+            waiting_on: Vec::new(),
+            wait_mode: WaitMode::All,
         }
     }
 }
@@ -203,17 +221,19 @@ impl TaskTable {
         };
         record.status = TaskStatus::Sleeping;
         record.until = until;
+        record.waiting_on.clear();
         self.sleeping.insert(id.to_string());
         true
     }
 
-    /// 把任务移出睡眠索引并置为给定非睡眠状态；`until` 一并清空。返回是否存在该任务。
+    /// 把任务移出睡眠索引并置为给定状态；`until` 与等待依赖一并清空。返回是否存在该任务。
     fn leave_sleeping(&mut self, id: &str, status: TaskStatus) -> bool {
         let Some(record) = self.tasks.get_mut(id) else {
             return false;
         };
         record.status = status;
         record.until = None;
+        record.waiting_on.clear();
         self.sleeping.remove(id);
         true
     }
@@ -222,8 +242,23 @@ impl TaskTable {
         self.leave_sleeping(id, TaskStatus::Running)
     }
 
-    pub fn mark_waiting(&mut self, id: &str) -> bool {
-        self.leave_sleeping(id, TaskStatus::Waiting)
+    /// 标记为 Waiting 并登记依赖；未知 id 返回 `false`。依赖是否结束由
+    /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
+    /// 终结时手动唤醒。
+    pub fn mark_waiting<I, S>(&mut self, id: &str, on: I, mode: WaitMode) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        record.status = TaskStatus::Waiting;
+        record.until = None;
+        record.waiting_on = on.into_iter().map(Into::into).collect();
+        record.wait_mode = mode;
+        self.sleeping.remove(id);
+        true
     }
 
     pub fn mark_terminal(&mut self, id: &str) -> bool {
@@ -245,6 +280,7 @@ impl TaskTable {
         record.restarts = record.restarts.saturating_add(1);
         record.status = TaskStatus::Pending;
         record.until = None;
+        record.waiting_on.clear();
         self.sleeping.remove(id);
         true
     }
@@ -260,18 +296,47 @@ impl TaskTable {
             .collect()
     }
 
-    /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期的可跑；
-    /// `Running`/`Waiting`/`Terminal` 与仍在睡眠的任务不计入。对齐 pi `#runsNow(now)`
-    /// 的候选口径（依赖图阻塞、abort 阻塞、注册表阻塞留待后续相位）。
+    /// 依赖是否仍存活：表内非 Terminal 为存活；Terminal 与当前表中不存在的 id 都视为已结束。
+    /// 对齐 pi `#live.has(id)`：依赖终结后离开 live 集合。当前表保留 Terminal 记录，未知 id
+    /// 按“已不在 live”处理；接入持久化 / 未加载任务链后，需另行区分“从未存在”和“未加载”。
+    fn dependency_is_live(&self, id: &str) -> bool {
+        self.tasks
+            .get(id)
+            .is_some_and(|record| record.status != TaskStatus::Terminal)
+    }
+
+    /// Waiting 记录是否仍被依赖阻塞。对齐 pi `#waitingOn(record, true)`：All 任一依赖仍
+    /// live 即等待；Any 只要有一个依赖已结束就不再等待；空依赖列表不阻塞。
+    fn waiting_blocked(&self, record: &TaskRecord) -> bool {
+        if record.waiting_on.is_empty() {
+            return false;
+        }
+        let live = record
+            .waiting_on
+            .iter()
+            .filter(|id| self.dependency_is_live(id))
+            .count();
+        match record.wait_mode {
+            WaitMode::All => live > 0,
+            WaitMode::Any => live == record.waiting_on.len(),
+        }
+    }
+
+    /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期的可跑，
+    /// `Waiting` 中依赖已满足的可跑；`Running`/`Terminal`、依赖未满足的 Waiting 与仍在
+    /// 睡眠的任务不计入。对齐 pi `#runsNow(now)` 与 `#planReservation` 的 `#waitingOn`
+    /// 过滤（`scheduler.ts:593-615,2128-2135`）。abort 级联与注册表 / 定义缺失阻塞留待
+    /// 后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
-            .filter(|r| match r.status {
+            .filter(|record| match record.status {
                 TaskStatus::Pending => true,
-                TaskStatus::Sleeping => sleep_due(now_ms, r.until),
+                TaskStatus::Sleeping => sleep_due(now_ms, record.until),
+                TaskStatus::Waiting => !self.waiting_blocked(record),
                 _ => false,
             })
-            .map(|r| r.id.as_str())
+            .map(|record| record.id.as_str())
             .collect()
     }
 
@@ -325,6 +390,7 @@ impl TaskTable {
         record.status = TaskStatus::Terminal;
         record.end_reason = Some(TaskEndReason::RestartLimit);
         record.until = None;
+        record.waiting_on.clear();
         self.sleeping.remove(id);
         true
     }
@@ -473,7 +539,7 @@ mod tests {
         assert_eq!(table.due_sleeping(2_000), vec!["b"]);
         // 未知 id 的各状态转移返回 false。
         assert!(!table.mark_running("ghost"));
-        assert!(!table.mark_waiting("ghost"));
+        assert!(!table.mark_waiting("ghost", ["dep"], WaitMode::All));
         assert!(!table.mark_terminal("ghost"));
         // b 终结后也退出索引。
         assert!(table.mark_terminal("b"));
@@ -488,7 +554,7 @@ mod tests {
             table.add_pending(id);
         }
         table.mark_running("r");
-        table.mark_waiting("w");
+        table.mark_waiting("w", ["r"], WaitMode::All);
         table.mark_terminal("t");
         table.mark_sleeping("sd", Some(5_000));
         table.mark_sleeping("sn", Some(10_000));
@@ -749,5 +815,59 @@ mod tests {
             table.get("hit").unwrap().end_reason,
             Some(TaskEndReason::RestartLimit)
         );
+    }
+
+    #[test]
+    fn all_wait_releases_only_after_every_dependency_is_terminal() {
+        let mut table = TaskTable::new();
+        for id in ["a", "b", "join"] {
+            table.add_pending(id);
+        }
+        table.mark_running("a");
+        table.mark_running("b");
+        assert!(table.mark_waiting("join", ["a", "b"], WaitMode::All));
+
+        // 两个依赖仍 Running：join 不可运行。
+        assert!(table.runnable_now(0).is_empty());
+        table.mark_terminal("a");
+        assert!(table.runnable_now(0).is_empty());
+        table.mark_terminal("b");
+
+        // 全部依赖离开 live 后自动成为候选，无需手工改 join 状态。
+        assert_eq!(table.runnable_now(0), vec!["join"]);
+        let taken = table.reserve_next(0).expect("join 应可认领");
+        assert_eq!(taken.id, "join");
+        assert_eq!(taken.status, TaskStatus::Running);
+        assert!(taken.waiting_on.is_empty());
+    }
+
+    #[test]
+    fn any_wait_releases_when_one_dependency_ends() {
+        let mut table = TaskTable::new();
+        for id in ["a", "b", "join"] {
+            table.add_pending(id);
+        }
+        table.mark_running("a");
+        table.mark_running("b");
+        assert!(table.mark_waiting("join", ["a", "b"], WaitMode::Any));
+        assert!(table.runnable_now(0).is_empty());
+
+        // 任一依赖终结即满足 Any，即使另一个仍 Running。
+        table.mark_terminal("a");
+        assert_eq!(table.runnable_now(0), vec!["join"]);
+        assert_eq!(table.get("b").unwrap().status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn empty_or_unknown_dependencies_do_not_block_waiter() {
+        let mut table = TaskTable::new();
+        table.add_pending("empty");
+        table.add_pending("unknown");
+        table.mark_waiting("empty", Vec::<String>::new(), WaitMode::All);
+        table.mark_waiting("unknown", ["never-added"], WaitMode::All);
+
+        let mut runnable = table.runnable_now(0);
+        runnable.sort_unstable();
+        assert_eq!(runnable, vec!["empty", "unknown"]);
     }
 }

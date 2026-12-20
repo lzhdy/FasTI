@@ -44,7 +44,7 @@ pub use recovery::{
 };
 pub use scheduler::{
     restart_limit_reached, sleep_due, Clock, FakeClock, SystemClock, TaskEndReason, TaskRecord,
-    TaskStatus, TaskTable, WakeDecision, DEFAULT_RESTART_LIMIT,
+    TaskStatus, TaskTable, WaitMode, WakeDecision, DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
 pub use tools::{ReadFile, RootedReadFile};
