@@ -286,6 +286,10 @@ pub struct WakeDecision {
 pub struct TaskTable {
     tasks: HashMap<String, TaskRecord>,
     sleeping: HashSet<String>,
+    /// 仅作为缺失 owner 链导入的外部 Running 节点。它们没有本地 invocation，不能被当成
+    /// 本地活跃快照整体覆盖；但远端转为 Waiting 且依赖已加载时，允许在 `import_new` 中
+    /// 做一次图状态窄升级。该集合只存在于本次进程，不写入任务记录。
+    graph_only_running: HashSet<String>,
     /// 当前注册表中各 kind 的定义版本；只保存调度 fit 所需元数据，不是可执行任务表。
     task_versions: HashMap<String, u32>,
     restart_limit: u32,
@@ -300,6 +304,7 @@ impl TaskTable {
         Self {
             tasks: HashMap::new(),
             sleeping: HashSet::new(),
+            graph_only_running: HashSet::new(),
             task_versions: HashMap::new(),
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
@@ -324,30 +329,38 @@ impl TaskTable {
         Ok(table)
     }
 
-    /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。第一趟只接受 Pending /
-    /// Sleeping；随后迭代接受全部直接 `waiting_on` id 均已在本地表中的 Waiting，直到没有
-    /// 新增，因此不依赖 Waiting 链的记录顺序，也不会把“尚未加载的依赖”误当成已结束。
-    /// 不覆盖同 id 的本地状态，也不导入可能属于其他活动宿主的 Running，或 owner /
-    /// 传递依赖语义尚未合并的 Completing。返回实际导入数；这不是多写者冲突解决。
+    /// 导入其他写入者已经持久化、但本进程尚未见过的新任务。第一趟接受 Pending /
+    /// Sleeping；随后迭代接受全部直接 `waiting_on` id 均已在本地表中的 Waiting。每个候选
+    /// 都会先沿不可变 `owner` 链加载尚缺的祖先，因此不会单独执行或对账一个缺少父边的
+    /// 子任务；只加载这些祖先，不整体导入无关 Running / Completing。缺少 owner 或遇到
+    /// 异常 owner 环的候选暂时不可见。仅作为 owner 链导入的外部 Running 节点，在远端
+    /// 已变成 Waiting 且依赖齐全时允许一次窄升级；本地真实 Running 不被此路径覆盖。
+    /// 返回实际导入或图状态升级数；这不是多写者冲突解决。
     pub fn import_new(&mut self, records: impl IntoIterator<Item = TaskRecord>) -> usize {
         let records: Vec<_> = records.into_iter().collect();
+        let by_id: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
         let mut imported = 0;
+        let mut visiting = HashSet::new();
         for record in &records {
             if self.tasks.contains_key(&record.id)
                 || !matches!(record.status, TaskStatus::Pending | TaskStatus::Sleeping)
             {
                 continue;
             }
-            if record.status == TaskStatus::Sleeping {
-                self.sleeping.insert(record.id.clone());
-            }
-            self.tasks.insert(record.id.clone(), record.clone());
-            imported += 1;
+            self.import_with_owner_chain(&record.id, &by_id, &mut visiting, &mut imported);
         }
         loop {
             let mut progress = false;
             for record in &records {
-                if self.tasks.contains_key(&record.id)
+                let graph_only_upgrade = self.graph_only_running.contains(&record.id)
+                    && self
+                        .tasks
+                        .get(&record.id)
+                        .is_some_and(|local| local.status == TaskStatus::Running);
+                if (self.tasks.contains_key(&record.id) && !graph_only_upgrade)
                     || record.status != TaskStatus::Waiting
                     || !record
                         .waiting_on
@@ -356,15 +369,78 @@ impl TaskTable {
                 {
                     continue;
                 }
-                self.tasks.insert(record.id.clone(), record.clone());
-                imported += 1;
-                progress = true;
+                if graph_only_upgrade {
+                    self.import_record((*record).clone());
+                    imported += 1;
+                    progress = true;
+                } else if self.import_with_owner_chain(
+                    &record.id,
+                    &by_id,
+                    &mut visiting,
+                    &mut imported,
+                ) {
+                    progress = true;
+                }
             }
             if !progress {
                 break;
             }
         }
         imported
+    }
+
+    /// 递归安装一个候选及其缺失 owner。Waiting 祖先也必须已满足“直接依赖均已加载”的
+    /// 同一安全条件，避免未知依赖被 `dependency_is_live` 当成已结束。成功返回 true；
+    /// 祖先已在本地时也返回 true，但不增加 `imported` 计数。
+    fn import_with_owner_chain(
+        &mut self,
+        id: &str,
+        records: &HashMap<String, &TaskRecord>,
+        visiting: &mut HashSet<String>,
+        imported: &mut usize,
+    ) -> bool {
+        if self.tasks.contains_key(id) {
+            return true;
+        }
+        if !visiting.insert(id.to_string()) {
+            return false;
+        }
+        let Some(record) = records.get(id) else {
+            visiting.remove(id);
+            return false;
+        };
+        if record.status == TaskStatus::Waiting
+            && !record
+                .waiting_on
+                .iter()
+                .all(|dependency| self.tasks.contains_key(dependency))
+        {
+            visiting.remove(id);
+            return false;
+        }
+        let owner_ready = record
+            .owner
+            .as_ref()
+            .is_none_or(|owner| self.import_with_owner_chain(owner, records, visiting, imported));
+        if !owner_ready {
+            visiting.remove(id);
+            return false;
+        }
+        let record = (*record).clone();
+        if record.status == TaskStatus::Sleeping {
+            self.sleeping.insert(record.id.clone());
+        }
+        self.tasks.insert(record.id.clone(), record);
+        if self
+            .tasks
+            .get(id)
+            .is_some_and(|record| record.status == TaskStatus::Running)
+        {
+            self.graph_only_running.insert(id.to_string());
+        }
+        *imported += 1;
+        visiting.remove(id);
+        true
     }
 
     /// 用外部已经提交的同 id 记录替换本地已知任务，只重建该 id 的 Sleeping 索引。
@@ -381,6 +457,9 @@ impl TaskTable {
     /// 将已从持久存储窄读取的指定记录放入内存表，并同步睡眠索引。
     /// 调用方必须只用于明确的发现 / 创建冲突目标，而不是全量覆盖活跃快照。
     pub fn import_record(&mut self, record: TaskRecord) {
+        if record.status != TaskStatus::Running {
+            self.graph_only_running.remove(&record.id);
+        }
         self.sleeping.remove(&record.id);
         if record.status == TaskStatus::Sleeping {
             self.sleeping.insert(record.id.clone());
@@ -2325,6 +2404,45 @@ mod tests {
         let mut ready = table.runnable_now(100);
         ready.sort();
         assert_eq!(ready, vec!["new-pending", "new-sleep"]);
+    }
+
+    #[test]
+    fn import_new_loads_owner_chain_but_not_unrelated_running_tasks() {
+        let mut table = test_table();
+        let owned = |id: &str, owner: Option<&str>| {
+            let mut record = TaskRecord::pending_with_kind(id, "task");
+            record.owner = owner.map(str::to_string);
+            record
+        };
+        let mut root = owned("root", None);
+        root.status = TaskStatus::Running;
+        let mid = owned("mid", Some("root"));
+        let child = owned("child", Some("mid"));
+        let mut unrelated = owned("unrelated-running", None);
+        unrelated.status = TaskStatus::Running;
+        let missing = owned("missing-owner-child", Some("not-present"));
+
+        let imported = table.import_new([child, mid, root, unrelated, missing]);
+
+        assert_eq!(imported, 3);
+        assert_eq!(table.get("root").unwrap().status, TaskStatus::Running);
+        assert_eq!(table.get("mid").unwrap().owner.as_deref(), Some("root"));
+        assert_eq!(table.get("child").unwrap().owner.as_deref(), Some("mid"));
+        assert!(table.get("unrelated-running").is_none());
+        assert!(table.get("missing-owner-child").is_none());
+
+        assert!(table.request_abort("root"));
+        assert!(table.get("mid").unwrap().abort_requested);
+        assert!(table.get("child").unwrap().abort_requested);
+
+        let mut late_root = owned("late-root", None);
+        late_root.status = TaskStatus::Running;
+        let late_child = owned("late-child", Some("late-root"));
+        assert_eq!(table.import_new([late_child, late_root]), 2);
+        assert_eq!(
+            table.get("late-child").unwrap().owner.as_deref(),
+            Some("late-root")
+        );
     }
 
     #[test]

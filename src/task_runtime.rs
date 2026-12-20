@@ -577,9 +577,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     }
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping、直接依赖均已
-    /// 加载的 Waiting 与 Terminal，合并已知非终态任务新增的普通 abort，以及外部已经写入
-    /// 的 Terminal 结果。活跃任务的其他 checkpoint / outcome 不整体导入；Terminal 导入后
-    /// 执行本地图对账，失败待办会在后续发现轮次重试。
+    /// 加载的 Waiting 与 Terminal，并为候选递归补齐缺失 owner 祖先；仅作为 owner 图节点
+    /// 导入的外部 Running 可在远端 Waiting 且依赖齐全时窄升级。已知非终态任务新增的普通
+    /// abort、外部已经写入的 Terminal 结果也会合并；其他活跃 checkpoint / outcome 不整体
+    /// 导入。Terminal 导入后执行本地图对账，失败待办会在后续发现轮次重试。
     /// 返回导入、终态导入 / 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -4116,9 +4117,13 @@ mod tests {
             })
             .unwrap();
 
-        // w-new 仍是未导入的 Running；d-fail 与 p-peer 先被本地加载。
-        assert_eq!(tasks.discover_external().unwrap(), 2);
-        assert!(tasks.task("w-new").unwrap().is_none());
+        // w-new 作为 d-fail / p-peer 的缺失 owner 一并加载，但仅是图节点，不是本地
+        // invocation；它转为 Waiting 后仍须在后续发现中窄升级，才能参与 FailFast。
+        assert_eq!(tasks.discover_external().unwrap(), 3);
+        assert_eq!(
+            tasks.task("w-new").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
         assert_eq!(
             tasks.task("d-fail").unwrap().unwrap().status,
             TaskStatus::Pending
