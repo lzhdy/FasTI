@@ -266,6 +266,19 @@ impl TaskTable {
             next_wake: self.next_wake(now_ms),
         }
     }
+
+    /// 认领一个现在可运行的任务：候选取自 [`runnable_now`](Self::runnable_now)，认领后置为
+    /// [`TaskStatus::Running`] 并退出睡眠索引，返回该记录副本；无候选返回 `None`。对齐 pi
+    /// `#reserve()` 经 `reserved(record, woke)` 把就绪任务状态置为 `running`
+    ///（`scheduler.ts:2056,3382`）。裁剪：pi 一次认领一批 ready，并过滤已有 invocation、
+    /// completing、等待依赖、仍 asleep 与级联挂起；本仓尚无 invocation 表、依赖图与级联，
+    /// 只做单个认领，批量与这些过滤留待排空相位。候选顺序按集合迭代、不保证稳定。
+    pub fn reserve_next(&mut self, now_ms: u64) -> Option<TaskRecord> {
+        let id = self.runnable_now(now_ms).into_iter().next()?;
+        let id = id.to_string();
+        self.mark_running(&id);
+        self.tasks.get(&id).cloned()
+    }
 }
 
 #[cfg(test)]
@@ -475,5 +488,54 @@ mod tests {
         // 已到上限再累加不回绕。
         assert!(table.bump_restart("m"));
         assert_eq!(table.get("m").unwrap().restarts, u32::MAX);
+    }
+
+    #[test]
+    fn reserve_next_pending_marks_running_and_then_no_candidate() {
+        let mut table = TaskTable::new();
+        // 空表无候选。
+        assert!(table.reserve_next(1_000).is_none());
+
+        table.add_pending("p");
+        let taken = table.reserve_next(1_000).expect("应有候选");
+        assert_eq!(taken.id, "p");
+        assert_eq!(taken.status, TaskStatus::Running);
+        // 认领后状态落表，Running 不再进候选，再次认领为空。
+        assert_eq!(table.get("p").unwrap().status, TaskStatus::Running);
+        assert!(table.reserve_next(1_000).is_none());
+    }
+
+    #[test]
+    fn reserve_next_due_sleeping_leaves_index_undue_skips() {
+        let mut table = TaskTable::new();
+        table.add_pending("due");
+        table.add_pending("undue");
+        table.mark_sleeping("due", Some(5_000));
+        table.mark_sleeping("undue", Some(10_000));
+
+        // 5_000：只有 due 到期可认领。
+        let taken = table.reserve_next(5_000).expect("到期睡眠可认领");
+        assert_eq!(taken.id, "due");
+        assert_eq!(taken.status, TaskStatus::Running);
+        // 认领后退出睡眠索引。
+        assert!(table.due_sleeping(5_000).is_empty());
+        // 未到期睡眠仍不可认领。
+        assert!(table.reserve_next(5_000).is_none());
+        assert_eq!(table.get("undue").unwrap().status, TaskStatus::Sleeping);
+    }
+
+    #[test]
+    fn reserve_next_picks_one_of_multiple_candidates() {
+        let mut table = TaskTable::new();
+        for id in ["a", "b"] {
+            table.add_pending(id);
+        }
+        let first = table.reserve_next(0).expect("首个候选").id;
+        let second = table.reserve_next(0).expect("次个候选").id;
+        // 顺序不保证稳定，但两次认领应覆盖两个不同 id。
+        let mut seen = [first.as_str(), second.as_str()];
+        seen.sort_unstable();
+        assert_eq!(seen, ["a", "b"]);
+        assert!(table.reserve_next(0).is_none());
     }
 }
