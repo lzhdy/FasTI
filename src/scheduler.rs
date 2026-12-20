@@ -428,8 +428,9 @@ impl TaskTable {
     }
 
     /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
-    /// 相同 attempt 的 Running，然后才允许写入。可拒绝其他进程已恢复 / 重新认领后，
-    /// 旧 Host 用未同步的旧本地表覆盖新记录。它不是多写者互斥或租约。
+    /// 相同 attempt 的 Running，并对本次所有 changed 记录逐一比较旧快照，然后才允许
+    /// 写入。可拒绝其他进程已恢复 / 重新认领，或回执顺带 finalize 的 owner 已被外部
+    /// 推进后，旧 Host 用未同步的旧本地表覆盖新记录。它不是多写者互斥或租约。
     pub fn transact_for_attempt<R>(
         &mut self,
         store: &mut impl DurableStore,
@@ -437,7 +438,7 @@ impl TaskTable {
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, Some((id, attempt)), false, None, work)
+        self.transact_inner(store, Some((id, attempt)), true, None, work)
     }
 
     fn transact_inner<R>(

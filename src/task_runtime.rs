@@ -781,50 +781,73 @@ fn commit_execution<S: DurableStore>(
     execution: TaskExecution,
     report: &mut DrainReport,
 ) -> Result<(), StoreError> {
-    match execution {
-        TaskExecution::Complete(outcome) => {
-            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
-                table.complete_for_attempt(id, attempt, outcome)
-            })?;
-            if !accepted {
-                return Err(StoreError::Backend(format!(
-                    "任务 {id} 的完成回执无法被当前状态接受"
-                )));
+    for retry in 0..2 {
+        let result = (|| -> Result<(), StoreError> {
+            match execution.clone() {
+                TaskExecution::Complete(outcome) => {
+                    let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                        table.complete_for_attempt(id, attempt, outcome)
+                    })?;
+                    if !accepted {
+                        return Err(StoreError::Backend(format!(
+                            "任务 {id} 的完成回执无法被当前状态接受"
+                        )));
+                    }
+                    report.receipts += 1;
+                }
+                TaskExecution::Sleep {
+                    until_ms,
+                    checkpoint,
+                } => {
+                    let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                        table.commit_checkpoint_for_attempt(id, attempt, checkpoint)
+                            && table.mark_sleeping(id, Some(until_ms))
+                    })?;
+                    if !accepted {
+                        return Err(StoreError::Backend(format!(
+                            "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
+                        )));
+                    }
+                    report.sleeps += 1;
+                }
+                TaskExecution::Wait {
+                    on,
+                    mode,
+                    checkpoint,
+                } => {
+                    let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                        table.commit_wait_for_attempt(id, attempt, checkpoint, on, mode)
+                    })?;
+                    if !accepted {
+                        return Err(StoreError::Backend(format!(
+                            "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
+                        )));
+                    }
+                    report.waits += 1;
+                }
             }
-            report.receipts += 1;
-        }
-        TaskExecution::Sleep {
-            until_ms,
-            checkpoint,
-        } => {
-            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
-                table.commit_checkpoint_for_attempt(id, attempt, checkpoint)
-                    && table.mark_sleeping(id, Some(until_ms))
-            })?;
-            if !accepted {
-                return Err(StoreError::Backend(format!(
-                    "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
-                )));
+            Ok(())
+        })();
+        match result {
+            Err(error) if retry == 0 => {
+                let Some(conflict_id) = error.conflict_task_id() else {
+                    return Err(error);
+                };
+                let Ok(records) = store.task_records() else {
+                    return Err(error);
+                };
+                let Some(current) = records.into_iter().find(|record| record.id == conflict_id)
+                else {
+                    return Err(error);
+                };
+                if !tasks.replace_known(current) {
+                    return Err(error);
+                }
             }
-            report.sleeps += 1;
-        }
-        TaskExecution::Wait {
-            on,
-            mode,
-            checkpoint,
-        } => {
-            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
-                table.commit_wait_for_attempt(id, attempt, checkpoint, on, mode)
-            })?;
-            if !accepted {
-                return Err(StoreError::Backend(format!(
-                    "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
-                )));
-            }
-            report.waits += 1;
+            result => return result,
         }
     }
-    Ok(())
+    unreachable!("回执重试循环最多两次")
 }
 
 #[cfg(test)]
@@ -2261,6 +2284,89 @@ mod tests {
 
         drop(tasks);
         drop(external_store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_does_not_overwrite_external_owner_progress() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-receipt-owner-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+                table.add_pending_kind("child", "blocking", Some("root"), false);
+                assert!(table.mark_running("root"));
+                assert!(table.complete("root", root_outcome));
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let mut external_root = external_store
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "root")
+            .unwrap();
+        external_root.version = 2;
+        external_store
+            .commit(|tx| tx.put_task(external_root))
+            .unwrap();
+
+        struct CompleteChild {
+            calls: usize,
+        }
+
+        impl TaskExecutor for CompleteChild {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"child": true}),
+                })
+            }
+        }
+
+        let mut executor = CompleteChild { calls: 0 };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(executor.calls, 1);
+
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.version, 2);
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let records = verifier.task_records().unwrap();
+        let persisted_root = records.iter().find(|record| record.id == "root").unwrap();
+        assert_eq!(persisted_root.status, TaskStatus::Terminal);
+        assert_eq!(persisted_root.version, 2);
+        let persisted_child = records.iter().find(|record| record.id == "child").unwrap();
+        assert_eq!(persisted_child.status, TaskStatus::Terminal);
+
+        drop(tasks);
+        drop(external_store);
+        drop(verifier);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
