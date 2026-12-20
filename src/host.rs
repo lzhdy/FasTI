@@ -3179,6 +3179,40 @@ fn webp_dimensions_within_limits(bytes: &[u8]) -> bool {
     }
 }
 
+/// 扩展格式的 `VP8X` 容器头在一个 RIFF 文件里只能出现一次；遍历 chunk 序列，
+/// 第二次出现 `VP8X` 即拒绝。遍历遇到越界或非法长度时停止，按既有短前缀口径保守放行。
+fn webp_vp8x_unique(bytes: &[u8]) -> bool {
+    let mut offset = 12usize;
+    let mut vp8x_count = 0u32;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let Ok(size_bytes) = bytes[offset + 4..offset + 8].try_into() else {
+            return true;
+        };
+        let size = u32::from_le_bytes(size_bytes);
+        if fourcc == b"VP8X" {
+            vp8x_count += 1;
+            if vp8x_count > 1 {
+                return false;
+            }
+        }
+        let Some(payload_padded) = size.checked_add(size & 1) else {
+            return true;
+        };
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(payload_padded as usize))
+        else {
+            return true;
+        };
+        if next <= offset || next > bytes.len() {
+            return true;
+        }
+        offset = next;
+    }
+    true
+}
+
 fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
     let mut offset = 33;
     while offset + 8 <= bytes.len() {
@@ -3552,6 +3586,7 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
     } else if bytes.len() >= 12
         && &bytes[..4] == b"RIFF"
         && &bytes[8..12] == b"WEBP"
+        && webp_vp8x_unique(bytes)
         && webp_dimensions_within_limits(bytes)
     {
         Some("image/webp")
@@ -8786,6 +8821,16 @@ mod tests {
         let small_vp8x_b64 = base64::engine::general_purpose::STANDARD.encode(&small_vp8x_webp);
         assert!(normalize_http_images(&mut [ImagePart::new(
             small_vp8x_b64,
+            "image/webp"
+        )]));
+        let mut duplicate_vp8x_webp = small_vp8x_webp.clone();
+        duplicate_vp8x_webp.extend_from_slice(b"VP8X");
+        duplicate_vp8x_webp.extend_from_slice(&10u32.to_le_bytes());
+        duplicate_vp8x_webp.extend_from_slice(&[0u8; 10]);
+        let duplicate_vp8x_b64 =
+            base64::engine::general_purpose::STANDARD.encode(&duplicate_vp8x_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            duplicate_vp8x_b64,
             "image/webp"
         )]));
         let mut understated_vp8x_webp = small_vp8x_webp.clone();
