@@ -946,6 +946,46 @@ pub async fn drain_ready_with_cancellation<E: TaskExecutor>(
     runtime.drain_ready(executor, clock).await
 }
 
+fn prepare_wait_graph<S: DurableStore>(
+    tasks: &mut TaskTable,
+    store: &mut S,
+    on: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let mut pending = on.to_vec();
+    let mut visited = HashSet::new();
+    let mut read_ids = Vec::new();
+    let mut persisted = None;
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        read_ids.push(id.clone());
+        if tasks.get(&id).is_none() {
+            if persisted.is_none() {
+                // 只在图真正遇到未知 id 时读取一次持久快照；已知记录仍不被全量覆盖。
+                persisted = Some(
+                    store
+                        .task_records()?
+                        .into_iter()
+                        .map(|record| (record.id.clone(), record))
+                        .collect::<HashMap<_, _>>(),
+                );
+            }
+            if let Some(record) = persisted.as_ref().and_then(|records| records.get(&id)) {
+                tasks.import_record(record.clone());
+            }
+        }
+        let Some(record) = tasks.get(&id) else {
+            continue;
+        };
+        // 与 wait_cycle 一致：只有非 abort 的 Waiting 记录沿普通显式依赖边前进。
+        if record.status == TaskStatus::Waiting && !record.abort_requested {
+            pending.extend(record.waiting_on.iter().cloned());
+        }
+    }
+    Ok(read_ids)
+}
+
 fn commit_execution<S: DurableStore>(
     tasks: &mut TaskTable,
     store: &mut S,
@@ -958,18 +998,12 @@ fn commit_execution<S: DurableStore>(
         TaskExecution::Wait { on, .. } => Some(on.clone()),
         _ => None,
     };
+    let mut wait_read_ids = wait_on.clone().unwrap_or_default();
     for retry in 0..2 {
         if let Some(on) = &wait_on {
-            if on.iter().any(|dependency| tasks.get(dependency).is_none()) {
-                // pi #validateWait 会向 Storage 读取本地缺失的 on；持久仍缺失才拒绝。
-                // 这里只导入执行器刚命名且本地未知的 id，不用全量 replay 覆盖已知记录。
-                let records = store.task_records()?;
-                for record in records {
-                    if on.contains(&record.id) && tasks.get(&record.id).is_none() {
-                        tasks.import_record(record);
-                    }
-                }
-            }
+            // pi #validateWait / #waitCycle 会读取决策遍历到的依赖边。这里窄导入
+            // 传递 waiting_on，并把遍历到的 id（包括持久不存在）交给同一 CAS 读集。
+            wait_read_ids = prepare_wait_graph(tasks, store, on)?;
         }
         let result = (|| -> Result<(), StoreError> {
             match execution.clone() {
@@ -1002,8 +1036,12 @@ fn commit_execution<S: DurableStore>(
                     mode,
                     checkpoint,
                 } => {
-                    let accepted =
-                        tasks.transact_wait_for_attempt(store, id, attempt, &on, |table| {
+                    let accepted = tasks.transact_wait_for_attempt(
+                        store,
+                        id,
+                        attempt,
+                        &wait_read_ids,
+                        |table| {
                             table.commit_wait_for_attempt(
                                 id,
                                 attempt,
@@ -1011,7 +1049,8 @@ fn commit_execution<S: DurableStore>(
                                 on.iter().cloned(),
                                 mode,
                             )
-                        })?;
+                        },
+                    )?;
                     if !accepted {
                         return Err(StoreError::Backend(format!(
                             "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
@@ -1028,9 +1067,7 @@ fn commit_execution<S: DurableStore>(
                 };
                 let mut reload_ids = HashSet::new();
                 reload_ids.insert(conflict_id.to_string());
-                if let Some(on) = &wait_on {
-                    reload_ids.extend(on.iter().cloned());
-                }
+                reload_ids.extend(wait_read_ids.iter().cloned());
                 let mut visited = HashSet::new();
                 let mut next = Some(id.to_string());
                 while let Some(current_id) = next {
@@ -2348,6 +2385,200 @@ mod tests {
 
         drop(first);
         drop(second);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_imports_transitive_dependencies_and_rejects_cycle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-transitive-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("wait-kind", 1).unwrap();
+        first.create_pending("a", "wait-kind").unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second
+            .transact_checked(|table| {
+                table.add_pending_kind("b", "external-kind", None, true);
+                table.add_pending_kind("c", "external-kind", None, true);
+                assert!(table.mark_running("b"));
+                assert!(table.mark_running("c"));
+                assert!(table.commit_wait(
+                    "b",
+                    json!({"phase": "b-wait"}),
+                    vec!["c".to_string()],
+                    WaitMode::All,
+                ));
+                assert!(table.commit_wait(
+                    "c",
+                    json!({"phase": "c-wait"}),
+                    vec!["a".to_string()],
+                    WaitMode::All,
+                ));
+            })
+            .unwrap();
+
+        struct WaitFromA {
+            calls: usize,
+        }
+
+        impl TaskExecutor for WaitFromA {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                assert!(progress
+                    .checkpoint(json!({"phase": "old-checkpoint"}))
+                    .unwrap());
+                TaskExecution::Wait {
+                    on: vec!["b".to_string()],
+                    mode: WaitMode::All,
+                    checkpoint: json!({"phase": "new-wait"}),
+                }
+            }
+        }
+
+        let mut executor = WaitFromA { calls: 0 };
+        let error = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("传递等待边 C -> A 已存在，A -> B 必须成环并被拒绝");
+        assert!(error.to_string().contains("依赖图"), "{error}");
+        assert_eq!(executor.calls, 1, "回执重试不得重新调用执行器");
+        let a = first.task("a").unwrap().unwrap();
+        assert_eq!(a.status, TaskStatus::Running);
+        assert_eq!(a.checkpoint, Some(json!({"phase": "old-checkpoint"})));
+        assert!(a.waiting_on.is_empty());
+        assert_eq!(first.task("c").unwrap().unwrap().waiting_on, vec!["a"]);
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted_a = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "a")
+            .unwrap();
+        assert_eq!(persisted_a.status, TaskStatus::Running);
+        assert_eq!(
+            persisted_a.checkpoint,
+            Some(json!({"phase": "old-checkpoint"}))
+        );
+        assert!(persisted_a.waiting_on.is_empty());
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_cas_reloads_transitive_dependency_before_cycle_retry() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-transitive-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        {
+            let mut store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut table = TaskTable::open(&mut store).unwrap();
+            table
+                .transact(&mut store, |table| {
+                    table.add_pending_kind("a", "wait-kind", None, true);
+                    table.add_pending_kind("b", "external-kind", None, true);
+                    table.add_pending_kind("c", "external-kind", None, true);
+                    assert!(table.mark_running("b"));
+                    assert!(table.mark_running("c"));
+                    assert!(table.commit_wait(
+                        "b",
+                        json!({"phase": "b-wait"}),
+                        vec!["c".to_string()],
+                        WaitMode::All,
+                    ));
+                })
+                .unwrap();
+        }
+
+        let first_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let first_table = TaskTable::from_records(first_store.replay().tasks).unwrap();
+        let first = SharedTaskRuntime::new(first_table, first_store);
+        first.register_task("wait-kind", 1).unwrap();
+        let second_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let second_table = TaskTable::from_records(second_store.replay().tasks).unwrap();
+        let second = SharedTaskRuntime::new(second_table, second_store);
+
+        struct ChangeTransitiveEdgeThenWait {
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            calls: usize,
+        }
+
+        impl TaskExecutor for ChangeTransitiveEdgeThenWait {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                assert!(progress
+                    .checkpoint(json!({"phase": "old-checkpoint"}))
+                    .unwrap());
+                if self.calls == 1 {
+                    self.external
+                        .transact_checked(|table| {
+                            assert!(table.commit_wait(
+                                "c",
+                                json!({"phase": "c-wait"}),
+                                vec!["a".to_string()],
+                                WaitMode::All,
+                            ));
+                        })
+                        .unwrap();
+                }
+                TaskExecution::Wait {
+                    on: vec!["b".to_string()],
+                    mode: WaitMode::All,
+                    checkpoint: json!({"phase": "new-wait"}),
+                }
+            }
+        }
+
+        let mut executor = ChangeTransitiveEdgeThenWait {
+            external: second,
+            calls: 0,
+        };
+        let error = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("C 的新等待边必须触发 CAS，并在重载后识别 A -> B -> C -> A");
+        assert!(error.to_string().contains("依赖图"), "{error}");
+        assert_eq!(executor.calls, 1, "冲突重试不得再次执行执行器");
+        let a = first.task("a").unwrap().unwrap();
+        assert_eq!(a.status, TaskStatus::Running);
+        assert_eq!(a.checkpoint, Some(json!({"phase": "old-checkpoint"})));
+        assert!(a.waiting_on.is_empty());
+        assert_eq!(
+            first.task("c").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+
+        drop(first);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
