@@ -197,6 +197,11 @@ pub struct TaskRecord {
     /// abort 标记的非普通来源；`None` 表示用户 / 父级普通取消。对齐 pi
     /// `TaskRecordBase.abortReason`，当前仅建模 `restart`。普通 abort 请求会清除它。
     pub abort_reason: Option<AbortReason>,
+    /// 完整的可恢复阶段状态。pi 要求 Pending/Running/Waiting/Sleeping 都携带 checkpoint，
+    /// Completing/Terminal 不携带；本仓用 `Option` 兼容尚未接入初始 input/checkpoint 的
+    /// 内存任务与旧记录。通用 JSON 至少必须有字符串 `phase`，`attempt` 等字段由具体
+    /// 任务定义解释，调度器不虚构各 kind 的阶段结构。
+    pub checkpoint: Option<Value>,
     /// 所属父任务；`None` 表示会话根任务。创建后不变，对齐 pi `TaskRecordBase.owner`。
     /// 当前只建模任务间拥有关系，未建模 conversation / fork 边。
     pub owner: Option<String>,
@@ -224,6 +229,7 @@ impl TaskRecord {
             wait_mode: WaitMode::All,
             abort_requested: false,
             abort_reason: None,
+            checkpoint: None,
             owner: None,
             background: false,
         }
@@ -512,6 +518,34 @@ impl TaskTable {
         self.leave_sleeping(id, TaskStatus::Running)
     }
 
+    /// 执行中的任务提交一个新 checkpoint。只接受 Running 记录，且 checkpoint 必须是含
+    /// 字符串 `phase` 的 JSON object；`attempt` 等其余字段完全由 kind 自己解释。checkpoint
+    /// 会在 Pending / Running / Waiting / Sleeping 状态转移与 `bump_restart` 中保留，进入
+    /// Completing/Terminal 时由 [`complete`](Self::complete) 清空。
+    ///
+    /// 与上一 checkpoint 不同视为已取得持久进展，`restarts` 清零；重复提交相同值保留计数。
+    /// 对齐 pi `#commitState` 对 current/next 的状态比较与 `progressed()`（
+    /// `scheduler.ts:2609-2614,3313-3318`），但本方法只覆盖 Running checkpoint 变化，
+    /// Waiting / Sleeping 等其他状态差异的清零尚未接入。
+    pub fn commit_checkpoint(&mut self, id: &str, checkpoint: Value) -> bool {
+        let valid = checkpoint.get("phase").and_then(Value::as_str).is_some();
+        if !valid {
+            return false;
+        }
+        let Some(record) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        if record.status != TaskStatus::Running {
+            return false;
+        }
+        let changed = record.checkpoint.as_ref() != Some(&checkpoint);
+        record.checkpoint = Some(checkpoint);
+        if changed {
+            record.restarts = 0;
+        }
+        true
+    }
+
     /// 标记为 Waiting 并登记依赖；未知 id 或任务已结束返回 `false`。依赖是否结束由
     /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
     /// 终结时手动唤醒。FailFast 对齐 pi `#checkWait`：每个依赖都必须是当前 waiter 已拥有
@@ -581,6 +615,7 @@ impl TaskTable {
             TaskStatus::Terminal
         };
         record.outcome = Some(outcome);
+        record.checkpoint = None;
         record.until = None;
         record.waiting_on.clear();
         self.sleeping.remove(id);
@@ -618,6 +653,7 @@ impl TaskTable {
                     continue;
                 }
                 record.status = TaskStatus::Terminal;
+                record.checkpoint = None;
                 record.until = None;
                 record.waiting_on.clear();
                 self.sleeping.remove(&id);
@@ -1826,5 +1862,71 @@ mod tests {
         for id in ["root", "child", "grandchild", "late"] {
             assert_eq!(table.get(id).unwrap().abort_reason, None);
         }
+    }
+
+    #[test]
+    fn changed_checkpoint_resets_restarts_and_reaches_the_next_reservation() {
+        let mut table = test_table();
+        table.set_restart_limit(2);
+        table.add_pending("task");
+        assert!(table.reserve_next(0).is_some());
+        table.get_mut("task").unwrap().restarts = 2;
+
+        let checkpoint = json!({"phase": "request", "attempt": 1});
+        assert!(table.commit_checkpoint("task", checkpoint.clone()));
+        assert_eq!(table.get("task").unwrap().restarts, 0);
+        assert_eq!(
+            table.get("task").unwrap().checkpoint,
+            Some(checkpoint.clone())
+        );
+
+        assert!(table.bump_restart("task"));
+        assert_eq!(table.get("task").unwrap().checkpoint, Some(checkpoint));
+        let claimed = table.reserve_next(0).expect("进展后不应再被上限终结");
+        assert_eq!(claimed.restarts, 1);
+        assert_eq!(
+            claimed.checkpoint,
+            Some(json!({"phase": "request", "attempt": 1}))
+        );
+    }
+
+    #[test]
+    fn same_or_invalid_checkpoint_keeps_restarts_and_outcome_clears_progress() {
+        let mut table = test_table();
+        table.add_pending("task");
+        let checkpoint = json!({"phase": "prepare", "attempt": 0});
+        assert!(
+            !table.commit_checkpoint("task", checkpoint.clone()),
+            "Pending 不是执行中的 phase commit"
+        );
+        assert!(table.mark_running("task"));
+        assert!(table.commit_checkpoint("task", checkpoint.clone()));
+        table.get_mut("task").unwrap().restarts = 2;
+
+        assert!(table.commit_checkpoint("task", checkpoint.clone()));
+        assert_eq!(
+            table.get("task").unwrap().restarts,
+            2,
+            "重复提交同一检查点不算新进展"
+        );
+        assert!(!table.commit_checkpoint("task", json!({"attempt": 1})));
+        assert!(!table.commit_checkpoint("task", json!({"phase": 1})));
+        assert_eq!(
+            table.get("task").unwrap().checkpoint,
+            Some(checkpoint.clone())
+        );
+
+        assert!(table.mark_sleeping("task", Some(100)));
+        assert_eq!(
+            table.get("task").unwrap().checkpoint,
+            Some(checkpoint.clone())
+        );
+        assert!(table.mark_running("task"));
+        assert!(table.mark_waiting("task", Vec::<String>::new(), WaitMode::All));
+        assert_eq!(table.get("task").unwrap().checkpoint, Some(checkpoint));
+        assert!(finish(&mut table, "task"));
+        assert_eq!(table.get("task").unwrap().status, TaskStatus::Terminal);
+        assert_eq!(table.get("task").unwrap().checkpoint, None);
+        assert!(!table.commit_checkpoint("task", json!({"phase": "request"})));
     }
 }
