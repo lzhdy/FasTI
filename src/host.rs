@@ -3287,6 +3287,46 @@ fn webp_frame_matches_canvas(bytes: &[u8]) -> bool {
     true
 }
 
+/// `ALPH` 副 chunk 只在 `VP8X` alpha 标志（bit 4）置位时出现，且不能与 `VP8L` 位流共存；
+/// 遍历越界、长度溢出或前缀不足时保守放行，动画 `ANMF` 路径与 ALPH/VP8 先后顺序不在本闸范围。
+fn webp_alpha_chunk_valid(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return true;
+    }
+    let alpha_flagged = bytes.len() >= 30 && &bytes[12..16] == b"VP8X" && (bytes[20] & 0x10) != 0;
+    let mut offset = 12usize;
+    let mut seen_alph = false;
+    while offset + 8 <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let Ok(size_bytes) = bytes[offset + 4..offset + 8].try_into() else {
+            return true;
+        };
+        let size = u32::from_le_bytes(size_bytes);
+        if fourcc == b"ALPH" {
+            if !alpha_flagged {
+                return false;
+            }
+            seen_alph = true;
+        } else if fourcc == b"VP8L" && seen_alph {
+            return false;
+        }
+        let Some(payload_padded) = size.checked_add(size & 1) else {
+            return true;
+        };
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|v| v.checked_add(payload_padded as usize))
+        else {
+            return true;
+        };
+        if next <= offset || next > bytes.len() {
+            return true;
+        }
+        offset = next;
+    }
+    true
+}
+
 fn png_has_actl_before_idat(bytes: &[u8]) -> bool {
     let mut offset = 33;
     while offset + 8 <= bytes.len() {
@@ -3662,6 +3702,7 @@ fn detected_image_mime(bytes: &[u8]) -> Option<&'static str> {
         && &bytes[8..12] == b"WEBP"
         && webp_vp8x_unique(bytes)
         && webp_frame_matches_canvas(bytes)
+        && webp_alpha_chunk_valid(bytes)
         && webp_dimensions_within_limits(bytes)
     {
         Some("image/webp")
@@ -8953,6 +8994,55 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(&vp8x_mismatch_vp8l);
         assert!(!normalize_http_images(&mut [ImagePart::new(
             vp8x_mismatch_vp8l_b64,
+            "image/webp"
+        )]));
+        // VP8X alpha 标志置位 + ALPH + 同尺寸 VP8：lossy alpha 形态，前缀层放行。
+        let mut alpha_vp8_webp = small_vp8x_webp.clone();
+        alpha_vp8_webp[20] = 0x10;
+        alpha_vp8_webp.extend_from_slice(b"ALPH");
+        alpha_vp8_webp.extend_from_slice(&2u32.to_le_bytes());
+        alpha_vp8_webp.extend_from_slice(&[0u8; 2]);
+        alpha_vp8_webp.extend_from_slice(b"VP8 ");
+        alpha_vp8_webp.extend_from_slice(&10u32.to_le_bytes());
+        alpha_vp8_webp.resize(alpha_vp8_webp.len() + 10, 0);
+        let alpha_vp8_payload = alpha_vp8_webp.len() - 10;
+        alpha_vp8_webp[alpha_vp8_payload + 3..alpha_vp8_payload + 6]
+            .copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        alpha_vp8_webp[alpha_vp8_payload + 6..alpha_vp8_payload + 8]
+            .copy_from_slice(&1u16.to_le_bytes());
+        alpha_vp8_webp[alpha_vp8_payload + 8..alpha_vp8_payload + 10]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let alpha_vp8_b64 = base64::engine::general_purpose::STANDARD.encode(&alpha_vp8_webp);
+        assert!(normalize_http_images(&mut [ImagePart::new(
+            alpha_vp8_b64,
+            "image/webp"
+        )]));
+        // ALPH 与 VP8L 位流共存：VP8L 自带 alpha，拒绝。
+        let mut alph_vp8l_webp = small_vp8x_webp.clone();
+        alph_vp8l_webp[20] = 0x10;
+        alph_vp8l_webp.extend_from_slice(b"ALPH");
+        alph_vp8l_webp.extend_from_slice(&2u32.to_le_bytes());
+        alph_vp8l_webp.extend_from_slice(&[0u8; 2]);
+        alph_vp8l_webp.extend_from_slice(b"VP8L");
+        alph_vp8l_webp.extend_from_slice(&5u32.to_le_bytes());
+        alph_vp8l_webp.resize(alph_vp8l_webp.len() + 5, 0);
+        let alph_vp8l_payload = alph_vp8l_webp.len() - 5;
+        alph_vp8l_webp[alph_vp8l_payload] = 0x2f;
+        alph_vp8l_webp[alph_vp8l_payload + 1..alph_vp8l_payload + 5]
+            .copy_from_slice(&0u32.to_le_bytes());
+        let alph_vp8l_b64 = base64::engine::general_purpose::STANDARD.encode(&alph_vp8l_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            alph_vp8l_b64,
+            "image/webp"
+        )]));
+        // 无 VP8X alpha 标志却出现 ALPH 副 chunk：拒绝。
+        let mut alph_plain_webp = small_vp8_webp.clone();
+        alph_plain_webp.extend_from_slice(b"ALPH");
+        alph_plain_webp.extend_from_slice(&2u32.to_le_bytes());
+        alph_plain_webp.extend_from_slice(&[0u8; 2]);
+        let alph_plain_b64 = base64::engine::general_purpose::STANDARD.encode(&alph_plain_webp);
+        assert!(!normalize_http_images(&mut [ImagePart::new(
+            alph_plain_b64,
             "image/webp"
         )]));
         let mut understated_vp8x_webp = small_vp8x_webp.clone();
