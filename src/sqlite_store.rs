@@ -490,6 +490,7 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::store::{Audience, InputSource, NewSubmission, Phase, SettleOutcome};
+    use crate::types::{CancelSource, ErrorCode, TurnEnd};
 
     fn temp_db() -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -530,7 +531,16 @@ mod tests {
 
                     let run = tx.run_state();
                     run.turn = 1;
+                    run.step = 2;
                     run.phase = Phase::ExecutingTools;
+                    run.attempt = 1;
+                    run.due_ms = Some(1_700_000_000_000);
+                    run.restart_count = 2;
+                    run.cancel = Some(CancelSource::User);
+                    run.end_reason = Some(TurnEnd::Failed {
+                        code: ErrorCode::Server,
+                        message: "boom".into(),
+                    });
                     Ok(())
                 })
                 .unwrap();
@@ -544,7 +554,19 @@ mod tests {
         assert_eq!(snap.entries.len(), 1);
         assert_eq!(snap.entries[0].seq, 0);
         assert_eq!(snap.run.turn, 1);
+        assert_eq!(snap.run.step, 2);
         assert_eq!(snap.run.phase, Phase::ExecutingTools);
+        assert_eq!(snap.run.attempt, 1);
+        assert_eq!(snap.run.due_ms, Some(1_700_000_000_000));
+        assert_eq!(snap.run.restart_count, 2);
+        assert_eq!(snap.run.cancel, Some(CancelSource::User));
+        assert_eq!(
+            snap.run.end_reason,
+            Some(TurnEnd::Failed {
+                code: ErrorCode::Server,
+                message: "boom".into()
+            })
+        );
 
         let voice = snap
             .submissions

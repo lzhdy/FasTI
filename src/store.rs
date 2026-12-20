@@ -474,6 +474,7 @@ impl DurableStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ErrorCode;
 
     fn user_req(id: &str, text: &str, mode: QueueMode) -> NewSubmission {
         let mut draft = NewSubmission::user_text(id, text);
@@ -619,7 +620,13 @@ mod tests {
                 run.step = 2;
                 run.phase = Phase::Requesting;
                 run.attempt = 1;
+                run.due_ms = Some(1_700_000_000_000);
+                run.restart_count = 2;
                 run.cancel = Some(CancelSource::User);
+                run.end_reason = Some(TurnEnd::Failed {
+                    code: ErrorCode::Server,
+                    message: "boom".into(),
+                });
                 Ok(())
             })
             .unwrap();
@@ -628,7 +635,17 @@ mod tests {
         assert_eq!(run.turn, 3);
         assert_eq!(run.step, 2);
         assert_eq!(run.phase, Phase::Requesting);
+        assert_eq!(run.attempt, 1);
+        assert_eq!(run.due_ms, Some(1_700_000_000_000));
+        assert_eq!(run.restart_count, 2);
         assert_eq!(run.cancel, Some(CancelSource::User));
+        assert_eq!(
+            run.end_reason,
+            Some(TurnEnd::Failed {
+                code: ErrorCode::Server,
+                message: "boom".into()
+            })
+        );
     }
 
     #[test]
