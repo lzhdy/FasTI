@@ -64,6 +64,20 @@ pub enum InputSource {
     System,
 }
 
+impl InputSource {
+    /// HTTP / 任务输入共用的线格式；持久化枚举本身仍由 Serde 表示。
+    pub fn parse_wire(value: &str) -> Result<Self, String> {
+        Ok(match value {
+            "user_text" => Self::UserText,
+            "voice" => Self::Voice,
+            "scheduled" => Self::Scheduled,
+            "proactive" => Self::Proactive,
+            "system" => Self::System,
+            other => return Err(format!("未知 source：{other}")),
+        })
+    }
+}
+
 /// 输入的目标角色（问题 007）：默认当前角色、指定某角色，或全体广播。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Audience {
@@ -73,6 +87,27 @@ pub enum Audience {
     Persona(String),
     /// 全体广播。
     All,
+}
+
+impl Audience {
+    /// 字符串形式只接受 default / all；角色定向由 [`Self::persona`] 构造。
+    pub fn parse_wire_flag(value: &str) -> Result<Self, String> {
+        Ok(match value {
+            "default" => Self::Default,
+            "all" => Self::All,
+            other => return Err(format!("未知 audience：{other}")),
+        })
+    }
+
+    pub fn persona(value: &str) -> Result<Self, String> {
+        if value.trim().is_empty() {
+            return Err("audience.persona 不能为空".to_string());
+        }
+        if value.contains('\0') {
+            return Err("audience.persona 不能包含 NUL".to_string());
+        }
+        Ok(Self::Persona(value.to_string()))
+    }
 }
 
 /// 提交的结算结果（对齐 pi submission 终态）。

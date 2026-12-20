@@ -8,7 +8,7 @@ use crate::agent::{Agent, RunOutcome, Turn};
 use crate::inbox_flow::{FlowStatus, InboxFlow};
 use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
-use crate::store::{NewSubmission, QueueMode};
+use crate::store::{Audience, InputSource, NewSubmission, QueueMode};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
 use crate::types::ErrorCode;
 
@@ -19,17 +19,27 @@ use crate::types::ErrorCode;
 pub const AGENT_DRAIN_KIND: &str = "fasthi.agent-drain";
 pub const AGENT_DRAIN_VERSION: u32 = 1;
 
-/// agent-drain 当前只接受纯文本输入；Null 表示继续排空既有队列。
-/// 未知字段必须拒绝，避免调用方以为 source / audience 等元数据已经生效。
-pub fn agent_drain_input_text(input: &Value) -> Result<Option<&str>, String> {
+pub struct AgentDrainInput<'a> {
+    pub text: &'a str,
+    pub source: InputSource,
+    pub audience: Audience,
+}
+
+/// agent-drain 只接受文本及已有提交来源 / 定向；Null 表示排空既有队列。
+/// 未知字段、图片、mode、request_id 和 actor 均显式拒绝，避免误以为已经接线。
+pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'_>>, String> {
     if input.is_null() {
         return Ok(None);
     }
     let object = input
         .as_object()
         .ok_or_else(|| "agent-drain input 必须是 null 或包含 text 的对象".to_string())?;
-    if object.len() != 1 || !object.contains_key("text") {
-        return Err("agent-drain input 当前只允许 text 字段".to_string());
+    for key in object.keys() {
+        if !matches!(key.as_str(), "text" | "source" | "audience") {
+            return Err(format!(
+                "agent-drain input 不允许字段 {key}；当前只允许 text、source、audience"
+            ));
+        }
     }
     let text = object
         .get("text")
@@ -38,7 +48,35 @@ pub fn agent_drain_input_text(input: &Value) -> Result<Option<&str>, String> {
     if text.trim().is_empty() {
         return Err("agent-drain input.text 不能为空白".to_string());
     }
-    Ok(Some(text))
+    let source = match object.get("source") {
+        None => InputSource::UserText,
+        Some(Value::String(value)) => InputSource::parse_wire(value)?,
+        Some(_) => return Err("agent-drain input.source 必须是字符串".to_string()),
+    };
+    let audience = match object.get("audience") {
+        None => Audience::Default,
+        Some(Value::String(flag)) => Audience::parse_wire_flag(flag)?,
+        Some(Value::Object(audience)) => {
+            if audience.len() != 1 || !audience.contains_key("persona") {
+                return Err("agent-drain input.audience 对象只允许 persona 字段".to_string());
+            }
+            let persona = audience
+                .get("persona")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "audience.persona 必须是字符串".to_string())?;
+            Audience::persona(persona)?
+        }
+        Some(_) => {
+            return Err(
+                "agent-drain input.audience 必须是 default/all 字符串或 persona 对象".to_string(),
+            );
+        }
+    };
+    Ok(Some(AgentDrainInput {
+        text,
+        source,
+        audience,
+    }))
 }
 
 /// 串行任务执行器持有一个 Agent。任务的 Running 恢复与至少一次语义由调度器负责；
@@ -201,8 +239,8 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
             }
         };
         if task.checkpoint.is_none() && !task.abort_requested {
-            let text = match agent_drain_input_text(&task.input) {
-                Ok(text) => text,
+            let input = match parse_agent_drain_input(&task.input) {
+                Ok(input) => input,
                 Err(message) => {
                     return Self::preparation_failure(
                         self.agent.borrow_mut(),
@@ -211,15 +249,18 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                     );
                 }
             };
-            if let Some(text) = text {
+            if let Some(input) = input {
+                let text = input.text;
                 // input 与 bind checkpoint 分属 Agent 账本和任务库，不能一个事务提交。
                 // 确定性 request_id 让“入队后、bind 前”崩溃的重试复用同一提交；
                 // 若恢复后它已不在 Queued 集合，也把原 id 纳入本轮绑定用于结果归属。
                 let request_id = format!("fasthi-agent-task-input:{}", task.id);
-                let enqueued = self
-                    .agent
-                    .borrow_mut()
-                    .enqueue(Turn::new(text.to_string()).request_id(request_id.clone()));
+                let enqueued = self.agent.borrow_mut().enqueue(
+                    Turn::new(text.to_string())
+                        .request_id(request_id.clone())
+                        .source(input.source)
+                        .audience(input.audience.clone()),
+                );
                 match enqueued {
                     Ok(id) => {
                         let matches = {
@@ -227,6 +268,8 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                             agent.inbox_projection().submissions.get(&id).is_some_and(
                                 |submission| {
                                     let mut expected = NewSubmission::user_text(&request_id, text);
+                                    expected.source = input.source;
+                                    expected.audience = input.audience;
                                     expected.input.flow_id = Some(id);
                                     submission.draft == expected
                                 },

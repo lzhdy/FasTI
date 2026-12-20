@@ -82,7 +82,7 @@ use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
 use crate::agent_task::{
-    agent_drain_input_text, AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
+    parse_agent_drain_input, AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
 };
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
@@ -1332,7 +1332,7 @@ struct CreateTaskBody {
     waiting_on: Option<Vec<String>>,
     #[serde(default)]
     wait_mode: Option<WaitMode>,
-    /// 不可变任务输入；agent-drain 接受 `{"text":"..."}`，省略或 null 排空既有队列。
+    /// 不可变任务输入；agent-drain 接受 text 及可选 source / audience，省略或 null 排空既有队列。
     #[serde(default)]
     input: serde_json::Value,
     /// 是否退出普通 owner idle / abort 传播；省略沿用根后台、owned 前台的默认。
@@ -4157,14 +4157,7 @@ struct WithdrawBody {
 struct CancelBody {}
 
 fn map_source(value: &str) -> Result<InputSource, String> {
-    Ok(match value {
-        "user_text" => InputSource::UserText,
-        "voice" => InputSource::Voice,
-        "scheduled" => InputSource::Scheduled,
-        "proactive" => InputSource::Proactive,
-        "system" => InputSource::System,
-        other => return Err(format!("未知 source：{other}")),
-    })
+    InputSource::parse_wire(value)
 }
 
 fn map_mode(value: &str) -> Result<QueueMode, String> {
@@ -4176,22 +4169,10 @@ fn map_mode(value: &str) -> Result<QueueMode, String> {
 }
 
 fn map_audience(value: AudienceWire) -> Result<Audience, String> {
-    Ok(match value {
-        AudienceWire::Flag(flag) => match flag.as_str() {
-            "default" => Audience::Default,
-            "all" => Audience::All,
-            other => return Err(format!("未知 audience：{other}")),
-        },
-        AudienceWire::Persona { persona } => {
-            if persona.trim().is_empty() {
-                return Err("audience.persona 不能为空".to_string());
-            }
-            if persona.contains('\0') {
-                return Err("audience.persona 不能包含 NUL".to_string());
-            }
-            Audience::Persona(persona)
-        }
-    })
+    match value {
+        AudienceWire::Flag(flag) => Audience::parse_wire_flag(&flag),
+        AudienceWire::Persona { persona } => Audience::persona(&persona),
+    }
 }
 
 /// 解析一个 Content-Length 字段；允许标准为兼容代理而重复的相同十进制值，
@@ -5192,7 +5173,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
-            if let Err(error) = agent_drain_input_text(&parsed.input) {
+            if let Err(error) = parse_agent_drain_input(&parsed.input) {
                 return respond_json(
                     head_request,
                     &mut sock,

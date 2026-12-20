@@ -669,6 +669,79 @@ async fn sqlite_task_host_background_create_controls_abort_cascade() {
 }
 
 #[tokio::test]
+async fn sqlite_task_host_input_source_and_audience_reach_submission() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let input = r#"{"text":"定时任务定向输入","source":"scheduled","audience":{"persona":"alice"}}"#;
+            let body = format!(
+                r#"{{"id":"task-meta","kind":"fasthi.agent-drain","input":{input}}}"#
+            );
+            let (status, response) = post_json(port, "/v1/tasks", &body).await;
+            assert_eq!(status, 202, "source/audience 应被任务输入接受：{response}");
+
+            use fasthi_loop::scheduler::TaskStatus;
+            let mut terminal = false;
+            for _ in 0..250 {
+                terminal = tasks
+                    .task("task-meta")
+                    .unwrap()
+                    .is_some_and(|record| record.status == TaskStatus::Terminal);
+                if terminal {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(terminal, "任务应完成");
+            assert_eq!(calls.get(), 1);
+
+            let (status, submission) = get_json(
+                port,
+                "/v1/submissions/fasthi-agent-task-input%3Atask-meta",
+            )
+            .await;
+            assert_eq!(status, 200, "确定性 request_id 应可查询：{submission}");
+            let submission: serde_json::Value = serde_json::from_str(&submission).unwrap();
+            assert_eq!(submission["source"], "scheduled", "{submission}");
+            assert_eq!(submission["audience"]["persona"], "alice", "{submission}");
+
+            for (input, expected_error) in [
+                (r#"{"text":"x","source":"bad-source"}"#, "未知 source"),
+                (r#"{"text":"x","audience":"nobody"}"#, "未知 audience"),
+                (
+                    r#"{"text":"x","audience":{"persona":"  "}}"#,
+                    "persona 不能为空",
+                ),
+                (
+                    r#"{"text":"x","audience":{"persona":"alice","extra":true}}"#,
+                    "audience",
+                ),
+            ] {
+                let body = format!(
+                    r#"{{"id":"bad-meta","kind":"fasthi.agent-drain","input":{input}}}"#
+                );
+                let (status, response) = post_json(port, "/v1/tasks", &body).await;
+                assert_eq!(status, 400, "非法元数据应在创建前拒绝：{response}");
+                assert!(response.contains(expected_error), "{response}");
+                assert!(tasks.task("bad-meta").unwrap().is_none());
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sqlite_task_host_rejects_changed_initial_schedule_on_replay() {
     LocalSet::new()
         .run_until(async {
