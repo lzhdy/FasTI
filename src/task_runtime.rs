@@ -1060,7 +1060,10 @@ fn commit_execution<S: DurableStore>(
         _ => None,
     };
     let mut wait_read_ids = wait_on.clone().unwrap_or_default();
-    for retry in 0..2 {
+    // 本仓没有 pi 的 session line/gate；三次只是无全局行锁时的有界初始上限，
+    // 不代表高争用下保证收敛，也不是退避或公平调度。
+    const MAX_RECEIPT_ATTEMPTS: usize = 3;
+    for attempt_index in 0..MAX_RECEIPT_ATTEMPTS {
         if let Some(on) = &wait_on {
             // pi #validateWait / #waitCycle 会读取决策遍历到的依赖边。这里窄导入
             // 传递 waiting_on，并把遍历到的 id（包括持久不存在）交给同一 CAS 读集。
@@ -1122,7 +1125,7 @@ fn commit_execution<S: DurableStore>(
             Ok(())
         })();
         match result {
-            Err(error) if retry == 0 => {
+            Err(error) if attempt_index + 1 < MAX_RECEIPT_ATTEMPTS => {
                 let Some(conflict_id) = error.conflict_task_id() else {
                     return Err(error);
                 };
@@ -1167,7 +1170,7 @@ fn commit_execution<S: DurableStore>(
             }
         }
     }
-    unreachable!("回执重试循环最多两次")
+    unreachable!("回执重试循环最多三次")
 }
 
 #[cfg(test)]
@@ -2905,6 +2908,130 @@ mod tests {
         assert_eq!(
             first.task("c").unwrap().unwrap().status,
             TaskStatus::Waiting
+        );
+
+        drop(first);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_retries_after_two_consecutive_dependency_conflicts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-wait-three-attempts-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        {
+            let mut store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut table = TaskTable::open(&mut store).unwrap();
+            table
+                .transact(&mut store, |table| {
+                    table.add_pending_kind("a", "wait-kind", None, true);
+                    table.add_pending_kind("b", "external-kind", None, true);
+                })
+                .unwrap();
+        }
+
+        let second_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let second_table = TaskTable::from_records(second_store.replay().tasks).unwrap();
+        let second = SharedTaskRuntime::new(second_table, second_store);
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        struct ConflictTwiceStore {
+            inner: crate::sqlite_store::SqliteStore,
+            external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
+            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            injections: usize,
+        }
+
+        impl DurableStore for ConflictTwiceStore {
+            fn commit<R>(
+                &mut self,
+                work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+            ) -> Result<R, StoreError> {
+                if self.armed.load(std::sync::atomic::Ordering::SeqCst) && self.injections < 2 {
+                    self.injections += 1;
+                    assert!(self.external.reload_task("b").unwrap());
+                    let revision = self.injections;
+                    self.external
+                        .transact_checked(|table| {
+                            table.get_mut("b").unwrap().checkpoint =
+                                Some(json!({"external_revision": revision}));
+                        })
+                        .unwrap();
+                }
+                self.inner.commit(work)
+            }
+
+            fn replay(&self) -> Snapshot {
+                self.inner.replay()
+            }
+
+            fn task_records(&self) -> Result<Vec<TaskRecord>, StoreError> {
+                self.inner.task_records()
+            }
+        }
+
+        let first_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let first_table = TaskTable::from_records(first_store.replay().tasks).unwrap();
+        let wrapper = ConflictTwiceStore {
+            inner: first_store,
+            external: second,
+            armed: armed.clone(),
+            injections: 0,
+        };
+        let first = SharedTaskRuntime::new(first_table, wrapper);
+        first.register_task("wait-kind", 1).unwrap();
+
+        struct ArmingWaitExecutor {
+            armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            calls: usize,
+        }
+
+        impl TaskExecutor for ArmingWaitExecutor {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                TaskExecution::Wait {
+                    on: vec!["b".to_string()],
+                    mode: WaitMode::All,
+                    checkpoint: json!({"phase": "wait"}),
+                }
+            }
+        }
+
+        let mut executor = ArmingWaitExecutor { armed, calls: 0 };
+        let report = first
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect("前两次冲突后，第三次应使用最新 B 快照提交无环等待");
+        assert_eq!(
+            report,
+            DrainReport {
+                reserved: 1,
+                receipts: 0,
+                sleeps: 0,
+                waits: 1,
+            }
+        );
+        assert_eq!(executor.calls, 1);
+        assert_eq!(
+            first.task("a").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert_eq!(
+            first.task("b").unwrap().unwrap().checkpoint,
+            Some(json!({"external_revision": 2}))
         );
 
         drop(first);
