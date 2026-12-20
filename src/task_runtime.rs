@@ -2,13 +2,13 @@
 //!
 //! 每次从 [`TaskTable::reserve_next`] 认领一个任务，经同一 [`DurableStore`] 事务写入
 //! Running，再调用 [`TaskExecutor`]；执行器可通过 [`TaskProgress::checkpoint`] 提交
-//! Running 进展，最后用事务提交 [`TaskTable::complete`] 回执。执行期间不持有跨 await
-//! 的存储事务。
+//! Running 进展，最后以 [`TaskExecution::Complete`] 提交 outcome，或以
+//! [`TaskExecution::Sleep`] 持久挂起到指定时间。执行期间不持有跨 await 的存储事务。
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、Waiting / Sleeping /
-//! 重试状态回执或真实 Agent kind handler；也尚未接入常驻宿主和 `Agent::run_pending`。
+//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、Waiting / 重试状态回执
+//! 或真实 Agent kind handler；也尚未接入常驻宿主和 `Agent::run_pending`。
 
 use std::future::Future;
 
@@ -60,6 +60,14 @@ impl<'a> TaskProgress<'a> {
     }
 }
 
+/// 一次执行的最终状态提交：要么写 outcome，要么挂起到绝对到期时间。
+/// 两者互斥；Sleep 不是失败，也不会写 `TaskOutcome`。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TaskExecution {
+    Complete(TaskOutcome),
+    Sleep { until_ms: u64, checkpoint: Value },
+}
+
 /// 具体 kind 的离线执行端口。实现者负责解释 `kind`、`version` 和启动时传入的
 /// `checkpoint`，并把业务失败映射为 [`TaskOutcome::Failed`] / [`TaskOutcome::Faulted`]；
 /// 持久进展只能经 `progress` 提交，不直接持有调度表或存储。
@@ -68,7 +76,7 @@ pub trait TaskExecutor {
         &mut self,
         task: TaskRecord,
         progress: &mut TaskProgress<'_>,
-    ) -> impl Future<Output = TaskOutcome>;
+    ) -> impl Future<Output = TaskExecution>;
 }
 
 /// 一轮 [`drain_ready`] 的计数。`reserved` 是实际置为 Running 并交给执行器的次数；
@@ -78,6 +86,7 @@ pub trait TaskExecutor {
 pub struct DrainReport {
     pub reserved: usize,
     pub receipts: usize,
+    pub sleeps: usize,
 }
 
 /// 串行认领并执行当前全部可运行任务，直到没有可立即认领的候选。
@@ -96,18 +105,37 @@ pub async fn drain_ready<E: TaskExecutor>(
         report.reserved += 1;
         let id = task.id.clone();
         let mut progress = TaskProgress::new(id.clone(), tasks, store);
-        let outcome = executor.execute(task, &mut progress).await;
+        let execution = executor.execute(task, &mut progress).await;
         if let Some(error) = progress.failure.take() {
             return Err(error);
         }
         drop(progress);
-        let accepted = tasks.transact(store, |table| table.complete(&id, outcome))?;
-        if !accepted {
-            return Err(StoreError::Backend(format!(
-                "任务 {id} 的执行回执无法被当前状态接受"
-            )));
+        match execution {
+            TaskExecution::Complete(outcome) => {
+                let accepted = tasks.transact(store, |table| table.complete(&id, outcome))?;
+                if !accepted {
+                    return Err(StoreError::Backend(format!(
+                        "任务 {id} 的完成回执无法被当前状态接受"
+                    )));
+                }
+                report.receipts += 1;
+            }
+            TaskExecution::Sleep {
+                until_ms,
+                checkpoint,
+            } => {
+                let accepted = tasks.transact(store, |table| {
+                    table.commit_checkpoint(&id, checkpoint)
+                        && table.mark_sleeping(&id, Some(until_ms))
+                })?;
+                if !accepted {
+                    return Err(StoreError::Backend(format!(
+                        "任务 {id} 的睡眠回执无法被当前 Running 状态接受"
+                    )));
+                }
+                report.sleeps += 1;
+            }
         }
-        report.receipts += 1;
     }
     Ok(report)
 }
@@ -129,11 +157,11 @@ mod tests {
             &mut self,
             task: TaskRecord,
             _progress: &mut TaskProgress<'_>,
-        ) -> TaskOutcome {
+        ) -> TaskExecution {
             self.calls.push((task.id, task.restarts));
-            TaskOutcome::Completed {
+            TaskExecution::Complete(TaskOutcome::Completed {
                 result: json!({"ok": true}),
-            }
+            })
         }
     }
 
@@ -148,7 +176,7 @@ mod tests {
             &mut self,
             task: TaskRecord,
             progress: &mut TaskProgress<'_>,
-        ) -> TaskOutcome {
+        ) -> TaskExecution {
             assert_eq!(task.id, "job");
             for checkpoint in self.checkpoints.clone() {
                 match progress.checkpoint(checkpoint) {
@@ -160,8 +188,35 @@ mod tests {
                     }
                 }
             }
-            TaskOutcome::Completed {
+            TaskExecution::Complete(TaskOutcome::Completed {
                 result: json!({"ok": true}),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct SleepOnceExecutor {
+        until_ms: u64,
+        checkpoint: Value,
+        resumed_with: Vec<Option<Value>>,
+    }
+
+    impl TaskExecutor for SleepOnceExecutor {
+        async fn execute(
+            &mut self,
+            task: TaskRecord,
+            _progress: &mut TaskProgress<'_>,
+        ) -> TaskExecution {
+            self.resumed_with.push(task.checkpoint);
+            if self.resumed_with.len() == 1 {
+                TaskExecution::Sleep {
+                    until_ms: self.until_ms,
+                    checkpoint: self.checkpoint.clone(),
+                }
+            } else {
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"resumed": true}),
+                })
             }
         }
     }
@@ -215,7 +270,8 @@ mod tests {
             report,
             DrainReport {
                 reserved: 1,
-                receipts: 1
+                receipts: 1,
+                sleeps: 0
             }
         );
         assert_eq!(executor.calls, vec![("job".to_string(), 0)]);
@@ -274,7 +330,8 @@ mod tests {
             report,
             DrainReport {
                 reserved: 1,
-                receipts: 1
+                receipts: 1,
+                sleeps: 0
             }
         );
         assert_eq!(executor.calls, vec![("job".to_string(), 1)]);
@@ -304,7 +361,8 @@ mod tests {
             report,
             DrainReport {
                 reserved: 1,
-                receipts: 1
+                receipts: 1,
+                sleeps: 0
             }
         );
         assert_eq!(executor.calls, vec![("b-runnable".to_string(), 0)]);
@@ -365,7 +423,8 @@ mod tests {
             report,
             DrainReport {
                 reserved: 1,
-                receipts: 1
+                receipts: 1,
+                sleeps: 0
             }
         );
         assert_eq!(
@@ -403,7 +462,8 @@ mod tests {
             report,
             DrainReport {
                 reserved: 1,
-                receipts: 1
+                receipts: 1,
+                sleeps: 0
             }
         );
         assert!(executor.error.is_none());
@@ -459,5 +519,68 @@ mod tests {
         assert_eq!(pending.status, TaskStatus::Pending);
         assert_eq!(pending.restarts, 1);
         assert_eq!(pending.checkpoint, Some(first));
+    }
+
+    #[tokio::test]
+    async fn sleep_is_persisted_until_due_and_resumes_with_checkpoint_after_reopen() {
+        let mut store = MemoryStore::new();
+        let mut tasks = open_table(&mut store);
+        add_job(&mut tasks, &mut store, "job");
+        let checkpoint = json!({"phase": "poll", "attempt": 2});
+        let mut executor = SleepOnceExecutor {
+            until_ms: 100,
+            checkpoint: checkpoint.clone(),
+            resumed_with: Vec::new(),
+        };
+
+        let slept = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            .await
+            .expect("sleep receipt");
+        assert_eq!(
+            slept,
+            DrainReport {
+                reserved: 1,
+                receipts: 0,
+                sleeps: 1,
+            }
+        );
+        let sleeping = tasks.get("job").expect("sleeping job");
+        assert_eq!(sleeping.status, TaskStatus::Sleeping);
+        assert_eq!(sleeping.until, Some(100));
+        assert_eq!(sleeping.checkpoint, Some(checkpoint.clone()));
+        assert_eq!(sleeping.outcome, None);
+
+        drop(tasks);
+        let mut recovered = open_table(&mut store);
+        let before_due = drain_ready(&mut recovered, &mut store, &mut executor, 99)
+            .await
+            .expect("not due");
+        assert_eq!(before_due, DrainReport::default());
+        assert_eq!(executor.resumed_with.len(), 1);
+        assert_eq!(
+            recovered.get("job").expect("still sleeping").status,
+            TaskStatus::Sleeping
+        );
+
+        let due = drain_ready(&mut recovered, &mut store, &mut executor, 100)
+            .await
+            .expect("due wake");
+        assert_eq!(
+            due,
+            DrainReport {
+                reserved: 1,
+                receipts: 1,
+                sleeps: 0,
+            }
+        );
+        assert_eq!(
+            executor.resumed_with,
+            vec![None, Some(checkpoint)],
+            "到期重跑必须带着睡眠时持久化的 checkpoint"
+        );
+        let ended = recovered.get("job").expect("ended");
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.until, None);
+        assert_eq!(ended.checkpoint, None);
     }
 }

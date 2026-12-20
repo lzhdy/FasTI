@@ -49,7 +49,7 @@ pub use scheduler::{
     DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
-pub use task_runtime::{drain_ready, DrainReport, TaskExecutor, TaskProgress};
+pub use task_runtime::{drain_ready, DrainReport, TaskExecution, TaskExecutor, TaskProgress};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
