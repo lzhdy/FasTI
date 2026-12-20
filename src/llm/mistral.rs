@@ -929,4 +929,63 @@ mod tests {
         let err = map_finish_reason("error").unwrap_err();
         assert!(err.contains("error"));
     }
+
+    #[test]
+    fn cached_pointer_variants_resolve_to_cache_read() {
+        // 对齐 pi `mistral-conversations.ts:530-549` `getMistralCachedPromptTokens`：
+        // 缓存 token 有多种命名变体，取首个命中；input = prompt - cached，cached>0 才挂 cache_read。
+        // `num_cached_tokens` 已由 `usage_cached_variants_and_input_subtraction` 流测试覆盖，这里补其余五处。
+        let cases: [(&str, Value); 5] = [
+            (
+                "prompt_tokens_details.cached_tokens",
+                json!({"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}),
+            ),
+            (
+                "promptTokensDetails.cachedTokens",
+                json!({"usage":{"prompt_tokens":100,"completion_tokens":5,"promptTokensDetails":{"cachedTokens":40}}}),
+            ),
+            (
+                "prompt_token_details.cached_tokens",
+                json!({"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_token_details":{"cached_tokens":40}}}),
+            ),
+            (
+                "promptTokenDetails.cachedTokens",
+                json!({"usage":{"prompt_tokens":100,"completion_tokens":5,"promptTokenDetails":{"cachedTokens":40}}}),
+            ),
+            (
+                "numCachedTokens",
+                json!({"usage":{"prompt_tokens":100,"completion_tokens":5,"numCachedTokens":40}}),
+            ),
+        ];
+        for (label, chunk) in cases {
+            let u = parse_usage(&chunk).expect(label);
+            assert_eq!(u.input_tokens, 60, "{label}");
+            assert_eq!(u.output_tokens, 5, "{label}");
+            assert_eq!(u.cache_read_tokens, Some(40), "{label}");
+            assert_eq!(u.reasoning_tokens, None, "{label}");
+        }
+    }
+
+    #[test]
+    fn usage_missing_fields_and_cached_clamp() {
+        // cached>prompt 钳制到 prompt（对齐 pi `mistral-conversations.ts:548` 的 Math.min）；
+        // completion 缺失按 0；reasoning 与缓存缺失分别落 None。
+        let over = parse_usage(&json!({"usage":{"prompt_tokens":30,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":50}}})).unwrap();
+        assert_eq!(over.input_tokens, 0);
+        assert_eq!(over.output_tokens, 4);
+        assert_eq!(over.cache_read_tokens, Some(30));
+
+        let no_completion = parse_usage(
+            &json!({"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":10}}}),
+        )
+        .unwrap();
+        assert_eq!(no_completion.output_tokens, 0);
+        assert_eq!(no_completion.input_tokens, 90);
+
+        let sparse =
+            parse_usage(&json!({"usage":{"prompt_tokens":100,"completion_tokens":5}})).unwrap();
+        assert_eq!(sparse.reasoning_tokens, None);
+        assert_eq!(sparse.cache_read_tokens, None);
+        assert_eq!(sparse.input_tokens, 100);
+    }
 }
