@@ -1,12 +1,13 @@
 //! 持久化运行时的事务存储内核（问题 004、007）。
 //!
-//! 这是 agent 循环之外的一层：四类对象在**一个事务**里读改写——
+//! 这是 agent 循环之外的一层：五类对象在**一个事务**里读改写——
 //!
 //! | 对象 | 形态 |
 //! |---|---|
 //! | [`Entry`] | 只追加的会话事实，负载复用账本 [`Event`]，可选带作者 [`Actor`] |
 //! | [`Submission`] | 每条输入的幂等 id、队列模式、来源 / 定向与结算状态 |
 //! | 两队列 | `next_step`（插队）与 `next_turn`（后续任务）的提交 id 顺序 |
+//! | [`TaskRecord`] | 005 调度任务的状态、依赖、取消、checkpoint、outcome 与 owner 边 |
 //! | [`RunState`] | turn/step、阶段、尝试次数、到期时间、重启计数、中止请求 |
 //!
 //! 循环只依赖 [`DurableStore`] 的原子提交口与 [`StoreTx`] 的事务内操作，不直接碰
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::inbox::UserInput;
 use crate::ledger::Event;
+use crate::scheduler::TaskRecord;
 use crate::types::{CancelSource, TurnEnd};
 
 /// 一条事实的产生者（问题 007）。单角色旧数据为 `None`；圆桌 / 多模型时区分
@@ -195,6 +197,8 @@ pub struct Snapshot {
     pub submissions: Vec<Submission>,
     pub step_queue: VecDeque<u64>,
     pub turn_queue: VecDeque<u64>,
+    #[serde(default)]
+    pub tasks: Vec<TaskRecord>,
     pub run: RunState,
 }
 
@@ -207,6 +211,7 @@ impl Default for Snapshot {
             submissions: Vec::new(),
             step_queue: VecDeque::new(),
             turn_queue: VecDeque::new(),
+            tasks: Vec::new(),
             run: RunState::default(),
         }
     }
@@ -268,6 +273,10 @@ pub trait StoreTx {
         outcome: SettleOutcome,
         entry_seq: Option<u64>,
     ) -> Result<(), StoreError>;
+
+    /// 新增或完整替换一条调度任务记录。任务状态、checkpoint、outcome 与 owner 边
+    /// 与同一事务中的提交 / 运行状态一起原子提交；不存在独立的隐式任务表提交。
+    fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError>;
 
     /// 可变运行状态检查点，随事务一起提交。
     fn run_state(&mut self) -> &mut RunState;
@@ -445,6 +454,20 @@ impl StoreTx for MemTx<'_> {
         Ok(())
     }
 
+    fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError> {
+        if let Some(existing) = self
+            .state
+            .tasks
+            .iter_mut()
+            .find(|current| current.id == record.id)
+        {
+            *existing = record;
+        } else {
+            self.state.tasks.push(record);
+        }
+        Ok(())
+    }
+
     fn run_state(&mut self) -> &mut RunState {
         &mut self.state.run
     }
@@ -600,6 +623,7 @@ mod tests {
             .commit(|tx| {
                 tx.submit(NewSubmission::user_text("r1", "hi"))?;
                 tx.append_entry(Event::User("hi".into()), None);
+                tx.put_task(TaskRecord::pending("rolled-back"))?;
                 // 对一个不存在的 id 结算，触发错误，整个事务应回滚。
                 tx.settle(999, SettleOutcome::Done, None)
             })
@@ -646,6 +670,21 @@ mod tests {
                 message: "boom".into()
             })
         );
+    }
+
+    #[test]
+    fn task_record_upsert_replaces_same_id_without_duplicate() {
+        let mut store = MemoryStore::new();
+        let mut record = TaskRecord::pending("task-1");
+        record.restarts = 2;
+        store.commit(|tx| tx.put_task(record.clone())).unwrap();
+        record.status = crate::scheduler::TaskStatus::Running;
+        record.checkpoint = Some(serde_json::json!({"phase": "generate", "attempt": 1}));
+        store.commit(|tx| tx.put_task(record.clone())).unwrap();
+
+        let tasks = &store.replay().tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0], record);
     }
 
     #[test]

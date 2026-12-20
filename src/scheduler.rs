@@ -3,8 +3,10 @@
 //! 本模块只放与具体循环、模型、前端解耦的调度基础件：可注入时钟、“睡眠任务是否到期”
 //! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联、abort 后等待
 //! 普通前台子工作退出，outcome 先 held 在 completing、子工作清空后再 terminal 的
-//! 两阶段收尾，以及 kind/version 注册表 fit 已接入候选 / 认领判定；checkpoint（phase/attempt）、到期排空唤醒执行和
-//! 持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、不依赖真实模型。
+//! 两阶段收尾，以及 kind/version 注册表 fit 已接入候选 / 认领判定；checkpoint（phase/attempt）
+//! 与完整记录的 Serde 格式已落地，可经 [`crate::store::StoreTx::put_task`] 随事务保存并由
+//! [`TaskTable::from_records`] 重建。每次状态转移的自动持久化、open 恢复编排、到期排空唤醒
+//! 执行仍未接线；当前不接 [`crate::agent`]、不写会话账本、不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
 //! 毫秒、`#runsNow(now)` / `#asleep(record, now)` 判定睡眠是否到期；`#sleeping` 集合只
@@ -15,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// 可注入时钟：生产实现取墙上时钟毫秒，测试注入固定值以离线锁定到期判定。
@@ -73,7 +76,8 @@ pub fn sleep_due(now_ms: u64, until: Option<u64>) -> bool {
 
 /// 任务所处的调度阶段（对齐 pi `TaskState.status`：pending/running/waiting/sleeping/
 /// completing/terminal）。此处只描述记录在内存表中的调度阶段，不绑定 Agent 运行状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     /// 已入表、等待被调度（pi pending）。
     Pending,
@@ -101,7 +105,7 @@ pub fn restart_limit_reached(restarts: u32, limit: u32) -> bool {
 }
 
 /// 持久化的任务错误快照，对齐 pi `TaskOutcomeError`：不保存运行时异常对象。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskOutcomeError {
     pub message: String,
     pub detail: Option<Value>,
@@ -109,15 +113,17 @@ pub struct TaskOutcomeError {
 
 /// 非用户主动 abort 的原因。当前只有 pi 的 `restart`：任务在重启后被遗弃并等待
 /// abort handler；它与普通 abort 的调度差别是不能绕过任务定义 fit。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AbortReason {
     /// 任务因宿主重启 / 崩溃恢复被遗弃，而不是收到普通取消请求。
     Restart,
 }
 
 /// 任务结束时决定的持久结果，对齐 pi `TaskOutcome` 五种状态。结果使用 JSON 值，
-/// 等 B4 接存储时可直接序列化；当前只在内存中保存与转移。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 与整条任务记录一起序列化进持久存储。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskOutcome {
     /// 正常完成，`result` 为任务实现给出的 JSON 结果（显式 null 与无结果不同）。
     Completed { result: Value },
@@ -140,7 +146,8 @@ pub enum TaskOutcome {
 /// 等待依赖的满足方式。对齐 pi `state.policy`：`All` 对应 `allSettled`，全部依赖离开
 /// live 后才唤醒；`Any` 任一依赖结束即唤醒；`FailFast` 同样等全部依赖收尾，但任一依赖
 /// 的 outcome 不是 `completed` 时，会 abort 其余仍 live 的依赖。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WaitMode {
     /// 所有列出的依赖都不再处于非终态时才可运行。
     #[default]
@@ -165,14 +172,14 @@ pub enum TaskBlockReason {
     MigrationUnavailable,
 }
 
-/// 内存调度任务记录。只保留当前被表与到期索引使用的字段；checkpoint（phase/attempt）、
-/// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
+/// 调度任务记录。字段覆盖依赖等待、abort / restart、checkpoint、outcome 与 owner 边；
+/// `restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
 /// `kind` 对齐 pi `TaskRecord.kind`：任务种类，供 `limitsRestarts` 回调判断该种类到上限
 /// 时是否由自身收尾（`scheduler.ts:2032,250`），并作为 `task_versions` 注册表 fit 的
 /// 查找键；缺省 `"task"`。`outcome` 从进入
 /// [`TaskStatus::Completing`] 起保留，到 [`TaskStatus::Terminal`] 不变；其他状态为 `None`。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
     pub status: TaskStatus,
@@ -267,6 +274,24 @@ impl TaskTable {
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
         }
+    }
+
+    /// 从持久存储重放的记录重建内存索引。重复 id 是存储损坏，返回错误而不是静默覆盖；
+    /// kind 定义版本、restart limit 与 `limits_restarts` 仍由宿主按本次启动配置注册。
+    /// 本函数只重建 sleeping 索引，不自动把 Running 计为重启，也不执行 failFast /
+    /// completing 恢复扫描；这些恢复动作由后续 open 流程显式完成。
+    pub fn from_records(records: impl IntoIterator<Item = TaskRecord>) -> Result<Self, String> {
+        let mut table = Self::new();
+        for record in records {
+            if table.tasks.contains_key(&record.id) {
+                return Err(format!("重复任务 id：{}", record.id));
+            }
+            if record.status == TaskStatus::Sleeping {
+                table.sleeping.insert(record.id.clone());
+            }
+            table.tasks.insert(record.id.clone(), record);
+        }
+        Ok(table)
     }
 
     /// 覆盖重启上限；配置合法性（`>= 1`）由调用方保证，纯判定函数不校验。
@@ -987,6 +1012,22 @@ mod tests {
             panic!("restart limit must be a faulted outcome");
         };
         assert_eq!(error.detail, Some(json!({ "reason": "restart_limit" })));
+    }
+
+    #[test]
+    fn restore_rebuilds_sleep_index_and_rejects_duplicate_ids() {
+        let mut sleeping = TaskRecord::pending("sleep");
+        sleeping.status = TaskStatus::Sleeping;
+        sleeping.until = Some(50);
+        let table = TaskTable::from_records([sleeping.clone()]).unwrap();
+        assert_eq!(table.due_sleeping(50), vec!["sleep"]);
+        assert_eq!(table.next_wake(40), Some(50));
+
+        let error = match TaskTable::from_records([sleeping.clone(), sleeping]) {
+            Err(error) => error,
+            Ok(_) => panic!("重复任务 id 必须拒绝"),
+        };
+        assert!(error.contains("重复任务 id"));
     }
 
     #[test]

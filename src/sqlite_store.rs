@@ -1,7 +1,8 @@
 //! [`DurableStore`] 的 SQLite(WAL) 适配器（问题 004）。
 //!
-//! 四对象落四张表：`entries`（只追加）、`submissions`（幂等提交与状态）、
-//! `queue`（step/turn 两队列顺序）、`meta`（序号计数器与单行 [`RunState`]）。
+//! 五类对象落五张表：`entries`（只追加）、`submissions`（幂等提交与状态）、
+//! `queue`（step/turn 两队列顺序）、`tasks`（完整调度记录 JSON）、
+//! `meta`（序号计数器与单行 [`RunState`]）。
 //! 一次 [`DurableStore::commit`] 对应一个 SQLite 事务：闭包返回错误或提交失败时
 //! 整体回滚，进程崩溃后已 commit 的事实不丢；WAL 提供单写者下的崩溃恢复。
 //!
@@ -14,6 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::inbox::UserInput;
 use crate::ledger::Event;
+use crate::scheduler::TaskRecord;
 
 use super::store::{
     Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, QueueMode, RunState,
@@ -88,6 +90,10 @@ impl SqliteStore {
                 pos           INTEGER NOT NULL,
                 submission_id INTEGER NOT NULL,
                 PRIMARY KEY (kind, pos)
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id          TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL
             );
             INSERT OR IGNORE INTO meta(key, value) VALUES
                 ('next_seq', '0'),
@@ -352,6 +358,16 @@ impl StoreTx for SqliteTx<'_> {
         Ok(())
     }
 
+    fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError> {
+        let record_json = to_json(&record)?;
+        self.tx.execute(
+            "INSERT INTO tasks(id, record_json) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json",
+            params![record.id, record_json],
+        )?;
+        Ok(())
+    }
+
     fn run_state(&mut self) -> &mut RunState {
         &mut self.run
     }
@@ -474,6 +490,26 @@ impl SqliteStore {
             }
         }
 
+        let mut tasks = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, record_json FROM tasks ORDER BY id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, record_json) = row?;
+                let record: TaskRecord = from_json(&record_json)?;
+                if record.id != id {
+                    return Err(StoreError::Backend(format!(
+                        "任务表主键与记录 id 不一致：{id}"
+                    )));
+                }
+                tasks.push(record);
+            }
+        }
+
         Ok(Snapshot {
             next_seq,
             next_submission_id,
@@ -481,6 +517,7 @@ impl SqliteStore {
             submissions,
             step_queue,
             turn_queue,
+            tasks,
             run,
         })
     }
@@ -489,6 +526,7 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::{AbortReason, TaskOutcome, TaskOutcomeError, TaskStatus, WaitMode};
     use crate::store::{Audience, InputSource, NewSubmission, Phase, SettleOutcome};
     use crate::types::{CancelSource, ErrorCode, TurnEnd};
 
@@ -617,6 +655,134 @@ mod tests {
     }
 
     #[test]
+    fn task_records_roundtrip_all_outcomes_and_restart_updates_across_reopen() {
+        let path = temp_db();
+        let mut expected = Vec::new();
+
+        let mut sleeping = TaskRecord::pending_with_kind("sleep", "job");
+        sleeping.status = TaskStatus::Sleeping;
+        sleeping.version = 7;
+        sleeping.until = Some(900);
+        sleeping.restarts = 2;
+        sleeping.abort_requested = true;
+        sleeping.abort_reason = Some(AbortReason::Restart);
+        sleeping.checkpoint = Some(serde_json::json!({"phase": "sleep", "attempt": 2}));
+        sleeping.owner = Some("root".into());
+        sleeping.background = true;
+        expected.push(sleeping);
+
+        let mut waiting = TaskRecord::pending_with_kind("wait", "job");
+        waiting.status = TaskStatus::Waiting;
+        waiting.version = 7;
+        waiting.waiting_on = vec!["sleep".into()];
+        waiting.wait_mode = WaitMode::FailFast;
+        waiting.checkpoint = Some(serde_json::json!({"phase": "wait"}));
+        expected.push(waiting);
+
+        let outcomes = [
+            TaskOutcome::Completed {
+                result: serde_json::json!({"answer": null}),
+            },
+            TaskOutcome::Failed {
+                error: TaskOutcomeError {
+                    message: "failed".into(),
+                    detail: Some(serde_json::json!({"code": 9})),
+                },
+                result: Some(serde_json::json!({"partial": true})),
+            },
+            TaskOutcome::Aborted {
+                reason: Some("user".into()),
+                result: None,
+            },
+            TaskOutcome::Orphaned {
+                reason: "missing".into(),
+            },
+            TaskOutcome::Faulted {
+                error: TaskOutcomeError {
+                    message: "fault".into(),
+                    detail: None,
+                },
+            },
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let mut terminal = TaskRecord::pending_with_kind(format!("terminal-{index}"), "job");
+            terminal.status = TaskStatus::Terminal;
+            terminal.version = 7;
+            terminal.outcome = Some(outcome);
+            expected.push(terminal);
+        }
+
+        let mut running = TaskRecord::pending_with_kind("recover", "job");
+        running.status = TaskStatus::Running;
+        running.version = 7;
+        running.restarts = 2;
+        running.checkpoint = Some(serde_json::json!({"phase": "generate", "attempt": 1}));
+        expected.push(running);
+
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            let rows = expected.clone();
+            store
+                .commit(|tx| {
+                    for record in rows {
+                        tx.put_task(record)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let mut store = SqliteStore::open(&path).unwrap();
+        let mut snapshot = store.replay();
+        snapshot.tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        expected.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(snapshot.tasks, expected);
+
+        let mut table = crate::scheduler::TaskTable::from_records(snapshot.tasks).unwrap();
+        table.register_task("job", 7);
+        assert_eq!(table.due_sleeping(900), vec!["sleep"]);
+        let claimed = table.reserve_next(900).expect("只有到期的 sleep 可认领");
+        assert_eq!(claimed.id, "sleep");
+        store.commit(|tx| tx.put_task(claimed)).unwrap();
+
+        assert!(table.bump_restart("recover"));
+        let recovered = table.get("recover").unwrap().clone();
+        assert_eq!(recovered.restarts, 3);
+        store.commit(|tx| tx.put_task(recovered)).unwrap();
+        drop(table);
+        drop(store);
+
+        let reopened = SqliteStore::open(&path).unwrap();
+        let snapshot = reopened.replay();
+        assert_eq!(
+            snapshot.tasks.len(),
+            expected.len(),
+            "upsert 不得新增重复行"
+        );
+        let sleep = snapshot
+            .tasks
+            .iter()
+            .find(|record| record.id == "sleep")
+            .unwrap();
+        assert_eq!(sleep.status, TaskStatus::Running);
+        assert_eq!(sleep.until, None);
+        assert_eq!(sleep.abort_reason, Some(AbortReason::Restart));
+        assert_eq!(
+            sleep.checkpoint,
+            Some(serde_json::json!({"phase": "sleep", "attempt": 2}))
+        );
+        let recover = snapshot
+            .tasks
+            .iter()
+            .find(|record| record.id == "recover")
+            .unwrap();
+        assert_eq!(recover.status, TaskStatus::Pending);
+        assert_eq!(recover.restarts, 3);
+
+        cleanup(&path);
+    }
+
+    #[test]
     fn failed_commit_rolls_back_sql_writes() {
         let path = temp_db();
         {
@@ -625,6 +791,7 @@ mod tests {
                 .commit(|tx| {
                     tx.submit(NewSubmission::user_text("r1", "hi"))?;
                     tx.append_entry(Event::User("hi".into()), None);
+                    tx.put_task(TaskRecord::pending("rolled-back"))?;
                     tx.settle(999, SettleOutcome::Done, None)
                 })
                 .unwrap_err();
@@ -634,6 +801,7 @@ mod tests {
         let snap = reopened.replay();
         assert!(snap.submissions.is_empty());
         assert!(snap.entries.is_empty());
+        assert!(snap.tasks.is_empty());
         assert_eq!(snap.next_seq, 0);
         assert_eq!(snap.next_submission_id, 1);
         cleanup(&path);
