@@ -14,10 +14,12 @@
 //! [`TaskInvocationCancellation`] 按 task id 单独发送。常驻宿主和 HTTP 任务创建入口尚未接入。
 
 use std::cell::{RefCell, RefMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 use serde_json::Value;
 
@@ -170,13 +172,61 @@ pub struct DrainReport {
     pub waits: usize,
 }
 
+/// 可跨线程投递的 task abort 意图。生产者不接触任务表或存储；真正的持久提交由
+/// 运行时所在的单写者线程在 drain 安全点完成。意图只在内存中，崩溃即丢失，不是持久命令表。
+#[derive(Clone, Default)]
+pub struct TaskAbortHandle {
+    pending: Arc<Mutex<VecDeque<String>>>,
+    wake: Arc<Notify>,
+}
+
+impl TaskAbortHandle {
+    /// 请求中止一个 task。重复 id 保持幂等；未知 / 终态 id 在消费时由任务表返回 false。
+    pub fn request_abort(&self, id: impl Into<String>) {
+        self.pending
+            .lock()
+            .expect("task abort 意图锁中毒")
+            .push_back(id.into());
+        self.wake.notify_one();
+    }
+
+    fn pop(&self) -> Option<String> {
+        self.pending
+            .lock()
+            .expect("task abort 意图锁中毒")
+            .pop_front()
+    }
+
+    fn push_front(&self, id: String) {
+        self.pending
+            .lock()
+            .expect("task abort 意图锁中毒")
+            .push_front(id);
+        self.wake.notify_one();
+    }
+
+    async fn wait(&self) -> String {
+        loop {
+            let notified = self.wake.notified();
+            if let Some(id) = self.pop() {
+                return id;
+            }
+            notified.await;
+            if let Some(id) = self.pop() {
+                return id;
+            }
+        }
+    }
+}
+
 /// 单写者共享的任务表与存储。只在同步事务期间临时借用内部 `RefCell`，因此执行器
-/// await 模型 / 工具时，同一线程仍可通过 clone 句柄提交 checkpoint 之外的 abort 等命令。
-/// 不是多线程存储；跨线程只可使用 [`TaskInvocationCancellation`] 的取消信号。
+/// await 模型 / 工具时，同一线程仍可通过 clone 句柄提交 checkpoint / abort 等命令；
+/// 其他线程只可通过 [`TaskAbortHandle`] 投递 id，不能直接访问 `Rc<RefCell<_>>`。
 pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     tasks: Rc<RefCell<T>>,
     store: Rc<RefCell<S>>,
     cancellation: TaskInvocationCancellation,
+    abort_requests: TaskAbortHandle,
 }
 
 impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
@@ -185,6 +235,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
             tasks: self.tasks.clone(),
             store: self.store.clone(),
             cancellation: self.cancellation.clone(),
+            abort_requests: self.abort_requests.clone(),
         }
     }
 }
@@ -209,6 +260,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             tasks: Rc::new(RefCell::new(tasks)),
             store: Rc::new(RefCell::new(store)),
             cancellation,
+            abort_requests: TaskAbortHandle::default(),
         }
     }
 
@@ -245,6 +297,21 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(accepted)
     }
 
+    /// 取得可跨线程 clone 的易失 abort 命令句柄；实际提交仍发生在 drain 所在线程。
+    pub fn abort_handle(&self) -> TaskAbortHandle {
+        self.abort_requests.clone()
+    }
+
+    fn flush_abort_requests(&self) -> Result<(), StoreError> {
+        while let Some(id) = self.abort_requests.pop() {
+            if let Err(error) = self.abort(&id) {
+                self.abort_requests.push_front(id);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// 与 [`drain_ready_with_cancellation`] 相同，但在每次事务之间释放共享借用，
     /// 允许同一线程的命令 future 在执行器 await 期间调用 [`Self::abort`]。
     pub async fn drain_ready<E: TaskExecutor>(
@@ -254,6 +321,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     ) -> Result<DrainReport, StoreError> {
         let mut report = DrainReport::default();
         loop {
+            self.flush_abort_requests()?;
             let task = self.transact(|tasks| tasks.reserve_next(clock.now_ms()))?;
             let Some(task) = task else { break };
             report.reserved += 1;
@@ -268,13 +336,37 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     table.commit_checkpoint(&checkpoint_id, checkpoint)
                 })
             }));
+            let mut abort_error = None;
             let execution = {
                 let _active = self
                     .cancellation
                     .activate(id.clone(), executor.cancellation_token());
-                executor.execute(task, &mut progress).await
+                let mut execution = Box::pin(executor.execute(task, &mut progress));
+                loop {
+                    if abort_error.is_some() {
+                        break execution.await;
+                    }
+                    match futures_util::future::select(
+                        execution,
+                        Box::pin(self.abort_requests.wait()),
+                    )
+                    .await
+                    {
+                        futures_util::future::Either::Left((outcome, _)) => break outcome,
+                        futures_util::future::Either::Right((requested_id, remaining)) => {
+                            execution = remaining;
+                            if let Err(error) = self.abort(&requested_id) {
+                                self.abort_requests.push_front(requested_id);
+                                abort_error = Some(error);
+                            }
+                        }
+                    }
+                }
             };
             if let Some(error) = progress.failure.take() {
+                return Err(error);
+            }
+            if let Some(error) = abort_error {
                 return Err(error);
             }
             drop(progress);

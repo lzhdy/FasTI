@@ -5210,3 +5210,94 @@ async fn shared_runtime_abort_commits_before_signalling_running_invocation() {
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[tokio::test]
+async fn cross_thread_abort_handle_cancels_only_target_invocation() {
+    let runtime = SharedTaskRuntime::open(fasthi_loop::store::MemoryStore::new()).unwrap();
+    runtime
+        .register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION)
+        .unwrap();
+    runtime
+        .transact(|table| {
+            table.add_pending_kind("thread-abort-agent", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+
+    let started = Rc::new(Cell::new(false));
+    let calls = Rc::new(Cell::new(0));
+    let cancel_token = Rc::new(RefCell::new(None));
+    let model = CancelDuringFirstModelCall {
+        started: started.clone(),
+        calls: calls.clone(),
+        token: cancel_token.clone(),
+        reply: ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]),
+    };
+    let mut agent = Agent::new(Box::new(model)).sleeper(Box::new(NoSleep));
+    agent.enqueue(Turn::new("跨线程取消当前")).unwrap();
+    agent.enqueue(Turn::new("保留给下一任务")).unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let abort_handle = runtime.abort_handle();
+    let commands = runtime.clone();
+    let clock = FakeClock::new(0);
+
+    let (report, ()) =
+        futures_util::join!(runtime.drain_ready(&mut executor, &clock), async move {
+            while !started.get() {
+                tokio::task::yield_now().await;
+            }
+            let producer = std::thread::spawn(move || {
+                abort_handle.request_abort("thread-abort-agent");
+            });
+            producer.join().unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let cancelled = cancel_token
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(CancelToken::is_cancelled);
+                    if cancelled {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("跨线程 abort 应在模型等待期间取消活动 invocation");
+
+            let record = commands.task("thread-abort-agent").unwrap().unwrap();
+            assert!(record.abort_requested, "发信号前已提交 abort mark");
+        });
+
+    let report = report.unwrap();
+    assert_eq!(report.reserved, 1);
+    assert_eq!(report.receipts, 1);
+    assert_eq!(calls.get(), 1);
+    let record = runtime.task("thread-abort-agent").unwrap().unwrap();
+    assert!(matches!(
+        record.outcome.as_ref(),
+        Some(TaskOutcome::Aborted { .. })
+    ));
+
+    assert!(!runtime.abort("thread-abort-agent").unwrap());
+    assert!(!runtime.abort("unknown-task").unwrap());
+    runtime
+        .transact(|table| {
+            table.add_pending_kind("next-agent", AGENT_DRAIN_KIND, None, false);
+        })
+        .unwrap();
+
+    let next = runtime.drain_ready(&mut executor, &clock).await.unwrap();
+    assert_eq!(next.reserved, 1);
+    assert_eq!(next.receipts, 1);
+    assert_eq!(calls.get(), 2, "旧 id 的 false 结果不得预取消下一任务");
+    assert!(matches!(
+        runtime
+            .task("next-agent")
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_ref(),
+        Some(TaskOutcome::Completed { .. })
+    ));
+}

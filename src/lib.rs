@@ -52,8 +52,8 @@ pub use scheduler::{
 };
 pub use store::{Audience, InputSource};
 pub use task_runtime::{
-    drain_ready, drain_ready_with_cancellation, DrainReport, SharedTaskRuntime, TaskExecution,
-    TaskExecutor, TaskInvocationCancellation, TaskProgress,
+    drain_ready, drain_ready_with_cancellation, DrainReport, SharedTaskRuntime, TaskAbortHandle,
+    TaskExecution, TaskExecutor, TaskInvocationCancellation, TaskProgress,
 };
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
