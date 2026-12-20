@@ -83,7 +83,7 @@ use crate::agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSIO
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
-use crate::scheduler::{Clock, SystemClock, TaskStatus};
+use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{SharedTaskRuntime, TaskAbortHandle, TaskQueryHandle};
@@ -1052,6 +1052,21 @@ impl Host {
                         }
                     }
                 }
+                let mut schedule_successor = false;
+                if !task_failed && !agent.inbox_projection().turn.is_empty() {
+                    if let (Some(tasks), Some(id)) = (tasks.as_ref(), last_agent_task.as_deref()) {
+                        match tasks.task(id) {
+                            Ok(Some(record)) if host_agent_task_finished_normally(&record) => {
+                                // 旧 task 的 bind 排除了执行中新增的 next-turn。
+                                // 正常完成后允许下一轮 ensure 新 task；Failed / Aborted
+                                // 即使留有 Queued 队首也不在此自动忙重试。
+                                schedule_successor = true;
+                            }
+                            Ok(_) => {}
+                            Err(_) => task_failed = true,
+                        }
+                    }
+                }
                 if task_failed && !task_warning_emitted {
                     task_warning_emitted = true;
                     let mut stderr = std::io::stderr().lock();
@@ -1080,6 +1095,9 @@ impl Host {
                 // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
                 // 崩溃补结算所需的历史也只针对这些 rid 按需构建。
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
+                if schedule_successor {
+                    wake.notify_one();
+                }
                 if *driver_shutdown.borrow() {
                     break;
                 }
@@ -1162,6 +1180,17 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// 只有正常排空到 Completed / MaxTokens 的宿主 drain 才能在仍有 turn 时自动续建。
+/// Failed、Aborted、Blocked、Sleep、Wait 和 Completing 都不满足此条件。
+fn host_agent_task_finished_normally(record: &TaskRecord) -> bool {
+    record.status == TaskStatus::Terminal
+        && matches!(
+            &record.outcome,
+            Some(TaskOutcome::Completed { result })
+                if matches!(result.get("end").and_then(|value| value.as_str()), Some("completed" | "max_tokens"))
+        )
 }
 
 /// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。

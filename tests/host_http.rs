@@ -27,14 +27,9 @@ struct CountModel {
     calls: Rc<Cell<usize>>,
 }
 
-impl Model for CountModel {
-    fn stream<'a>(
-        &'a self,
-        _request: &'a ModelRequest,
-        _cancel: &'a CancelToken,
-    ) -> Result<ModelStream<'a>, ModelError> {
-        self.calls.set(self.calls.get() + 1);
-        let events = vec![
+impl CountModel {
+    fn ok_events() -> Vec<ModelEvent> {
+        vec![
             ModelEvent::Start,
             ModelEvent::TextStart { index: 0 },
             ModelEvent::TextDelta {
@@ -50,8 +45,44 @@ impl Model for CountModel {
                 usage: None,
                 replay: vec![],
             },
-        ];
-        Ok(stream::iter(events).boxed_local())
+        ]
+    }
+}
+
+impl Model for CountModel {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(stream::iter(Self::ok_events()).boxed_local())
+    }
+}
+
+#[derive(Clone)]
+struct FollowUpOnFirstCall {
+    calls: Rc<Cell<usize>>,
+    handle: SteerHandle,
+    fail_first: bool,
+}
+
+impl Model for FollowUpOnFirstCall {
+    fn stream<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call == 1 {
+            self.handle
+                .send(Turn::new("执行中新增后续").request_id("late-turn"));
+            if self.fail_first {
+                return Err(ModelError::new(ErrorCode::InvalidRequest, "脚本失败"));
+            }
+        }
+        Ok(stream::iter(CountModel::ok_events()).boxed_local())
     }
 }
 
@@ -1124,6 +1155,114 @@ async fn task_host_timer_wakes_due_sleep_without_http_submission() {
             }
             assert!(due_terminal, "到期 Sleep 应由 Host 定时器自动认领并终结");
             assert_eq!(calls.get(), 0, "空收件箱不应触发模型请求");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn task_host_creates_successor_for_follow_up_left_by_completed_bind() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{TaskOutcome, TaskStatus};
+
+            let calls = Rc::new(Cell::new(0));
+            let handle = SteerHandle::default();
+            let mut agent = Agent::new(Box::new(FollowUpOnFirstCall {
+                calls: calls.clone(),
+                handle: handle.clone(),
+                fail_first: false,
+            }))
+            .steer_bus(handle);
+            agent
+                .enqueue(Turn::new("固定首条").request_id("fixed-1"))
+                .unwrap();
+            let store = fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let mut second_terminal = false;
+            for _ in 0..1000 {
+                if let Some(record) = tasks.task("host-agent-drain-1").unwrap() {
+                    if record.status == TaskStatus::Terminal {
+                        second_terminal = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                second_terminal,
+                "被旧 bind 排除的 follow-up 应获得后继 task"
+            );
+            assert_eq!(calls.get(), 2);
+
+            let first = tasks.task("host-agent-drain-0").unwrap().unwrap();
+            let second = tasks.task("host-agent-drain-1").unwrap().unwrap();
+            assert!(matches!(
+                first.outcome.as_ref(),
+                Some(TaskOutcome::Completed { result })
+                    if result["request_ids"] == serde_json::json!(["fixed-1"])
+            ));
+            assert!(matches!(
+                second.outcome.as_ref(),
+                Some(TaskOutcome::Completed { result })
+                    if result["request_ids"] == serde_json::json!(["late-turn"])
+            ));
+            assert!(
+                tasks.task("host-agent-drain-2").unwrap().is_none(),
+                "队列清空后不得继续创建空转 task"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn failed_task_does_not_auto_retry_follow_up_left_in_turn_queue() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{TaskOutcome, TaskStatus};
+
+            let calls = Rc::new(Cell::new(0));
+            let handle = SteerHandle::default();
+            let mut agent = Agent::new(Box::new(FollowUpOnFirstCall {
+                calls: calls.clone(),
+                handle: handle.clone(),
+                fail_first: true,
+            }))
+            .steer_bus(handle);
+            agent
+                .enqueue(Turn::new("固定首条").request_id("fixed-1"))
+                .unwrap();
+            let store = fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let mut failed = false;
+            for _ in 0..1000 {
+                if let Some(record) = tasks.task("host-agent-drain-0").unwrap() {
+                    if record.status == TaskStatus::Terminal {
+                        assert!(matches!(
+                            record.outcome.as_ref(),
+                            Some(TaskOutcome::Failed { .. })
+                        ));
+                        failed = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(failed, "脚本模型失败应让首个 task 终结");
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(calls.get(), 1, "Failed 不得因遗留 follow-up 自动重试");
+            assert!(
+                tasks.task("host-agent-drain-1").unwrap().is_none(),
+                "Failed 不得自动创建后继 task"
+            );
         })
         .await;
 }
