@@ -75,10 +75,14 @@ use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
+use crate::agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION};
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
-use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
+use crate::scheduler::{SystemClock, TaskStatus};
+use crate::sqlite_store::SqliteStore;
+use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
+use crate::task_runtime::SharedTaskRuntime;
 use crate::types::{CancelSource, ImagePart};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -729,11 +733,50 @@ impl HostHandle {
 /// 独占 Agent 的常驻宿主；在 `LocalSet` 内 [`Host::serve`] 运行。
 pub struct Host {
     agent: Agent,
+    tasks: Option<SharedTaskRuntime<SqliteStore>>,
+    next_task_id: u64,
     wake: Arc<Notify>,
     state: StateTable,
     replays: ReplayTable,
     dirty: DirtyTable,
     handle: HostHandle,
+}
+
+/// 构造带 SQLite task runtime 的宿主时，账本投影或任务存储初始化失败。
+#[derive(Debug)]
+pub enum HostTaskError {
+    Flow(FlowError),
+    Task(StoreError),
+}
+
+impl std::fmt::Display for HostTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Flow(error) => write!(f, "恢复收件箱投影失败：{error}"),
+            Self::Task(error) => write!(f, "任务存储初始化失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HostTaskError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Flow(error) => Some(error),
+            Self::Task(error) => Some(error),
+        }
+    }
+}
+
+impl From<FlowError> for HostTaskError {
+    fn from(error: FlowError) -> Self {
+        Self::Flow(error)
+    }
+}
+
+impl From<StoreError> for HostTaskError {
+    fn from(error: StoreError) -> Self {
+        Self::Task(error)
+    }
 }
 
 /// 与所有 HostHandle 命令入队共用同一把锁：拿到锁时，此前成功返回的提交 / 撤回
@@ -751,10 +794,33 @@ fn drain_external_commands_at_shutdown(
 }
 
 impl Host {
-    /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主。
+    /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主，沿用直接 `run_pending` 驱动。
     ///
     /// 启动投影损坏时返回 [`FlowError`]，而不是跳过首屏、把已有提交当成不存在。
     pub fn new(agent: Agent) -> Result<Self, FlowError> {
+        Self::build(agent, None)
+    }
+
+    /// 启用 SQLite 持久 task runtime；每次唤醒经一个 agent-drain task 驱动同一 Agent。
+    /// 构造时恢复被切断的 Running task 并注册当前 kind/version。
+    pub fn with_task_store(agent: Agent, store: SqliteStore) -> Result<Self, HostTaskError> {
+        let tasks = SharedTaskRuntime::open(store)?;
+        Self::with_task_runtime(agent, tasks)
+    }
+
+    /// 同上，但允许调用方保留 runtime 句柄，用于同一进程内的命令或状态查询。
+    pub fn with_task_runtime(
+        agent: Agent,
+        tasks: SharedTaskRuntime<SqliteStore>,
+    ) -> Result<Self, HostTaskError> {
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION)?;
+        Ok(Self::build(agent, Some(tasks))?)
+    }
+
+    fn build(
+        agent: Agent,
+        tasks: Option<SharedTaskRuntime<SqliteStore>>,
+    ) -> Result<Self, FlowError> {
         // 在创建任何共享状态前 fail-closed；损坏的控制事件不能被静默忽略。
         let startup_flow = agent.ledger.inbox_flow()?;
         let wake = Arc::new(Notify::new());
@@ -835,6 +901,8 @@ impl Host {
         publish_flow(&state, &replays, &startup_flow, &agent);
         Ok(Self {
             agent,
+            tasks,
+            next_task_id: 0,
             wake,
             state,
             replays,
@@ -869,6 +937,8 @@ impl Host {
     ) -> std::io::Result<()> {
         let Host {
             mut agent,
+            tasks,
+            mut next_task_id,
             wake,
             state,
             replays,
@@ -882,6 +952,8 @@ impl Host {
         let mut driver_shutdown = handle.shutdown.subscribe();
         let driver_handle = handle.clone();
         let mut storage_warning_emitted = false;
+        let mut task_warning_emitted = false;
+        let mut last_agent_task: Option<String> = None;
         let driver = tokio::task::spawn_local(async move {
             loop {
                 if *driver_shutdown.borrow_and_update() {
@@ -903,7 +975,33 @@ impl Host {
                 // 一次排空到无 turn / step。若因取消 / 失败提前结束，不在这里忙等
                 // 自动重跑：未开步提交已退回 Queued，等下一次 submit/kick 或未来
                 // 005 持久调度的退避 / 到期唤醒（对齐“停止不自动重放同一条消息”）。
-                let _outcome = agent.run_pending().await;
+                let task_result = if let Some(tasks) = tasks.as_ref() {
+                    let ensured =
+                        ensure_host_agent_task(tasks, &mut last_agent_task, &mut next_task_id);
+                    match ensured {
+                        Ok(()) => {
+                            let mut executor = AgentDrainExecutor::new(&mut agent);
+                            tasks
+                                .drain_ready(&mut executor, &SystemClock)
+                                .await
+                                .map(|_| ())
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    agent.run_pending().await;
+                    Ok(())
+                };
+                if task_result.is_err() && !task_warning_emitted {
+                    task_warning_emitted = true;
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = std::io::Write::write_fmt(
+                        &mut stderr,
+                        format_args!(
+                            "fasti-host: 持久任务调度失败；本轮未完成，等待下一次唤醒重试\n"
+                        ),
+                    );
+                }
                 // 只有账本毒化才关闭新写入；模型 / 取消导致的 Failed 不触发 503。
                 if let Some(kind) = agent.storage_error_kind() {
                     // 故障位已由 Ledger 在失败瞬间置位；这里只负责每宿主一次的告警。
@@ -1004,6 +1102,36 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。
+/// 进程重启后 `last` 为空，可能再建一个幂等种类任务；真正的互斥仍由单写者 Host 保证。
+fn ensure_host_agent_task(
+    tasks: &SharedTaskRuntime<SqliteStore>,
+    last: &mut Option<String>,
+    next_id: &mut u64,
+) -> Result<(), StoreError> {
+    if let Some(id) = last.as_deref() {
+        if let Some(record) = tasks.task(id)? {
+            if record.status != TaskStatus::Terminal {
+                return Ok(());
+            }
+        }
+    }
+
+    let mut created = None;
+    tasks.transact(|table| loop {
+        let id = format!("host-agent-drain-{next_id}");
+        *next_id = next_id.wrapping_add(1);
+        if table.get(&id).is_some() {
+            continue;
+        }
+        table.add_pending_kind(id.clone(), AGENT_DRAIN_KIND, None, true);
+        created = Some(id);
+        break;
+    })?;
+    *last = created;
+    Ok(())
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。

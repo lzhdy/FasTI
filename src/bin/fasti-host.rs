@@ -9,6 +9,9 @@
 //! - `FASTI_JOURNAL`：可选 JSONL 账本路径；设置后重开可回放事件并恢复 Queued。
 //!   `Ledger::open` 会在 `<账本路径>.lock` 上持有 OS 排他锁，阻止两个写入者同时打开；
 //!   锁文件可保留，`Ledger` 释放或进程退出 / 被 kill 后锁由 OS 释放。
+//! - `FASTI_TASKS_DB`：可选 SQLite 任务库路径；设置后 Host 唤醒经持久
+//!   `fasthi.agent-drain` task 驱动同一个 Agent。未设置时保留直接排空的旧路径。
+//!   当前只在 Host 唤醒时排空，尚无独立定时扫描、HTTP task 管理或跨进程 abort watch。
 //! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，启用请求前
 //!   投影估算阈值压缩，并按响应 usage 识别静默超长 / 零输出 length 截断、触发一次压缩重试。
 //!   自定义兼容端点的模型 id 不足以可靠推断窗口，因此未设置时关闭这些窗口相关判定。
@@ -31,13 +34,15 @@
 //! ```
 //!
 //! 本入口只装配 OpenAI Chat Completions 兼容协议，不是全 provider 网关；未做 TLS、
-//! 鉴权与持久调度。自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
+//! 鉴权；可选 SQLite task 驱动已接线，但不等于完整的定时 / 多写者持久调度。
+//! 自动推进阶段不提供真实 key，因此只验证编译与缺配置退出，
 //! 不声称已完成真机模型联调。
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS;
 use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
+use fasthi_loop::sqlite_store::SqliteStore;
 use fasthi_loop::{Agent, Host, ModelCompactor, ReadFile, Registry};
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
@@ -48,6 +53,7 @@ struct Config {
     base_url: String,
     addr: String,
     journal: Option<String>,
+    tasks_db: Option<String>,
     context_window: Option<u64>,
     desired_max_output: Option<u64>,
     model_timeout: Duration,
@@ -63,6 +69,7 @@ impl Config {
             .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
         let addr = optional_nonempty("FASTI_ADDR")?.unwrap_or_else(|| "127.0.0.1:8080".to_string());
         let journal = optional_nonempty("FASTI_JOURNAL")?;
+        let tasks_db = optional_nonempty("FASTI_TASKS_DB")?;
         let context_window = positive_u64_env("FASTI_CONTEXT_WINDOW_TOKENS")?;
         let desired_max_output = positive_u64_env("FASTI_DESIRED_MAX_OUTPUT_TOKENS")?;
         let model_timeout =
@@ -75,6 +82,7 @@ impl Config {
             base_url,
             addr,
             journal,
+            tasks_db,
             context_window,
             desired_max_output,
             model_timeout,
@@ -211,7 +219,13 @@ async fn run() -> Result<(), String> {
 
     // 先完成收件箱投影等启动校验，再占用端口或宣称已监听；损坏账本不应让
     // 运维先看到“已监听”后又立即退出。这里仍不执行会追加恢复事件的 Agent 冷恢复。
-    let host = Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
+    let host = if let Some(path) = config.tasks_db.as_deref() {
+        let store = SqliteStore::open(path).map_err(|e| format!("打开 SQLite 任务库失败：{e}"))?;
+        Host::with_task_store(agent, store)
+            .map_err(|e| format!("初始化持久任务调度失败，拒绝启动：{e}"))?
+    } else {
+        Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?
+    };
 
     if torn_tail_bytes > 0 {
         // 不输出路径或残尾内容；启动日志写失败不能阻止只读查询与 Queued 恢复。
@@ -233,6 +247,11 @@ async fn run() -> Result<(), String> {
     );
     if config.journal.is_some() {
         eprintln!("fasti-host 已配置 JSONL 账本；重启后的恢复语义以内核测试为准");
+    }
+    if config.tasks_db.is_some() {
+        eprintln!(
+            "fasti-host 已启用 SQLite agent-drain task；当前由宿主唤醒驱动，尚无独立定时扫描"
+        );
     }
 
     let local = LocalSet::new();

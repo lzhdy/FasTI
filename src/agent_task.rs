@@ -15,17 +15,17 @@ pub const AGENT_DRAIN_VERSION: u32 = 1;
 
 /// 串行任务执行器持有一个 Agent。任务的 Running 恢复与至少一次语义由调度器负责；
 /// Agent 自己的 inbox 恢复负责避免已开步 User 在重开后重复入账。
-pub struct AgentDrainExecutor {
-    agent: Agent,
+pub struct AgentDrainExecutor<A = Agent> {
+    agent: A,
 }
 
-impl AgentDrainExecutor {
-    pub fn new(agent: Agent) -> Self {
+impl<A: std::borrow::BorrowMut<Agent>> AgentDrainExecutor<A> {
+    pub fn new(agent: A) -> Self {
         Self { agent }
     }
 
     pub fn agent(&self) -> &Agent {
-        &self.agent
+        self.agent.borrow()
     }
 
     fn outcome(outcome: RunOutcome) -> TaskOutcome {
@@ -58,9 +58,9 @@ impl AgentDrainExecutor {
     }
 }
 
-impl TaskExecutor for AgentDrainExecutor {
+impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
     fn cancellation_token(&self) -> Option<CancelToken> {
-        Some(self.agent.cancellation())
+        Some(self.agent.borrow().cancellation())
     }
 
     async fn execute(
@@ -68,7 +68,11 @@ impl TaskExecutor for AgentDrainExecutor {
         task: TaskRecord,
         _progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
-        let outcome = self.agent.run_pending_task(task.abort_requested).await;
+        let outcome = self
+            .agent
+            .borrow_mut()
+            .run_pending_task(task.abort_requested)
+            .await;
         TaskExecution::Complete(Self::outcome(outcome))
     }
 }

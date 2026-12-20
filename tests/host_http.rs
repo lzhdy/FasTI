@@ -442,6 +442,43 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
 }
 
 #[tokio::test]
+async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let store = fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"走任务表","request_id":"task-host-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            let snapshot = wait_status(port, "task-host-1", "answered").await;
+            assert!(snapshot.contains("\"result\":\"ok\""), "{snapshot}");
+            assert_eq!(calls.get(), 1);
+
+            let record = tasks
+                .task("host-agent-drain-0")
+                .unwrap()
+                .expect("初始唤醒应创建可追踪的 agent-drain task");
+            assert_eq!(record.kind, "fasthi.agent-drain");
+            assert_eq!(record.status, fasthi_loop::scheduler::TaskStatus::Terminal);
+            assert!(record.outcome.is_some(), "完成回执应已持久提交");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn automatic_request_id_new_submission_returns_202_and_runs() {
     LocalSet::new()
         .run_until(async {

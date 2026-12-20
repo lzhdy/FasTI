@@ -31,7 +31,7 @@ pub mod types;
 pub use agent::{Agent, RunOutcome, SteerHandle, Turn, WithdrawHandle};
 pub use agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION};
 pub use compaction::ModelCompactor;
-pub use host::{Host, HostHandle};
+pub use host::{Host, HostHandle, HostTaskError};
 pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
 pub use llm::Assembler;
