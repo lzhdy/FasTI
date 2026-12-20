@@ -669,6 +669,118 @@ async fn task_host_requeue_wake_finishes_before_discovery_tick() {
         .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn task_host_reopens_and_reuses_interrupted_agent_drain() {
+    use fasthi_loop::scheduler::{TaskOutcome, TaskStatus, TaskTable};
+
+    const TASK_ID: &str = "host-agent-drain-0";
+
+    LocalSet::new()
+        .run_until(async {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let journal = std::env::temp_dir().join(format!(
+                "fasti-host-restart-{}-{unique}.jsonl",
+                std::process::id()
+            ));
+            let db = journal.with_extension("tasks.sqlite");
+
+            {
+                let mut agent = Agent::new(Box::new(CountModel {
+                    calls: Rc::new(Cell::new(0)),
+                }))
+                .journal(&journal, "host-restart-enqueue")
+                .unwrap();
+                agent
+                    .enqueue(Turn::new("崩溃后继续").request_id("host-restart-1"))
+                    .unwrap();
+            }
+            {
+                let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+                let mut table = TaskTable::open(&mut store).unwrap();
+                table.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+                table
+                    .transact(&mut store, |table| {
+                        table.add_pending_kind(TASK_ID, AGENT_DRAIN_KIND, None, true);
+                    })
+                    .unwrap();
+                let claimed = table
+                    .transact(&mut store, |table| table.reserve_next(0))
+                    .unwrap();
+                assert_eq!(claimed.map(|task| task.id).as_deref(), Some(TASK_ID));
+            }
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }))
+            .journal(&journal, "host-restart-recover")
+            .unwrap();
+            let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let recovered = tasks.task(TASK_ID).unwrap().unwrap();
+            assert_eq!(recovered.status, TaskStatus::Pending);
+            assert_eq!(recovered.restarts, 1);
+
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let host_handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let record = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    if let Some(record) = tasks.task(TASK_ID).unwrap() {
+                        if record.status == TaskStatus::Terminal {
+                            break record;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Host 应在启动唤醒后完成恢复的 drain task");
+
+            assert_eq!(record.attempt, 2);
+            assert_eq!(record.restarts, 0, "首次 bind 进展会清零重启计数");
+            assert_eq!(calls.get(), 1);
+            assert!(matches!(
+                record.outcome.as_ref(),
+                Some(TaskOutcome::Completed { result })
+                    if result["request_ids"] == serde_json::json!(["host-restart-1"])
+            ));
+            assert!(tasks.task("host-agent-drain-1").unwrap().is_none());
+
+            host_handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .expect("Host 应及时停止")
+                .expect("Host 驱动任务不应崩溃")
+                .expect("Host 正常关闭");
+            drop(tasks);
+
+            let ledger = Ledger::open_readonly(&journal).unwrap();
+            let user_records = ledger
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::User(_)))
+                .count();
+            assert_eq!(user_records, 1);
+            drop(ledger);
+
+            for path in [
+                journal,
+                db.clone(),
+                std::path::PathBuf::from(format!("{}-wal", db.display())),
+                std::path::PathBuf::from(format!("{}-shm", db.display())),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
     LocalSet::new()

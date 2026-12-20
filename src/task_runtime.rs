@@ -353,6 +353,20 @@ impl TaskQueryHandle {
             .map(|record| record.id.clone())
     }
 
+    /// 返回数字后缀最大的指定前缀任务；非数字后缀不参与。
+    /// 供 Host 重开时恢复 `host-agent-drain-N` 游标，避免从 0 重新建号。
+    pub fn latest_numeric_suffix(&self, prefix: &str) -> Option<(String, u64)> {
+        let records = self.records.lock().expect("任务查询快照锁中毒");
+        records
+            .values()
+            .filter_map(|record| {
+                let number = record.id.strip_prefix(prefix)?.parse::<u64>().ok()?;
+                Some((number, record.id.clone()))
+            })
+            .max_by_key(|(number, _)| *number)
+            .map(|(number, id)| (id, number))
+    }
+
     /// 按 id 字典序返回过滤后的任务，最多 `limit` 条。调用方可请求 `limit + 1`
     /// 判断是否还有下一页；`after_id` 是排他游标，不要求仍存在于快照中。
     pub fn list(
@@ -508,6 +522,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
     fn transact_reserve<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
         self.transact_checked(work)
+    }
+
+    /// 读取查询快照中数字后缀最大的指定前缀任务。
+    pub fn latest_numeric_suffix(&self, prefix: &str) -> Option<(String, u64)> {
+        self.query.latest_numeric_suffix(prefix)
     }
 
     /// 读取一条任务记录；若当前正处于同步事务，返回后端忙错误而不是 panic。

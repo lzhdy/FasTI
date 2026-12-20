@@ -526,6 +526,7 @@ const SHUTDOWN_DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(10);
 /// 单活动 Host 对外部新建任务的低频发现间隔；不是 SQLite watch 或多写者选举。
 const TASK_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
+const HOST_AGENT_TASK_PREFIX: &str = "host-agent-drain-";
 
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
@@ -1009,7 +1010,13 @@ impl<S: DurableStore + 'static> Host<S> {
         };
         let mut storage_warning_emitted = false;
         let mut task_warning_emitted = false;
-        let mut last_agent_task: Option<String> = None;
+        let mut last_agent_task = None;
+        if let Some(tasks) = tasks.as_ref() {
+            if let Some((id, number)) = tasks.latest_numeric_suffix(HOST_AGENT_TASK_PREFIX) {
+                last_agent_task = Some(id);
+                next_task_id = number.wrapping_add(1);
+            }
+        }
         let mut next_wake_ms: Option<u64> = None;
         let mut discovery = tasks.as_ref().map(|_| {
             let mut interval = tokio::time::interval(TASK_DISCOVERY_INTERVAL);
@@ -1250,7 +1257,8 @@ fn host_agent_task_finished_normally(record: &TaskRecord) -> bool {
 }
 
 /// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。
-/// 进程重启后 `last` 为空，可能再建一个幂等种类任务；真正的互斥仍由单写者 Host 保证。
+/// Host 启动时从持久快照恢复最大数字编号，重开后先接续该 id，不从 0 重复建号。
+/// 真正的互斥仍由单写者 Host 保证。
 fn ensure_host_agent_task<S: DurableStore>(
     tasks: &SharedTaskRuntime<S>,
     last: &mut Option<String>,
@@ -1268,7 +1276,7 @@ fn ensure_host_agent_task<S: DurableStore>(
     loop {
         let mut created = None;
         let result = tasks.transact_checked(|table| loop {
-            let id = format!("host-agent-drain-{next_id}");
+            let id = format!("{HOST_AGENT_TASK_PREFIX}{next_id}");
             *next_id = next_id.wrapping_add(1);
             if table.get(&id).is_some() {
                 continue;
