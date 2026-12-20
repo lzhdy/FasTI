@@ -5317,6 +5317,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                     )
                     .await;
                 }
+                CreateTaskOutcome::CreationScheduleConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_creation_schedule_conflict"),
+                    )
+                    .await;
+                }
                 CreateTaskOutcome::OwnerRejected { reason, .. } => {
                     let (status, status_text, code) = match reason {
                         OwnerRejection::Unknown => (400, "Bad Request", "task_owner_not_found"),

@@ -185,6 +185,16 @@ pub enum TaskBlockReason {
     MigrationUnavailable,
 }
 
+/// 显式创建请求中的初始调度约束。与运行态 `until` / `waiting_on` 不同，任务进入
+/// Running / Terminal 后也不清空，供同 id 重放核对。旧记录和非创建入口产生的记录为 None。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCreationSchedule {
+    pub until_ms: Option<u64>,
+    pub waiting_on: Vec<String>,
+    #[serde(default)]
+    pub wait_mode: WaitMode,
+}
+
 /// 调度任务记录。字段覆盖依赖等待、abort / restart、checkpoint、outcome 与 owner 边；
 /// `restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
@@ -214,6 +224,9 @@ pub struct TaskRecord {
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
     pub wait_mode: WaitMode,
+    /// 创建请求的初始 until / waiting 约束；离开 Sleeping / Waiting 不清空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_schedule: Option<TaskCreationSchedule>,
     /// 最近一次从 Waiting 被认领时的唤醒原因；Pending 恢复与 Running 重执行期间保留。
     /// 旧记录缺字段时按 `None` 反序列化。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +278,7 @@ impl TaskRecord {
             outcome: None,
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
+            creation_schedule: None,
             wake: None,
             abort_requested: false,
             abort_reason: None,
@@ -1892,11 +1906,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_task_record_without_child_generation_defaults_to_zero() {
+    fn legacy_task_record_without_new_fields_uses_defaults() {
         let mut value = serde_json::to_value(TaskRecord::pending("legacy")).unwrap();
-        value.as_object_mut().unwrap().remove("owned_child_version");
+        let object = value.as_object_mut().unwrap();
+        object.remove("owned_child_version");
+        object.remove("creation_schedule");
         let record: TaskRecord = serde_json::from_value(value).unwrap();
         assert_eq!(record.owned_child_version, 0);
+        assert_eq!(record.creation_schedule, None);
     }
 
     #[test]

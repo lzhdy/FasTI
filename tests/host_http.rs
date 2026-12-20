@@ -668,6 +668,79 @@ async fn sqlite_task_host_background_create_controls_abort_cascade() {
         .await;
 }
 
+#[tokio::test]
+async fn sqlite_task_host_rejects_changed_initial_schedule_on_replay() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            use fasthi_loop::scheduler::{Clock, SystemClock, TaskStatus};
+            let until = SystemClock.now_ms() + 60_000;
+            let sleep_body = format!(
+                r#"{{"id":"sleep-create-once","kind":"fasthi.agent-drain","until_ms":{until}}}"#
+            );
+            let (status, body) = post_json(port, "/v1/tasks", &sleep_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let (status, body) = post_json(port, "/v1/tasks/sleep-create-once/abort", "").await;
+            assert_eq!(status, 200, "body={body}");
+            let mut terminal = false;
+            for _ in 0..250 {
+                terminal = tasks
+                    .task("sleep-create-once")
+                    .unwrap()
+                    .is_some_and(|record| record.status == TaskStatus::Terminal);
+                if terminal {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(terminal, "abort 后应清空当前 until 并进入 Terminal");
+
+            let (status, replay) = post_json(port, "/v1/tasks", &sleep_body).await;
+            assert_eq!(status, 200, "相同创建期 until 应幂等：{replay}");
+            let changed_until = sleep_body.replace(
+                &format!("\"until_ms\":{until}"),
+                &format!("\"until_ms\":{}", until + 1),
+            );
+            let (status, conflict) = post_json(port, "/v1/tasks", &changed_until).await;
+            assert_eq!(status, 409, "终态后也不能把不同 until 静默视为同一创建：{conflict}");
+            assert_eq!(conflict, r#"{"error":"task_creation_schedule_conflict"}"#);
+
+            let dependency = format!(
+                r#"{{"id":"wait-dep","kind":"fasthi.agent-drain","until_ms":{until}}}"#
+            );
+            let (status, body) = post_json(port, "/v1/tasks", &dependency).await;
+            assert_eq!(status, 202, "body={body}");
+            let wait_body = r#"{"id":"wait-create-once","kind":"fasthi.agent-drain","waiting_on":["wait-dep"],"wait_mode":"any"}"#;
+            let (status, body) = post_json(port, "/v1/tasks", wait_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let (status, replay) = post_json(port, "/v1/tasks", wait_body).await;
+            assert_eq!(status, 200, "相同等待图应幂等：{replay}");
+            let changed_mode = wait_body.replace("\"wait_mode\":\"any\"", "\"wait_mode\":\"all\"");
+            let (status, conflict) = post_json(port, "/v1/tasks", &changed_mode).await;
+            assert_eq!(status, 409, "不同 wait_mode 不得静默复用：{conflict}");
+            assert_eq!(conflict, r#"{"error":"task_creation_schedule_conflict"}"#);
+            let changed_dependencies =
+                wait_body.replace("\"wait-dep\"", "\"not-loaded-dep\"");
+            let (status, conflict) = post_json(port, "/v1/tasks", &changed_dependencies).await;
+            assert_eq!(status, 409, "不同 waiting_on 不得静默复用：{conflict}");
+            assert_eq!(conflict, r#"{"error":"task_creation_schedule_conflict"}"#);
+            assert_eq!(calls.get(), 0);
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn task_host_requeue_wake_finishes_before_discovery_tick() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

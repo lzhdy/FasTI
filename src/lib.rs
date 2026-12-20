@@ -47,8 +47,8 @@ pub use recovery::{
 };
 pub use scheduler::{
     restart_limit_reached, sleep_due, AbortReason, Clock, FakeClock, SystemClock, TaskBlockReason,
-    TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, TaskTable, WaitMode, WakeDecision,
-    WakeReason, DEFAULT_RESTART_LIMIT,
+    TaskCreationSchedule, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus, TaskTable,
+    WaitMode, WakeDecision, WakeReason, DEFAULT_RESTART_LIMIT,
 };
 pub use store::{Audience, InputSource};
 pub use task_runtime::{

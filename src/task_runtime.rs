@@ -26,7 +26,9 @@ use tokio::sync::{oneshot, Notify};
 use serde_json::Value;
 
 use crate::ports::CancelToken;
-use crate::scheduler::{Clock, TaskOutcome, TaskRecord, TaskStatus, TaskTable, WaitMode};
+use crate::scheduler::{
+    Clock, TaskCreationSchedule, TaskOutcome, TaskRecord, TaskStatus, TaskTable, WaitMode,
+};
 use crate::store::{DurableStore, StoreError};
 use crate::types::CancelSource;
 
@@ -286,6 +288,7 @@ pub enum CreateTaskOutcome {
     InputConflict(TaskRecord),
     OwnerConflict(TaskRecord),
     BackgroundConflict(TaskRecord),
+    CreationScheduleConflict(TaskRecord),
     OwnerRejected {
         owner: String,
         reason: OwnerRejection,
@@ -855,6 +858,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         let wait_mode = request.wait_mode;
         let input = &request.input;
         let background = request.background;
+        let creation_schedule = TaskCreationSchedule {
+            until_ms,
+            waiting_on: waiting_on.clone(),
+            wait_mode,
+        };
         const MAX_CREATE_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_CREATE_ATTEMPTS {
             let mut tasks = borrow_runtime(&self.tasks)?;
@@ -885,6 +893,17 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         if let Some(expected_background) = background {
                             if existing.background != expected_background {
                                 return CreateTaskOutcome::BackgroundConflict(existing.clone());
+                            }
+                        }
+                        if let Some(initial) = existing.creation_schedule.as_ref() {
+                            let until_changed = until_ms.is_some() && initial.until_ms != until_ms;
+                            let waiting_changed = !waiting_on.is_empty()
+                                && (initial.waiting_on != *waiting_on
+                                    || initial.wait_mode != wait_mode);
+                            if until_changed || waiting_changed {
+                                return CreateTaskOutcome::CreationScheduleConflict(
+                                    existing.clone(),
+                                );
                             }
                         }
                         return CreateTaskOutcome::Existing(existing.clone());
@@ -923,10 +942,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         owner,
                         background.unwrap_or(owner.is_none()),
                     );
-                    table
-                        .get_mut(id)
-                        .expect("刚创建的 Pending task 必须存在")
-                        .input = input.clone();
+                    {
+                        let record = table.get_mut(id).expect("刚创建的 Pending task 必须存在");
+                        record.input = input.clone();
+                        record.creation_schedule = Some(creation_schedule.clone());
+                    }
                     if let Some(until_ms) = until_ms {
                         assert!(
                             table.mark_sleeping(id, Some(until_ms)),
