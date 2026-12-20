@@ -893,4 +893,23 @@ mod tests {
             assert_eq!(tool_result_text(text, is_error), want);
         }
     }
+
+    #[test]
+    fn reasoning_effort_maps_levels_to_mistral_effort() {
+        // 档位就近归并口径。pi `mistral-conversations.ts:37` 的
+        // `MistralReasoningEffort` 允许 "none" | "low" | "medium" | "high" | "max"；
+        // 本仓 High/XHigh/Max 统一就近到 max（不发 high），Minimal/Low 到 low。
+        let cases = [
+            (ThinkingLevel::Off, Some("none")),
+            (ThinkingLevel::Minimal, Some("low")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
+            (ThinkingLevel::High, Some("max")),
+            (ThinkingLevel::XHigh, Some("max")),
+            (ThinkingLevel::Max, Some("max")),
+        ];
+        for (level, want) in cases {
+            assert_eq!(reasoning_effort(level), want);
+        }
+    }
 }
