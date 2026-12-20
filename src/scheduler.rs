@@ -1,9 +1,10 @@
 //! 005 持久调度内核的最小骨架（对齐 pi durable scheduler 的时钟、睡眠到期判定与内存任务表）。
 //!
 //! 本模块只放与具体循环、模型、前端解耦的调度基础件：可注入时钟、“睡眠任务是否到期”
-//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort 及 owner 级联已接入候选 /
-//! 认领判定；checkpoint（phase/attempt）、owned live children 收尾等待、到期排空唤醒执行
-//! 与持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、不依赖真实模型。
+//! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联及 abort 后等待
+//! 普通前台子工作退出已接入候选 / 认领判定；checkpoint（phase/attempt）、completing 与
+//! outcome 终态收尾、到期排空唤醒执行和持久化留待后续相位，当前不接 [`crate::agent`]、
+//! 不写账本、不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
 //! 毫秒、`#runsNow(now)` / `#asleep(record, now)` 判定睡眠是否到期；`#sleeping` 集合只
@@ -135,8 +136,9 @@ pub struct TaskRecord {
     pub waiting_on: Vec<String>,
     /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
     pub wait_mode: WaitMode,
-    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行，绕过普通睡眠与依赖等待。
-    /// 对齐 pi `TaskRecord.abortRequested`。
+    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行：绕过普通睡眠与 `waiting_on`
+    /// 依赖，但必须等其普通前台后代均离开 live，以实现自底向上的取消收尾。
+    /// 对齐 pi `TaskRecord.abortRequested` 与 `#waitingOn` 的 abort 分支。
     pub abort_requested: bool,
     /// 所属父任务；`None` 表示会话根任务。创建后不变，对齐 pi `TaskRecordBase.owner`。
     /// 当前只建模任务间拥有关系，未建模 conversation / fork 边。
@@ -401,6 +403,34 @@ impl TaskTable {
             .is_some_and(|record| record.status != TaskStatus::Terminal)
     }
 
+    /// owner 是否还有会阻止其 abort 收尾的普通前台后代。对齐 pi `#ownedLive` /
+    /// `#hasOwnedLive`（`scheduler.ts:1733-1758`）：不把 owner 自身算入；遇到后台任务不计数，
+    /// 也不进入其子树；终态中间 owner 本身不计数，但仍可继续向下找到 live 后代；用 visited
+    /// 防止异常 owner 环死循环。当前只遍历已完整加载的内存任务表。
+    fn has_owned_live(&self, owner: &str) -> bool {
+        let mut pending = vec![owner.to_string()];
+        let mut visited = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            for child in self
+                .tasks
+                .values()
+                .filter(|record| record.owner.as_deref() == Some(current.as_str()))
+            {
+                if child.background {
+                    continue;
+                }
+                if child.status != TaskStatus::Terminal {
+                    return true;
+                }
+                pending.push(child.id.clone());
+            }
+        }
+        false
+    }
+
     /// Waiting 记录是否仍被依赖阻塞。对齐 pi `#waitingOn(record, true)`：All 任一依赖仍
     /// live 即等待；Any 只要有一个依赖已结束就不再等待；空依赖列表不阻塞。
     fn waiting_blocked(&self, record: &TaskRecord) -> bool {
@@ -420,19 +450,26 @@ impl TaskTable {
 
     /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期或已请求 abort
     /// 的可跑，`Waiting` 中依赖已满足或已请求 abort 的可跑；`Running`/`Terminal`、依赖未
-    /// 满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通睡眠 / 依赖，对齐
-    /// pi `asleep()` 的 `!abortRequested` 与 `#waitingOn()` 对 abort 改等 owned live work
-    /// 的分支（`scheduler.ts:2167-2169,3368-3375`）；本仓尚无 owned 子工作图，因此 abort
-    /// 的子工作等待未建模。owner 取消级联已在 [`request_abort`](Self::request_abort) 与
-    /// 新建后代时派生；注册表 / 定义缺失阻塞留待后续切片。
+    /// 满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通睡眠 / `waiting_on`
+    /// 依赖，但若仍有普通前台后代处于 live，则继续等待其收尾；对齐 pi `asleep()` 的
+    /// `!abortRequested` 与 `#waitingOn(record, true)` 的 abort 分支
+    /// （`scheduler.ts:2167-2169,3368-3375`）。owner 取消级联已在
+    /// [`request_abort`](Self::request_abort) 与新建后代时派生；`completing` / outcome、
+    /// conversation / fork 边和注册表 / 定义缺失阻塞留待后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
-            .filter(|record| match record.status {
-                TaskStatus::Pending => true,
-                TaskStatus::Sleeping => record.abort_requested || sleep_due(now_ms, record.until),
-                TaskStatus::Waiting => record.abort_requested || !self.waiting_blocked(record),
-                _ => false,
+            .filter(|record| {
+                let time_or_dependency_ready = match record.status {
+                    TaskStatus::Pending => true,
+                    TaskStatus::Sleeping => {
+                        record.abort_requested || sleep_due(now_ms, record.until)
+                    }
+                    TaskStatus::Waiting => record.abort_requested || !self.waiting_blocked(record),
+                    _ => false,
+                };
+                time_or_dependency_ready
+                    && (!record.abort_requested || !self.has_owned_live(&record.id))
             })
             .map(|record| record.id.as_str())
             .collect()
@@ -1057,7 +1094,8 @@ mod tests {
         // 即使 background-child 自身是前台，也不能越过其后台 owner 被根取消。
         assert!(!table.get("background-child").unwrap().abort_requested);
         assert!(!table.get("other-root").unwrap().abort_requested);
-        assert!(table.runnable_now(0).contains(&"child"));
+        // abort 先落到没有后代的 grandchild；child 需等 grandchild 终结后才进入收尾。
+        assert!(!table.runnable_now(0).contains(&"child"));
         assert!(table.runnable_now(0).contains(&"grandchild"));
         assert_eq!(table.get("child").unwrap().owner.as_deref(), Some("root"));
     }
@@ -1079,5 +1117,58 @@ mod tests {
         table.add_pending_scoped("late-nephew", Some("sibling"), false);
         assert!(table.get("late-grandchild").unwrap().abort_requested);
         assert!(!table.get("late-nephew").unwrap().abort_requested);
+    }
+
+    #[test]
+    fn abort_runs_owner_cleanup_bottom_up_after_foreground_descendants_end() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("child", Some("root"), false);
+        table.add_pending_scoped("grandchild", Some("child"), false);
+
+        assert!(table.request_abort("root"));
+        // 只有没有普通前台后代的 grandchild 可以先运行；root / child 继续等待。
+        assert_eq!(table.runnable_now(0), vec!["grandchild"]);
+        let taken = table.reserve_next(0).expect("最深层子任务应先认领");
+        assert_eq!(taken.id, "grandchild");
+        assert!(table.reserve_next(0).is_none());
+
+        assert!(table.mark_terminal("grandchild"));
+        assert_eq!(table.runnable_now(0), vec!["child"]);
+        assert!(table.reserve_next(0).is_some());
+        assert!(table.reserve_next(0).is_none());
+
+        // child 终结后 root 才进入 abort 收尾。
+        assert!(table.mark_terminal("child"));
+        assert_eq!(table.runnable_now(0), vec!["root"]);
+        let root = table.reserve_next(0).expect("root 应在后代清空后可认领");
+        assert_eq!(root.id, "root");
+        assert!(root.abort_requested);
+    }
+
+    #[test]
+    fn owned_wait_skips_background_but_looks_through_terminal_intermediate_owner() {
+        let mut table = TaskTable::new();
+        table.add_pending("root");
+        table.add_pending_scoped("background", Some("root"), true);
+        table.add_pending_scoped("background-child", Some("background"), false);
+        table.add_pending_scoped("closed-middle", Some("root"), false);
+        table.add_pending_scoped("leaf", Some("closed-middle"), false);
+        assert!(table.mark_terminal("closed-middle"));
+
+        assert!(table.request_abort("root"));
+        assert!(!table.get("background").unwrap().abort_requested);
+        assert!(!table.get("background-child").unwrap().abort_requested);
+        assert!(table.get("leaf").unwrap().abort_requested);
+        // 已终结的中间 owner 不计数，但它下面的 live leaf 仍要阻挡 root；后台分支不阻挡。
+        assert!(!table.runnable_now(0).contains(&"root"));
+
+        assert!(table.mark_terminal("leaf"));
+        assert!(table.runnable_now(0).contains(&"root"));
+        assert_eq!(table.get("background").unwrap().status, TaskStatus::Pending);
+        assert_eq!(
+            table.get("background-child").unwrap().status,
+            TaskStatus::Pending
+        );
     }
 }
