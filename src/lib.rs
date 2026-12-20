@@ -20,6 +20,7 @@ pub mod ledger;
 pub mod llm;
 pub mod ports;
 pub mod recovery;
+pub mod scheduler;
 pub mod sqlite_store;
 pub mod store;
 pub mod tools;
@@ -41,6 +42,7 @@ pub use ports::{
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
+pub use scheduler::{sleep_due, Clock, FakeClock, SystemClock};
 pub use store::{Audience, InputSource};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
