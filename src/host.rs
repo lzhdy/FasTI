@@ -1208,19 +1208,31 @@ fn ensure_host_agent_task(
         }
     }
 
-    let mut created = None;
-    tasks.transact(|table| loop {
-        let id = format!("host-agent-drain-{next_id}");
-        *next_id = next_id.wrapping_add(1);
-        if table.get(&id).is_some() {
-            continue;
+    let mut remaining_attempts = 8;
+    loop {
+        let mut created = None;
+        let result = tasks.transact_checked(|table| loop {
+            let id = format!("host-agent-drain-{next_id}");
+            *next_id = next_id.wrapping_add(1);
+            if table.get(&id).is_some() {
+                continue;
+            }
+            table.add_pending_kind(id.clone(), AGENT_DRAIN_KIND, None, true);
+            created = Some(id);
+            break;
+        });
+        match result {
+            Ok(()) => {
+                *last = created;
+                return Ok(());
+            }
+            Err(error) if remaining_attempts > 1 && error.conflict_task_id().is_some() => {
+                // 冲突 id 已由其他 Host 创建；next_id 在闭包内已前进，下一轮换号。
+                remaining_attempts -= 1;
+            }
+            Err(error) => return Err(error),
         }
-        table.add_pending_kind(id.clone(), AGENT_DRAIN_KIND, None, true);
-        created = Some(id);
-        break;
-    })?;
-    *last = created;
-    Ok(())
+    }
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -7027,6 +7039,58 @@ mod tests {
             _cancel: &'a crate::ports::CancelToken,
         ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
             unreachable!("只读发布测试不应调用模型")
+        }
+    }
+
+    #[test]
+    fn host_agent_task_creation_cas_advances_id_after_conflict() {
+        use crate::store::DurableStore;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-host-create-cas-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        let mut first_last = None;
+        let mut first_next = 0;
+        ensure_host_agent_task(&first, &mut first_last, &mut first_next).unwrap();
+        assert_eq!(first_last.as_deref(), Some("host-agent-drain-0"));
+        assert!(first.abort("host-agent-drain-0").unwrap());
+
+        let mut second_last = None;
+        let mut second_next = 0;
+        ensure_host_agent_task(&second, &mut second_last, &mut second_next).unwrap();
+        assert_eq!(second_last.as_deref(), Some("host-agent-drain-1"));
+        assert_eq!(second_next, 2);
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let records = verifier.task_records().unwrap();
+        let zero = records
+            .iter()
+            .find(|record| record.id == "host-agent-drain-0")
+            .unwrap();
+        assert!(
+            zero.abort_requested,
+            "冲突创建不得用全新的 Pending 记录覆盖甲的 abort"
+        );
+        assert!(records
+            .iter()
+            .any(|record| record.id == "host-agent-drain-1"));
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
         }
     }
 

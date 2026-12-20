@@ -385,7 +385,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         result
     }
 
-    fn transact_checked<R>(&self, work: impl FnOnce(&mut TaskTable) -> R) -> Result<R, StoreError> {
+    pub(crate) fn transact_checked<R>(
+        &self,
+        work: impl FnOnce(&mut TaskTable) -> R,
+    ) -> Result<R, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
         let mut store = borrow_runtime(&self.store)?;
         let result = table_mut(&mut *tasks).transact_checked(&mut *store, work);
