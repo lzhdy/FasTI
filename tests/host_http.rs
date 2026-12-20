@@ -531,6 +531,144 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
         .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn task_host_requeue_wake_finishes_before_discovery_tick() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use fasthi_loop::scheduler::{TaskOutcome, TaskStatus};
+    use fasthi_loop::store::{DurableStore, Snapshot, StoreError, StoreTx};
+
+    const TASK_ID: &str = "host-agent-drain-0";
+
+    struct ArmAfterFirstRequest<M> {
+        inner: M,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl<M: Model> Model for ArmAfterFirstRequest<M> {
+        fn stream<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+            cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            self.armed.store(true, Ordering::SeqCst);
+            self.inner.stream(request, cancel)
+        }
+    }
+
+    struct ConflictReceipts {
+        inner: fasthi_loop::sqlite_store::SqliteStore,
+        armed: Arc<AtomicBool>,
+        remaining: usize,
+        injections: Arc<AtomicUsize>,
+    }
+
+    impl DurableStore for ConflictReceipts {
+        fn commit<R>(
+            &mut self,
+            work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
+        ) -> Result<R, StoreError> {
+            if self.armed.load(Ordering::SeqCst) && self.remaining > 0 {
+                self.remaining -= 1;
+                self.injections.fetch_add(1, Ordering::SeqCst);
+                return Err(StoreError::Conflict {
+                    task_id: Some(TASK_ID.to_string()),
+                    message: "injected host terminal receipt conflict".to_string(),
+                });
+            }
+            self.inner.commit(work)
+        }
+
+        fn replay(&self) -> Snapshot {
+            self.inner.replay()
+        }
+
+        fn task_records(&self) -> Result<Vec<fasthi_loop::TaskRecord>, StoreError> {
+            self.inner.task_records()
+        }
+    }
+
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let armed = Arc::new(AtomicBool::new(false));
+            let injections = Arc::new(AtomicUsize::new(0));
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let journal = std::env::temp_dir().join(format!(
+                "fasti-host-requeue-{}-{unique}.jsonl",
+                std::process::id()
+            ));
+            let mut agent = Agent::new(Box::new(ArmAfterFirstRequest {
+                inner: CountModel {
+                    calls: calls.clone(),
+                },
+                armed: armed.clone(),
+            }))
+            .journal(&journal, "host-requeue-e2e")
+            .unwrap();
+            agent
+                .enqueue(Turn::new("冲突后立即续跑").request_id("host-requeue-1"))
+                .unwrap();
+
+            let store = ConflictReceipts {
+                inner: fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+                armed,
+                remaining: 3,
+                injections: injections.clone(),
+            };
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let host_handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let started_at = tokio::time::Instant::now();
+            let record = tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    if let Some(record) = tasks.task(TASK_ID).unwrap() {
+                        if record.status == TaskStatus::Terminal {
+                            break record;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("重排通知应在一秒 discovery tick 前完成第二次 drain");
+
+            assert!(started_at.elapsed() < Duration::from_millis(500));
+            assert_eq!(injections.load(Ordering::SeqCst), 3);
+            assert_eq!(calls.get(), 1, "第二次 drain 必须复用已完成的模型步骤");
+            assert_eq!(record.attempt, 2);
+            assert_eq!(record.restarts, 1);
+            assert!(matches!(
+                record.outcome.as_ref(),
+                Some(TaskOutcome::Completed { result })
+                    if result["request_ids"] == serde_json::json!(["host-requeue-1"])
+            ));
+
+            host_handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .expect("Host 应在终结后及时停止")
+                .expect("Host 驱动任务不应崩溃")
+                .expect("Host 正常关闭");
+            let ledger = Ledger::open_readonly(&journal).unwrap();
+            let user_records = ledger
+                .records()
+                .iter()
+                .filter(|record| matches!(record.event, Event::User(_)))
+                .count();
+            assert_eq!(user_records, 1, "重排不得重复写入 User");
+            drop(ledger);
+            let _ = std::fs::remove_file(journal);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
     LocalSet::new()

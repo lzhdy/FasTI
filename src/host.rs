@@ -87,7 +87,7 @@ use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus};
 use crate::sqlite_store::SqliteStore;
-use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
+use crate::store::{Audience, DurableStore, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{
     CreateTaskOutcome, OwnerRejection, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle,
     TaskQueryHandle,
@@ -745,9 +745,9 @@ impl HostHandle {
 }
 
 /// 独占 Agent 的常驻宿主；在 `LocalSet` 内 [`Host::serve`] 运行。
-pub struct Host {
+pub struct Host<S: DurableStore = SqliteStore> {
     agent: Agent,
-    tasks: Option<SharedTaskRuntime<SqliteStore>>,
+    tasks: Option<SharedTaskRuntime<S>>,
     next_task_id: u64,
     wake: Arc<Notify>,
     state: StateTable,
@@ -807,7 +807,7 @@ fn drain_external_commands_at_shutdown(
     result
 }
 
-impl Host {
+impl Host<SqliteStore> {
     /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主，沿用直接 `run_pending` 驱动。
     ///
     /// 启动投影损坏时返回 [`FlowError`]，而不是跳过首屏、把已有提交当成不存在。
@@ -821,20 +821,19 @@ impl Host {
         let tasks = SharedTaskRuntime::open(store)?;
         Self::with_task_runtime(agent, tasks)
     }
+}
 
+impl<S: DurableStore + 'static> Host<S> {
     /// 同上，但允许调用方保留 runtime 句柄，用于同一进程内的命令或状态查询。
     pub fn with_task_runtime(
         agent: Agent,
-        tasks: SharedTaskRuntime<SqliteStore>,
+        tasks: SharedTaskRuntime<S>,
     ) -> Result<Self, HostTaskError> {
         tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION)?;
         Ok(Self::build(agent, Some(tasks))?)
     }
 
-    fn build(
-        agent: Agent,
-        tasks: Option<SharedTaskRuntime<SqliteStore>>,
-    ) -> Result<Self, FlowError> {
+    fn build(agent: Agent, tasks: Option<SharedTaskRuntime<S>>) -> Result<Self, FlowError> {
         // 在创建任何共享状态前 fail-closed；损坏的控制事件不能被静默忽略。
         let startup_flow = agent.ledger.inbox_flow()?;
         let wake = Arc::new(Notify::new());
@@ -1252,8 +1251,8 @@ fn host_agent_task_finished_normally(record: &TaskRecord) -> bool {
 
 /// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。
 /// 进程重启后 `last` 为空，可能再建一个幂等种类任务；真正的互斥仍由单写者 Host 保证。
-fn ensure_host_agent_task(
-    tasks: &SharedTaskRuntime<SqliteStore>,
+fn ensure_host_agent_task<S: DurableStore>(
+    tasks: &SharedTaskRuntime<S>,
     last: &mut Option<String>,
     next_id: &mut u64,
 ) -> Result<(), StoreError> {
