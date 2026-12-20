@@ -833,14 +833,30 @@ fn commit_execution<S: DurableStore>(
                 let Some(conflict_id) = error.conflict_task_id() else {
                     return Err(error);
                 };
+                let mut reload_ids = HashSet::new();
+                reload_ids.insert(conflict_id.to_string());
+                let mut visited = HashSet::new();
+                let mut next = Some(id.to_string());
+                while let Some(current_id) = next {
+                    if !visited.insert(current_id.clone()) {
+                        break;
+                    }
+                    next = tasks
+                        .get(&current_id)
+                        .and_then(|record| record.owner.clone());
+                    reload_ids.insert(current_id);
+                }
                 let Ok(records) = store.task_records() else {
                     return Err(error);
                 };
-                let Some(current) = records.into_iter().find(|record| record.id == conflict_id)
-                else {
-                    return Err(error);
-                };
-                if !tasks.replace_known(current) {
+                let mut found_conflict = false;
+                for record in records {
+                    found_conflict |= record.id == conflict_id;
+                    if reload_ids.contains(&record.id) {
+                        tasks.replace_known(record);
+                    }
+                }
+                if !found_conflict {
                     return Err(error);
                 }
             }
@@ -2363,6 +2379,110 @@ mod tests {
         assert_eq!(persisted_root.version, 2);
         let persisted_child = records.iter().find(|record| record.id == "child").unwrap();
         assert_eq!(persisted_child.status, TaskStatus::Terminal);
+
+        drop(tasks);
+        drop(external_store);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_conflict_reloads_all_completing_owners() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-receipt-owner-chain-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+                table.add_pending_kind("mid", "blocking", Some("root"), false);
+                table.add_pending_kind("child", "blocking", Some("mid"), false);
+                assert!(table.mark_running("root"));
+                assert!(table.complete(
+                    "root",
+                    TaskOutcome::Completed {
+                        result: json!({"root": true}),
+                    }
+                ));
+                assert!(table.mark_running("mid"));
+                assert!(table.complete(
+                    "mid",
+                    TaskOutcome::Completed {
+                        result: json!({"mid": true}),
+                    }
+                ));
+                assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+                assert_eq!(table.get("mid").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let records = external_store.task_records().unwrap();
+        let mut external_root = records
+            .iter()
+            .find(|record| record.id == "root")
+            .unwrap()
+            .clone();
+        let mut external_mid = records
+            .iter()
+            .find(|record| record.id == "mid")
+            .unwrap()
+            .clone();
+        external_root.version = 2;
+        external_mid.version = 2;
+        external_store
+            .commit(|tx| {
+                tx.put_task(external_root)?;
+                tx.put_task(external_mid)
+            })
+            .unwrap();
+
+        struct CompleteChild {
+            calls: usize,
+        }
+
+        impl TaskExecutor for CompleteChild {
+            async fn execute(
+                &mut self,
+                _task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls += 1;
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"child": true}),
+                })
+            }
+        }
+
+        let mut executor = CompleteChild { calls: 0 };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(executor.calls, 1);
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let records = verifier.task_records().unwrap();
+        for id in ["root", "mid", "child"] {
+            let record = records.iter().find(|record| record.id == id).unwrap();
+            assert_eq!(record.status, TaskStatus::Terminal, "{id}");
+        }
+        for id in ["root", "mid"] {
+            let record = records.iter().find(|record| record.id == id).unwrap();
+            assert_eq!(record.version, 2, "{id}");
+        }
 
         drop(tasks);
         drop(external_store);
