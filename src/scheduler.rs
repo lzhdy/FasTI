@@ -443,6 +443,30 @@ impl TaskTable {
         true
     }
 
+    /// 导入未知 Terminal，并尝试补齐它的缺失 owner 链。Terminal 是已结束依赖，即使 owner
+    /// 链暂时不完整也必须保留；owner 递归失败只表示本次没有补全祖先。返回 Terminal 与实际
+    /// 补载祖先的总数。调用方负责提供同一存储快照的全部记录。
+    pub(crate) fn import_terminal_with_owner_chain(
+        &mut self,
+        record: TaskRecord,
+        records: &[TaskRecord],
+    ) -> usize {
+        if self.tasks.contains_key(&record.id) {
+            return 0;
+        }
+        let by_id: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        let mut visiting = HashSet::new();
+        let mut imported = 0;
+        if let Some(owner) = record.owner.as_ref() {
+            let _ = self.import_with_owner_chain(owner, &by_id, &mut visiting, &mut imported);
+        }
+        self.import_record(record);
+        imported + 1
+    }
+
     /// 用外部已经提交的同 id 记录替换本地已知任务，只重建该 id 的 Sleeping 索引。
     /// 未知 id 不导入，其他任务与等待 / owner 图不变；调用方应仅在持久 attempt 冲突后
     /// 使用这条窄重载路径，不能把它当成完整跨进程状态同步。本方法不写存储。
