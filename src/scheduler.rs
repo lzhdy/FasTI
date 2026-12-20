@@ -345,12 +345,18 @@ impl TaskTable {
         if !self.tasks.contains_key(&record.id) {
             return false;
         }
+        self.import_record(record);
+        true
+    }
+
+    /// 将已从持久存储窄读取的指定记录放入内存表，并同步睡眠索引。
+    /// 调用方必须只用于明确的发现 / 创建冲突目标，而不是全量覆盖活跃快照。
+    pub fn import_record(&mut self, record: TaskRecord) {
         self.sleeping.remove(&record.id);
         if record.status == TaskStatus::Sleeping {
             self.sleeping.insert(record.id.clone());
         }
         self.tasks.insert(record.id.clone(), record);
-        true
     }
 
     /// 从持久存储打开调度表，并在一个事务里恢复上次进程留下的图状态。
@@ -391,7 +397,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, false, None, work)
+        self.transact_inner(store, None, false, None, None, work)
     }
 
     /// 写入前 CAS：对本次草稿实际修改的每条记录，确认持久值仍等于本地旧快照。
@@ -401,7 +407,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, None, work)
+        self.transact_inner(store, None, true, None, None, work)
     }
 
     /// 认领事务：写入前逐条确认持久记录仍等于本次内存草稿所基于的旧记录。
@@ -424,7 +430,18 @@ impl TaskTable {
         id: &str,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, None, true, Some(id), work)
+        self.transact_inner(store, None, true, None, Some(id), work)
+    }
+
+    /// 创建或按 id 回放前，对目标 id 的“旧记录（可能不存在）”额外做一次持久比较。
+    /// 即使已有记录无需写入，也能发现其他写入者刚刚创建或改变的同 id 任务。
+    pub fn transact_create<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        id: &str,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        self.transact_inner(store, None, true, Some(id), None, work)
     }
 
     /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
@@ -438,7 +455,7 @@ impl TaskTable {
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
-        self.transact_inner(store, Some((id, attempt)), true, None, work)
+        self.transact_inner(store, Some((id, attempt)), true, None, None, work)
     }
 
     fn transact_inner<R>(
@@ -446,6 +463,7 @@ impl TaskTable {
         store: &mut impl DurableStore,
         guard: Option<(&str, u64)>,
         compare_before: bool,
+        guarded_id: Option<&str>,
         external_abort_id: Option<&str>,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
@@ -461,7 +479,7 @@ impl TaskTable {
             .into_iter()
             .filter(|record| Some(record.id.as_str()) != external_abort_id)
             .collect();
-        let before = if compare_before {
+        let mut before = if compare_before {
             persisted_changes
                 .iter()
                 .map(|record| {
@@ -473,8 +491,17 @@ impl TaskTable {
         } else {
             Vec::new()
         };
+        if let Some(id) = guarded_id {
+            if !before.iter().any(|(guarded, _)| guarded == id) {
+                before.push((id.to_string(), self.tasks.get(id).cloned()));
+            }
+        }
 
-        if !persisted_changes.is_empty() || guard.is_some() || external_abort_id.is_some() {
+        if !persisted_changes.is_empty()
+            || guard.is_some()
+            || guarded_id.is_some()
+            || external_abort_id.is_some()
+        {
             store.commit(move |tx| {
                 if let Some(id) = external_abort_id {
                     let current = tx.task_record(id)?;

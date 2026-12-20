@@ -12,7 +12,8 @@
 //! 信号；真实 Agent 只解释 next-turn 的 `phase=bind` checkpoint，尚未实现 request / poll /
 //! retry 等业务 phase handler。同一进程的 [`SharedTaskRuntime::abort`] 已能先提交持久 abort
 //! mark、再取消活动 invocation，底层信号也可经 [`TaskInvocationCancellation`] 按 task id
-//! 单独发送。可选常驻 HTTP Host 已驱动窄 agent-drain 路径，但对外创建任意任务的入口尚未接入。
+//! 单独发送。可选常驻 HTTP Host 已驱动窄 agent-drain 路径，并允许显式 id 幂等创建
+//! 这一种已接线任务；任意 kind / owner / 依赖图的通用创建 API 与跨进程实时 watch 尚未开放。
 
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -247,6 +248,69 @@ impl TaskAbortHandle {
     }
 }
 
+pub(crate) struct CreateTaskCommand {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
+}
+
+/// 外部创建任务的事务结果。`Existing` 是同 id 同 kind 的幂等回放；
+/// `KindConflict` 返回原记录，调用方不得用新 kind 覆盖它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateTaskOutcome {
+    Created(TaskRecord),
+    Existing(TaskRecord),
+    KindConflict(TaskRecord),
+}
+
+/// 可跨线程投递的 task 创建意图。与 abort 一样，生产者不直接接触任务表；
+/// 持久事务由运行时所在的单写者线程执行。意图只在内存中，崩溃即丢失。
+#[derive(Clone, Default)]
+pub struct TaskCreateHandle {
+    pending: Arc<Mutex<VecDeque<CreateTaskCommand>>>,
+    wake: Arc<Notify>,
+}
+
+impl TaskCreateHandle {
+    pub fn request_create_with_receipt(
+        &self,
+        id: impl Into<String>,
+        kind: impl Into<String>,
+    ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending
+            .lock()
+            .expect("task 创建意图锁中毒")
+            .push_back(CreateTaskCommand {
+                id: id.into(),
+                kind: kind.into(),
+                receipt: Some(sender),
+            });
+        self.wake.notify_one();
+        receiver
+    }
+
+    fn pop(&self) -> Option<CreateTaskCommand> {
+        self.pending
+            .lock()
+            .expect("task 创建意图锁中毒")
+            .pop_front()
+    }
+
+    pub(crate) async fn wait(&self) -> CreateTaskCommand {
+        loop {
+            let notified = self.wake.notified();
+            if let Some(command) = self.pop() {
+                return command;
+            }
+            notified.await;
+            if let Some(command) = self.pop() {
+                return command;
+            }
+        }
+    }
+}
+
 /// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务、发现新任务及
 /// attempt 冲突后的单任务重载时刷新，不代表能自动看到外部进程对其他已有记录的修改。
 #[derive(Clone, Default)]
@@ -317,6 +381,7 @@ pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     query: TaskQueryHandle,
     cancellation: TaskInvocationCancellation,
     abort_requests: TaskAbortHandle,
+    create_requests: TaskCreateHandle,
     reconcile_pending: Rc<Cell<bool>>,
 }
 
@@ -328,6 +393,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
             query: self.query.clone(),
             cancellation: self.cancellation.clone(),
             abort_requests: self.abort_requests.clone(),
+            create_requests: self.create_requests.clone(),
             reconcile_pending: Rc::clone(&self.reconcile_pending),
         }
     }
@@ -358,6 +424,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             query,
             cancellation,
             abort_requests: TaskAbortHandle::default(),
+            create_requests: TaskCreateHandle::default(),
             reconcile_pending: Rc::new(Cell::new(false)),
         }
     }
@@ -428,6 +495,14 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 冲突后从已提交存储窄重载一个已知任务。未知 id 不导入，读取失败不改动本地表；
     /// 返回是否实际替换。这不是外部依赖 / owner 图或其他任务的全量同步。
     pub fn reload_task(&self, id: &str) -> Result<bool, StoreError> {
+        self.reload_task_inner(id, false)
+    }
+
+    fn reload_task_for_create(&self, id: &str) -> Result<bool, StoreError> {
+        self.reload_task_inner(id, true)
+    }
+
+    fn reload_task_inner(&self, id: &str, import_unknown: bool) -> Result<bool, StoreError> {
         let record = self
             .store
             .try_borrow()
@@ -441,9 +516,15 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             return Ok(false);
         };
         let mut tasks = borrow_runtime(&self.tasks)?;
-        let replaced = table_mut(&mut *tasks).replace_known(record);
+        let table = table_mut(&mut *tasks);
+        let replaced = if import_unknown {
+            table.import_record(record);
+            true
+        } else {
+            table.replace_known(record)
+        };
         if replaced {
-            self.query.replace(table_mut(&mut *tasks));
+            self.query.replace(table);
         }
         Ok(replaced)
     }
@@ -558,6 +639,48 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 取得可跨线程 clone 的易失 abort 命令句柄；实际提交仍发生在 drain 所在线程。
     pub fn abort_handle(&self) -> TaskAbortHandle {
         self.abort_requests.clone()
+    }
+
+    pub fn create_handle(&self) -> TaskCreateHandle {
+        self.create_requests.clone()
+    }
+
+    /// 以显式 id 创建后台 Pending task；同 id 同 kind 幂等回放，异 kind 返回原记录。
+    /// 目标 id 的持久旧记录（包括“不存在”）参与 CAS，冲突后窄重载并重试一次。
+    pub fn create_pending(&self, id: &str, kind: &str) -> Result<CreateTaskOutcome, StoreError> {
+        for attempt in 0..2 {
+            let mut tasks = borrow_runtime(&self.tasks)?;
+            let mut store = borrow_runtime(&self.store)?;
+            let result = table_mut(&mut *tasks).transact_create(&mut *store, id, |table| {
+                if let Some(existing) = table.get(id) {
+                    return if existing.kind == kind {
+                        CreateTaskOutcome::Existing(existing.clone())
+                    } else {
+                        CreateTaskOutcome::KindConflict(existing.clone())
+                    };
+                }
+                table.add_pending_kind(id.to_string(), kind.to_string(), None, true);
+                let record = table
+                    .get(id)
+                    .expect("刚创建的 Pending task 必须存在")
+                    .clone();
+                CreateTaskOutcome::Created(record)
+            });
+            match result {
+                Ok(outcome) => {
+                    self.query.replace(table_mut(&mut *tasks));
+                    return Ok(outcome);
+                }
+                Err(error) if attempt == 0 && error.conflict_task_id().is_some() => {
+                    let conflict_id = error.conflict_task_id().unwrap().to_string();
+                    drop(store);
+                    drop(tasks);
+                    self.reload_task_for_create(&conflict_id)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("创建任务最多重试两次")
     }
 
     fn settle_abort_command(
@@ -1311,6 +1434,59 @@ mod tests {
         assert_eq!(pending.status, TaskStatus::Pending);
         assert_eq!(pending.restarts, 1);
         assert_eq!(pending.checkpoint, Some(first));
+    }
+
+    #[test]
+    fn create_pending_reloads_external_same_id_before_classifying() {
+        use crate::store::DurableStore;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-create-race-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        second
+            .create_pending("race-same", "kind-a")
+            .expect("第二写者先创建同 kind 任务");
+        let outcome = first
+            .create_pending("race-same", "kind-a")
+            .expect("插入冲突应窄重载后重试");
+        assert!(matches!(
+            outcome,
+            CreateTaskOutcome::Existing(record) if record.id == "race-same" && record.kind == "kind-a"
+        ));
+
+        second
+            .create_pending("race-different", "kind-b")
+            .expect("第二写者先创建异 kind 任务");
+        let before = second.task("race-different").unwrap().unwrap();
+        let outcome = first.create_pending("race-different", "kind-a");
+        assert!(matches!(
+            outcome,
+            Ok(CreateTaskOutcome::KindConflict(record))
+                if record.id == "race-different" && record.kind == "kind-b"
+        ));
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "race-different")
+            .unwrap();
+        assert_eq!(persisted, before, "kind 冲突不得改写外部任务");
+        drop(verifier);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db.display()));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 //! 外层装配，不属于 agent-loop 内核：把跨线程 [`SteerHandle`] 与一个“唤醒后排空”的
 //! 单写者驱动循环接成 HTTP 入口，供未来的桌宠 / 圆桌 / 工作三屏与定时器共用。
 //! 对齐 pi durable scheduler 的幂等 kick + draining 思路（新输入提交后唤醒，调度核
-//! 不并发排空），但本模块**不是**持久调度器：没有绝对到期、跨重启命令或退避状态。
+//! 不并发排空）；任务记录、CAS、Sleep/Wait 与恢复由可选的持久 task runtime 负责。
 //!
 //! 所有权模型（见 `docs/问题清单.md` 卡 005-H1）：
 //! - [`Model`] 是 `?Send` 本地流，[`Agent`] 不能进多线程 runtime；[`Host::serve`] 必须
@@ -28,6 +28,8 @@
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks`（可选 task runtime 的
 //! 最近已发布记录列表，支持 kind / status / after_id / limit）、
+//! `POST /v1/tasks`（仅接受显式 id 与 `fasthi.agent-drain`；202 新建、200 同 id 同 kind
+//! 幂等回放、409 同 id 异 kind，提交后唤醒）、
 //! `GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
 //! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
@@ -86,7 +88,9 @@ use crate::ports::{CancelToken, LoopEvent, LoopSink};
 use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus};
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, InputSource, QueueMode, SettleOutcome, StoreError};
-use crate::task_runtime::{SharedTaskRuntime, TaskAbortHandle, TaskQueryHandle};
+use crate::task_runtime::{
+    CreateTaskOutcome, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle, TaskQueryHandle,
+};
 use crate::types::{CancelSource, ImagePart};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -546,6 +550,7 @@ pub struct HostHandle {
     state: StateTable,
     task_query: Option<TaskQueryHandle>,
     task_abort: Option<TaskAbortHandle>,
+    task_create: Option<TaskCreateHandle>,
     replays: ReplayTable,
     global_events: SharedEvents,
     entries: EntryTable,
@@ -897,6 +902,7 @@ impl Host {
             state: state.clone(),
             task_query: tasks.as_ref().map(|tasks| tasks.query_handle()),
             task_abort: tasks.as_ref().map(|tasks| tasks.abort_handle()),
+            task_create: tasks.as_ref().map(|tasks| tasks.create_handle()),
             replays: replays.clone(),
             global_events,
             entries,
@@ -961,6 +967,39 @@ impl Host {
         let driver_wake = wake.clone();
         let mut driver_shutdown = handle.shutdown.subscribe();
         let driver_handle = handle.clone();
+        let create_worker = match (tasks.as_ref(), driver_handle.task_create.clone()) {
+            (Some(tasks), Some(commands)) => {
+                let tasks = tasks.clone();
+                let wake = driver_handle.wake.clone();
+                let mut shutdown = driver_handle.shutdown.subscribe();
+                Some(tokio::task::spawn_local(async move {
+                    loop {
+                        tokio::select! {
+                            mut command = commands.wait() => {
+                                let result = tasks.create_pending(&command.id, &command.kind);
+                                let should_wake = result.is_ok();
+                                if let Some(receipt) = command.receipt.take() {
+                                    let response = match result {
+                                        Ok(outcome) => Ok(outcome),
+                                        Err(error) => Err(error.to_string()),
+                                    };
+                                    let _ = receipt.send(response);
+                                }
+                                if should_wake {
+                                    wake.notify_one();
+                                }
+                            }
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow_and_update() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
         let mut storage_warning_emitted = false;
         let mut task_warning_emitted = false;
         let mut last_agent_task: Option<String> = None;
@@ -1155,6 +1194,9 @@ impl Host {
                 return Ok(());
             }
         }
+        if let Some(worker) = create_worker {
+            let _ = worker.await;
+        }
         handle.driver_done.send_replace(true);
 
         // accept 已停止，因此拿满全部名额就表示既有连接均已释放。超时后不再等待，
@@ -1233,6 +1275,13 @@ fn ensure_host_agent_task(
             Err(error) => return Err(error),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskBody {
+    id: String,
+    kind: String,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5029,12 +5078,129 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
     }
 
     if path == "/v1/tasks" {
+        if method == "POST" {
+            if let Err(message) = reject_unknown_query(raw_query, &[]) {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&message),
+                )
+                .await;
+            }
+            let parsed: CreateTaskBody = match serde_json::from_slice(&buf[body_start..body_end]) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        400,
+                        "Bad Request",
+                        &error_json(&format!("JSON 解析失败：{error}")),
+                    )
+                    .await;
+                }
+            };
+            if parsed.id.trim().is_empty() || parsed.id.contains('\0') {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("task_id 不能为空或包含 NUL"),
+                )
+                .await;
+            }
+            if parsed.kind != AGENT_DRAIN_KIND {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json("unsupported_task_kind"),
+                )
+                .await;
+            }
+            let Some(create) = handle.task_create.as_ref() else {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    503,
+                    "Service Unavailable",
+                    &error_json("tasks_disabled"),
+                )
+                .await;
+            };
+            let receipt = create.request_create_with_receipt(parsed.id, parsed.kind);
+            let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
+                Ok(Ok(Ok(outcome))) => outcome,
+                Ok(Ok(Err(_))) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("task_create_commit_failed"),
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("task_create_commit_unavailable"),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("task_create_commit_timeout"),
+                    )
+                    .await;
+                }
+            };
+            let (status, status_text, record) = match outcome {
+                CreateTaskOutcome::Created(record) => (202, "Accepted", record),
+                CreateTaskOutcome::Existing(record) => (200, "OK", record),
+                CreateTaskOutcome::KindConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_kind_conflict"),
+                    )
+                    .await;
+                }
+            };
+            let body = match serde_json::to_string(&record) {
+                Ok(body) => body,
+                Err(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        500,
+                        "Internal Server Error",
+                        &error_json("task_snapshot_serialize_failed"),
+                    )
+                    .await;
+                }
+            };
+            return respond_json(head_request, &mut sock, status, status_text, &body).await;
+        }
         if method != "GET" && method != "HEAD" {
             return respond_method_not_allowed(
                 head_request,
                 &mut sock,
-                "GET, HEAD",
-                "该路径仅支持 GET、HEAD",
+                "GET, HEAD, POST",
+                "该路径仅支持 GET、HEAD、POST",
             )
             .await;
         }

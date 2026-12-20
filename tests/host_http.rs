@@ -532,6 +532,117 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
 }
 
 #[tokio::test]
+async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::TaskStatus;
+
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockNthModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                block_calls: vec![1],
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            tasks
+                .transact(|table| {
+                    table.add_pending_kind("external-kind-conflict", "other-kind", None, true);
+                })
+                .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"第一条保持运行","request_id":"external-task-turn-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("首个内部 task 应进入阻塞模型调用");
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"第二条交给显式 task","request_id":"external-task-turn-2"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+
+            let create_body = serde_json::json!({
+                "id": "external-agent-1",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &create_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let created: fasthi_loop::TaskRecord =
+                serde_json::from_str(&body).expect("创建响应应为任务记录");
+            assert_eq!(created.id, "external-agent-1");
+            assert_eq!(created.kind, fasthi_loop::AGENT_DRAIN_KIND);
+
+            let conflict_body = serde_json::json!({
+                "id": "external-kind-conflict",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &conflict_body).await;
+            assert_eq!(status, 409, "body={body}");
+            let unchanged = tasks.task("external-kind-conflict").unwrap().unwrap();
+            assert_eq!(unchanged.kind, "other-kind");
+            assert_eq!(unchanged.status, TaskStatus::Pending);
+
+            let unsupported = serde_json::json!({
+                "id": "external-unsupported",
+                "kind": "other-kind",
+            })
+            .to_string();
+            let (status, _) = post_json(port, "/v1/tasks", &unsupported).await;
+            assert_eq!(status, 400);
+            assert!(tasks.task("external-unsupported").unwrap().is_none());
+
+            release.notify_one();
+            wait_status(port, "external-task-turn-2", "answered").await;
+            assert_eq!(calls.get(), 2);
+
+            let mut external = None;
+            for _ in 0..1000 {
+                let record = tasks.task("external-agent-1").unwrap().unwrap();
+                if record.status == TaskStatus::Terminal {
+                    external = Some(record);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let record = external.expect("显式创建的 task 应完成第二条 turn");
+            let Some(fasthi_loop::TaskOutcome::Completed { result }) = record.outcome else {
+                panic!("显式 task 应为 Completed：{record:?}");
+            };
+            assert_eq!(
+                result["request_ids"],
+                serde_json::json!(["external-task-turn-2"])
+            );
+
+            let (status, body) = post_json(port, "/v1/tasks", &create_body).await;
+            assert_eq!(status, 200, "终态同 id 同 kind 应幂等回放");
+            let replayed: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(replayed.status, TaskStatus::Terminal);
+            assert_eq!(calls.get(), 2, "重复创建不得再次执行 task 或模型");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
     LocalSet::new()
         .run_until(async {
