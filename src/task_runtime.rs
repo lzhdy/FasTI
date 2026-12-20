@@ -635,8 +635,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             (imported, terminal_imported)
         };
         let mut changed = imported + terminal_imported;
-        if terminal_imported > 0 {
-            // 即使后续 abort 合并或 reconcile 失败，也不能丢掉这次终态导入所需的图对账。
+        if imported > 0 || terminal_imported > 0 {
+            // 新 Waiting 可能首次把 FailFast 边带入本地图；新 Pending / Sleeping 也可能
+            // 是 abort 所有者的后代。即使没有新的 Terminal，也要跑一次幂等图对账。
             self.reconcile_pending.set(true);
         }
         for id in abort_ids {
@@ -3948,6 +3949,92 @@ mod tests {
         assert!(
             tasks.task("n-running-wait").unwrap().is_none(),
             "依赖仍是未导入的 Running 时，不能把 waiter 当成依赖已加载"
+        );
+
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_new_fail_fast_waiter_reconciles_existing_failed_dependency() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-failfast-waiter-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("w-new", "blocking", None, true);
+                table.add_pending_kind("d-fail", "blocking", Some("w-new"), false);
+                table.add_pending_kind("p-peer", "blocking", Some("w-new"), false);
+                assert!(table.mark_running("w-new"));
+            })
+            .unwrap();
+
+        // w-new 仍是未导入的 Running；d-fail 与 p-peer 先被本地加载。
+        assert_eq!(tasks.discover_external().unwrap(), 2);
+        assert!(tasks.task("w-new").unwrap().is_none());
+        assert_eq!(
+            tasks.task("d-fail").unwrap().unwrap().status,
+            TaskStatus::Pending
+        );
+        assert!(!tasks.task("p-peer").unwrap().unwrap().abort_requested);
+
+        external
+            .transact_checked(|table| {
+                assert!(table.commit_wait(
+                    "w-new",
+                    json!({"phase": "wait-fail-fast"}),
+                    ["d-fail".to_string(), "p-peer".to_string()],
+                    WaitMode::FailFast,
+                ));
+            })
+            .unwrap();
+
+        // 失败发生时 w-new 尚未导入；本地没有 waiter，无法在终结事务里传播 FailFast。
+        tasks
+            .transact_checked(|table| {
+                assert!(table.mark_running("d-fail"));
+                assert!(table.complete(
+                    "d-fail",
+                    TaskOutcome::Failed {
+                        error: crate::scheduler::TaskOutcomeError {
+                            message: "expected failure".to_string(),
+                            detail: None,
+                        },
+                        result: None,
+                    }
+                ));
+                assert_eq!(table.get("d-fail").unwrap().status, TaskStatus::Terminal);
+            })
+            .unwrap();
+
+        // 本次只有未知 Waiting 被导入，没有新的 Terminal 记录；导入本身也必须触发图对账。
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        assert_eq!(
+            tasks.task("w-new").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert!(
+            tasks.task("p-peer").unwrap().unwrap().abort_requested,
+            "新 FailFast waiter 见到既有失败依赖后，必须立即 abort 其余依赖"
+        );
+        external.reload_task("p-peer").unwrap();
+        assert!(
+            external.task("p-peer").unwrap().unwrap().abort_requested,
+            "FailFast abort 必须已持久化，而不是只改查询快照"
         );
 
         drop(tasks);
