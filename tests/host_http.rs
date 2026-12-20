@@ -531,6 +531,62 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
         .await;
 }
 
+#[tokio::test]
+async fn sqlite_task_host_creates_agent_input_and_replays_idempotently() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let store = fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap();
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let body = r#"{"id":"task-with-input","kind":"fasthi.agent-drain","input":{"text":"由任务输入驱动"}}"#;
+            let (status, response) = post_json(port, "/v1/tasks", body).await;
+            assert_eq!(status, 202, "body={response}");
+
+            let mut terminal = None;
+            for _ in 0..100 {
+                if let Some(record) = tasks.task("task-with-input").unwrap() {
+                    if record.status == fasthi_loop::scheduler::TaskStatus::Terminal {
+                        terminal = Some(record);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let record = terminal.expect("带 input 的任务应执行到 Terminal");
+            let Some(fasthi_loop::TaskOutcome::Completed { result }) = record.outcome else {
+                panic!("任务应 Completed：{record:?}");
+            };
+            assert_eq!(
+                result["request_ids"].as_array().map(Vec::len),
+                Some(1),
+                "任务 input 应形成一条 Agent 提交：{result}"
+            );
+            assert_eq!(calls.get(), 1, "空 Agent 队列也必须由 task.input 驱动模型");
+
+            let (status, replay) = post_json(port, "/v1/tasks", body).await;
+            assert_eq!(status, 200, "同输入创建应幂等回放：{replay}");
+            assert_eq!(calls.get(), 1, "Terminal 任务回放不得再次执行");
+
+            let (status, conflict) = post_json(
+                port,
+                "/v1/tasks",
+                r#"{"id":"task-with-input","kind":"fasthi.agent-drain","input":{"text":"不同输入"}}"#,
+            )
+            .await;
+            assert_eq!(status, 409, "同 id 不同 input 不得静默复用：{conflict}");
+            assert_eq!(calls.get(), 1);
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn task_host_requeue_wake_finishes_before_discovery_tick() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

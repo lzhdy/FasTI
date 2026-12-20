@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-use crate::agent::{Agent, RunOutcome};
+use crate::agent::{Agent, RunOutcome, Turn};
 use crate::inbox_flow::{FlowStatus, InboxFlow};
 use crate::ports::CancelToken;
 use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
-use crate::store::QueueMode;
+use crate::store::{NewSubmission, QueueMode};
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
 use crate::types::ErrorCode;
 
@@ -18,6 +18,28 @@ use crate::types::ErrorCode;
 /// （`harness/generation.ts:72,182-189`）；本仓的 bind 只覆盖 next-turn id。
 pub const AGENT_DRAIN_KIND: &str = "fasthi.agent-drain";
 pub const AGENT_DRAIN_VERSION: u32 = 1;
+
+/// agent-drain 当前只接受纯文本输入；Null 表示继续排空既有队列。
+/// 未知字段必须拒绝，避免调用方以为 source / audience 等元数据已经生效。
+pub fn agent_drain_input_text(input: &Value) -> Result<Option<&str>, String> {
+    if input.is_null() {
+        return Ok(None);
+    }
+    let object = input
+        .as_object()
+        .ok_or_else(|| "agent-drain input 必须是 null 或包含 text 的对象".to_string())?;
+    if object.len() != 1 || !object.contains_key("text") {
+        return Err("agent-drain input 当前只允许 text 字段".to_string());
+    }
+    let text = object
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agent-drain input.text 必须是字符串".to_string())?;
+    if text.trim().is_empty() {
+        return Err("agent-drain input.text 不能为空白".to_string());
+    }
+    Ok(Some(text))
+}
 
 /// 串行任务执行器持有一个 Agent。任务的 Running 恢复与至少一次语义由调度器负责；
 /// Agent 自己的 inbox 恢复负责避免已开步 User 在重开后重复入账。
@@ -172,12 +194,67 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
         let prepared = self.agent.borrow_mut().begin_task_run(task.abort_requested);
-        let prepared_turn_ids = match prepared {
+        let mut prepared_turn_ids = match prepared {
             Ok(ids) => ids,
             Err(outcome) => {
                 return TaskExecution::Complete(Self::outcome(outcome, Vec::new()));
             }
         };
+        if task.checkpoint.is_none() && !task.abort_requested {
+            let text = match agent_drain_input_text(&task.input) {
+                Ok(text) => text,
+                Err(message) => {
+                    return Self::preparation_failure(
+                        self.agent.borrow_mut(),
+                        ErrorCode::InvalidRequest,
+                        message,
+                    );
+                }
+            };
+            if let Some(text) = text {
+                // input 与 bind checkpoint 分属 Agent 账本和任务库，不能一个事务提交。
+                // 确定性 request_id 让“入队后、bind 前”崩溃的重试复用同一提交；
+                // 若恢复后它已不在 Queued 集合，也把原 id 纳入本轮绑定用于结果归属。
+                let request_id = format!("fasthi-agent-task-input:{}", task.id);
+                let enqueued = self
+                    .agent
+                    .borrow_mut()
+                    .enqueue(Turn::new(text.to_string()).request_id(request_id.clone()));
+                match enqueued {
+                    Ok(id) => {
+                        let matches = {
+                            let agent = self.agent.borrow();
+                            agent.inbox_projection().submissions.get(&id).is_some_and(
+                                |submission| {
+                                    let mut expected = NewSubmission::user_text(&request_id, text);
+                                    expected.input.flow_id = Some(id);
+                                    submission.draft == expected
+                                },
+                            )
+                        };
+                        if !matches {
+                            return Self::preparation_failure(
+                                self.agent.borrow_mut(),
+                                ErrorCode::InvalidRequest,
+                                format!(
+                                    "agent-drain input 的 request_id={request_id} 幂等提交不匹配"
+                                ),
+                            );
+                        }
+                        if !prepared_turn_ids.contains(&id) {
+                            prepared_turn_ids.push(id);
+                        }
+                    }
+                    Err(error) => {
+                        return Self::preparation_failure(
+                            self.agent.borrow_mut(),
+                            ErrorCode::Server,
+                            format!("agent-drain input 持久入队失败：{error}"),
+                        );
+                    }
+                }
+            }
+        }
         let turn_ids = {
             let agent = self.agent.borrow();
             match Self::resolve_turn_ids(

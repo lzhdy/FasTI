@@ -225,8 +225,12 @@ pub struct TaskRecord {
     /// abort 标记的非普通来源；`None` 表示用户 / 父级普通取消。对齐 pi
     /// `TaskRecordBase.abortReason`，当前仅建模 `restart`。普通 abort 请求会清除它。
     pub abort_reason: Option<AbortReason>,
+    /// 不可变任务输入，与可恢复 checkpoint 分开；对齐 pi `TaskRecord.input`。
+    /// 旧记录与未携带输入的创建请求缺省为 Null，由具体 kind 解释。
+    #[serde(default)]
+    pub input: Value,
     /// 完整的可恢复阶段状态。pi 要求 Pending/Running/Waiting/Sleeping 都携带 checkpoint，
-    /// Completing/Terminal 不携带；本仓用 `Option` 兼容尚未接入初始 input/checkpoint 的
+    /// Completing/Terminal 不携带；本仓用 `Option` 兼容尚未接入初始 checkpoint 的
     /// 内存任务与旧记录。通用 JSON 至少必须有字符串 `phase`，`attempt` 等字段由具体
     /// 任务定义解释，调度器不虚构各 kind 的阶段结构。
     pub checkpoint: Option<Value>,
@@ -264,6 +268,7 @@ impl TaskRecord {
             wake: None,
             abort_requested: false,
             abort_reason: None,
+            input: Value::Null,
             checkpoint: None,
             owner: None,
             background: false,

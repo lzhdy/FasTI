@@ -248,13 +248,19 @@ impl TaskAbortHandle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTaskRequest {
+    pub id: String,
+    pub kind: String,
+    pub owner: Option<String>,
+    pub until_ms: Option<u64>,
+    pub waiting_on: Vec<String>,
+    pub wait_mode: WaitMode,
+    pub input: Value,
+}
+
 pub(crate) struct CreateTaskCommand {
-    pub(crate) id: String,
-    pub(crate) kind: String,
-    pub(crate) owner: Option<String>,
-    pub(crate) until_ms: Option<u64>,
-    pub(crate) waiting_on: Vec<String>,
-    pub(crate) wait_mode: WaitMode,
+    pub(crate) request: CreateTaskRequest,
     pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
 }
 
@@ -274,6 +280,7 @@ pub enum CreateTaskOutcome {
     Created(TaskRecord),
     Existing(TaskRecord),
     KindConflict(TaskRecord),
+    InputConflict(TaskRecord),
     OwnerConflict(TaskRecord),
     OwnerRejected {
         owner: String,
@@ -310,17 +317,27 @@ impl TaskCreateHandle {
         waiting_on: Vec<String>,
         wait_mode: WaitMode,
     ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
+        self.request_create(CreateTaskRequest {
+            id: id.into(),
+            kind: kind.into(),
+            owner,
+            until_ms,
+            waiting_on,
+            wait_mode,
+            input: Value::Null,
+        })
+    }
+
+    pub fn request_create(
+        &self,
+        request: CreateTaskRequest,
+    ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
             .expect("task 创建意图锁中毒")
             .push_back(CreateTaskCommand {
-                id: id.into(),
-                kind: kind.into(),
-                owner,
-                until_ms,
-                waiting_on,
-                wait_mode,
+                request,
                 receipt: Some(sender),
             });
         self.wake.notify_one();
@@ -807,6 +824,30 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         waiting_on: &[String],
         wait_mode: WaitMode,
     ) -> Result<CreateTaskOutcome, StoreError> {
+        self.create_task_from_request(&CreateTaskRequest {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            owner: owner.map(str::to_string),
+            until_ms,
+            waiting_on: waiting_on.to_vec(),
+            wait_mode,
+            input: Value::Null,
+        })
+    }
+
+    /// 同 [`Self::create_task_wait_owned`]，并从统一请求对象保存不可变输入。
+    /// 同 id 回放时 input 也必须完全一致；依赖、owner 与 CAS 重试语义不变。
+    pub fn create_task_from_request(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<CreateTaskOutcome, StoreError> {
+        let id = request.id.as_str();
+        let kind = request.kind.as_str();
+        let owner = request.owner.as_deref();
+        let until_ms = request.until_ms;
+        let waiting_on = &request.waiting_on;
+        let wait_mode = request.wait_mode;
+        let input = &request.input;
         const MAX_CREATE_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_CREATE_ATTEMPTS {
             let mut tasks = borrow_runtime(&self.tasks)?;
@@ -825,6 +866,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     if let Some(existing) = table.get(id) {
                         if existing.kind != kind {
                             return CreateTaskOutcome::KindConflict(existing.clone());
+                        }
+                        if existing.input != *input {
+                            return CreateTaskOutcome::InputConflict(existing.clone());
                         }
                         if let Some(expected_owner) = owner {
                             if existing.owner.as_deref() != Some(expected_owner) {
@@ -867,6 +911,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         owner,
                         owner.is_none(),
                     );
+                    table
+                        .get_mut(id)
+                        .expect("刚创建的 Pending task 必须存在")
+                        .input = input.clone();
                     if let Some(until_ms) = until_ms {
                         assert!(
                             table.mark_sleeping(id, Some(until_ms)),

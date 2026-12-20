@@ -81,7 +81,9 @@ use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
-use crate::agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION};
+use crate::agent_task::{
+    agent_drain_input_text, AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
+};
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
@@ -89,8 +91,8 @@ use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus, 
 use crate::sqlite_store::SqliteStore;
 use crate::store::{Audience, DurableStore, InputSource, QueueMode, SettleOutcome, StoreError};
 use crate::task_runtime::{
-    CreateTaskOutcome, OwnerRejection, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle,
-    TaskQueryHandle,
+    CreateTaskOutcome, CreateTaskRequest, OwnerRejection, SharedTaskRuntime, TaskAbortHandle,
+    TaskCreateHandle, TaskQueryHandle,
 };
 use crate::types::{CancelSource, ImagePart};
 
@@ -980,14 +982,7 @@ impl<S: DurableStore + 'static> Host<S> {
                     loop {
                         tokio::select! {
                             mut command = commands.wait() => {
-                                let result = tasks.create_task_wait_owned(
-                                    &command.id,
-                                    &command.kind,
-                                    command.owner.as_deref(),
-                                    command.until_ms,
-                                    &command.waiting_on,
-                                    command.wait_mode,
-                                );
+                                let result = tasks.create_task_from_request(&command.request);
                                 let should_wake = result.is_ok();
                                 if let Some(receipt) = command.receipt.take() {
                                     let response = match result {
@@ -1337,6 +1332,9 @@ struct CreateTaskBody {
     waiting_on: Option<Vec<String>>,
     #[serde(default)]
     wait_mode: Option<WaitMode>,
+    /// 不可变任务输入；agent-drain 接受 `{"text":"..."}`，省略或 null 排空既有队列。
+    #[serde(default)]
+    input: serde_json::Value,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5191,6 +5189,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             }
+            if let Err(error) = agent_drain_input_text(&parsed.input) {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&format!("invalid_task_input: {error}")),
+                )
+                .await;
+            }
             let waiting_requested = parsed.waiting_on.is_some();
             let waiting_on = parsed.waiting_on.unwrap_or_default();
             let wait_mode = parsed.wait_mode.unwrap_or_default();
@@ -5220,14 +5228,15 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             };
-            let receipt = create.request_create_wait_with_receipt(
-                parsed.id,
-                parsed.kind,
-                parsed.owner,
-                parsed.until_ms,
+            let receipt = create.request_create(CreateTaskRequest {
+                id: parsed.id,
+                kind: parsed.kind,
+                owner: parsed.owner,
+                until_ms: parsed.until_ms,
                 waiting_on,
                 wait_mode,
-            );
+                input: parsed.input,
+            });
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
                 Ok(Ok(Err(_))) => {
@@ -5271,6 +5280,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         409,
                         "Conflict",
                         &error_json("task_kind_conflict"),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::InputConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_input_conflict"),
                     )
                     .await;
                 }

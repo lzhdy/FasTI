@@ -4946,6 +4946,137 @@ async fn agent_task_rejects_invalid_bind_before_calling_model() {
 }
 
 #[tokio::test]
+async fn agent_task_input_enqueue_survives_bind_checkpoint_retry() {
+    let journal_path = temp_journal("agent-task-input-bind-retry");
+    let db_path = journal_path.with_extension("agent-tasks.sqlite");
+    let task_id = "agent-input-retry";
+
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind(task_id, AGENT_DRAIN_KIND, None, false);
+                table.get_mut(task_id).unwrap().input =
+                    serde_json::json!({"text": "任务输入只入账一次"});
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_input_first_bind
+             BEFORE UPDATE ON tasks
+             WHEN json_extract(NEW.record_json, '$.checkpoint.phase') = 'bind'
+               AND json_extract(OLD.record_json, '$.checkpoint') IS NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced input bind failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    let first_model = ScriptedModel::new(vec![Ok(final_reply("不应在绑定前执行"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    let agent = Agent::new(Box::new(first_model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "input-bind-first")
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let first = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0)).await;
+    assert!(first.is_err(), "bind 写失败必须向上返回");
+    assert_eq!(first_model.calls(), 0);
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["任务输入只入账一次".to_string()]
+    );
+    drop(executor);
+    drop(tasks);
+    drop(store);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER reject_input_first_bind;")
+            .unwrap();
+    }
+
+    let retry_model = ScriptedModel::new(vec![Ok(final_reply("重试完成"))]);
+    let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    assert_eq!(tasks.get(task_id).unwrap().restarts, 1);
+    let agent = Agent::new(Box::new(retry_model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "input-bind-retry")
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let retry = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(1))
+        .await
+        .unwrap();
+    assert_eq!(retry.reserved, 1);
+    assert_eq!(retry.receipts, 1);
+    assert_eq!(retry_model.calls(), 1);
+    assert_eq!(
+        ledger_user_texts(executor.agent()),
+        vec!["任务输入只入账一次".to_string()],
+        "重试的确定性 request_id 必须复用首次提交"
+    );
+    let record = tasks.get(task_id).unwrap();
+    assert_eq!(record.status, TaskStatus::Terminal);
+    assert!(matches!(
+        record.outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["fasthi-agent-task-input:agent-input-retry"])
+    ));
+
+    drop(executor);
+    drop(tasks);
+    drop(store);
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
+async fn agent_task_input_rejects_request_id_collision() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("不应执行错误输入"))]);
+    let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
+    agent
+        .enqueue(Turn::new("外部先占").request_id("fasthi-agent-task-input:agent-input-collision"))
+        .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+    let mut store = fasthi_loop::store::MemoryStore::new();
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    tasks
+        .transact(&mut store, |table| {
+            table.add_pending_kind("agent-input-collision", AGENT_DRAIN_KIND, None, false);
+            table.get_mut("agent-input-collision").unwrap().input =
+                serde_json::json!({"text": "任务期望输入"});
+        })
+        .unwrap();
+
+    let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .unwrap();
+    assert_eq!(report.receipts, 1);
+    assert_eq!(model.calls(), 0, "request_id 碰撞不得执行首次占用者的文本");
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["外部先占".to_string()]
+    );
+    let record = tasks.get("agent-input-collision").unwrap();
+    let Some(TaskOutcome::Failed { error, .. }) = record.outcome.as_ref() else {
+        panic!("碰撞应使 task 失败：{record:?}");
+    };
+    assert!(error.message.contains("幂等提交不匹配"), "{error:?}");
+}
+
+#[tokio::test]
 async fn agent_task_bind_checkpoint_failure_blocks_model_and_complete() {
     let journal_path = temp_journal("agent-task-bind-failure");
     let db_path = journal_path.with_extension("agent-tasks.sqlite");
@@ -5432,6 +5563,8 @@ async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
     tasks
         .transact(&mut store, |table| {
             table.add_pending_kind("abort-agent", AGENT_DRAIN_KIND, None, false);
+            table.get_mut("abort-agent").unwrap().input =
+                serde_json::json!({"text": "已中止任务的输入不得入队"});
             assert!(table.request_abort("abort-agent"));
         })
         .unwrap();
