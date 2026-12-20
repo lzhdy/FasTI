@@ -24,7 +24,7 @@ use tokio::sync::{oneshot, Notify};
 use serde_json::Value;
 
 use crate::ports::CancelToken;
-use crate::scheduler::{Clock, TaskOutcome, TaskRecord, TaskTable, WaitMode};
+use crate::scheduler::{Clock, TaskOutcome, TaskRecord, TaskStatus, TaskTable, WaitMode};
 use crate::store::{DurableStore, StoreError};
 use crate::types::CancelSource;
 
@@ -259,6 +259,16 @@ impl TaskQueryHandle {
             .expect("任务查询快照锁中毒")
             .get(id)
             .cloned()
+    }
+
+    /// 当前 Running 的指定 kind 任务 id。单写者 drain 串行执行，正常最多一个。
+    pub fn running_id(&self, kind: &str) -> Option<String> {
+        self.records
+            .lock()
+            .expect("任务查询快照锁中毒")
+            .values()
+            .find(|record| record.kind == kind && record.status == TaskStatus::Running)
+            .map(|record| record.id.clone())
     }
 
     fn replace(&self, table: &TaskTable) {

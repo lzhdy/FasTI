@@ -663,6 +663,91 @@ async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
 }
 
 #[tokio::test]
+async fn task_host_cancel_maps_to_running_task_persistent_abort() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let agent = Agent::new(Box::new(BlockNthModel {
+                calls: calls.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                block_calls: vec![1],
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"长回复","request_id":"task-cancel-1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("模型应进入阻塞");
+            let running_id = tasks
+                .query_handle()
+                .running_id(fasthi_loop::AGENT_DRAIN_KIND)
+                .expect("模型运行时应有 Running agent-drain task");
+
+            let (status, body) = post_json(port, "/v1/cancel", "{}").await;
+            assert_eq!(status, 202, "body={body}");
+            assert!(body.contains("cancel_requested"), "{body}");
+
+            let mut marked = false;
+            for _ in 0..100 {
+                let record = tasks.task(&running_id).unwrap().unwrap();
+                if record.abort_requested {
+                    assert_eq!(record.status, fasthi_loop::scheduler::TaskStatus::Running);
+                    marked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(marked, "普通 cancel 应持久设置当前 task 的 abort mark");
+            release.notify_one();
+
+            wait_status(port, "task-cancel-1", "unanswered").await;
+            let mut aborted = None;
+            for _ in 0..250 {
+                let record = tasks.task(&running_id).unwrap().unwrap();
+                if record.status == fasthi_loop::scheduler::TaskStatus::Terminal {
+                    aborted = Some(record);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let record = aborted.expect("cancel 后 task 应终结");
+            assert!(record.abort_requested);
+            assert!(record.outcome.as_ref().is_some_and(|outcome| {
+                matches!(outcome, fasthi_loop::TaskOutcome::Aborted { .. })
+            }));
+            assert_eq!(calls.get(), 1);
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"下一轮","request_id":"task-cancel-2"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            let answered = wait_status(port, "task-cancel-2", "answered").await;
+            assert!(answered.contains("\"result\":\"done\""), "{answered}");
+            assert_eq!(calls.get(), 2, "下一轮应重置取消并正常执行");
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_host_timer_wakes_due_sleep_without_http_submission() {
     LocalSet::new()
         .run_until(async {

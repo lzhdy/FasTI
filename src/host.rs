@@ -29,7 +29,7 @@
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
 //! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
-//! `POST /v1/cancel`（中止当前运行）。
+//! `POST /v1/cancel`（中止当前运行；task 模式映射到当前 Running agent-drain 的持久 abort）。
 //!
 //! 诚实边界（**未做**）：
 //! - 结果字段只含所属轮次的最终纯文本；events 端点重放该轮已落账的用户 / 助手 /
@@ -5281,7 +5281,17 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
             )
             .await;
         }
-        handle.cancel_current();
+        let running_task = handle
+            .task_query
+            .as_ref()
+            .and_then(|query| query.running_id(AGENT_DRAIN_KIND));
+        if let (Some(task_id), Some(abort)) = (running_task, handle.task_abort.as_ref()) {
+            // 不提前 cancel_current：运行时必须先成功持久化 abort mark，再发 invocation 信号。
+            abort.request_abort(task_id);
+            handle.wake.notify_one();
+        } else {
+            handle.cancel_current();
+        }
         return respond_json(
             head_request,
             &mut sock,
