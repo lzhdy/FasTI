@@ -5242,6 +5242,184 @@ async fn agent_task_lost_terminal_receipt_reuses_turn_bind_on_retry() {
 }
 
 #[tokio::test]
+async fn agent_task_conflict_exhaustion_requeues_and_reuses_bind_in_same_process() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use fasthi_loop::store::{DurableStore, Snapshot, StoreTx};
+
+    const TASK_ID: &str = "agent-conflict-receipt";
+
+    struct ArmAfterFirstRequest<M> {
+        inner: M,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl<M: Model> Model for ArmAfterFirstRequest<M> {
+        fn stream<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+            cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            self.armed.store(true, Ordering::SeqCst);
+            self.inner.stream(request, cancel)
+        }
+    }
+
+    struct ConflictReceipts {
+        inner: fasthi_loop::sqlite_store::SqliteStore,
+        armed: Arc<AtomicBool>,
+        remaining: usize,
+        injections: Arc<AtomicUsize>,
+    }
+
+    impl DurableStore for ConflictReceipts {
+        fn commit<R>(
+            &mut self,
+            work: impl FnOnce(&mut dyn StoreTx) -> Result<R, fasthi_loop::store::StoreError>,
+        ) -> Result<R, fasthi_loop::store::StoreError> {
+            if self.armed.load(Ordering::SeqCst) && self.remaining > 0 {
+                self.remaining -= 1;
+                self.injections.fetch_add(1, Ordering::SeqCst);
+                return Err(fasthi_loop::store::StoreError::Conflict {
+                    task_id: Some(TASK_ID.to_string()),
+                    message: "injected agent terminal receipt conflict".to_string(),
+                });
+            }
+            self.inner.commit(work)
+        }
+
+        fn replay(&self) -> Snapshot {
+            self.inner.replay()
+        }
+
+        fn task_records(&self) -> Result<Vec<TaskRecord>, fasthi_loop::store::StoreError> {
+            self.inner.task_records()
+        }
+    }
+
+    let journal_path = temp_journal("agent-task-conflict-receipt");
+    let db_path = journal_path.with_extension("agent-tasks.sqlite");
+
+    let enqueue_model = ScriptedModel::new(vec![]);
+    let mut agent = Agent::new(Box::new(enqueue_model))
+        .sleeper(Box::new(NoSleep))
+        .journal(&journal_path, "conflict-receipt-enqueue")
+        .unwrap();
+    let fixed_id = agent
+        .enqueue(Turn::new("只执行一次").request_id("fixed-conflict-1"))
+        .unwrap();
+    drop(agent);
+
+    {
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        tasks
+            .transact(&mut store, |table| {
+                table.add_pending_kind(TASK_ID, AGENT_DRAIN_KIND, None, false);
+            })
+            .unwrap();
+    }
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let injections = Arc::new(AtomicUsize::new(0));
+    let steer_handle = SteerHandle::default();
+    let model = SteerOnFirstCall::new(
+        steer_handle.clone(),
+        "重排前到达的后续",
+        "late-conflict-turn",
+        vec![
+            Ok(final_reply("已经回答")),
+            Ok(final_reply("后续任务才回答")),
+        ],
+    )
+    .into_follow_up();
+    let mut store = ConflictReceipts {
+        inner: fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap(),
+        armed: armed.clone(),
+        remaining: 3,
+        injections: injections.clone(),
+    };
+    let mut tasks = TaskTable::open(&mut store).unwrap();
+    tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+    let agent = Agent::new(Box::new(ArmAfterFirstRequest {
+        inner: model.clone(),
+        armed: armed.clone(),
+    }))
+    .sleeper(Box::new(NoSleep))
+    .steer_bus(steer_handle)
+    .journal(&journal_path, "conflict-receipt-same-process")
+    .unwrap();
+    let mut executor = AgentDrainExecutor::new(agent);
+
+    let error = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+        .await
+        .expect_err("三次 Complete 回执冲突后应返回原 Conflict");
+    assert_eq!(error.conflict_task_id(), Some(TASK_ID));
+    assert_eq!(injections.load(Ordering::SeqCst), 3);
+    assert_eq!(model.calls(), 1);
+    assert_eq!(ledger_user_texts(executor.agent()), vec!["只执行一次"]);
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["重排前到达的后续".to_string()]
+    );
+    let requeued = tasks.get(TASK_ID).unwrap();
+    assert_eq!(requeued.status, TaskStatus::Pending);
+    assert_eq!(requeued.attempt, 1);
+    assert_eq!(requeued.restarts, 1);
+    assert_eq!(
+        requeued.checkpoint,
+        Some(serde_json::json!({
+            "phase": "bind",
+            "turn_ids": [fixed_id],
+        }))
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    store.remaining = 0;
+    let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        DrainReport {
+            reserved: 1,
+            receipts: 1,
+            sleeps: 0,
+            waits: 0,
+        }
+    );
+    assert_eq!(model.calls(), 1, "同一 Agent 重试不得再次请求模型");
+    assert_eq!(
+        ledger_user_texts(executor.agent()),
+        vec!["只执行一次"],
+        "同一 Agent 重试不得重复写 User"
+    );
+    assert_eq!(
+        queued_turn_texts(executor.agent()),
+        vec!["重排前到达的后续".to_string()],
+        "旧 task 必须继续使用原 bind，不得纳入新到的 follow-up"
+    );
+    let ended = tasks.get(TASK_ID).unwrap();
+    assert_eq!(ended.status, TaskStatus::Terminal);
+    assert_eq!(ended.attempt, 2);
+    assert!(matches!(
+        ended.outcome.as_ref(),
+        Some(TaskOutcome::Completed { result })
+            if result["request_ids"] == serde_json::json!(["fixed-conflict-1"])
+    ));
+
+    drop(executor);
+    drop(tasks);
+    drop(store);
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
 async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
     let model = ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]);
     let mut agent = Agent::new(Box::new(model.clone())).sleeper(Box::new(NoSleep));
