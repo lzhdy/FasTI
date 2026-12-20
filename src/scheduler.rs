@@ -2,8 +2,8 @@
 //!
 //! 本模块只放与具体循环、模型、前端解耦的调度基础件：可注入时钟、“睡眠任务是否到期”
 //! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联、abort 后等待
-//! 普通前台子工作退出，以及 outcome 先 held 在 completing、子工作清空后再 terminal 的
-//! 两阶段收尾已接入候选 / 认领判定；checkpoint（phase/attempt）、到期排空唤醒执行和
+//! 普通前台子工作退出，outcome 先 held 在 completing、子工作清空后再 terminal 的
+//! 两阶段收尾，以及 kind/version 注册表 fit 已接入候选 / 认领判定；checkpoint（phase/attempt）、到期排空唤醒执行和
 //! 持久化留待后续相位，当前不接 [`crate::agent`]、不写账本、不依赖真实模型。
 //!
 //! 出处：pi `packages/durable/src/harness/scheduler.ts`——`wake()` 经 `#now()` 取当前
@@ -141,17 +141,35 @@ pub enum WaitMode {
     Any,
 }
 
+/// 当前注册版本不能接管任务的原因。对齐 pi `BlockedReason` 的 `missing_task` /
+/// `task_too_old` / `migration_failed`（`scheduler.ts:102,2200-2207`）；本仓尚未实现
+/// 输入 / checkpoint 迁移，因此“定义更新但记录更旧”先明确报 `MigrationUnavailable`，
+/// 不把它误报成已经尝试并失败的 `MigrationFailed`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskBlockReason {
+    /// 注册表没有该 kind 的定义。
+    MissingTask,
+    /// 注册定义比任务记录更旧，不能安全接管新状态。
+    TaskTooOld,
+    /// 注册定义更新，但当前调度内核没有可用的迁移端口。
+    MigrationUnavailable,
+}
+
 /// 内存调度任务记录。只保留当前被表与到期索引使用的字段；checkpoint（phase/attempt）、
 /// abortReason 随中止标记在后续相位补入。`restarts` 对齐 pi `TaskRecord.restarts`
 ///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
 /// `kind` 对齐 pi `TaskRecord.kind`：任务种类，供 `limitsRestarts` 回调判断该种类到上限
-/// 时是否由自身收尾（`scheduler.ts:2032,250`）；缺省 `"task"`。`outcome` 从进入
+/// 时是否由自身收尾（`scheduler.ts:2032,250`），并作为 `task_versions` 注册表 fit 的
+/// 查找键；缺省 `"task"`。`outcome` 从进入
 /// [`TaskStatus::Completing`] 起保留，到 [`TaskStatus::Terminal`] 不变；其他状态为 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
     pub id: String,
     pub status: TaskStatus,
     pub kind: String,
+    /// 创建 / 最近一次迁移时的定义版本。注册版本必须与之相等才可在当前精简内核直接
+    /// 接管；更新版本的迁移尚不可用。对齐 pi `TaskRecord.version` 与 `#fit`。
+    pub version: u32,
     /// 仅 [`TaskStatus::Sleeping`] 有意义；`None` 表示只等信号、不按时间到期。
     pub until: Option<u64>,
     /// 连续被切断重启的次数；新入表为 0。
@@ -185,6 +203,7 @@ impl TaskRecord {
             id: id.into(),
             status: TaskStatus::Pending,
             kind: kind.into(),
+            version: 1,
             until: None,
             restarts: 0,
             outcome: None,
@@ -210,6 +229,8 @@ pub struct WakeDecision {
 pub struct TaskTable {
     tasks: HashMap<String, TaskRecord>,
     sleeping: HashSet<String>,
+    /// 当前注册表中各 kind 的定义版本；只保存调度 fit 所需元数据，不是可执行任务表。
+    task_versions: HashMap<String, u32>,
     restart_limit: u32,
     /// 按任务种类判断到上限时是否由该种类自行收尾（对齐 pi `limitsRestarts(kind)`，
     /// `scheduler.ts:250`）。返回 `true` 的种类到上限仍可被认领、由其自身收尾；返回
@@ -222,6 +243,7 @@ impl TaskTable {
         Self {
             tasks: HashMap::new(),
             sleeping: HashSet::new(),
+            task_versions: HashMap::new(),
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
         }
@@ -235,6 +257,45 @@ impl TaskTable {
     /// 覆盖“可自行收尾”种类判定回调。
     pub fn set_limits_restarts(&mut self, f: fn(&str) -> bool) {
         self.limits_restarts = f;
+    }
+
+    /// 注册或替换一个 kind 的当前定义版本，返回旧版本。注册表发布后下一次
+    /// `runnable_now` / `wake` / reserve 会立即按新版本重算；常驻宿主应在发布时主动
+    /// 请求一次 drain，本仓尚未实现 pi 的 `subscribeBlocked` 监听器。
+    pub fn register_task(&mut self, kind: impl Into<String>, version: u32) -> Option<u32> {
+        self.task_versions.insert(kind.into(), version)
+    }
+
+    /// 移除一个 kind 的注册定义，返回被移除的版本。已存在的未终结记录随后按
+    /// [`TaskBlockReason::MissingTask`] 阻塞，普通 abort 清理模式除外。
+    pub fn unregister_task(&mut self, kind: &str) -> Option<u32> {
+        self.task_versions.remove(kind)
+    }
+
+    /// 返回记录当前的定义阻塞原因。Running / Completing / Terminal 已被执行或已有结果，
+    /// 不再做 fit；普通 abort 标记需要进入 abort handler 或 orphan 收尾，因此绕过注册表。
+    /// 对齐 pi `blockedReason`（`scheduler.ts:544-559`），但当前尚无 `abortReason` 字段，
+    /// 所以还不能表达 pi 中 `abortReason="restart"` 必须等待定义的分支。
+    pub fn blocked_reason(&self, record: &TaskRecord) -> Option<TaskBlockReason> {
+        if matches!(
+            record.status,
+            TaskStatus::Running | TaskStatus::Completing | TaskStatus::Terminal
+        ) {
+            return None;
+        }
+        if record.abort_requested {
+            return None;
+        }
+        let Some(&definition_version) = self.task_versions.get(&record.kind) else {
+            return Some(TaskBlockReason::MissingTask);
+        };
+        if definition_version < record.version {
+            return Some(TaskBlockReason::TaskTooOld);
+        }
+        if definition_version > record.version {
+            return Some(TaskBlockReason::MigrationUnavailable);
+        }
+        None
     }
 
     /// 入表一个 Pending 根任务；已存在则保持既有状态（幂等，不覆盖）。
@@ -252,11 +313,27 @@ impl TaskTable {
         owner: Option<&str>,
         background: bool,
     ) {
+        self.add_pending_kind(id, "task", owner, background);
+    }
+
+    /// 以指定 kind 入表一个 Pending 任务，创建版本取当前注册版本；kind 尚未注册时先
+    /// 保留版本 1，之后可由注册表或恢复记录重新判定。owner / background 与 abort 继承
+    /// 规则和 [`add_pending_scoped`](Self::add_pending_scoped) 相同。
+    pub fn add_pending_kind(
+        &mut self,
+        id: impl Into<String>,
+        kind: impl Into<String>,
+        owner: Option<&str>,
+        background: bool,
+    ) {
         let id = id.into();
+        let kind = kind.into();
         if self.tasks.contains_key(&id) {
             return;
         }
-        let mut record = TaskRecord::pending(id.clone());
+        let version = self.task_versions.get(&kind).copied().unwrap_or(1);
+        let mut record = TaskRecord::pending_with_kind(id.clone(), kind);
+        record.version = version;
         record.owner = owner.map(str::to_string);
         record.background = background;
         self.tasks.insert(id.clone(), record);
@@ -568,11 +645,12 @@ impl TaskTable {
     /// 现在可被接管运行的任务 id：`Pending` 全部可跑，`Sleeping` 中已到期或已请求 abort
     /// 的可跑，`Waiting` 中依赖已满足或已请求 abort 的可跑；`Running` / `Completing` /
     /// `Terminal`、依赖未满足的普通 Waiting 与仍在睡眠的普通任务不计入。abort 绕过普通
-    /// 睡眠 / `waiting_on` 依赖，但若仍有普通前台后代处于 live，则继续等待其收尾；对齐 pi
-    /// `asleep()` 的 `!abortRequested` 与 `#waitingOn(record, true)` 的 abort 分支
-    /// （`scheduler.ts:2167-2169,3368-3375`）。owner 取消级联已在
-    /// [`request_abort`](Self::request_abort) 与新建后代时派生；conversation / fork 边和
-    /// 注册表 / 定义缺失阻塞留待后续切片。
+    /// 睡眠 / `waiting_on` 依赖，但若仍有普通前台后代处于 live，则继续等待其收尾；随后
+    /// 还要通过注册表版本 fit（普通 abort 清理除外）。对齐 pi `asleep()` 的
+    /// `!abortRequested`、`#waitingOn(record, true)` 的 abort 分支及 `#fit` 过滤
+    /// （`scheduler.ts:593-615,2167-2169,2200-2207,3368-3375`）。owner 取消级联已在
+    /// [`request_abort`](Self::request_abort) 与新建后代时派生；conversation / fork 边、
+    /// 真正迁移执行与注册表变更订阅留待后续切片。
     pub fn runnable_now(&self, now_ms: u64) -> Vec<&str> {
         self.tasks
             .values()
@@ -587,6 +665,7 @@ impl TaskTable {
                 };
                 time_or_dependency_ready
                     && (!record.abort_requested || !self.has_owned_live(&record.id))
+                    && self.blocked_reason(record).is_none()
             })
             .map(|record| record.id.as_str())
             .collect()
@@ -715,6 +794,12 @@ impl Default for TaskTable {
 mod tests {
     use super::*;
 
+    fn test_table() -> TaskTable {
+        let mut table = TaskTable::new();
+        table.register_task("task", 1);
+        table
+    }
+
     fn finish(table: &mut TaskTable, id: &str) -> bool {
         table.complete(
             id,
@@ -767,7 +852,7 @@ mod tests {
 
     #[test]
     fn add_pending_is_idempotent_and_keeps_existing_status() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("a");
         assert_eq!(table.get("a").unwrap().status, TaskStatus::Pending);
         table.mark_running("a");
@@ -780,7 +865,7 @@ mod tests {
 
     #[test]
     fn mark_sleeping_registers_index_and_due_sleeping_filters_by_until() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["early", "later", "signal"] {
             table.add_pending(id);
         }
@@ -804,7 +889,7 @@ mod tests {
 
     #[test]
     fn leaving_sleeping_removes_from_index_and_unknown_mark_fails() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("a");
         table.add_pending("b");
         table.mark_sleeping("a", Some(1_000));
@@ -824,7 +909,7 @@ mod tests {
 
     #[test]
     fn runnable_now_includes_pending_and_due_sleeping_only() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["p", "r", "w", "t", "sd", "sn", "ss"] {
             table.add_pending(id);
         }
@@ -842,7 +927,7 @@ mod tests {
 
     #[test]
     fn next_wake_picks_earliest_until_skips_due_and_signal() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["later", "far", "signal", "due"] {
             table.add_pending(id);
         }
@@ -860,12 +945,12 @@ mod tests {
 
     #[test]
     fn wake_reports_active_and_next_wake() {
-        let table = TaskTable::new();
+        let table = test_table();
         let idle = table.wake(0);
         assert!(!idle.active);
         assert_eq!(idle.next_wake, None);
 
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("p");
         let with_pending = table.wake(1_000);
         assert!(with_pending.active);
@@ -891,7 +976,7 @@ mod tests {
 
     #[test]
     fn bump_restart_counts_moves_back_to_pending_and_skips_terminal() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("run");
         table.add_pending("nap");
         table.add_pending("dead");
@@ -925,7 +1010,7 @@ mod tests {
 
     #[test]
     fn bump_restart_saturates_at_max() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("m");
         {
             let record = table.get_mut("m").unwrap();
@@ -938,7 +1023,7 @@ mod tests {
 
     #[test]
     fn reserve_next_pending_marks_running_and_then_no_candidate() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         // 空表无候选。
         assert!(table.reserve_next(1_000).is_none());
 
@@ -953,7 +1038,7 @@ mod tests {
 
     #[test]
     fn reserve_next_due_sleeping_leaves_index_undue_skips() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("due");
         table.add_pending("undue");
         table.mark_sleeping("due", Some(5_000));
@@ -972,7 +1057,7 @@ mod tests {
 
     #[test]
     fn reserve_next_picks_one_of_multiple_candidates() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["a", "b"] {
             table.add_pending(id);
         }
@@ -987,7 +1072,7 @@ mod tests {
 
     #[test]
     fn reserve_all_claims_every_candidate_and_then_empty() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["p1", "p2", "due", "undue", "running"] {
             table.add_pending(id);
         }
@@ -1012,13 +1097,13 @@ mod tests {
 
     #[test]
     fn reserve_all_empty_table_returns_empty_vec() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         assert!(table.reserve_all(0).is_empty());
     }
 
     #[test]
     fn reserve_next_fails_task_at_default_limit() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("a");
         {
             let record = table.get_mut("a").unwrap();
@@ -1035,7 +1120,7 @@ mod tests {
 
     #[test]
     fn reserve_next_keeps_limit_task_when_kind_self_ends() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("b");
         {
             let record = table.get_mut("b").unwrap();
@@ -1043,6 +1128,7 @@ mod tests {
             record.restarts = DEFAULT_RESTART_LIMIT;
         }
         // 该种类到上限由自身收尾：调度不终结，照常认领运行。
+        table.register_task("builtin", 1);
         table.set_limits_restarts(|kind| kind == "builtin");
         let taken = table.reserve_next(0).expect("可自收尾种类应被认领");
         assert_eq!(taken.id, "b");
@@ -1052,7 +1138,7 @@ mod tests {
 
     #[test]
     fn reserve_all_filters_failed_task_and_keeps_runnable() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("fail");
         table.add_pending("ok");
         {
@@ -1070,7 +1156,7 @@ mod tests {
 
     #[test]
     fn set_restart_limit_controls_threshold() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.set_restart_limit(2);
         table.add_pending("near");
         table.add_pending("hit");
@@ -1091,7 +1177,7 @@ mod tests {
 
     #[test]
     fn all_wait_releases_only_after_every_dependency_is_terminal() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["a", "b", "join"] {
             table.add_pending(id);
         }
@@ -1115,7 +1201,7 @@ mod tests {
 
     #[test]
     fn any_wait_releases_when_one_dependency_ends() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["a", "b", "join"] {
             table.add_pending(id);
         }
@@ -1132,7 +1218,7 @@ mod tests {
 
     #[test]
     fn empty_or_unknown_dependencies_do_not_block_waiter() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("empty");
         table.add_pending("unknown");
         table.mark_waiting("empty", Vec::<String>::new(), WaitMode::All);
@@ -1145,7 +1231,7 @@ mod tests {
 
     #[test]
     fn abort_request_wakes_sleeping_task_before_deadline() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("s");
         table.mark_sleeping("s", Some(10_000));
         let sleeping = table.wake(0);
@@ -1171,7 +1257,7 @@ mod tests {
 
     #[test]
     fn abort_request_bypasses_live_dependency_wait() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         for id in ["dep", "join"] {
             table.add_pending(id);
         }
@@ -1190,7 +1276,8 @@ mod tests {
 
     #[test]
     fn abort_mode_at_restart_limit_faults_even_for_self_ending_kind() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
+        table.register_task("builtin", 1);
         table.set_limits_restarts(|kind| kind == "builtin");
         table.add_pending("a");
         {
@@ -1208,7 +1295,7 @@ mod tests {
 
     #[test]
     fn abort_cascades_to_foreground_descendants_but_not_through_background_owner() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("child", Some("root"), false);
         table.add_pending_scoped("grandchild", Some("child"), false);
@@ -1240,7 +1327,7 @@ mod tests {
 
     #[test]
     fn child_abort_does_not_reach_parent_or_sibling_and_late_child_inherits() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("child", Some("root"), false);
         table.add_pending_scoped("sibling", Some("root"), false);
@@ -1259,7 +1346,7 @@ mod tests {
 
     #[test]
     fn abort_runs_owner_cleanup_bottom_up_after_foreground_descendants_end() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("child", Some("root"), false);
         table.add_pending_scoped("grandchild", Some("child"), false);
@@ -1286,7 +1373,7 @@ mod tests {
 
     #[test]
     fn owned_wait_skips_background_but_looks_through_terminal_intermediate_owner() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("background", Some("root"), true);
         table.add_pending_scoped("background-child", Some("background"), false);
@@ -1315,7 +1402,7 @@ mod tests {
 
     #[test]
     fn complete_holds_outcome_until_last_owned_child_ends() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("child", Some("root"), false);
         assert!(table.mark_running("root"));
@@ -1355,7 +1442,7 @@ mod tests {
 
     #[test]
     fn finalize_cascades_bottom_up_and_ignores_background_work() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("middle", Some("root"), false);
         table.add_pending_scoped("leaf", Some("middle"), false);
@@ -1392,7 +1479,7 @@ mod tests {
 
     #[test]
     fn finalize_ready_rechecks_loaded_completing_records() {
-        let mut table = TaskTable::new();
+        let mut table = test_table();
         table.add_pending("root");
         table.add_pending_scoped("child", Some("root"), false);
         assert!(table.mark_running("root"));
@@ -1406,5 +1493,61 @@ mod tests {
         assert_eq!(finalized, vec!["root"]);
         assert_eq!(table.get("root").unwrap().status, TaskStatus::Terminal);
         assert!(table.finalize_ready().is_empty());
+    }
+
+    #[test]
+    fn registry_fit_blocks_missing_old_and_unmigrated_versions() {
+        let mut table = TaskTable::new();
+        table.add_pending_kind("restore", "report", None, false);
+        table.get_mut("restore").unwrap().version = 7;
+
+        let blocked = |table: &TaskTable| table.blocked_reason(table.get("restore").unwrap());
+        assert_eq!(blocked(&table), Some(TaskBlockReason::MissingTask));
+        assert!(table.runnable_now(0).is_empty());
+        assert_eq!(table.reserve_next(0), None);
+        assert!(!table.wake(0).active);
+
+        assert_eq!(table.register_task("report", 6), None);
+        assert_eq!(blocked(&table), Some(TaskBlockReason::TaskTooOld));
+        assert!(table.runnable_now(0).is_empty());
+
+        assert_eq!(table.register_task("report", 8), Some(6));
+        assert_eq!(blocked(&table), Some(TaskBlockReason::MigrationUnavailable));
+        assert!(table.runnable_now(0).is_empty());
+
+        assert_eq!(table.register_task("report", 7), Some(8));
+        assert_eq!(blocked(&table), None);
+        assert!(table.wake(0).active);
+        assert_eq!(table.runnable_now(0), vec!["restore"]);
+
+        assert_eq!(table.unregister_task("report"), Some(7));
+        assert_eq!(blocked(&table), Some(TaskBlockReason::MissingTask));
+        assert!(table.runnable_now(0).is_empty());
+        table.register_task("report", 7);
+        assert_eq!(table.reserve_next(0).unwrap().id, "restore");
+        table.add_pending_kind("new-task", "report", None, false);
+        assert_eq!(table.get("new-task").unwrap().version, 7);
+    }
+
+    #[test]
+    fn ordinary_abort_bypasses_missing_definition_for_cleanup() {
+        let mut table = TaskTable::new();
+        table.add_pending_kind("orphan", "removed", None, false);
+        assert_eq!(
+            table.blocked_reason(table.get("orphan").unwrap()),
+            Some(TaskBlockReason::MissingTask)
+        );
+
+        assert!(table.request_abort("orphan"));
+        assert_eq!(
+            table.blocked_reason(table.get("orphan").unwrap()),
+            None,
+            "尚无 abortReason 的普通取消应进入 abort handler / orphan 收尾"
+        );
+        assert_eq!(table.runnable_now(0), vec!["orphan"]);
+        let claimed = table.reserve_next(0).expect("abort 清理应可认领");
+        assert_eq!(claimed.id, "orphan");
+        assert!(claimed.abort_requested);
+        assert_eq!(claimed.status, TaskStatus::Running);
     }
 }
