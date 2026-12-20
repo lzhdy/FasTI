@@ -268,4 +268,35 @@ mod tests {
         assert_eq!(host_of("https://u:p@h:8443/path?q=1"), Some("h:8443"));
         assert_eq!(host_of("not-a-url"), None);
     }
+
+    #[test]
+    fn omits_security_token_when_credential_has_no_session_token() {
+        let mut req = WireRequest::post(
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/x/converse-stream",
+            "{}".into(),
+        );
+        let cred = AwsCredential::new("AKIDEXAMPLE", "secret", None::<String>);
+        sign_wire(
+            &mut req,
+            &cred,
+            "us-east-1",
+            "bedrock",
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+
+        let get = |name: &str| {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(get("authorization")
+            .unwrap()
+            .starts_with("AWS4-HMAC-SHA256 "));
+        assert!(get("host").is_some());
+        assert!(get("x-amz-date").is_some());
+        // 长期静态凭证无临时会话令牌时，不注入 security-token 头。
+        assert!(get("x-amz-security-token").is_none());
+    }
 }
