@@ -602,6 +602,112 @@ async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
 }
 
 #[tokio::test]
+async fn task_list_filters_sorts_and_paginates_snapshot() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{Clock, SystemClock};
+
+            let agent = Agent::new(Box::new(CountModel {
+                calls: Rc::new(Cell::new(0)),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let until = SystemClock.now_ms() + 60_000;
+            tasks
+                .transact(|table| {
+                    for id in ["list-c", "list-a", "list-b"] {
+                        table.add_pending_kind(id, "list-kind", None, true);
+                        assert!(table.mark_sleeping(id, Some(until)));
+                    }
+                    table.add_pending_kind("list-terminal", "list-kind", None, true);
+                    assert!(table.complete(
+                        "list-terminal",
+                        fasthi_loop::scheduler::TaskOutcome::Completed {
+                            result: serde_json::json!({"listed": true}),
+                        },
+                    ));
+                })
+                .unwrap();
+
+            let host = Host::with_task_runtime(agent, tasks).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = get_json(
+                port,
+                "/v1/tasks?kind=list-kind&status=sleeping&limit=2",
+            )
+            .await;
+            assert_eq!(status, 200, "body={body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let ids: Vec<&str> = page["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["list-a", "list-b"]);
+            assert_eq!(page["next_after_id"], "list-b");
+            assert_eq!(page["has_more"], true);
+
+            let (status, body) = get_json(
+                port,
+                "/v1/tasks?kind=list-kind&status=sleeping&after_id=list-b&limit=2",
+            )
+            .await;
+            assert_eq!(status, 200, "body={body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let ids: Vec<&str> = page["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["list-c"]);
+            assert_eq!(page["next_after_id"], "list-c");
+            assert_eq!(page["has_more"], false);
+
+            let (status, body) =
+                get_json(port, "/v1/tasks?kind=list-kind&status=terminal").await;
+            assert_eq!(status, 200, "body={body}");
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["tasks"][0]["id"], "list-terminal");
+            assert_eq!(page["tasks"][0]["status"], "terminal");
+
+            let (status, _) = get_json(port, "/v1/tasks?status=unknown").await;
+            assert_eq!(status, 400);
+            let (status, _) = get_json(port, "/v1/tasks?kind=list-kind&kind=other").await;
+            assert_eq!(status, 400);
+            let (status, _) = get_json(port, "/v1/tasks?unknown=1").await;
+            assert_eq!(status, 400);
+
+            let head = raw_http_request(
+                port,
+                "HEAD /v1/tasks?kind=list-kind&limit=1 HTTP/1.1\r\nhost: local\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let (head_lines, head_body) = head.split_once("\r\n\r\n").unwrap();
+            assert!(head_lines.starts_with("HTTP/1.1 200"), "{head_lines}");
+            assert!(head_body.is_empty(), "HEAD 不应返回任务列表：{head_body}");
+
+            let disabled_agent = Agent::new(Box::new(CountModel {
+                calls: Rc::new(Cell::new(0)),
+            }));
+            let disabled_host = Host::new(disabled_agent).unwrap();
+            let disabled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let disabled_port = disabled_listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(disabled_host.serve(disabled_listener));
+            let (status, body) = get_json(disabled_port, "/v1/tasks").await;
+            assert_eq!(status, 503, "body={body}");
+            assert_eq!(body, r#"{"error":"tasks_disabled"}"#);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
     LocalSet::new()
         .run_until(async {

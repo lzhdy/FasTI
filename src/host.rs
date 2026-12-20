@@ -26,7 +26,9 @@
 //! `GET|HEAD /v1/submissions/:request_id/events`（所属 turn 的用户 / 助手 / 步骤 / 工具链路
 //! 历史重放，支持 `after_seq` / `limit` 递增分页）、
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
-//! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
+//! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks`（可选 task runtime 的
+//! 最近已发布记录列表，支持 kind / status / after_id / limit）、
+//! `GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
 //! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行；task 模式映射到当前 Running agent-drain 的持久 abort）。
@@ -4954,6 +4956,69 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
         return get_submission(&mut sock, &handle, &rid, head_request).await;
     }
 
+    if path == "/v1/tasks" {
+        if method != "GET" && method != "HEAD" {
+            return respond_method_not_allowed(
+                head_request,
+                &mut sock,
+                "GET, HEAD",
+                "该路径仅支持 GET、HEAD",
+            )
+            .await;
+        }
+        let query = match TaskListQuery::parse(raw_query) {
+            Ok(query) => query,
+            Err(message) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &error_json(&message),
+                )
+                .await;
+            }
+        };
+        let Some(task_query) = handle.task_query.as_ref() else {
+            return respond_json(
+                head_request,
+                &mut sock,
+                503,
+                "Service Unavailable",
+                &error_json("tasks_disabled"),
+            )
+            .await;
+        };
+        let limit = query.limit;
+        let mut tasks = task_query.list(
+            query.after_id.as_deref(),
+            query.kind.as_deref(),
+            query.status,
+            limit + 1,
+        );
+        let has_more = tasks.len() > limit;
+        tasks.truncate(limit);
+        let next_after_id = tasks.last().map(|task| task.id.clone()).or(query.after_id);
+        let body = match serde_json::to_string(&serde_json::json!({
+            "tasks": tasks,
+            "next_after_id": next_after_id,
+            "has_more": has_more,
+        })) {
+            Ok(body) => body,
+            Err(_) => {
+                return respond_json(
+                    head_request,
+                    &mut sock,
+                    500,
+                    "Internal Server Error",
+                    &error_json("task_snapshot_serialize_failed"),
+                )
+                .await;
+            }
+        };
+        return respond_json(head_request, &mut sock, 200, "OK", &body).await;
+    }
+
     if let Some(rest) = path.strip_prefix("/v1/tasks/") {
         if let Some(task_id) = rest
             .strip_suffix("/abort")
@@ -5577,6 +5642,94 @@ struct SubmissionsQuery {
     limit: usize,
     /// 可选的轮次过滤；缺少 turn 的旧记录 / 未关联提交不匹配任何具体轮次。
     turn: Option<u64>,
+}
+
+struct TaskListQuery {
+    after_id: Option<String>,
+    kind: Option<String>,
+    status: Option<TaskStatus>,
+    limit: usize,
+}
+
+impl TaskListQuery {
+    fn parse(raw: &str) -> Result<Self, String> {
+        reject_unknown_query(raw, &["after_id", "kind", "status", "limit"])?;
+        let mut after_id = None;
+        let mut kind = None;
+        let mut status = None;
+        let mut limit = None;
+        for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+            let (raw_key, raw_value) = match pair.split_once('=') {
+                Some((key, value)) => (key, Some(value)),
+                None => (pair, None),
+            };
+            let key = decode_form_component(raw_key).map_err(|_| "查询参数名非法".to_string())?;
+            let Some(raw_value) = raw_value else {
+                return Err(format!("{key} 必须使用 key=value 形式"));
+            };
+            let value =
+                decode_form_component(raw_value).map_err(|_| format!("{key} 参数值编码无效"))?;
+            match key.as_str() {
+                "after_id" => {
+                    if after_id.is_some() {
+                        return Err("after_id 不能重复".to_string());
+                    }
+                    if value.is_empty() {
+                        return Err("after_id 不能为空".to_string());
+                    }
+                    after_id = Some(value);
+                }
+                "kind" => {
+                    if kind.is_some() {
+                        return Err("kind 不能重复".to_string());
+                    }
+                    if value.is_empty() {
+                        return Err("kind 不能为空".to_string());
+                    }
+                    kind = Some(value);
+                }
+                "status" => {
+                    if status.is_some() {
+                        return Err("status 不能重复".to_string());
+                    }
+                    let parsed = match value.as_str() {
+                        "pending" => TaskStatus::Pending,
+                        "running" => TaskStatus::Running,
+                        "waiting" => TaskStatus::Waiting,
+                        "sleeping" => TaskStatus::Sleeping,
+                        "completing" => TaskStatus::Completing,
+                        "terminal" => TaskStatus::Terminal,
+                        _ => {
+                            return Err(
+                                "status 必须是 pending/running/waiting/sleeping/completing/terminal"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    status = Some(parsed);
+                }
+                "limit" => {
+                    if limit.is_some() {
+                        return Err("limit 不能重复".to_string());
+                    }
+                    let parsed = value
+                        .parse::<usize>()
+                        .map_err(|_| "limit 必须是 1..=1000 的整数".to_string())?;
+                    if !(1..=1000).contains(&parsed) {
+                        return Err("limit 必须在 1..=1000 之间".to_string());
+                    }
+                    limit = Some(parsed);
+                }
+                _ => return Err(format!("未知查询参数：{key}")),
+            }
+        }
+        Ok(Self {
+            after_id,
+            kind,
+            status,
+            limit: limit.unwrap_or(200),
+        })
+    }
 }
 
 /// 封闭当前路由的查询参数表；未列入协议的拼写错误在读取状态 / 事件前返回 400。

@@ -271,6 +271,30 @@ impl TaskQueryHandle {
             .map(|record| record.id.clone())
     }
 
+    /// 按 id 字典序返回过滤后的任务，最多 `limit` 条。调用方可请求 `limit + 1`
+    /// 判断是否还有下一页；`after_id` 是排他游标，不要求仍存在于快照中。
+    pub fn list(
+        &self,
+        after_id: Option<&str>,
+        kind: Option<&str>,
+        status: Option<TaskStatus>,
+        limit: usize,
+    ) -> Vec<TaskRecord> {
+        let records = self.records.lock().expect("任务查询快照锁中毒");
+        let mut filtered: Vec<TaskRecord> = records
+            .values()
+            .filter(|record| {
+                after_id.is_none_or(|after| record.id.as_str() > after)
+                    && kind.is_none_or(|kind| record.kind == kind)
+                    && status.is_none_or(|status| record.status == status)
+            })
+            .cloned()
+            .collect();
+        filtered.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        filtered.truncate(limit);
+        filtered
+    }
+
     fn replace(&self, table: &TaskTable) {
         let mut records = self.records.lock().expect("任务查询快照锁中毒");
         records.clear();
