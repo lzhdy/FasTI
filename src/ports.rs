@@ -795,4 +795,52 @@ mod cancel_tests {
             .expect("父层取消应唤醒子令牌等待");
         assert_eq!(child.source(), Some(CancelSource::Disposed));
     }
+
+    #[test]
+    fn cancel_records_user_source() {
+        let token = CancelToken::default();
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(token.source(), Some(CancelSource::User));
+    }
+
+    #[test]
+    fn child_cancel_does_not_propagate_to_parent() {
+        let parent = CancelToken::default();
+        let child = parent.child();
+        child.cancel();
+
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert_eq!(parent.source(), None);
+    }
+
+    #[test]
+    fn parent_source_takes_precedence_over_child() {
+        let parent = CancelToken::default();
+        let child = parent.child();
+        parent.cancel_by(CancelSource::Parent);
+        child.cancel_by(CancelSource::Hook);
+
+        assert!(parent.is_cancelled());
+        assert!(child.is_cancelled());
+        assert_eq!(child.source(), Some(CancelSource::Parent));
+    }
+
+    #[test]
+    fn reset_local_clears_self_but_not_parent_cascade() {
+        let parent = CancelToken::default();
+        let child = parent.child();
+
+        child.cancel();
+        assert!(child.is_cancelled());
+        child.reset_local();
+        assert!(!child.is_cancelled());
+
+        parent.cancel_by(CancelSource::Disposed);
+        assert!(child.is_cancelled());
+        child.reset_local();
+        assert!(child.is_cancelled());
+        assert_eq!(child.source(), Some(CancelSource::Disposed));
+    }
 }
