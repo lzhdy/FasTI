@@ -338,6 +338,21 @@ impl TaskTable {
         imported
     }
 
+    /// 用外部已经提交的同 id 记录替换本地已知任务，只重建该 id 的 Sleeping 索引。
+    /// 未知 id 不导入，其他任务与等待 / owner 图不变；调用方应仅在持久 attempt 冲突后
+    /// 使用这条窄重载路径，不能把它当成完整跨进程状态同步。本方法不写存储。
+    pub fn replace_known(&mut self, record: TaskRecord) -> bool {
+        if !self.tasks.contains_key(&record.id) {
+            return false;
+        }
+        self.sleeping.remove(&record.id);
+        if record.status == TaskStatus::Sleeping {
+            self.sleeping.insert(record.id.clone());
+        }
+        self.tasks.insert(record.id.clone(), record);
+        true
+    }
+
     /// 从持久存储打开调度表，并在一个事务里恢复上次进程留下的图状态。
     /// 对齐 pi `open`：只对 Running 增加 restart 计数并退回 Pending，Sleeping / Waiting
     /// 本身不被改写；随后执行与 pi reconcile 对应的 owner abort 下传、FailFast 取消和

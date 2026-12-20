@@ -246,8 +246,8 @@ impl TaskAbortHandle {
     }
 }
 
-/// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务及发现新任务后刷新，
-/// 不代表能自动看到外部进程对**已有记录**随后提交的修改。
+/// 可跨线程 Clone 的任务记录只读快照。它由单写者 runtime 在成功事务、发现新任务及
+/// attempt 冲突后的单任务重载时刷新，不代表能自动看到外部进程对其他已有记录的修改。
 #[derive(Clone, Default)]
 pub struct TaskQueryHandle {
     records: Arc<Mutex<HashMap<String, TaskRecord>>>,
@@ -388,6 +388,29 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     pub fn task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
         let mut tasks = borrow_runtime(&self.tasks)?;
         Ok(table_mut(&mut *tasks).get(id).cloned())
+    }
+
+    /// 冲突后从已提交存储窄重载一个已知任务。未知 id 不导入，读取失败不改动本地表；
+    /// 返回是否实际替换。这不是外部依赖 / owner 图或其他任务的全量同步。
+    pub fn reload_task(&self, id: &str) -> Result<bool, StoreError> {
+        let record = self
+            .store
+            .try_borrow()
+            .map_err(|_| {
+                StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
+            })?
+            .task_records()?
+            .into_iter()
+            .find(|record| record.id == id);
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let replaced = table_mut(&mut *tasks).replace_known(record);
+        if replaced {
+            self.query.replace(table_mut(&mut *tasks));
+        }
+        Ok(replaced)
     }
 
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，且只合并
@@ -571,6 +594,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 }
             };
             if let Some(error) = progress.failure.take() {
+                if matches!(error, StoreError::Conflict(_)) {
+                    let _ = self.reload_task(&id);
+                }
                 return Err(error);
             }
             if let Some(error) = abort_error {
@@ -583,14 +609,22 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
-            commit_execution(
+            let receipt = commit_execution(
                 table_mut(&mut *tasks),
                 &mut *store,
                 &id,
                 attempt,
                 execution,
                 &mut report,
-            )?;
+            );
+            if let Err(error) = receipt {
+                drop(store);
+                drop(tasks);
+                if matches!(error, StoreError::Conflict(_)) {
+                    let _ = self.reload_task(&id);
+                }
+                return Err(error);
+            }
             self.query.replace(table_mut(&mut *tasks));
         }
         Ok(report)
@@ -1299,6 +1333,11 @@ mod tests {
         assert_eq!(current.status, TaskStatus::Running);
         assert_eq!(current.attempt, 2);
         assert_eq!(
+            tasks.query_handle().get("job").unwrap().attempt,
+            2,
+            "Conflict 后应自动刷新查询快照"
+        );
+        assert_eq!(
             current.checkpoint,
             Some(json!({"phase": "request", "attempt": 1}))
         );
@@ -1395,6 +1434,13 @@ mod tests {
         drop(store);
         drop(tasks);
 
+        assert!(!first.reload_task("unknown").unwrap());
+        assert!(first.reload_task("job").unwrap());
+        let reloaded = first.task("job").unwrap().unwrap();
+        assert_eq!(reloaded.status, TaskStatus::Running);
+        assert_eq!(reloaded.attempt, 2);
+        assert_eq!(first.query_handle().get("job"), Some(reloaded));
+
         let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
         let persisted = verifier
             .task_records()
@@ -1405,6 +1451,22 @@ mod tests {
         assert_eq!(persisted.status, TaskStatus::Running);
         assert_eq!(persisted.attempt, 2);
         assert_eq!(persisted.outcome, None);
+
+        assert!(second
+            .transact(|table| {
+                table.complete_for_attempt(
+                    "job",
+                    2,
+                    TaskOutcome::Completed {
+                        result: json!({"current": true}),
+                    },
+                )
+            })
+            .unwrap());
+        assert_eq!(
+            second.task("job").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
 
         drop(first);
         drop(second);
