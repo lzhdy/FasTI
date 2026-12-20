@@ -278,6 +278,9 @@ pub trait StoreTx {
     /// 与同一事务中的提交 / 运行状态一起原子提交；不存在独立的隐式任务表提交。
     fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError>;
 
+    /// 在当前事务内读取一条任务，供执行回执校验持久 attempt / Running 状态。
+    fn task_record(&mut self, id: &str) -> Result<Option<TaskRecord>, StoreError>;
+
     /// 可变运行状态检查点，随事务一起提交。
     fn run_state(&mut self) -> &mut RunState;
 }
@@ -290,6 +293,8 @@ pub enum StoreError {
     NotFound(u64),
     /// 当前状态不允许该流转（如对 Queued 提交结算、重复结算）。
     InvalidState(u64, String),
+    /// 持久任务已被其他写入者推进，当前执行令牌或前置状态失效。
+    Conflict(String),
     /// 底层数据库 / 序列化 / IO 失败。
     Backend(String),
 }
@@ -299,6 +304,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::NotFound(id) => write!(f, "提交 {id} 不存在"),
             StoreError::InvalidState(id, msg) => write!(f, "提交 {id} 状态非法：{msg}"),
+            StoreError::Conflict(msg) => write!(f, "存储状态冲突：{msg}"),
             StoreError::Backend(msg) => write!(f, "存储后端错误：{msg}"),
         }
     }
@@ -489,6 +495,15 @@ impl StoreTx for MemTx<'_> {
             self.state.tasks.push(record);
         }
         Ok(())
+    }
+
+    fn task_record(&mut self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        Ok(self
+            .state
+            .tasks
+            .iter()
+            .find(|record| record.id == id)
+            .cloned())
     }
 
     fn run_state(&mut self) -> &mut RunState {

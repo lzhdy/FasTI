@@ -204,6 +204,10 @@ pub struct TaskRecord {
     pub until: Option<u64>,
     /// 连续被切断重启的次数；新入表为 0。
     pub restarts: u32,
+    /// 每次新的 Running 认领单调递增的执行 fencing token；旧记录缺省为 0。
+    /// 执行器提交进展 / 回执时必须携带本次认领拿到的值，避免旧执行覆盖新认领。
+    #[serde(default)]
+    pub attempt: u64,
     /// 已决定的结果；仅 [`TaskStatus::Completing`] / [`TaskStatus::Terminal`] 有值。
     pub outcome: Option<TaskOutcome>,
     /// [`TaskStatus::Waiting`] 时等待的依赖任务 id；离开等待态后清空。
@@ -248,6 +252,7 @@ impl TaskRecord {
             version: 1,
             until: None,
             restarts: 0,
+            attempt: 0,
             outcome: None,
             waiting_on: Vec::new(),
             wait_mode: WaitMode::All,
@@ -371,6 +376,28 @@ impl TaskTable {
         store: &mut impl DurableStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
+        self.transact_inner(store, None, work)
+    }
+
+    /// 执行器专用事务：除本地状态检查外，还在同一存储事务内确认持久记录仍为
+    /// 相同 attempt 的 Running，然后才允许写入。可拒绝其他进程已恢复 / 重新认领后，
+    /// 旧 Host 用未同步的旧本地表覆盖新记录。它不是多写者互斥或租约。
+    pub fn transact_for_attempt<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        id: &str,
+        attempt: u64,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
+        self.transact_inner(store, Some((id, attempt)), work)
+    }
+
+    fn transact_inner<R>(
+        &mut self,
+        store: &mut impl DurableStore,
+        guard: Option<(&str, u64)>,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, StoreError> {
         let mut draft = self.clone();
         let result = work(&mut draft);
         let changed: Vec<TaskRecord> = draft
@@ -380,8 +407,23 @@ impl TaskTable {
             .map(|(_, record)| record.clone())
             .collect();
 
-        if !changed.is_empty() {
+        if !changed.is_empty() || guard.is_some() {
             store.commit(move |tx| {
+                if let Some((id, attempt)) = guard {
+                    let current = tx.task_record(id)?;
+                    let valid = current.as_ref().is_some_and(|record| {
+                        record.status == TaskStatus::Running && record.attempt == attempt
+                    });
+                    if !valid {
+                        let actual = current.map(|record| {
+                            format!("{:?}/attempt={}", record.status, record.attempt)
+                        });
+                        return Err(StoreError::Conflict(format!(
+                            "任务 {id} 的执行 attempt={attempt} 已失去持久 Running 身份（当前：{}）",
+                            actual.unwrap_or_else(|| "不存在".to_string())
+                        )));
+                    }
+                }
                 for record in changed {
                     tx.put_task(record)?;
                 }
@@ -644,6 +686,14 @@ impl TaskTable {
             return false;
         }
         let previous_status = previous.status;
+        let next_attempt = if previous_status == TaskStatus::Running {
+            previous.attempt
+        } else {
+            let Some(next) = previous.attempt.checked_add(1) else {
+                return false;
+            };
+            next
+        };
         let tasks_wake = (previous_status == TaskStatus::Waiting && !previous.abort_requested)
             .then(|| {
                 let ended = previous
@@ -659,6 +709,9 @@ impl TaskTable {
 
         let record = self.tasks.get_mut(id).expect("前面已确认任务存在");
         record.status = status;
+        if status == TaskStatus::Running {
+            record.attempt = next_attempt;
+        }
         record.until = None;
         record.outcome = None;
         record.waiting_on.clear();
@@ -702,6 +755,22 @@ impl TaskTable {
             record.wake = None;
         }
         true
+    }
+
+    fn running_attempt_matches(&self, id: &str, attempt: u64) -> bool {
+        self.tasks
+            .get(id)
+            .is_some_and(|record| record.status == TaskStatus::Running && record.attempt == attempt)
+    }
+
+    /// 只允许持有本次 Running 认领 fencing token 的执行器提交 checkpoint。
+    pub fn commit_checkpoint_for_attempt(
+        &mut self,
+        id: &str,
+        attempt: u64,
+        checkpoint: Value,
+    ) -> bool {
+        self.running_attempt_matches(id, attempt) && self.commit_checkpoint(id, checkpoint)
     }
 
     fn valid_checkpoint(checkpoint: &Value) -> bool {
@@ -795,6 +864,22 @@ impl TaskTable {
         self.commit_checkpoint(id, checkpoint) && self.mark_waiting(id, on, mode)
     }
 
+    /// 只允许当前 Running attempt 的执行器登记等待。
+    pub fn commit_wait_for_attempt<I, S>(
+        &mut self,
+        id: &str,
+        attempt: u64,
+        checkpoint: Value,
+        on: I,
+        mode: WaitMode,
+    ) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.running_attempt_matches(id, attempt) && self.commit_wait(id, checkpoint, on, mode)
+    }
+
     /// 标记为 Waiting 并登记依赖；未知 waiter / 依赖、已结束 waiter 或 FailFast 非自有
     /// 依赖返回 `false` 且不修改记录。依赖是否结束由
     /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
@@ -841,6 +926,11 @@ impl TaskTable {
         }
         self.finalize_ready();
         true
+    }
+
+    /// 只允许当前 Running attempt 的执行器提交 outcome，拒绝旧执行的延迟回执。
+    pub fn complete_for_attempt(&mut self, id: &str, attempt: u64, outcome: TaskOutcome) -> bool {
+        self.running_attempt_matches(id, attempt) && self.complete(id, outcome)
     }
 
     fn set_outcome(&mut self, id: &str, outcome: TaskOutcome) -> bool {

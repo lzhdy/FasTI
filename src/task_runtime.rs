@@ -31,9 +31,10 @@ use crate::types::CancelSource;
 /// 执行器在一次 invocation 中可使用的持久进展句柄。
 ///
 /// 只开放 checkpoint，不允许 kind handler 直接改依赖、取消或终态。每次调用都是一个
-/// 短事务；返回 `Ok(false)` 表示 checkpoint 缺少字符串 `phase` 或任务已不是 Running，
-/// 没有记录被修改。一旦存储提交失败，错误会粘滞在句柄中，之后的 checkpoint 直接返回
-/// 原错误，[`drain_ready`] 也不会再写最终 complete 回执。
+/// 短事务；返回 `Ok(false)` 表示 checkpoint 缺少字符串 `phase` 或本地任务已不是匹配的
+/// Running attempt，没有记录被修改。若持久记录已被其他写入者推进，则返回
+/// [`StoreError::Conflict`]。一旦存储提交失败，错误会粘滞在句柄中，之后的 checkpoint
+/// 直接返回原错误，[`drain_ready`] 也不会再写最终 complete 回执。
 pub struct TaskProgress<'a> {
     commit_checkpoint: Box<dyn FnMut(Value) -> Result<bool, StoreError> + 'a>,
     failure: Option<StoreError>,
@@ -506,6 +507,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let Some(task) = task else { break };
             report.reserved += 1;
             let id = task.id.clone();
+            let attempt = task.attempt;
             let task_cell = self.tasks.clone();
             let store_cell = self.store.clone();
             let query = self.query.clone();
@@ -513,9 +515,14 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
                 let mut tasks = borrow_runtime(&task_cell)?;
                 let mut store = borrow_runtime(&store_cell)?;
-                let result = table_mut(&mut *tasks).transact(&mut *store, |table| {
-                    table.commit_checkpoint(&checkpoint_id, checkpoint)
-                });
+                let result = table_mut(&mut *tasks).transact_for_attempt(
+                    &mut *store,
+                    &checkpoint_id,
+                    attempt,
+                    |table| {
+                        table.commit_checkpoint_for_attempt(&checkpoint_id, attempt, checkpoint)
+                    },
+                );
                 if result.is_ok() {
                     query.replace(table_mut(&mut *tasks));
                 }
@@ -580,6 +587,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 table_mut(&mut *tasks),
                 &mut *store,
                 &id,
+                attempt,
                 execution,
                 &mut report,
             )?;
@@ -636,12 +644,15 @@ fn commit_execution<S: DurableStore>(
     tasks: &mut TaskTable,
     store: &mut S,
     id: &str,
+    attempt: u64,
     execution: TaskExecution,
     report: &mut DrainReport,
 ) -> Result<(), StoreError> {
     match execution {
         TaskExecution::Complete(outcome) => {
-            let accepted = tasks.transact(store, |table| table.complete(id, outcome))?;
+            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                table.complete_for_attempt(id, attempt, outcome)
+            })?;
             if !accepted {
                 return Err(StoreError::Backend(format!(
                     "任务 {id} 的完成回执无法被当前状态接受"
@@ -653,8 +664,9 @@ fn commit_execution<S: DurableStore>(
             until_ms,
             checkpoint,
         } => {
-            let accepted = tasks.transact(store, |table| {
-                table.commit_checkpoint(id, checkpoint) && table.mark_sleeping(id, Some(until_ms))
+            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                table.commit_checkpoint_for_attempt(id, attempt, checkpoint)
+                    && table.mark_sleeping(id, Some(until_ms))
             })?;
             if !accepted {
                 return Err(StoreError::Backend(format!(
@@ -668,8 +680,9 @@ fn commit_execution<S: DurableStore>(
             mode,
             checkpoint,
         } => {
-            let accepted =
-                tasks.transact(store, |table| table.commit_wait(id, checkpoint, on, mode))?;
+            let accepted = tasks.transact_for_attempt(store, id, attempt, |table| {
+                table.commit_wait_for_attempt(id, attempt, checkpoint, on, mode)
+            })?;
             if !accepted {
                 return Err(StoreError::Backend(format!(
                     "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
@@ -1219,6 +1232,187 @@ mod tests {
                 }
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn stale_attempt_cannot_checkpoint_or_complete_after_recovery_and_rereserve() {
+        let tasks = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("job", "blocking", None, true);
+            })
+            .unwrap();
+
+        struct RecoveringExecutor {
+            runtime: SharedTaskRuntime<MemoryStore>,
+        }
+
+        impl TaskExecutor for RecoveringExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                assert_eq!(task.attempt, 1);
+                assert!(progress
+                    .checkpoint(json!({"phase": "request", "attempt": 1}))
+                    .unwrap());
+
+                let replacement = self
+                    .runtime
+                    .transact(|table| {
+                        assert_eq!(table.recover_running(), vec!["job".to_string()]);
+                        table.reserve_next(0)
+                    })
+                    .unwrap()
+                    .expect("recovered task can be reserved again");
+                assert_eq!(replacement.attempt, 2);
+
+                let stale_checkpoint = self
+                    .runtime
+                    .transact(|table| {
+                        table.commit_checkpoint_for_attempt(
+                            "job",
+                            1,
+                            json!({"phase": "stale-poll", "attempt": 1}),
+                        )
+                    })
+                    .unwrap();
+                assert!(!stale_checkpoint);
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"stale": true}),
+                })
+            }
+        }
+
+        let mut executor = RecoveringExecutor {
+            runtime: tasks.clone(),
+        };
+        let error = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .expect_err("旧 attempt 的完成回执必须被拒绝");
+        assert!(matches!(error, StoreError::Conflict(message) if message.contains("attempt=1")));
+
+        let current = tasks.task("job").unwrap().unwrap();
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.attempt, 2);
+        assert_eq!(
+            current.checkpoint,
+            Some(json!({"phase": "request", "attempt": 1}))
+        );
+        assert_eq!(current.outcome, None);
+        assert!(current.waiting_on.is_empty());
+
+        let stale_wait = tasks
+            .transact(|table| {
+                table.commit_wait_for_attempt(
+                    "job",
+                    1,
+                    json!({"phase": "stale-wait"}),
+                    Vec::<String>::new(),
+                    WaitMode::All,
+                )
+            })
+            .unwrap();
+        assert!(!stale_wait);
+        assert_eq!(
+            tasks.task("job").unwrap().unwrap().status,
+            TaskStatus::Running
+        );
+
+        let completed = tasks
+            .transact(|table| {
+                table.complete_for_attempt(
+                    "job",
+                    2,
+                    TaskOutcome::Completed {
+                        result: json!({"current": true}),
+                    },
+                )
+            })
+            .unwrap();
+        assert!(completed);
+        let ended = tasks.task("job").unwrap().unwrap();
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert_eq!(ended.attempt, 2);
+        assert!(matches!(
+            ended.outcome,
+            Some(TaskOutcome::Completed { result }) if result == json!({"current": true})
+        ));
+    }
+
+    #[test]
+    fn persisted_attempt_guard_rejects_old_host_after_second_host_rereserves() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-attempt-fence-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+
+        let first =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        first.register_task("blocking", 1).unwrap();
+        first
+            .transact(|table| {
+                table.add_pending_kind("job", "blocking", None, true);
+            })
+            .unwrap();
+        let first_claim = first
+            .transact(|table| table.reserve_next(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_claim.attempt, 1);
+
+        let second =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        second.register_task("blocking", 1).unwrap();
+        let second_claim = second
+            .transact(|table| table.reserve_next(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_claim.attempt, 2);
+        assert_eq!(first.task("job").unwrap().unwrap().attempt, 1);
+
+        let mut tasks = first.tasks.try_borrow_mut().unwrap();
+        let mut store = first.store.try_borrow_mut().unwrap();
+        let error = tasks
+            .transact_for_attempt(&mut *store, "job", 1, |table| {
+                table.complete_for_attempt(
+                    "job",
+                    1,
+                    TaskOutcome::Completed {
+                        result: json!({"stale": true}),
+                    },
+                )
+            })
+            .expect_err("旧 Host 不得用未同步的本地记录覆盖持久 attempt=2");
+        assert!(matches!(error, StoreError::Conflict(message) if message.contains("attempt=1")));
+        drop(store);
+        drop(tasks);
+
+        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let persisted = verifier
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "job")
+            .unwrap();
+        assert_eq!(persisted.status, TaskStatus::Running);
+        assert_eq!(persisted.attempt, 2);
+        assert_eq!(persisted.outcome, None);
+
+        drop(first);
+        drop(second);
+        drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[tokio::test]

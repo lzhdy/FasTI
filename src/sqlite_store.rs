@@ -368,6 +368,18 @@ impl StoreTx for SqliteTx<'_> {
         Ok(())
     }
 
+    fn task_record(&mut self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        let record_json = self
+            .tx
+            .query_row(
+                "SELECT record_json FROM tasks WHERE id=?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        record_json.map(|json| from_json(&json)).transpose()
+    }
+
     fn run_state(&mut self) -> &mut RunState {
         &mut self.run
     }
@@ -731,6 +743,7 @@ mod tests {
 
         let mut time_running = TaskRecord::pending_with_kind("time-recover", "job");
         time_running.status = TaskStatus::Running;
+        time_running.attempt = 7;
         time_running.wake = Some(crate::scheduler::WakeReason::Time);
         expected.push(time_running);
 
