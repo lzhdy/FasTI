@@ -15,7 +15,7 @@ use std::future::Future;
 
 use serde_json::Value;
 
-use crate::scheduler::{TaskOutcome, TaskRecord, TaskTable, WaitMode};
+use crate::scheduler::{Clock, TaskOutcome, TaskRecord, TaskTable, WaitMode};
 use crate::store::{DurableStore, StoreError};
 
 /// 执行器在一次 invocation 中可使用的持久进展句柄。
@@ -101,17 +101,18 @@ pub struct DrainReport {
 
 /// 串行认领并执行当前全部可运行任务，直到没有可立即认领的候选。
 ///
-/// 每次认领和回执分别提交，避免在用户执行器运行期间占用数据库事务。认领事务若
-/// 同时终结达到重启上限的候选，也会由 `transact` 一并保存。回执不被接受时返回
-/// [`StoreError::Backend`]，不再继续认领后续任务。
+/// 每次认领和回执分别提交，避免在用户执行器运行期间占用数据库事务。每轮认领前重新读取
+/// 时钟，因此执行期间到期的 Sleep 不必等下一次外部 drain。认领事务若同时终结达到重启
+/// 上限的候选，也会由 `transact` 一并保存。回执不被接受时返回 [`StoreError::Backend`]，
+/// 不再继续认领后续任务。
 pub async fn drain_ready<E: TaskExecutor>(
     tasks: &mut TaskTable,
     store: &mut impl DurableStore,
     executor: &mut E,
-    now_ms: u64,
+    clock: &impl Clock,
 ) -> Result<DrainReport, StoreError> {
     let mut report = DrainReport::default();
-    while let Some(task) = tasks.transact(store, |table| table.reserve_next(now_ms))? {
+    while let Some(task) = tasks.transact(store, |table| table.reserve_next(clock.now_ms()))? {
         report.reserved += 1;
         let id = task.id.clone();
         let mut progress = TaskProgress::new(id.clone(), tasks, store);
@@ -167,7 +168,7 @@ pub async fn drain_ready<E: TaskExecutor>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::{TaskStatus, WakeReason, DEFAULT_RESTART_LIMIT};
+    use crate::scheduler::{FakeClock, TaskStatus, WakeReason, DEFAULT_RESTART_LIMIT};
     use crate::store::{MemoryStore, Snapshot, StoreTx};
     use serde_json::json;
 
@@ -335,7 +336,7 @@ mod tests {
         add_job(&mut tasks, &mut store, "job");
         let mut executor = FakeExecutor::default();
 
-        let report = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("drain");
         assert_eq!(
@@ -355,16 +356,17 @@ mod tests {
         });
         assert_eq!(ended.outcome, ended_outcome);
 
-        let again = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let again = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("idle drain");
         assert_eq!(again, DrainReport::default());
         assert_eq!(executor.calls.len(), 1);
 
         let mut reopened = open_table(&mut store);
-        let after_reopen = drain_ready(&mut reopened, &mut store, &mut executor, 0)
-            .await
-            .expect("drain after reopen");
+        let after_reopen =
+            drain_ready(&mut reopened, &mut store, &mut executor, &FakeClock::new(0))
+                .await
+                .expect("drain after reopen");
         assert_eq!(after_reopen, DrainReport::default());
         assert_eq!(executor.calls.len(), 1);
         let replayed = reopened.get("job").expect("replayed job");
@@ -396,9 +398,14 @@ mod tests {
         assert_eq!(pending.restarts, 1);
 
         let mut executor = FakeExecutor::default();
-        let report = drain_ready(&mut recovered, &mut store, &mut executor, 0)
-            .await
-            .expect("reexecute");
+        let report = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(0),
+        )
+        .await
+        .expect("reexecute");
         assert_eq!(
             report,
             DrainReport {
@@ -428,7 +435,7 @@ mod tests {
             .expect("persist restart limit");
 
         let mut executor = FakeExecutor::default();
-        let report = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("drain");
         assert_eq!(
@@ -468,7 +475,7 @@ mod tests {
         };
         let mut executor = FakeExecutor::default();
 
-        let error = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let error = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect_err("receipt commit must fail");
         assert!(
@@ -491,9 +498,14 @@ mod tests {
         drop(tasks);
         let mut recovered = TaskTable::open(&mut store).expect("recover after failed receipt");
         recovered.register_task("task", 1);
-        let report = drain_ready(&mut recovered, &mut store, &mut executor, 0)
-            .await
-            .expect("retry after recovery");
+        let report = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(0),
+        )
+        .await
+        .expect("retry after recovery");
         assert_eq!(
             report,
             DrainReport {
@@ -531,7 +543,7 @@ mod tests {
             error: None,
         };
 
-        let report = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("drain");
         assert_eq!(
@@ -567,7 +579,7 @@ mod tests {
             error: None,
         };
 
-        let error = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let error = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect_err("second checkpoint commit must fail");
         assert!(
@@ -610,7 +622,7 @@ mod tests {
             resumed_with: Vec::new(),
         };
 
-        let slept = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let slept = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("sleep receipt");
         assert_eq!(
@@ -630,9 +642,14 @@ mod tests {
 
         drop(tasks);
         let mut recovered = open_table(&mut store);
-        let before_due = drain_ready(&mut recovered, &mut store, &mut executor, 99)
-            .await
-            .expect("not due");
+        let before_due = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(99),
+        )
+        .await
+        .expect("not due");
         assert_eq!(before_due, DrainReport::default());
         assert_eq!(executor.resumed_with.len(), 1);
         assert_eq!(
@@ -640,9 +657,14 @@ mod tests {
             TaskStatus::Sleeping
         );
 
-        let due = drain_ready(&mut recovered, &mut store, &mut executor, 100)
-            .await
-            .expect("due wake");
+        let due = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(100),
+        )
+        .await
+        .expect("due wake");
         assert_eq!(
             due,
             DrainReport {
@@ -664,6 +686,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_rereads_clock_before_each_claim() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct SharedClock(Arc<AtomicU64>);
+
+        impl Clock for SharedClock {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        struct AdvanceClockExecutor {
+            clock: SharedClock,
+            calls: Vec<String>,
+        }
+
+        impl TaskExecutor for AdvanceClockExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                self.calls.push(task.id.clone());
+                if task.id == "first" {
+                    self.clock.0.store(100, Ordering::SeqCst);
+                }
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"ok": true}),
+                })
+            }
+        }
+
+        let mut store = MemoryStore::new();
+        let mut tasks = open_table(&mut store);
+        add_job(&mut tasks, &mut store, "first");
+        add_job(&mut tasks, &mut store, "sleeper");
+        assert!(tasks
+            .transact(&mut store, |table| table
+                .mark_sleeping("sleeper", Some(100)))
+            .expect("persist sleeping task"));
+        let clock = SharedClock(Arc::new(AtomicU64::new(0)));
+        let mut executor = AdvanceClockExecutor {
+            clock: clock.clone(),
+            calls: Vec::new(),
+        };
+
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, &clock)
+            .await
+            .expect("drain with advancing clock");
+
+        assert_eq!(report.reserved, 2);
+        assert_eq!(report.receipts, 2);
+        assert_eq!(executor.calls, vec!["first", "sleeper"]);
+    }
+
+    #[tokio::test]
     async fn wait_survives_reopen_and_resumes_after_dependency_terminal() {
         let mut store = MemoryStore::new();
         let mut tasks = open_table(&mut store);
@@ -681,7 +761,7 @@ mod tests {
             wakes: Vec::new(),
         };
 
-        let waited = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let waited = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("wait receipt");
         assert_eq!(
@@ -707,9 +787,14 @@ mod tests {
         assert_eq!(replayed.waiting_on, vec!["dep".to_string()]);
         assert_eq!(replayed.checkpoint, Some(checkpoint.clone()));
 
-        let blocked = drain_ready(&mut recovered, &mut store, &mut executor, 0)
-            .await
-            .expect("dependency still live");
+        let blocked = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(0),
+        )
+        .await
+        .expect("dependency still live");
         assert_eq!(blocked, DrainReport::default());
         assert_eq!(executor.resumed_with.len(), 1);
 
@@ -723,9 +808,14 @@ mod tests {
                 )
             })
             .expect("persist dependency outcome");
-        let resumed = drain_ready(&mut recovered, &mut store, &mut executor, 0)
-            .await
-            .expect("dependency terminal");
+        let resumed = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(0),
+        )
+        .await
+        .expect("dependency terminal");
         assert_eq!(
             resumed,
             DrainReport {
@@ -772,7 +862,7 @@ mod tests {
             wakes: Vec::new(),
         };
 
-        let waited = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+        let waited = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .expect("register any wait");
         assert_eq!(waited.waits, 1);
@@ -811,9 +901,14 @@ mod tests {
             })
         );
 
-        let report = drain_ready(&mut recovered, &mut store, &mut executor, 0)
-            .await
-            .expect("resume with wake");
+        let report = drain_ready(
+            &mut recovered,
+            &mut store,
+            &mut executor,
+            &FakeClock::new(0),
+        )
+        .await
+        .expect("resume with wake");
         assert_eq!(report.reserved, 1);
         assert_eq!(report.receipts, 1);
         assert_eq!(
@@ -853,7 +948,7 @@ mod tests {
                 checkpoint: new_checkpoint,
             };
 
-            let error = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            let error = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
                 .await
                 .expect_err("invalid wait must be rejected");
             assert!(matches!(error, StoreError::Backend(message) if message.contains("等待回执")));
