@@ -3,18 +3,19 @@
 //! 每次从 [`TaskTable::reserve_next`] 认领一个任务，经同一 [`DurableStore`] 事务写入
 //! Running，再调用 [`TaskExecutor`]；执行器可通过 [`TaskProgress::checkpoint`] 提交
 //! Running 进展，最后以 [`TaskExecution::Complete`] 提交 outcome，或以
-//! [`TaskExecution::Sleep`] 持久挂起到指定时间。执行期间不持有跨 await 的存储事务。
+//! [`TaskExecution::Sleep`] / [`TaskExecution::Wait`] 持久挂起到指定时间或依赖。
+//! 执行期间不持有跨 await 的存储事务。
 //!
 //! 语义是**至少一次执行**，不是 exactly-once：若执行已产生副作用、但进程在回执前
 //! 退出，或回执事务失败，重开时 Running 会被 [`TaskTable::open`] 视为切断的执行并
-//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、Waiting / 重试状态回执
+//! 重新排队。当前没有独立 invocation 表、并发执行、取消中断、retry 状态回执
 //! 或真实 Agent kind handler；也尚未接入常驻宿主和 `Agent::run_pending`。
 
 use std::future::Future;
 
 use serde_json::Value;
 
-use crate::scheduler::{TaskOutcome, TaskRecord, TaskTable};
+use crate::scheduler::{TaskOutcome, TaskRecord, TaskTable, WaitMode};
 use crate::store::{DurableStore, StoreError};
 
 /// 执行器在一次 invocation 中可使用的持久进展句柄。
@@ -60,12 +61,20 @@ impl<'a> TaskProgress<'a> {
     }
 }
 
-/// 一次执行的最终状态提交：要么写 outcome，要么挂起到绝对到期时间。
-/// 两者互斥；Sleep 不是失败，也不会写 `TaskOutcome`。
+/// 一次执行的最终状态提交：写 outcome、睡眠到绝对到期时间，或等待依赖结束。
+/// 三种回执互斥；Sleep / Wait 都不是失败，也不会写 `TaskOutcome`。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TaskExecution {
     Complete(TaskOutcome),
-    Sleep { until_ms: u64, checkpoint: Value },
+    Sleep {
+        until_ms: u64,
+        checkpoint: Value,
+    },
+    Wait {
+        on: Vec<String>,
+        mode: WaitMode,
+        checkpoint: Value,
+    },
 }
 
 /// 具体 kind 的离线执行端口。实现者负责解释 `kind`、`version` 和启动时传入的
@@ -87,6 +96,7 @@ pub struct DrainReport {
     pub reserved: usize,
     pub receipts: usize,
     pub sleeps: usize,
+    pub waits: usize,
 }
 
 /// 串行认领并执行当前全部可运行任务，直到没有可立即认领的候选。
@@ -134,6 +144,20 @@ pub async fn drain_ready<E: TaskExecutor>(
                     )));
                 }
                 report.sleeps += 1;
+            }
+            TaskExecution::Wait {
+                on,
+                mode,
+                checkpoint,
+            } => {
+                let accepted =
+                    tasks.transact(store, |table| table.commit_wait(&id, checkpoint, on, mode))?;
+                if !accepted {
+                    return Err(StoreError::Backend(format!(
+                        "任务 {id} 的等待回执无法被当前 Running 状态、checkpoint 或依赖图接受"
+                    )));
+                }
+                report.waits += 1;
             }
         }
     }
@@ -221,12 +245,57 @@ mod tests {
         }
     }
 
+    struct WaitOnceExecutor {
+        on: Vec<String>,
+        checkpoint: Value,
+        resumed_with: Vec<Option<Value>>,
+    }
+
+    impl TaskExecutor for WaitOnceExecutor {
+        async fn execute(
+            &mut self,
+            task: TaskRecord,
+            _progress: &mut TaskProgress<'_>,
+        ) -> TaskExecution {
+            self.resumed_with.push(task.checkpoint);
+            if self.resumed_with.len() == 1 {
+                TaskExecution::Wait {
+                    on: self.on.clone(),
+                    mode: WaitMode::All,
+                    checkpoint: self.checkpoint.clone(),
+                }
+            } else {
+                TaskExecution::Complete(TaskOutcome::Completed {
+                    result: json!({"resumed": true}),
+                })
+            }
+        }
+    }
+
+    struct InvalidWaitExecutor {
+        on: Vec<String>,
+        checkpoint: Value,
+    }
+
+    impl TaskExecutor for InvalidWaitExecutor {
+        async fn execute(
+            &mut self,
+            _task: TaskRecord,
+            _progress: &mut TaskProgress<'_>,
+        ) -> TaskExecution {
+            TaskExecution::Wait {
+                on: self.on.clone(),
+                mode: WaitMode::All,
+                checkpoint: self.checkpoint.clone(),
+            }
+        }
+    }
+
     struct FailCommitAt {
         inner: MemoryStore,
         fail_at: usize,
         commits: usize,
     }
-
     impl DurableStore for FailCommitAt {
         fn commit<R>(
             &mut self,
@@ -271,7 +340,8 @@ mod tests {
             DrainReport {
                 reserved: 1,
                 receipts: 1,
-                sleeps: 0
+                sleeps: 0,
+                waits: 0,
             }
         );
         assert_eq!(executor.calls, vec![("job".to_string(), 0)]);
@@ -331,7 +401,8 @@ mod tests {
             DrainReport {
                 reserved: 1,
                 receipts: 1,
-                sleeps: 0
+                sleeps: 0,
+                waits: 0,
             }
         );
         assert_eq!(executor.calls, vec![("job".to_string(), 1)]);
@@ -362,7 +433,8 @@ mod tests {
             DrainReport {
                 reserved: 1,
                 receipts: 1,
-                sleeps: 0
+                sleeps: 0,
+                waits: 0,
             }
         );
         assert_eq!(executor.calls, vec![("b-runnable".to_string(), 0)]);
@@ -424,7 +496,8 @@ mod tests {
             DrainReport {
                 reserved: 1,
                 receipts: 1,
-                sleeps: 0
+                sleeps: 0,
+                waits: 0,
             }
         );
         assert_eq!(
@@ -463,7 +536,8 @@ mod tests {
             DrainReport {
                 reserved: 1,
                 receipts: 1,
-                sleeps: 0
+                sleeps: 0,
+                waits: 0,
             }
         );
         assert!(executor.error.is_none());
@@ -542,6 +616,7 @@ mod tests {
                 reserved: 1,
                 receipts: 0,
                 sleeps: 1,
+                waits: 0,
             }
         );
         let sleeping = tasks.get("job").expect("sleeping job");
@@ -571,6 +646,7 @@ mod tests {
                 reserved: 1,
                 receipts: 1,
                 sleeps: 0,
+                waits: 0,
             }
         );
         assert_eq!(
@@ -582,5 +658,135 @@ mod tests {
         assert_eq!(ended.status, TaskStatus::Terminal);
         assert_eq!(ended.until, None);
         assert_eq!(ended.checkpoint, None);
+    }
+
+    #[tokio::test]
+    async fn wait_survives_reopen_and_resumes_after_dependency_terminal() {
+        let mut store = MemoryStore::new();
+        let mut tasks = open_table(&mut store);
+        add_job(&mut tasks, &mut store, "dep");
+        add_job(&mut tasks, &mut store, "waiter");
+        tasks
+            .transact(&mut store, |table| table.mark_sleeping("dep", Some(1_000)))
+            .expect("persist live dependency");
+        let checkpoint = json!({"phase": "join", "attempt": 2});
+        let mut executor = WaitOnceExecutor {
+            on: vec!["dep".to_string()],
+            checkpoint: checkpoint.clone(),
+            resumed_with: Vec::new(),
+        };
+
+        let waited = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+            .await
+            .expect("wait receipt");
+        assert_eq!(
+            waited,
+            DrainReport {
+                reserved: 1,
+                receipts: 0,
+                sleeps: 0,
+                waits: 1,
+            }
+        );
+        let waiting = tasks.get("waiter").expect("waiting job");
+        assert_eq!(waiting.status, TaskStatus::Waiting);
+        assert_eq!(waiting.waiting_on, vec!["dep".to_string()]);
+        assert_eq!(waiting.wait_mode, WaitMode::All);
+        assert_eq!(waiting.checkpoint, Some(checkpoint.clone()));
+        assert_eq!(waiting.outcome, None);
+
+        drop(tasks);
+        let mut recovered = open_table(&mut store);
+        let replayed = recovered.get("waiter").expect("replayed waiter");
+        assert_eq!(replayed.status, TaskStatus::Waiting);
+        assert_eq!(replayed.waiting_on, vec!["dep".to_string()]);
+        assert_eq!(replayed.checkpoint, Some(checkpoint.clone()));
+
+        let blocked = drain_ready(&mut recovered, &mut store, &mut executor, 0)
+            .await
+            .expect("dependency still live");
+        assert_eq!(blocked, DrainReport::default());
+        assert_eq!(executor.resumed_with.len(), 1);
+
+        recovered
+            .transact(&mut store, |table| {
+                table.complete(
+                    "dep",
+                    TaskOutcome::Completed {
+                        result: json!({"done": true}),
+                    },
+                )
+            })
+            .expect("persist dependency outcome");
+        let resumed = drain_ready(&mut recovered, &mut store, &mut executor, 0)
+            .await
+            .expect("dependency terminal");
+        assert_eq!(
+            resumed,
+            DrainReport {
+                reserved: 1,
+                receipts: 1,
+                sleeps: 0,
+                waits: 0,
+            }
+        );
+        assert_eq!(executor.resumed_with, vec![None, Some(checkpoint)]);
+        let ended = recovered.get("waiter").expect("ended waiter");
+        assert_eq!(ended.status, TaskStatus::Terminal);
+        assert!(ended.waiting_on.is_empty());
+        assert_eq!(ended.checkpoint, None);
+    }
+
+    #[tokio::test]
+    async fn invalid_wait_receipt_does_not_replace_checkpoint_or_register_dependencies() {
+        let old_checkpoint = json!({"phase": "before", "attempt": 1});
+        let cases = vec![
+            (
+                vec!["missing".to_string()],
+                json!({"phase": "join", "attempt": 1}),
+            ),
+            (vec!["dep".to_string()], json!({"attempt": 1})),
+        ];
+
+        for (on, new_checkpoint) in cases {
+            let mut store = MemoryStore::new();
+            let mut tasks = open_table(&mut store);
+            add_job(&mut tasks, &mut store, "dep");
+            add_job(&mut tasks, &mut store, "job");
+            tasks
+                .transact(&mut store, |table| {
+                    table.mark_sleeping("dep", Some(1_000));
+                    let job = table.get_mut("job").expect("job");
+                    job.checkpoint = Some(old_checkpoint.clone());
+                    job.restarts = 4;
+                })
+                .expect("seed task state");
+            let mut executor = InvalidWaitExecutor {
+                on,
+                checkpoint: new_checkpoint,
+            };
+
+            let error = drain_ready(&mut tasks, &mut store, &mut executor, 0)
+                .await
+                .expect_err("invalid wait must be rejected");
+            assert!(matches!(error, StoreError::Backend(message) if message.contains("等待回执")));
+            let running = tasks.get("job").expect("job remains running");
+            assert_eq!(running.status, TaskStatus::Running);
+            assert!(running.waiting_on.is_empty());
+            assert_eq!(running.checkpoint, Some(old_checkpoint.clone()));
+            assert_eq!(running.restarts, 4);
+            assert_eq!(running.outcome, None);
+
+            let persisted = store
+                .replay()
+                .tasks
+                .into_iter()
+                .find(|task| task.id == "job")
+                .expect("persisted job");
+            assert_eq!(persisted.status, TaskStatus::Running);
+            assert!(persisted.waiting_on.is_empty());
+            assert_eq!(persisted.checkpoint, Some(old_checkpoint.clone()));
+            assert_eq!(persisted.restarts, 4);
+        }
     }
 }

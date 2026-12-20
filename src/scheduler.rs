@@ -577,10 +577,15 @@ impl TaskTable {
         if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
             return false;
         }
+        let was_running = record.status == TaskStatus::Running;
         record.status = TaskStatus::Sleeping;
         record.until = until;
         record.outcome = None;
         record.waiting_on.clear();
+        if was_running {
+            // Running -> Sleeping 本身就是一次新的持久状态提交，即使 checkpoint 没变。
+            record.restarts = 0;
+        }
         self.sleeping.insert(id.to_string());
         true
     }
@@ -613,11 +618,10 @@ impl TaskTable {
     ///
     /// 与上一 checkpoint 不同视为已取得持久进展，`restarts` 清零；重复提交相同值保留计数。
     /// 对齐 pi `#commitState` 对 current/next 的状态比较与 `progressed()`（
-    /// `scheduler.ts:2609-2614,3313-3318`），但本方法只覆盖 Running checkpoint 变化，
-    /// Waiting / Sleeping 等其他状态差异的清零尚未接入。
+    /// `scheduler.ts:2609-2614,3313-3318`）；Running→Waiting/Sleeping 的状态转换由
+    /// [`mark_waiting`](Self::mark_waiting) / [`mark_sleeping`](Self::mark_sleeping) 清零。
     pub fn commit_checkpoint(&mut self, id: &str, checkpoint: Value) -> bool {
-        let valid = checkpoint.get("phase").and_then(Value::as_str).is_some();
-        if !valid {
+        if !Self::valid_checkpoint(&checkpoint) {
             return false;
         }
         let Some(record) = self.tasks.get_mut(id) else {
@@ -634,20 +638,23 @@ impl TaskTable {
         true
     }
 
-    /// 标记为 Waiting 并登记依赖；未知 id 或任务已结束返回 `false`。依赖是否结束由
-    /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
-    /// 终结时手动唤醒。FailFast 对齐 pi `#checkWait`：每个依赖都必须是当前 waiter 已拥有
-    /// 的、已加载任务，否则拒绝登记，避免对非自有任务发起失败取消（`scheduler.ts:2675-2680`）。
-    pub fn mark_waiting<I, S>(&mut self, id: &str, on: I, mode: WaitMode) -> bool
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let on: Vec<String> = on.into_iter().map(Into::into).collect();
+    fn valid_checkpoint(checkpoint: &Value) -> bool {
+        checkpoint.get("phase").and_then(Value::as_str).is_some()
+    }
+
+    /// 校验一次等待登记；终端依赖可以存在，但从未写入任务表的 id 不能作为新等待边。
+    /// FailFast 还要求每个依赖都由 waiter 拥有。这里不做完整等待图的成环检测。
+    fn wait_allowed(&self, id: &str, on: &[String], mode: WaitMode) -> bool {
         let Some(record) = self.tasks.get(id) else {
             return false;
         };
         if matches!(record.status, TaskStatus::Completing | TaskStatus::Terminal) {
+            return false;
+        }
+        if on
+            .iter()
+            .any(|dependency| !self.tasks.contains_key(dependency))
+        {
             return false;
         }
         if mode == WaitMode::FailFast
@@ -660,12 +667,54 @@ impl TaskTable {
         {
             return false;
         }
+        true
+    }
+
+    /// 原子地提交 Running checkpoint 并登记等待。任何一项预检失败都在修改记录前返回
+    /// `false`，因此调用方经 `transact` 提交时不会只留下 checkpoint 或半截依赖列表。
+    pub fn commit_wait<I, S>(&mut self, id: &str, checkpoint: Value, on: I, mode: WaitMode) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let on: Vec<String> = on.into_iter().map(Into::into).collect();
+        if !Self::valid_checkpoint(&checkpoint)
+            || !self.wait_allowed(id, &on, mode)
+            || self
+                .tasks
+                .get(id)
+                .is_none_or(|record| record.status != TaskStatus::Running)
+        {
+            return false;
+        }
+        self.commit_checkpoint(id, checkpoint) && self.mark_waiting(id, on, mode)
+    }
+
+    /// 标记为 Waiting 并登记依赖；未知 waiter / 依赖、已结束 waiter 或 FailFast 非自有
+    /// 依赖返回 `false` 且不修改记录。依赖是否结束由
+    /// [`runnable_now`](Self::runnable_now) 按 [`WaitMode`] 动态判定，不要求调用方在依赖
+    /// 终结时手动唤醒。FailFast 对齐 pi `#checkWait`：每个依赖都必须是当前 waiter 已拥有
+    /// 的、已加载任务，否则拒绝登记，避免对非自有任务发起失败取消（`scheduler.ts:2675-2680`）。
+    pub fn mark_waiting<I, S>(&mut self, id: &str, on: I, mode: WaitMode) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let on: Vec<String> = on.into_iter().map(Into::into).collect();
+        if !self.wait_allowed(id, &on, mode) {
+            return false;
+        }
         let record = self.tasks.get_mut(id).expect("前面已确认任务存在");
+        let was_running = record.status == TaskStatus::Running;
         record.status = TaskStatus::Waiting;
         record.until = None;
         record.outcome = None;
         record.waiting_on = on;
         record.wait_mode = mode;
+        if was_running {
+            // 与 Sleep 相同，Running -> Waiting 是新的调度状态，属于持久进展。
+            record.restarts = 0;
+        }
         self.sleeping.remove(id);
         if mode == WaitMode::FailFast {
             self.reconcile_fail_fast();
@@ -1664,12 +1713,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_unknown_dependencies_do_not_block_waiter() {
+    fn empty_wait_releases_immediately_but_unknown_dependency_is_rejected() {
         let mut table = test_table();
         table.add_pending("empty");
         table.add_pending("unknown");
-        table.mark_waiting("empty", Vec::<String>::new(), WaitMode::All);
-        table.mark_waiting("unknown", ["never-added"], WaitMode::All);
+        assert!(table.mark_waiting("empty", Vec::<String>::new(), WaitMode::All));
+        assert!(!table.mark_waiting("unknown", ["never-added"], WaitMode::All));
+        assert!(table.get("unknown").is_some_and(|task| {
+            task.status == TaskStatus::Pending && task.waiting_on.is_empty()
+        }));
 
         let mut runnable = table.runnable_now(0);
         runnable.sort_unstable();
@@ -2195,9 +2247,16 @@ mod tests {
             table.get("task").unwrap().checkpoint,
             Some(checkpoint.clone())
         );
+        assert_eq!(
+            table.get("task").unwrap().restarts,
+            0,
+            "Running -> Sleeping 即使 checkpoint 相同也属于状态进展"
+        );
         assert!(table.mark_running("task"));
+        table.get_mut("task").unwrap().restarts = 2;
         assert!(table.mark_waiting("task", Vec::<String>::new(), WaitMode::All));
         assert_eq!(table.get("task").unwrap().checkpoint, Some(checkpoint));
+        assert_eq!(table.get("task").unwrap().restarts, 0);
         assert!(finish(&mut table, "task"));
         assert_eq!(table.get("task").unwrap().status, TaskStatus::Terminal);
         assert_eq!(table.get("task").unwrap().checkpoint, None);
