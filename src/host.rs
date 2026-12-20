@@ -28,7 +28,7 @@
 //! `GET|HEAD /v1/submissions/:request_id/stream`（单 rid SSE，`after_seq` 或重连请求的
 //! `Last-Event-ID` 作为排他账本游标）、`GET|HEAD /v1/tasks/:task_id`（可选 task runtime 的
 //! 最近已发布记录快照；未启用时 503）、`POST /v1/tasks/:task_id/abort`（投递易失 abort
-//! 意图并唤醒单写者；202 不等于已持久提交）、`POST /v1/withdraw`（撤回排队）、
+//! 意图并等待持久 mark 回执；200 不等于任务已 Terminal）、`POST /v1/withdraw`（撤回排队）、
 //! `POST /v1/cancel`（中止当前运行）。
 //!
 //! 诚实边界（**未做**）：
@@ -5001,14 +5001,85 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             };
-            abort.request_abort(task_id.clone());
+            let receipt = abort.request_abort_with_receipt(task_id.clone());
             handle.wake.notify_one();
+            let accepted = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
+                Ok(Ok(Ok(accepted))) => accepted,
+                Ok(Ok(Err(_))) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("abort_commit_failed"),
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("abort_commit_unavailable"),
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("abort_commit_timeout"),
+                    )
+                    .await;
+                }
+            };
+            if !accepted {
+                return match handle
+                    .task_query
+                    .as_ref()
+                    .and_then(|query| query.get(&task_id))
+                {
+                    None => {
+                        respond_json(
+                            head_request,
+                            &mut sock,
+                            404,
+                            "Not Found",
+                            &error_json("task_not_found"),
+                        )
+                        .await
+                    }
+                    Some(record) if record.status == TaskStatus::Terminal => {
+                        respond_json(
+                            head_request,
+                            &mut sock,
+                            409,
+                            "Conflict",
+                            &error_json("task_terminal"),
+                        )
+                        .await
+                    }
+                    Some(_) => {
+                        respond_json(
+                            head_request,
+                            &mut sock,
+                            409,
+                            "Conflict",
+                            &error_json("abort_not_accepted"),
+                        )
+                        .await
+                    }
+                };
+            }
             let body = serde_json::json!({
-                "status": "abort_queued",
+                "status": "abort_committed",
                 "id": task_id,
             })
             .to_string();
-            return respond_json(head_request, &mut sock, 202, "Accepted", &body).await;
+            return respond_json(head_request, &mut sock, 200, "OK", &body).await;
         }
         if method != "GET" && method != "HEAD" {
             return respond_method_not_allowed(

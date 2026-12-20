@@ -612,9 +612,9 @@ async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
             tokio::task::spawn_local(host.serve(listener));
 
             let (status, body) = post_json(port, "/v1/tasks/host-abort-sleep/abort", "").await;
-            assert_eq!(status, 202, "body={body}");
+            assert_eq!(status, 200, "body={body}");
             let queued: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(queued["status"], "abort_queued");
+            assert_eq!(queued["status"], "abort_committed");
             assert_eq!(queued["id"], "host-abort-sleep");
 
             let mut terminal = None;
@@ -638,6 +638,14 @@ async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
 
             let (status, body) = get_json(port, "/v1/tasks/host-abort-sleep/abort").await;
             assert_eq!(status, 405, "body={body}");
+
+            let (status, body) = post_json(port, "/v1/tasks/host-abort-sleep/abort", "").await;
+            assert_eq!(status, 409, "body={body}");
+            assert_eq!(body, r#"{"error":"task_terminal"}"#);
+
+            let (status, body) = post_json(port, "/v1/tasks/missing-task/abort", "").await;
+            assert_eq!(status, 404, "body={body}");
+            assert_eq!(body, r#"{"error":"task_not_found"}"#);
 
             let disabled_agent = Agent::new(Box::new(CountModel {
                 calls: calls.clone(),

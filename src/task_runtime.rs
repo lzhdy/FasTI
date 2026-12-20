@@ -19,7 +19,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use serde_json::Value;
 
@@ -172,48 +172,74 @@ pub struct DrainReport {
     pub waits: usize,
 }
 
+struct AbortCommand {
+    id: String,
+    receipt: Option<oneshot::Sender<Result<bool, String>>>,
+}
+
 /// 可跨线程投递的 task abort 意图。生产者不接触任务表或存储；真正的持久提交由
 /// 运行时所在的单写者线程在 drain 安全点完成。意图只在内存中，崩溃即丢失，不是持久命令表。
 #[derive(Clone, Default)]
 pub struct TaskAbortHandle {
-    pending: Arc<Mutex<VecDeque<String>>>,
+    pending: Arc<Mutex<VecDeque<AbortCommand>>>,
     wake: Arc<Notify>,
 }
 
 impl TaskAbortHandle {
     /// 请求中止一个 task。重复 id 保持幂等；未知 / 终态 id 在消费时由任务表返回 false。
     pub fn request_abort(&self, id: impl Into<String>) {
+        self.push(AbortCommand {
+            id: id.into(),
+            receipt: None,
+        });
+    }
+
+    /// 投递 abort 并等待持久事务结果。`Ok(false)` 表示未知 / 终态等未接受情况；
+    /// `Err` 是供进程内诊断的错误文本，HTTP 层不得原样发给远端。
+    pub fn request_abort_with_receipt(
+        &self,
+        id: impl Into<String>,
+    ) -> oneshot::Receiver<Result<bool, String>> {
+        let (sender, receiver) = oneshot::channel();
+        self.push(AbortCommand {
+            id: id.into(),
+            receipt: Some(sender),
+        });
+        receiver
+    }
+
+    fn push(&self, command: AbortCommand) {
         self.pending
             .lock()
             .expect("task abort 意图锁中毒")
-            .push_back(id.into());
+            .push_back(command);
         self.wake.notify_one();
     }
 
-    fn pop(&self) -> Option<String> {
+    fn pop(&self) -> Option<AbortCommand> {
         self.pending
             .lock()
             .expect("task abort 意图锁中毒")
             .pop_front()
     }
 
-    fn push_front(&self, id: String) {
+    fn push_front(&self, command: AbortCommand) {
         self.pending
             .lock()
             .expect("task abort 意图锁中毒")
-            .push_front(id);
+            .push_front(command);
         self.wake.notify_one();
     }
 
-    async fn wait(&self) -> String {
+    async fn wait(&self) -> AbortCommand {
         loop {
             let notified = self.wake.notified();
-            if let Some(id) = self.pop() {
-                return id;
+            if let Some(command) = self.pop() {
+                return command;
             }
             notified.await;
-            if let Some(id) = self.pop() {
-                return id;
+            if let Some(command) = self.pop() {
+                return command;
             }
         }
     }
@@ -350,12 +376,36 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         self.abort_requests.clone()
     }
 
-    fn flush_abort_requests(&self) -> Result<(), StoreError> {
-        while let Some(id) = self.abort_requests.pop() {
-            if let Err(error) = self.abort(&id) {
-                self.abort_requests.push_front(id);
-                return Err(error);
+    fn settle_abort_command(
+        &self,
+        mut command: AbortCommand,
+        result: Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        match &result {
+            Ok(accepted) => {
+                if let Some(receipt) = command.receipt.take() {
+                    let _ = receipt.send(Ok(*accepted));
+                }
             }
+            Err(error) => {
+                let receiver_gone = match command.receipt.take() {
+                    Some(receipt) => receipt.send(Err(error.to_string())).is_err(),
+                    None => true,
+                };
+                // 有接收方且已收到失败回执时由调用方决定是否重试；接收方消失或原本
+                // 就是 fire-and-forget 时保留命令，避免存储瞬断造成静默丢失。
+                if receiver_gone {
+                    self.abort_requests.push_front(command);
+                }
+            }
+        }
+        result
+    }
+
+    fn flush_abort_requests(&self) -> Result<(), StoreError> {
+        while let Some(command) = self.abort_requests.pop() {
+            let result = self.abort(&command.id);
+            self.settle_abort_command(command, result)?;
         }
         Ok(())
     }
@@ -406,10 +456,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     .await
                     {
                         futures_util::future::Either::Left((outcome, _)) => break outcome,
-                        futures_util::future::Either::Right((requested_id, remaining)) => {
+                        futures_util::future::Either::Right((command, remaining)) => {
                             execution = remaining;
-                            if let Err(error) = self.abort(&requested_id) {
-                                self.abort_requests.push_front(requested_id);
+                            let result = self.abort(&command.id);
+                            if let Err(error) = self.settle_abort_command(command, result) {
                                 abort_error = Some(error);
                             }
                         }
@@ -1336,5 +1386,58 @@ mod tests {
             assert_eq!(persisted.checkpoint, Some(old_checkpoint.clone()));
             assert_eq!(persisted.restarts, 4);
         }
+    }
+
+    fn runtime_with_abort_commit_failure() -> SharedTaskRuntime<FailCommitAt> {
+        let store = FailCommitAt {
+            inner: MemoryStore::new(),
+            fail_at: 2,
+            commits: 0,
+        };
+        let runtime = SharedTaskRuntime::open(store).unwrap();
+        runtime.register_task("task", 1).unwrap();
+        runtime.transact(|table| table.add_pending("job")).unwrap();
+        runtime
+    }
+
+    #[tokio::test]
+    async fn abort_receipt_error_does_not_requeue_and_fire_and_forget_retries() {
+        let runtime = runtime_with_abort_commit_failure();
+        let mut executor = FakeExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut receipt = runtime.abort_handle().request_abort_with_receipt("job");
+
+        let first = runtime.drain_ready(&mut executor, &clock).await;
+        assert!(first.is_err(), "注入的 abort 事务失败必须中止本轮 drain");
+        assert!(
+            receipt.try_recv().expect("应有回执").is_err(),
+            "有回执命令应收到持久提交错误"
+        );
+        runtime.store.borrow_mut().fail_at = usize::MAX;
+
+        let second = runtime.drain_ready(&mut executor, &clock).await.unwrap();
+        assert_eq!(second.reserved, 1);
+        let record = runtime.task("job").unwrap().unwrap();
+        assert_eq!(record.status, TaskStatus::Terminal);
+        assert!(
+            !record.abort_requested,
+            "有回执命令失败后由调用方决定重试，不得暗中再次提交"
+        );
+
+        let runtime = runtime_with_abort_commit_failure();
+        let mut executor = FakeExecutor::default();
+        runtime.abort_handle().request_abort("job");
+        let first = runtime.drain_ready(&mut executor, &clock).await;
+        assert!(first.is_err());
+        runtime.store.borrow_mut().fail_at = usize::MAX;
+
+        let second = runtime.drain_ready(&mut executor, &clock).await.unwrap();
+        assert_eq!(second.reserved, 1);
+        let record = runtime.task("job").unwrap().unwrap();
+        assert_eq!(record.status, TaskStatus::Terminal);
+        assert!(
+            record.abort_requested,
+            "无回执命令失败后必须保留在队首并在下一轮成功提交"
+        );
     }
 }
