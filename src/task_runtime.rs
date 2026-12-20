@@ -1984,6 +1984,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_terminal_child_finalizes_completing_owner() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-finalize-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+                table.add_pending_kind("child", "blocking", Some("root"), false);
+                assert!(table.mark_running("root"));
+                assert!(table.commit_checkpoint("root", json!({"phase": "root"})));
+                assert!(table.mark_running("child"));
+                assert!(table.complete("root", root_outcome.clone()));
+                assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let mut external_child = external_store
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "child")
+            .unwrap();
+        external_child.status = TaskStatus::Terminal;
+        external_child.outcome = Some(TaskOutcome::Completed {
+            result: json!({"child": true}),
+        });
+        external_child.checkpoint = None;
+        external_child.until = None;
+        external_child.waiting_on.clear();
+        external_child.wake = None;
+        external_store
+            .commit(|tx| tx.put_task(external_child))
+            .unwrap();
+
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        let child = tasks.task("child").unwrap().unwrap();
+        assert_eq!(child.status, TaskStatus::Terminal);
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.outcome, Some(root_outcome));
+        assert_eq!(root.checkpoint, None);
+
+        {
+            let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let records = verifier.task_records().unwrap();
+            let persisted_root = records.iter().find(|record| record.id == "root").unwrap();
+            assert_eq!(persisted_root.status, TaskStatus::Terminal);
+            assert_eq!(persisted_root.outcome, root.outcome);
+            assert_eq!(persisted_root.checkpoint, None);
+        }
+
+        struct NoExecution;
+
+        impl TaskExecutor for NoExecution {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                panic!("已终结的 owner 不应再次执行: {}", task.id);
+            }
+        }
+
+        let mut executor = NoExecution;
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 0);
+        assert_eq!(report.receipts, 0);
+
+        drop(tasks);
+        drop(external_store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
     async fn external_abort_releases_waiting_without_importing_dependency_changes() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
