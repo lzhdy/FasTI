@@ -674,6 +674,7 @@ mod tests {
         until_ms: u64,
         checkpoint: Value,
         resumed_with: Vec<Option<Value>>,
+        wakes: Vec<Option<WakeReason>>,
     }
 
     impl TaskExecutor for SleepOnceExecutor {
@@ -683,6 +684,7 @@ mod tests {
             _progress: &mut TaskProgress<'_>,
         ) -> TaskExecution {
             self.resumed_with.push(task.checkpoint);
+            self.wakes.push(task.wake);
             if self.resumed_with.len() == 1 {
                 TaskExecution::Sleep {
                     until_ms: self.until_ms,
@@ -1070,6 +1072,7 @@ mod tests {
             until_ms: 100,
             checkpoint: checkpoint.clone(),
             resumed_with: Vec::new(),
+            wakes: Vec::new(),
         };
 
         let slept = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
@@ -1128,6 +1131,11 @@ mod tests {
             executor.resumed_with,
             vec![None, Some(checkpoint)],
             "到期重跑必须带着睡眠时持久化的 checkpoint"
+        );
+        assert_eq!(
+            executor.wakes,
+            vec![None, Some(WakeReason::Time)],
+            "只有到期后的认领应给出 time wake"
         );
         let ended = recovered.get("job").expect("ended");
         assert_eq!(ended.status, TaskStatus::Terminal);

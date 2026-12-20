@@ -722,6 +722,11 @@ mod tests {
         });
         expected.push(running);
 
+        let mut time_running = TaskRecord::pending_with_kind("time-recover", "job");
+        time_running.status = TaskStatus::Running;
+        time_running.wake = Some(crate::scheduler::WakeReason::Time);
+        expected.push(time_running);
+
         {
             let mut store = SqliteStore::open(&path).unwrap();
             let rows = expected.clone();

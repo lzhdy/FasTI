@@ -161,12 +161,13 @@ pub enum WaitMode {
     FailFast,
 }
 
-/// 本次运行从持久等待中恢复的原因。当前只实现 pi 的 `tasks` 子集：`All` / `FailFast`
-/// 包含登记的全部依赖，`Any` 只包含认领时已经离开 live 的依赖。该信息随 Running /
-/// Pending 记录保留，任务提交不同 checkpoint、再次 park 或终结时清除。
+/// 本次运行从持久等待中恢复的原因。`Tasks` 对应依赖等待；`Time` 对应没有 signal
+/// 的 Sleep 在绝对 `until` 到期后被认领。普通 abort 不伪造唤醒原因。该信息随
+/// Running / Pending 记录保留，任务提交不同 checkpoint、再次 park 或终结时清除。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum WakeReason {
+    Time,
     Tasks { ended: Vec<String> },
 }
 
@@ -1153,17 +1154,20 @@ impl TaskTable {
 
     /// 认领单个候选：先跑上限终结判定，命中则终结且**不认领**；否则置 Running 返回副本。
     /// 未知 id 返回 `None`。
-    fn claim_or_fail(&mut self, id: &str) -> Option<TaskRecord> {
-        let fail = self
-            .tasks
-            .get(id)
-            .map(|record| self.should_fail_limit(record))
-            .unwrap_or(false);
+    fn claim_or_fail(&mut self, id: &str, now_ms: u64) -> Option<TaskRecord> {
+        let record = self.tasks.get(id)?;
+        let fail = self.should_fail_limit(record);
         if fail {
             self.terminate_limit(id);
             return None;
         }
+        let time_wake = record.status == TaskStatus::Sleeping
+            && !record.abort_requested
+            && record.until.is_some_and(|until| until <= now_ms);
         if self.mark_running(id) {
+            if time_wake {
+                self.tasks.get_mut(id).expect("刚认领的任务仍存在").wake = Some(WakeReason::Time);
+            }
             self.tasks.get(id).cloned()
         } else {
             None
@@ -1188,7 +1192,7 @@ impl TaskTable {
         ids.sort();
         let mut taken = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(record) = self.claim_or_fail(&id) {
+            if let Some(record) = self.claim_or_fail(&id, now_ms) {
                 taken.push(record);
             }
         }
@@ -1208,7 +1212,7 @@ impl TaskTable {
             .collect();
         ids.sort();
         for id in ids {
-            if let Some(record) = self.claim_or_fail(&id) {
+            if let Some(record) = self.claim_or_fail(&id, now_ms) {
                 return Some(record);
             }
         }
@@ -1911,11 +1915,36 @@ mod tests {
         let taken = table.reserve_next(0).expect("abort 任务应可认领");
         assert_eq!(taken.status, TaskStatus::Running);
         assert!(taken.abort_requested);
+        assert_eq!(taken.wake, None, "abort 提前唤醒不是 deadline wake");
         // 重复请求幂等；终态与未知 id 不再接受 abort。
         assert!(table.request_abort("s"));
         assert!(finish(&mut table, "s"));
         assert!(!table.request_abort("s"));
         assert!(!table.request_abort("ghost"));
+    }
+
+    #[test]
+    fn due_sleep_claim_records_time_without_marking_early_manual_wake() {
+        let mut table = test_table();
+        table.add_pending("due");
+        table.mark_sleeping("due", Some(100));
+        assert!(table.reserve_next(99).is_none());
+
+        let taken = table.reserve_next(100).expect("到期任务应可认领");
+        assert_eq!(taken.wake, Some(WakeReason::Time));
+        assert_eq!(
+            serde_json::to_value(taken.wake.as_ref().unwrap()).unwrap(),
+            json!({"reason": "time"})
+        );
+
+        table.add_pending("early");
+        table.mark_sleeping("early", Some(200));
+        assert!(table.mark_running("early"));
+        assert_eq!(
+            table.get("early").unwrap().wake,
+            None,
+            "未到期的显式状态转换不能伪报 time wake"
+        );
     }
 
     #[test]
