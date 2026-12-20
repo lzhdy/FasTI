@@ -596,9 +596,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping、直接依赖均已
     /// 加载的 Waiting 与 Terminal，并为候选递归补齐缺失 owner 祖先；仅作为 owner 图节点
     /// 导入的外部 Running 可在远端 Waiting 且依赖齐全时窄升级。已知 Pending / Sleeping /
-    /// Waiting 可窄升级为外部失败 Completing，以及时参与 FailFast；已知非终态任务
-    /// 新增的普通 abort、外部已经写入的 Terminal 结果也会合并。其他活跃 checkpoint / outcome
-    /// 不整体导入。Terminal / 失败 Completing 导入后执行本地图对账，失败待办会在后续发现轮次重试。
+    /// Waiting 以及 `graph_only_running` 可窄升级为外部失败 Completing，以及时参与 FailFast；
+    /// 已知非终态任务新增的普通 abort、外部已经写入的 Terminal 结果也会合并。其他活跃
+    /// checkpoint / outcome 不整体导入。Terminal / 失败 Completing 导入后执行本地图对账，
+    /// 失败待办会在后续发现轮次重试。
     /// 返回导入、终态 / Completing 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
@@ -624,14 +625,12 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 if local.status != TaskStatus::Terminal && record.status == TaskStatus::Terminal {
                     terminal_records.push(record.clone());
                 }
-                if matches!(
-                    local.status,
-                    TaskStatus::Pending | TaskStatus::Sleeping | TaskStatus::Waiting
-                ) && record.status == TaskStatus::Completing
+                if record.status == TaskStatus::Completing
                     && TaskTable::failed_outcome(record)
+                    && table.can_apply_failed_completing(&record.id)
                 {
-                    // 这些本地状态没有正在执行的 invocation；外部失败 Completing 可用于
-                    // 立即触发 FailFast。Running 仍可能属于本进程活动执行，不覆盖。
+                    // 无本地 invocation 的快照可提前获得失败 outcome，以触发 FailFast；
+                    // 真实 Running 仍可能属于本进程活动执行，不覆盖。
                     completing_records.push(record.clone());
                 }
                 if matches!(
@@ -4479,6 +4478,95 @@ mod tests {
         assert!(
             tasks.task("p-peer").unwrap().unwrap().abort_requested,
             "失败依赖在 Completing 时就必须 abort 其余 FailFast 依赖，不能等 Terminal"
+        );
+        external.reload_task("p-peer").unwrap();
+        assert!(
+            external.task("p-peer").unwrap().unwrap().abort_requested,
+            "FailFast abort 必须已持久化"
+        );
+
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_graph_only_running_failed_completing_triggers_fail_fast() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-failfast-graph-running-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("w-fail-fast", "blocking", None, true);
+                table.add_pending_kind("d-fail", "blocking", Some("w-fail-fast"), false);
+                table.add_pending_kind("p-peer", "blocking", Some("w-fail-fast"), false);
+                table.add_pending_kind("d-child", "blocking", Some("d-fail"), false);
+                assert!(table.mark_running("w-fail-fast"));
+                assert!(table.mark_running("d-fail"));
+            })
+            .unwrap();
+        tasks.discover_external().unwrap();
+
+        external
+            .transact_checked(|table| {
+                assert!(table.commit_wait(
+                    "w-fail-fast",
+                    json!({"phase": "wait-fail-fast"}),
+                    ["d-fail".to_string(), "p-peer".to_string()],
+                    WaitMode::FailFast,
+                ));
+            })
+            .unwrap();
+        tasks.discover_external().unwrap();
+        assert_eq!(
+            tasks.task("w-fail-fast").unwrap().unwrap().status,
+            TaskStatus::Waiting
+        );
+        assert_eq!(
+            tasks.task("d-fail").unwrap().unwrap().status,
+            TaskStatus::Running,
+            "d-fail 是随 d-child owner 链导入的图节点，不是本地执行 invocation"
+        );
+
+        external
+            .transact_checked(|table| {
+                assert!(table.complete(
+                    "d-fail",
+                    TaskOutcome::Failed {
+                        error: crate::scheduler::TaskOutcomeError {
+                            message: "expected graph-only completing failure".to_string(),
+                            detail: None,
+                        },
+                        result: None,
+                    }
+                ));
+                assert_eq!(table.get("d-fail").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        tasks.discover_external().unwrap();
+        let dependency = tasks.task("d-fail").unwrap().unwrap();
+        assert_eq!(dependency.status, TaskStatus::Completing);
+        assert!(matches!(
+            dependency.outcome,
+            Some(TaskOutcome::Failed { .. })
+        ));
+        assert!(
+            tasks.task("p-peer").unwrap().unwrap().abort_requested,
+            "无本地 invocation 的 Running 图节点也应在失败 Completing 时触发 FailFast"
         );
         external.reload_task("p-peer").unwrap();
         assert!(

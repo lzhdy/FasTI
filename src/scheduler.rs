@@ -454,6 +454,20 @@ impl TaskTable {
         true
     }
 
+    /// 本地哪些快照允许被远端失败 Completing 窄替换。Pending / Sleeping / Waiting 没有
+    /// 活动 invocation；Running 只有经 owner 链导入、明确没有本地执行的图节点才允许。
+    /// 调用方仍须检查远端记录确实满足 [`Self::failed_outcome`]。
+    pub(crate) fn can_apply_failed_completing(&self, id: &str) -> bool {
+        let Some(record) = self.tasks.get(id) else {
+            return false;
+        };
+        match record.status {
+            TaskStatus::Pending | TaskStatus::Sleeping | TaskStatus::Waiting => true,
+            TaskStatus::Running => self.graph_only_running.contains(id),
+            TaskStatus::Completing | TaskStatus::Terminal => false,
+        }
+    }
+
     /// 将已从持久存储窄读取的指定记录放入内存表，并同步睡眠索引。
     /// 调用方必须只用于明确的发现 / 创建冲突目标，而不是全量覆盖活跃快照。
     pub fn import_record(&mut self, record: TaskRecord) {
@@ -2438,10 +2452,18 @@ mod tests {
 
         assert_eq!(imported, 3);
         assert_eq!(table.get("root").unwrap().status, TaskStatus::Running);
+        assert!(table.can_apply_failed_completing("root"));
         assert_eq!(table.get("mid").unwrap().owner.as_deref(), Some("root"));
         assert_eq!(table.get("child").unwrap().owner.as_deref(), Some("mid"));
         assert!(table.get("unrelated-running").is_none());
         assert!(table.get("missing-owner-child").is_none());
+
+        table.add_pending("real-running");
+        assert!(table.mark_running("real-running"));
+        assert!(
+            !table.can_apply_failed_completing("real-running"),
+            "非 owner 链导入的 Running 可能有本地 invocation，不得被 discovery 覆盖"
+        );
 
         assert!(table.request_abort("root"));
         assert!(table.get("mid").unwrap().abort_requested);
