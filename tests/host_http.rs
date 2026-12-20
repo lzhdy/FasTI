@@ -1094,6 +1094,81 @@ async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
 }
 
 #[tokio::test]
+async fn post_tasks_accepts_absolute_until_and_uses_existing_sleep_scheduler() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::scheduler::{SystemClock, TaskStatus};
+
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let future_until = SystemClock.now_ms() + 60_000;
+            let future_body = serde_json::json!({
+                "id": "external-future-task",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "until_ms": future_until,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &future_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let created: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(created.status, TaskStatus::Sleeping);
+            assert_eq!(created.until, Some(future_until));
+            assert_eq!(
+                tasks.next_wake(SystemClock.now_ms()).unwrap(),
+                Some(future_until)
+            );
+
+            let (status, replay_body) = post_json(port, "/v1/tasks", &future_body).await;
+            assert_eq!(status, 200, "body={replay_body}");
+            let replayed: fasthi_loop::TaskRecord = serde_json::from_str(&replay_body).unwrap();
+            assert_eq!(replayed.until, Some(future_until));
+
+            let due_body = serde_json::json!({
+                "id": "external-due-task",
+                "kind": fasthi_loop::AGENT_DRAIN_KIND,
+                "until_ms": 0,
+            })
+            .to_string();
+            let (status, body) = post_json(port, "/v1/tasks", &due_body).await;
+            assert_eq!(status, 202, "body={body}");
+            let created: fasthi_loop::TaskRecord = serde_json::from_str(&body).unwrap();
+            assert_eq!(created.status, TaskStatus::Sleeping);
+            assert_eq!(created.until, Some(0));
+
+            let mut terminal = false;
+            for _ in 0..500 {
+                if tasks
+                    .task("external-due-task")
+                    .unwrap()
+                    .is_some_and(|record| record.status == TaskStatus::Terminal)
+                {
+                    terminal = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(terminal, "已到期的新建 Sleeping task 应在同一轮 drain 执行");
+            assert_eq!(calls.get(), 0, "空收件箱不应调用模型");
+            assert_eq!(
+                tasks.task("external-future-task").unwrap().unwrap().status,
+                TaskStatus::Sleeping
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn post_tasks_validates_owner_and_rejects_conflicting_idempotent_owner() {
     LocalSet::new()
         .run_until(async {

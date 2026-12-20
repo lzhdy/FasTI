@@ -980,10 +980,11 @@ impl<S: DurableStore + 'static> Host<S> {
                     loop {
                         tokio::select! {
                             mut command = commands.wait() => {
-                                let result = tasks.create_pending_owned(
+                                let result = tasks.create_task_owned(
                                     &command.id,
                                     &command.kind,
                                     command.owner.as_deref(),
+                                    command.until_ms,
                                 );
                                 let should_wake = result.is_ok();
                                 if let Some(receipt) = command.receipt.take() {
@@ -1326,6 +1327,9 @@ struct CreateTaskBody {
     kind: String,
     #[serde(default)]
     owner: Option<String>,
+    /// 绝对 Unix 毫秒到期时间；仅新建时用于直接进入 Sleeping，省略则为 Pending。
+    #[serde(default)]
+    until_ms: Option<u64>,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5190,7 +5194,12 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 )
                 .await;
             };
-            let receipt = create.request_create_with_receipt(parsed.id, parsed.kind, parsed.owner);
+            let receipt = create.request_create_with_receipt(
+                parsed.id,
+                parsed.kind,
+                parsed.owner,
+                parsed.until_ms,
+            );
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
                 Ok(Ok(Err(_))) => {

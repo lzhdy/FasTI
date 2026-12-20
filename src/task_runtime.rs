@@ -252,6 +252,7 @@ pub(crate) struct CreateTaskCommand {
     pub(crate) id: String,
     pub(crate) kind: String,
     pub(crate) owner: Option<String>,
+    pub(crate) until_ms: Option<u64>,
     pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
 }
 
@@ -292,6 +293,7 @@ impl TaskCreateHandle {
         id: impl Into<String>,
         kind: impl Into<String>,
         owner: Option<String>,
+        until_ms: Option<u64>,
     ) -> oneshot::Receiver<Result<CreateTaskOutcome, String>> {
         let (sender, receiver) = oneshot::channel();
         self.pending
@@ -301,6 +303,7 @@ impl TaskCreateHandle {
                 id: id.into(),
                 kind: kind.into(),
                 owner,
+                until_ms,
                 receipt: Some(sender),
             });
         self.wake.notify_one();
@@ -744,6 +747,19 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         kind: &str,
         owner: Option<&str>,
     ) -> Result<CreateTaskOutcome, StoreError> {
+        self.create_task_owned(id, kind, owner, None)
+    }
+
+    /// 创建任务，并可选地直接进入 Sleeping。`until_ms=Some(0)` 与其他已到期时间会在
+    /// 下一次认领时立即就绪；`None` 保持 Pending。该时间只在真正新建记录时生效，同 id
+    /// 回放不覆盖已有状态，也不比较创建后已经变化的 `until`。
+    pub fn create_task_owned(
+        &self,
+        id: &str,
+        kind: &str,
+        owner: Option<&str>,
+        until_ms: Option<u64>,
+    ) -> Result<CreateTaskOutcome, StoreError> {
         for attempt in 0..2 {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
@@ -781,6 +797,12 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     }
                 }
                 table.add_pending_kind(id.to_string(), kind.to_string(), owner, owner.is_none());
+                if let Some(until_ms) = until_ms {
+                    assert!(
+                        table.mark_sleeping(id, Some(until_ms)),
+                        "刚创建的 Pending task 必须能进入 Sleeping"
+                    );
+                }
                 let record = table
                     .get(id)
                     .expect("刚创建的 Pending task 必须存在")
