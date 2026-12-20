@@ -676,10 +676,33 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     }
 
     fn abort_inner(&self, id: &str, external: bool) -> Result<bool, StoreError> {
+        let mut newly_unmarked = HashSet::new();
+        let mut affected = Vec::new();
+        let work = |tasks: &mut TaskTable| {
+            newly_unmarked.extend(
+                tasks
+                    .records()
+                    .filter(|record| !record.abort_requested)
+                    .map(|record| record.id.clone()),
+            );
+            let accepted = tasks.request_abort(id);
+            if accepted {
+                affected.extend(
+                    tasks
+                        .records()
+                        .filter(|record| {
+                            record.id == id
+                                || (record.abort_requested && newly_unmarked.contains(&record.id))
+                        })
+                        .map(|record| record.id.clone()),
+                );
+            }
+            accepted
+        };
         let result = if external {
-            self.transact_external_abort(id, |tasks| tasks.request_abort(id))
+            self.transact_external_abort(id, work)
         } else {
-            self.transact_checked(|tasks| tasks.request_abort(id))
+            self.transact_checked(work)
         };
         if let Err(error) = &result {
             if let Some(conflict_id) = error.conflict_task_id() {
@@ -688,7 +711,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         }
         let accepted = result?;
         if accepted {
-            self.cancellation.abort_running(id);
+            // request_abort 会级联修改整棵普通前台 owner 子树；串行 drain 中真正在跑的
+            // 可能是其中任一子任务，因此所有本轮新标记（以及重复请求的目标）都要发信号。
+            for task_id in affected {
+                self.cancellation.abort_running(&task_id);
+            }
         }
         Ok(accepted)
     }
@@ -2047,6 +2074,90 @@ mod tests {
             up_child.outcome,
             Some(TaskOutcome::Aborted { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn owner_abort_cancels_running_child_invocation() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tasks = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
+                tasks.register_task("blocking", 1).unwrap();
+                tasks
+                    .transact(|table| {
+                        table.add_pending_kind("a-parent", "blocking", None, true);
+                        assert!(table.mark_running("a-parent"));
+                        table.add_pending_kind("b-child", "blocking", Some("a-parent"), false);
+                        assert!(table.complete(
+                            "a-parent",
+                            TaskOutcome::Completed {
+                                result: json!({"parent": true}),
+                            }
+                        ));
+                        assert_eq!(
+                            table.get("a-parent").unwrap().status,
+                            TaskStatus::Completing
+                        );
+                    })
+                    .unwrap();
+
+                struct BlockingExecutor {
+                    token: CancelToken,
+                    started: Option<oneshot::Sender<()>>,
+                }
+
+                impl TaskExecutor for BlockingExecutor {
+                    fn cancellation_token(&self) -> Option<CancelToken> {
+                        Some(self.token.clone())
+                    }
+
+                    async fn execute(
+                        &mut self,
+                        task: TaskRecord,
+                        _progress: &mut TaskProgress<'_>,
+                    ) -> TaskExecution {
+                        if task.id == "b-child" {
+                            self.started.take().unwrap().send(()).unwrap();
+                        }
+                        self.token.cancelled().await;
+                        TaskExecution::Complete(TaskOutcome::Aborted {
+                            reason: Some(format!("{:?}", CancelSource::Parent)),
+                            result: None,
+                        })
+                    }
+                }
+
+                let token = CancelToken::default();
+                let (started_tx, started_rx) = oneshot::channel();
+                let mut executor = BlockingExecutor {
+                    token: token.clone(),
+                    started: Some(started_tx),
+                };
+                let runtime = tasks.clone();
+                let mut drain = tokio::task::spawn_local(async move {
+                    runtime.drain_ready(&mut executor, &FakeClock::new(0)).await
+                });
+                started_rx.await.unwrap();
+
+                assert!(tasks.abort("a-parent").unwrap());
+                assert!(token.is_cancelled());
+                assert!(tasks.task("b-child").unwrap().unwrap().abort_requested);
+
+                let report = tokio::time::timeout(std::time::Duration::from_secs(1), &mut drain)
+                    .await
+                    .expect("父 abort 必须级联中断正在运行的子 invocation")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(report.reserved, 1);
+                assert_eq!(report.receipts, 1);
+                let child = tasks.task("b-child").unwrap().unwrap();
+                assert!(child.abort_requested);
+                assert_eq!(child.status, TaskStatus::Terminal);
+                assert!(matches!(child.outcome, Some(TaskOutcome::Aborted { .. })));
+                let parent = tasks.task("a-parent").unwrap().unwrap();
+                assert!(parent.abort_requested);
+                assert_eq!(parent.status, TaskStatus::Terminal);
+            })
+            .await;
     }
 
     #[tokio::test]
