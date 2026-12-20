@@ -425,7 +425,9 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::types::{DoneReason, Stop, ToolCall, TurnEnd::Completed, Usage};
+    use crate::types::{
+        DoneReason, ImagePart, ReasoningBlock, Stop, ToolCall, TurnEnd::Completed, Usage,
+    };
 
     struct RecordingModel {
         requests: Rc<RefCell<Vec<Vec<Msg>>>>,
@@ -1073,5 +1075,79 @@ mod tests {
             None
         );
         assert!(requests.borrow().is_empty());
+    }
+
+    #[test]
+    fn text_message_bytes_round_up_to_tokens() {
+        // User / Tool / Summary / Context 都按各自文本的 UTF-8 字节计数，字节数向上取整为 token。
+        let messages = vec![
+            Msg::User("a".into()),
+            Msg::Tool {
+                call_id: String::new(),
+                is_error: false,
+                content: "bb".into(),
+            },
+            Msg::Summary("ccc".into()),
+            Msg::Context("dddd".into()),
+        ];
+        // 1 + 2 + 3 + 4 = 10 字节，ceil(10/4) = 3。
+        assert_eq!(estimate_context_tokens(&messages), 3);
+
+        let one = vec![Msg::User("abcdefgh".into())];
+        // 8 字节，ceil(8/4) = 2。
+        assert_eq!(estimate_context_tokens(&one), 2);
+    }
+
+    #[test]
+    fn user_parts_count_text_and_fixed_bytes_per_image() {
+        let one_image = vec![Msg::UserParts {
+            text: "ab".into(),
+            images: vec![ImagePart::new("", "image/png")],
+        }];
+        // 2 文本字节 + 4800/图 = 4802 字节，ceil(4802/4) = 1201。
+        assert_eq!(estimate_context_tokens(&one_image), 1201);
+
+        let two_images = vec![Msg::UserParts {
+            text: String::new(),
+            images: vec![
+                ImagePart::new("", "image/png"),
+                ImagePart::new("", "image/jpeg"),
+            ],
+        }];
+        // 2 * 4800 = 9600 字节，ceil(9600/4) = 2400。
+        assert_eq!(estimate_context_tokens(&two_images), 2400);
+    }
+
+    #[test]
+    fn assistant_sums_text_call_arguments_and_reasoning_bytes() {
+        let call = ToolCall {
+            id: String::new(),
+            name: "cd".into(),
+            arguments: "{}".into(),
+            thought_signature: None,
+        };
+        let messages = vec![Msg::Assistant {
+            text: Some("ab".into()),
+            calls: vec![call],
+            reasoning: vec![ReasoningBlock::text("ef")],
+        }];
+        // 文本 2 + 调用名 2 + 参数 2 + 思考文本 2 = 8 字节，ceil(8/4) = 2。
+        assert_eq!(estimate_context_tokens(&messages), 2);
+
+        // 不透明回放块没有通用文本字段时，按 payload 序列化字符串长度计入。
+        let opaque = ReasoningBlock {
+            kind: "opaque".into(),
+            payload: serde_json::json!({"sig": "ab"}),
+        };
+        let opaque_bytes = opaque.payload.to_string().len() as u64;
+        let opaque_messages = vec![Msg::Assistant {
+            text: None,
+            calls: Vec::new(),
+            reasoning: vec![opaque],
+        }];
+        assert_eq!(
+            estimate_context_tokens(&opaque_messages),
+            opaque_bytes.div_ceil(4)
+        );
     }
 }
