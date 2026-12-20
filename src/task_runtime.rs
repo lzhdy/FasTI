@@ -477,6 +477,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         | TaskStatus::Sleeping
                         | TaskStatus::Waiting
                         | TaskStatus::Running
+                        | TaskStatus::Completing
                 ) && !local.abort_requested
                     && record.abort_requested
                     && record.abort_reason.is_none()
@@ -2164,6 +2165,102 @@ mod tests {
         drop(tasks);
         drop(external_store);
         drop(verifier);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn external_abort_marks_completing_owner_and_cascades() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-completing-abort-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        tasks.register_task("blocking", 1).unwrap();
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        tasks
+            .transact(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+                table.add_pending_kind("child", "blocking", Some("root"), false);
+                assert!(table.mark_running("root"));
+                assert!(table.complete("root", root_outcome.clone()));
+                assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        let mut external_store = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+        let mut external_root = external_store
+            .task_records()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == "root")
+            .unwrap();
+        external_root.abort_requested = true;
+        external_root.abort_reason = None;
+        external_store
+            .commit(|tx| tx.put_task(external_root))
+            .unwrap();
+
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        assert!(tasks.task("root").unwrap().unwrap().abort_requested);
+        assert!(tasks.task("child").unwrap().unwrap().abort_requested);
+        {
+            let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
+            let records = verifier.task_records().unwrap();
+            let persisted_root = records.iter().find(|record| record.id == "root").unwrap();
+            assert!(persisted_root.abort_requested);
+            let persisted_child = records.iter().find(|record| record.id == "child").unwrap();
+            assert!(persisted_child.abort_requested);
+        }
+
+        struct AbortChildExecutor {
+            calls: Vec<(String, bool)>,
+        }
+
+        impl TaskExecutor for AbortChildExecutor {
+            async fn execute(
+                &mut self,
+                task: TaskRecord,
+                _progress: &mut TaskProgress<'_>,
+            ) -> TaskExecution {
+                let aborted = task.abort_requested;
+                self.calls.push((task.id, aborted));
+                if aborted {
+                    TaskExecution::Complete(TaskOutcome::Aborted {
+                        reason: Some("cascaded".to_string()),
+                        result: None,
+                    })
+                } else {
+                    TaskExecution::Complete(TaskOutcome::Completed {
+                        result: json!({"child": true}),
+                    })
+                }
+            }
+        }
+
+        let mut executor = AbortChildExecutor { calls: Vec::new() };
+        let report = tasks
+            .drain_ready(&mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.reserved, 1);
+        assert_eq!(report.receipts, 1);
+        assert_eq!(executor.calls, vec![("child".to_string(), true)]);
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.outcome, Some(root_outcome));
+
+        drop(tasks);
+        drop(external_store);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
