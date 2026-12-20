@@ -572,11 +572,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         Ok(replaced)
     }
 
-    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping，合并已知
-    /// 非终态任务新增的普通 abort，以及外部已经写入的 Terminal 结果。活跃任务的其他
-    /// checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账，失败待办会在
+    /// 读取存储并发现外部变化：导入本进程尚未见过的 Pending / Sleeping 与 Terminal，
+    /// 合并已知非终态任务新增的普通 abort，以及外部已经写入的 Terminal 结果。活跃任务的
+    /// 其他 checkpoint / outcome 不整体导入；Terminal 导入后执行本地图对账，失败待办会在
     /// 后续发现轮次重试。
-    /// 返回导入、终态替换与接受 abort 的总数。Running abort 成功提交后会通知当前
+    /// 返回导入、终态导入 / 替换与接受 abort 的总数。Running abort 成功提交后会通知当前
     /// invocation。这不是多写者冲突解决或实时 watch。
     pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
@@ -590,6 +590,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let table = table_mut(&mut *tasks);
             for record in &records {
                 let Some(local) = table.get(&record.id) else {
+                    // 新建后在两次发现之间已经终结的任务也必须保留终态，否则查询、
+                    // 等待图与 owner reconcile 会永远缺少这个节点。
+                    if record.status == TaskStatus::Terminal {
+                        terminal_records.push(record.clone());
+                    }
                     continue;
                 };
                 if local.status != TaskStatus::Terminal && record.status == TaskStatus::Terminal {
@@ -611,7 +616,14 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             }
             let mut terminal_imported = 0;
             for record in terminal_records {
-                if table.replace_known(record) {
+                let known = table.get(&record.id).is_some();
+                let replaced = if known {
+                    table.replace_known(record)
+                } else {
+                    table.import_record(record);
+                    true
+                };
+                if replaced {
                     terminal_imported += 1;
                 }
             }
@@ -3695,6 +3707,143 @@ mod tests {
 
         drop(tasks);
         drop(external_store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_external_imports_unknown_terminal_record() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-unseen-terminal-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let query = tasks.query_handle();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("external-done", "blocking", None, true);
+                assert!(table.mark_running("external-done"));
+                assert!(table.complete(
+                    "external-done",
+                    TaskOutcome::Completed {
+                        result: json!({"external": true}),
+                    }
+                ));
+            })
+            .unwrap();
+
+        assert!(
+            tasks.task("external-done").unwrap().is_none(),
+            "前置条件：本地从未见过该任务"
+        );
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        let record = tasks.task("external-done").unwrap().unwrap();
+        assert_eq!(record.status, TaskStatus::Terminal);
+        assert!(matches!(
+            record.outcome,
+            Some(TaskOutcome::Completed { result })
+                if result == json!({"external": true})
+        ));
+        let queried = query
+            .get("external-done")
+            .expect("HTTP 查询快照也应看到终态");
+        assert_eq!(queried.status, TaskStatus::Terminal);
+        assert!(matches!(
+            queried.outcome,
+            Some(TaskOutcome::Completed { result })
+                if result == json!({"external": true})
+        ));
+
+        drop(query);
+        drop(tasks);
+        drop(external);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_unknown_terminal_child_finalizes_known_completing_owner() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "fasti-external-unseen-child-{}-{unique}.sqlite3",
+            std::process::id()
+        ));
+        let tasks =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+        let external =
+            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
+
+        external
+            .transact_checked(|table| {
+                table.add_pending_kind("root", "blocking", None, true);
+            })
+            .unwrap();
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        external
+            .create_pending_owned("child", "blocking", Some("root"))
+            .unwrap();
+
+        let root_outcome = TaskOutcome::Completed {
+            result: json!({"root": true}),
+        };
+        external
+            .transact_checked(|table| {
+                assert!(table.mark_running("root"));
+                assert!(table.mark_running("child"));
+                assert!(table.complete("root", root_outcome.clone()));
+                assert_eq!(table.get("root").unwrap().status, TaskStatus::Completing);
+            })
+            .unwrap();
+
+        let mut external_child = external.task("child").unwrap().unwrap();
+        external_child.status = TaskStatus::Terminal;
+        external_child.outcome = Some(TaskOutcome::Completed {
+            result: json!({"child": true}),
+        });
+        external_child.checkpoint = None;
+        external_child.until = None;
+        external_child.waiting_on.clear();
+        external_child.wake = None;
+        external
+            .transact_checked(|table| table.import_record(external_child))
+            .unwrap();
+
+        assert!(tasks.reload_task("root").unwrap());
+        assert_eq!(
+            tasks.task("root").unwrap().unwrap().status,
+            TaskStatus::Completing
+        );
+        assert!(
+            tasks.task("child").unwrap().is_none(),
+            "前置条件：本地只窄重载了 root，从未见过 child"
+        );
+
+        assert_eq!(tasks.discover_external().unwrap(), 1);
+        assert_eq!(
+            tasks.task("child").unwrap().unwrap().status,
+            TaskStatus::Terminal
+        );
+        let root = tasks.task("root").unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Terminal);
+        assert_eq!(root.outcome, Some(root_outcome));
+        assert_eq!(root.checkpoint, None);
+
+        drop(tasks);
+        drop(external);
         for suffix in ["", "-wal", "-shm"] {
             let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
             let _ = std::fs::remove_file(path);
