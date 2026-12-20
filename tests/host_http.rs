@@ -587,6 +587,87 @@ async fn sqlite_task_host_creates_agent_input_and_replays_idempotently() {
         .await;
 }
 
+#[tokio::test]
+async fn sqlite_task_host_background_create_controls_abort_cascade() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open_in_memory().unwrap(),
+            )
+            .unwrap();
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            use fasthi_loop::scheduler::{Clock, SystemClock, TaskStatus};
+            let until = SystemClock.now_ms() + 60_000;
+            let parent = format!(
+                r#"{{"id":"bg-parent","kind":"fasthi.agent-drain","until_ms":{until}}}"#
+            );
+            let (status, body) = post_json(port, "/v1/tasks", &parent).await;
+            assert_eq!(status, 202, "body={body}");
+
+            let background = format!(
+                r#"{{"id":"bg-child","kind":"fasthi.agent-drain","owner":"bg-parent","until_ms":{until},"background":true}}"#
+            );
+            let (status, body) = post_json(port, "/v1/tasks", &background).await;
+            assert_eq!(status, 202, "后台子任务创建应被接受：{body}");
+            let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(record["background"], true, "{record}");
+
+            let foreground = format!(
+                r#"{{"id":"fg-child","kind":"fasthi.agent-drain","owner":"bg-parent","until_ms":{until},"background":false}}"#
+            );
+            let (status, body) = post_json(port, "/v1/tasks", &foreground).await;
+            assert_eq!(status, 202, "body={body}");
+            let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(record["background"], false, "{record}");
+
+            let (status, body) = post_json(port, "/v1/tasks/bg-parent/abort", "").await;
+            assert_eq!(status, 200, "body={body}");
+
+            let mut parent_terminal = false;
+            let mut foreground_terminal = false;
+            for _ in 0..250 {
+                parent_terminal = tasks
+                    .task("bg-parent")
+                    .unwrap()
+                    .is_some_and(|record| record.status == TaskStatus::Terminal);
+                foreground_terminal = tasks
+                    .task("fg-child")
+                    .unwrap()
+                    .is_some_and(|record| record.status == TaskStatus::Terminal);
+                if parent_terminal && foreground_terminal {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(parent_terminal, "owner 应完成前台 abort 收尾");
+            assert!(foreground_terminal, "前台子任务应被级联中止");
+
+            let background_record = tasks.task("bg-child").unwrap().expect("后台子任务应保留");
+            assert!(!background_record.abort_requested);
+            assert_eq!(background_record.status, TaskStatus::Sleeping);
+            assert_eq!(calls.get(), 0, "未到期 Sleeping 任务不应调用模型");
+
+            let (status, replay) = post_json(port, "/v1/tasks", &background).await;
+            assert_eq!(status, 200, "相同 background 回放应幂等：{replay}");
+            let changed = background.replace(
+                "\"background\":true",
+                "\"background\":false",
+            );
+            let (status, conflict) = post_json(port, "/v1/tasks", &changed).await;
+            assert_eq!(status, 409, "不同 background 不得静默复用：{conflict}");
+            assert_eq!(conflict, r#"{"error":"task_background_conflict"}"#);
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn task_host_requeue_wake_finishes_before_discovery_tick() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

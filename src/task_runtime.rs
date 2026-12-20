@@ -257,6 +257,9 @@ pub struct CreateTaskRequest {
     pub waiting_on: Vec<String>,
     pub wait_mode: WaitMode,
     pub input: Value,
+    /// 仅新建时生效；省略时保留 FastTI 的既有默认：无 owner 根任务为后台，
+    /// owned 子任务为前台。显式值在同 id 回放时参与冲突检查。
+    pub background: Option<bool>,
 }
 
 pub(crate) struct CreateTaskCommand {
@@ -273,8 +276,8 @@ pub enum OwnerRejection {
     AbortRequested,
 }
 
-/// 外部创建任务的事务结果。`Existing` 是同 id 同 kind、且本次未指定不同 owner
-/// 的幂等回放；`KindConflict` / `OwnerConflict` 返回原记录，调用方不得覆盖它。
+/// 外部创建任务的事务结果。`Existing` 是同 id 同 kind、且本次未指定不同 owner /
+/// background 的幂等回放；各 Conflict 返回原记录，调用方不得覆盖它。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateTaskOutcome {
     Created(TaskRecord),
@@ -282,6 +285,7 @@ pub enum CreateTaskOutcome {
     KindConflict(TaskRecord),
     InputConflict(TaskRecord),
     OwnerConflict(TaskRecord),
+    BackgroundConflict(TaskRecord),
     OwnerRejected {
         owner: String,
         reason: OwnerRejection,
@@ -325,6 +329,7 @@ impl TaskCreateHandle {
             waiting_on,
             wait_mode,
             input: Value::Null,
+            background: None,
         })
     }
 
@@ -832,6 +837,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             waiting_on: waiting_on.to_vec(),
             wait_mode,
             input: Value::Null,
+            background: None,
         })
     }
 
@@ -848,6 +854,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         let waiting_on = &request.waiting_on;
         let wait_mode = request.wait_mode;
         let input = &request.input;
+        let background = request.background;
         const MAX_CREATE_ATTEMPTS: usize = 3;
         for attempt in 0..MAX_CREATE_ATTEMPTS {
             let mut tasks = borrow_runtime(&self.tasks)?;
@@ -873,6 +880,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         if let Some(expected_owner) = owner {
                             if existing.owner.as_deref() != Some(expected_owner) {
                                 return CreateTaskOutcome::OwnerConflict(existing.clone());
+                            }
+                        }
+                        if let Some(expected_background) = background {
+                            if existing.background != expected_background {
+                                return CreateTaskOutcome::BackgroundConflict(existing.clone());
                             }
                         }
                         return CreateTaskOutcome::Existing(existing.clone());
@@ -909,7 +921,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                         id.to_string(),
                         kind.to_string(),
                         owner,
-                        owner.is_none(),
+                        background.unwrap_or(owner.is_none()),
                     );
                     table
                         .get_mut(id)

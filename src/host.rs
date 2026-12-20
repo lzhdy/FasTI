@@ -1335,6 +1335,9 @@ struct CreateTaskBody {
     /// 不可变任务输入；agent-drain 接受 `{"text":"..."}`，省略或 null 排空既有队列。
     #[serde(default)]
     input: serde_json::Value,
+    /// 是否退出普通 owner idle / abort 传播；省略沿用根后台、owned 前台的默认。
+    #[serde(default)]
+    background: Option<bool>,
 }
 
 /// `POST /v1/turns` 请求体；HTTP 线格式独立于持久化枚举，避免改账本 JSON 命名。
@@ -5236,6 +5239,7 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                 waiting_on,
                 wait_mode,
                 input: parsed.input,
+                background: parsed.background,
             });
             let outcome = match tokio::time::timeout(Duration::from_secs(15), receipt).await {
                 Ok(Ok(Ok(outcome))) => outcome,
@@ -5300,6 +5304,16 @@ async fn handle_connection(mut sock: TcpStream, handle: HostHandle) -> std::io::
                         409,
                         "Conflict",
                         &error_json("task_owner_conflict"),
+                    )
+                    .await;
+                }
+                CreateTaskOutcome::BackgroundConflict(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        409,
+                        "Conflict",
+                        &error_json("task_background_conflict"),
                     )
                     .await;
                 }
