@@ -42,7 +42,7 @@ pub use ports::{
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,
 };
-pub use scheduler::{sleep_due, Clock, FakeClock, SystemClock};
+pub use scheduler::{sleep_due, Clock, FakeClock, SystemClock, TaskRecord, TaskStatus, TaskTable};
 pub use store::{Audience, InputSource};
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
