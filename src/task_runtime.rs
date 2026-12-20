@@ -794,7 +794,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         waiting_on: &[String],
         wait_mode: WaitMode,
     ) -> Result<CreateTaskOutcome, StoreError> {
-        for attempt in 0..2 {
+        const MAX_CREATE_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_CREATE_ATTEMPTS {
             let mut tasks = borrow_runtime(&self.tasks)?;
             let mut store = borrow_runtime(&self.store)?;
             let wait_read_ids = if waiting_on.is_empty() {
@@ -877,7 +878,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                     self.query.replace(table_mut(&mut *tasks));
                     return Ok(outcome);
                 }
-                Err(error) if attempt == 0 && error.conflict_task_id().is_some() => {
+                Err(error)
+                    if attempt + 1 < MAX_CREATE_ATTEMPTS && error.conflict_task_id().is_some() =>
+                {
                     drop(store);
                     drop(tasks);
                     self.reload_task_for_create(id)?;
@@ -891,7 +894,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 Err(error) => return Err(error),
             }
         }
-        unreachable!("创建任务最多重试两次")
+        unreachable!("创建任务重试循环最多三次")
     }
 
     fn settle_abort_command(
@@ -2132,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_create_retries_after_dependency_cas_conflict() {
+    fn waiting_create_retries_through_two_dependency_cas_conflicts() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2149,26 +2152,26 @@ mod tests {
             .create_pending("external-dependency", "kind")
             .unwrap();
 
-        struct ConflictOnceCreateStore {
+        struct ConflictTwiceCreateStore {
             inner: crate::sqlite_store::SqliteStore,
             external: SharedTaskRuntime<crate::sqlite_store::SqliteStore>,
             injections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         }
 
-        impl DurableStore for ConflictOnceCreateStore {
+        impl DurableStore for ConflictTwiceCreateStore {
             fn commit<R>(
                 &mut self,
                 work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
             ) -> Result<R, StoreError> {
-                if self
+                let commit_index = self
                     .injections
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    == 0
-                {
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if commit_index < 2 {
+                    let revision = commit_index + 1;
                     self.external
                         .transact_checked(|table| {
                             table.get_mut("external-dependency").unwrap().checkpoint =
-                                Some(json!({"external_revision": 1}));
+                                Some(json!({"external_revision": revision}));
                         })
                         .unwrap();
                 }
@@ -2185,7 +2188,7 @@ mod tests {
         }
 
         let injections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let store = ConflictOnceCreateStore {
+        let store = ConflictTwiceCreateStore {
             inner: first_store,
             external,
             injections: injections.clone(),
@@ -2200,15 +2203,15 @@ mod tests {
                 &["external-dependency".to_string()],
                 WaitMode::All,
             )
-            .expect("依赖 CAS 冲突后应窄重载并重试成功");
+            .expect("连续两次依赖 CAS 冲突后，第三次应窄重载并创建成功");
         assert!(matches!(outcome, CreateTaskOutcome::Created(_)));
         assert_eq!(
             injections.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "只有首次创建提交前推进外部依赖"
+            3,
+            "前两次创建提交前各推进一次外部依赖"
         );
         let dependency = first.task("external-dependency").unwrap().unwrap();
-        assert_eq!(dependency.checkpoint, Some(json!({"external_revision": 1})));
+        assert_eq!(dependency.checkpoint, Some(json!({"external_revision": 2})));
         let waiter = first.task("conflicted-waiter").unwrap().unwrap();
         assert_eq!(waiter.status, TaskStatus::Waiting);
         assert_eq!(waiter.waiting_on, vec!["external-dependency"]);
