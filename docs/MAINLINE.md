@@ -1,6 +1,6 @@
 # MAINLINE：唯一主线任务
 
-> 本文件是自动推进会话的**唯一任务来源**。Agent 不得新增、删除、改写或替换 `CURRENT_TASK`，不得从 `BACKLOG.md`、`问题清单.md`、`ARCHIVE.md` 或历史对话自行选题。只有人或外部拆解器可以修改本文件。
+> 本文件是自动推进会话的**唯一任务来源**。Agent 不得新增、删除、改写或替换 `CURRENT_TASK`，不得从 `BACKLOG.md`、`问题清单.md`、`ARCHIVE.md` 或历史对话自行选题。只有人或外部拆解器可以修改本文件；循环外可由 `scripts/promote_task.sh` 按 `BACKLOG.md` 顺序执行晋升，自动 Agent 不得调用该脚本。
 
 ## 当前阶段
 
@@ -13,6 +13,8 @@ TASK_ID: UNASSIGNED
 STATUS: WAITING_EXTERNAL_TASK
 
 描述: 尚未由人或外部拆解器分配唯一任务。此字段不是可执行任务；Agent 必须停止并等待 MAINLINE 更新，不得自行挑选下一刀。
+
+依据: 无
 
 允许修改: 无
 
@@ -39,6 +41,7 @@ BLOCKED_REASON:
 TASK_ID: <阶段-唯一编号>
 STATUS: READY
 描述: <可观察的主线行为；不得写成“第 N 切片第 M 小步”>
+依据: <允许阅读的问题清单/设计文档具体小节；无则填“无”>
 允许修改: <逗号分隔的精确文件或目录>
 验收命令: <可直接执行的命令；必须实际覆盖目标测试，0 个测试执行不算通过>
 完成定义: <全部验收命令变绿 + 必测故障边界 + 对应文档更新>
@@ -53,3 +56,4 @@ BLOCKED_REASON: <空；仅 AUTO_STOP / ACTIVE_LOCK / RUNNING_CARGO / KEY_BAN 四
 3. 任务完成后，Agent 只向 `COMPLETED` 追加 `DONE: <TASK_ID>`，不得填写下一任务。
 4. 若 `COMPLETED` 已存在当前 `TASK_ID` 的 DONE 记录，本轮只报告“等待外部更新 CURRENT_TASK”，不得重复执行或另开任务。
 5. `BLOCKED_REASON` 非空时，只有守则允许的四种真实阻塞才可进入受限待命；不得借此改做加固或边角。
+6. `scripts/promote_task.sh` 只供人或循环外调度器使用；自动 Agent 不得自行晋级、跳项或修改队列。
