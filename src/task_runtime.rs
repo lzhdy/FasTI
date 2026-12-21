@@ -42,6 +42,8 @@ use crate::types::CancelSource;
 pub struct TaskProgress<'a> {
     commit_checkpoint: Box<dyn FnMut(Value) -> Result<bool, StoreError> + 'a>,
     failure: Option<StoreError>,
+    /// 启动时同 kind 唯一 Running task 的普通 abort 提示，由共享 Agent 恢复消费。
+    pub(crate) startup_user_abort_recovery: bool,
 }
 
 impl<'a> TaskProgress<'a> {
@@ -51,6 +53,7 @@ impl<'a> TaskProgress<'a> {
         TaskProgress {
             commit_checkpoint,
             failure: None,
+            startup_user_abort_recovery: false,
         }
     }
 
@@ -1187,6 +1190,10 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let store_cell = self.store.clone();
             let query = self.query.clone();
             let checkpoint_id = id.clone();
+            let startup_user_abort_recovery = {
+                let mut tasks = borrow_runtime(&self.tasks)?;
+                table_mut(&mut *tasks).startup_user_abort_recovery(&task.kind)
+            };
             let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
                 let mut tasks = borrow_runtime(&task_cell)?;
                 let mut store = borrow_runtime(&store_cell)?;
@@ -1203,6 +1210,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 }
                 result
             }));
+            progress.startup_user_abort_recovery = startup_user_abort_recovery;
             let mut abort_error = None;
             let mut discovery_error = None;
             let execution = {

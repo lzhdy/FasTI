@@ -4043,7 +4043,10 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
             tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
             tasks
                 .transact(&mut store, |table| {
+                    // 共享 Agent 中，另一个普通 task 可能按 id 先认领并触发首次恢复。
+                    table.add_pending_kind("000-empty-before-abort", AGENT_DRAIN_KIND, None, false);
                     table.add_pending_kind("abort-recovery", AGENT_DRAIN_KIND, None, false);
+                    assert!(table.mark_running("abort-recovery"));
                     if restart {
                         assert!(table.mark_restart_abort("abort-recovery"));
                     } else {
@@ -4066,8 +4069,12 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
         let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
             .await
             .unwrap();
-        assert_eq!(report.receipts, 1, "{label}");
+        assert_eq!(report.receipts, 2, "{label}");
         assert_eq!(model.calls(), 0, "{label}");
+        assert!(matches!(
+            tasks.get("000-empty-before-abort").unwrap().outcome,
+            Some(TaskOutcome::Completed { .. })
+        ));
         assert!(matches!(
             tasks.get("abort-recovery").unwrap().outcome,
             Some(TaskOutcome::Aborted { .. })

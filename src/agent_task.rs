@@ -258,10 +258,11 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         task: TaskRecord,
         progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
-        let prepared = self
-            .agent
-            .borrow_mut()
-            .begin_task_run(task.abort_requested, task.abort_reason);
+        let prepared = self.agent.borrow_mut().begin_task_run(
+            task.abort_requested,
+            task.abort_reason,
+            progress.startup_user_abort_recovery,
+        );
         let mut prepared_turn_ids = match prepared {
             Ok(ids) => ids,
             Err(outcome) => {

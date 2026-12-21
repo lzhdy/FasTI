@@ -524,11 +524,13 @@ impl Agent {
         &mut self,
         abort_before_claim: bool,
         abort_reason: Option<AbortReason>,
+        startup_user_abort_recovery: bool,
     ) -> Result<Vec<u64>, RunOutcome> {
         let result = (|| {
             // invocation 登记后已由运行时复位 local token，这里不能再次复位，
             // 否则会清掉登记后刚到达的 abort 信号。
-            let user_abort_recovery = abort_before_claim && abort_reason.is_none();
+            let user_abort_recovery =
+                startup_user_abort_recovery || (abort_before_claim && abort_reason.is_none());
             self.begin_run_with_reset(false, user_abort_recovery)?;
             if abort_before_claim {
                 self.cancel.cancel_by(CancelSource::Parent);

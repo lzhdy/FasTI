@@ -314,6 +314,10 @@ pub struct TaskTable {
     /// 本地活跃快照整体覆盖；但远端转为 Waiting 且依赖已加载时，允许在 `import_new` 中
     /// 做一次图状态窄升级。该集合只存在于本次进程，不写入任务记录。
     graph_only_running: HashSet<String>,
+    /// 本次启动重放时，同 kind 恰好只有一个被切断的 Running，且它已持久普通 abort。
+    /// 共享 Agent 的首个恢复入口据此使用 aborted 结算；多个 Running 时不猜测归属。
+    /// 该提示只存在于内存，不写入任务记录，也不表示其他 task 已被 abort。
+    startup_user_abort_kinds: HashSet<String>,
     /// 当前注册表中各 kind 的定义版本；只保存调度 fit 所需元数据，不是可执行任务表。
     task_versions: HashMap<String, u32>,
     restart_limit: u32,
@@ -329,6 +333,7 @@ impl TaskTable {
             tasks: HashMap::new(),
             sleeping: HashSet::new(),
             graph_only_running: HashSet::new(),
+            startup_user_abort_kinds: HashSet::new(),
             task_versions: HashMap::new(),
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
@@ -540,13 +545,35 @@ impl TaskTable {
     /// 当前假设单个可写宿主；`replay` 与恢复 commit 之间没有跨进程锁。
     pub fn open(store: &mut impl DurableStore) -> Result<Self, StoreError> {
         let records = store.replay().tasks;
+        let mut running_counts = HashMap::<String, usize>::new();
+        let mut abort_candidates = HashSet::<String>::new();
+        for record in &records {
+            if record.status != TaskStatus::Running {
+                continue;
+            }
+            *running_counts.entry(record.kind.clone()).or_default() += 1;
+            if record.abort_requested && record.abort_reason.is_none() {
+                abort_candidates.insert(record.kind.clone());
+            }
+        }
+        let startup_user_abort_kinds = abort_candidates
+            .into_iter()
+            .filter(|kind| running_counts.get(kind) == Some(&1))
+            .collect();
         let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
+        table.startup_user_abort_kinds = startup_user_abort_kinds;
         table.transact(store, |draft| {
             draft.recover_running();
             draft.recover_abandoned();
             draft.reconcile();
         })?;
         Ok(table)
+    }
+
+    /// 该 kind 启动时是否存在唯一被切断且带普通 abort 的 Running task。
+    /// 仅供共享 Agent 的执行适配器决定首次崩溃结算口径；不是通用调度优先级。
+    pub fn startup_user_abort_recovery(&self, kind: &str) -> bool {
+        self.startup_user_abort_kinds.contains(kind)
     }
 
     /// 幂等修复已持久化记录所蕴含的图效果：先把 owner 的取消意图派生到后代，再传播

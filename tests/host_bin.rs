@@ -768,6 +768,39 @@ fn wait_for_terminal_json(db: &std::path::Path, id: &str) -> serde_json::Value {
     panic!("等待任务 {id} Terminal 超时，最后记录：{last:?}");
 }
 
+fn seed_opened_user_claim(journal: &std::path::Path, text: &str) -> u64 {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::NewSubmission;
+    use fasthi_loop::Event;
+
+    let mut ledger = fasthi_loop::Ledger::open(journal, "host-crashed-before-abort").unwrap();
+    let id = ledger.next_seq();
+    let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+    draft.input.flow_id = Some(id);
+    ledger
+        .try_append(Event::Inbox(InboxEvent::Submitted { id, draft }))
+        .unwrap();
+    ledger
+        .try_append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }))
+        .unwrap();
+    ledger.try_append(Event::TurnStarted { turn: 1 }).unwrap();
+    ledger
+        .try_append(Event::StepStarted { turn: 1, step: 1 })
+        .unwrap();
+    ledger
+        .try_append(Event::Inbox(InboxEvent::StepOpened))
+        .unwrap();
+    let entry_seq = ledger.try_append(Event::User(text.to_string())).unwrap();
+    ledger
+        .try_append(Event::Inbox(InboxEvent::EntryLinked {
+            id,
+            entry_seq,
+            turn: None,
+        }))
+        .unwrap();
+    id
+}
+
 #[test]
 fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
     let unique = SystemTime::now()
@@ -887,6 +920,121 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
         assert!(record.outcome.is_some(), "{id} 重开后应保留 outcome");
     }
     drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn task_db_subprocess_keeps_abort_recovery_when_another_drain_runs_first() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::SettleOutcome;
+    use fasthi_loop::Event;
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "fasti-task-host-abort-recovery-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = dir.join("journal.jsonl");
+    let db = dir.join("tasks.sqlite3");
+    let submission_id = seed_opened_user_claim(&journal, "真实宿主重启前已开步");
+
+    {
+        let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+        let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+        tasks
+            .transact(|table| {
+                table.add_pending_kind(
+                    "000-empty-before-abort",
+                    fasthi_loop::AGENT_DRAIN_KIND,
+                    None,
+                    false,
+                );
+                table.add_pending_kind(
+                    "zzz-abort-recovery",
+                    fasthi_loop::AGENT_DRAIN_KIND,
+                    None,
+                    false,
+                );
+                assert!(table.mark_running("zzz-abort-recovery"));
+                assert!(table.request_abort("zzz-abort-recovery"));
+            })
+            .unwrap();
+    }
+
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_port = model_listener.local_addr().unwrap().port();
+    model_listener.set_nonblocking(true).unwrap();
+    let stop_model = Arc::new(AtomicBool::new(false));
+    let model_connections = Arc::new(AtomicUsize::new(0));
+    let model_thread = {
+        let stop = stop_model.clone();
+        let connections = model_connections.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if model_listener.accept().is_ok() {
+                    connections.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+
+    let (mut host, _port) = HostProcess::start_with_inner(
+        host_command(),
+        &journal,
+        model_port,
+        &[("FASTI_TASKS_DB", db.to_str().expect("临时路径应为 UTF-8"))],
+        true,
+    );
+
+    let empty = wait_for_terminal_json(&db, "000-empty-before-abort");
+    assert!(
+        empty["outcome"].is_object(),
+        "普通空 drain 应先完成：{empty}"
+    );
+    let aborted = wait_for_terminal_json(&db, "zzz-abort-recovery");
+    assert_eq!(
+        aborted["outcome"]["aborted"]["reason"], "Parent",
+        "{aborted}"
+    );
+
+    let stderr = host.stop_with_stderr();
+    assert!(!stderr.contains("panicked"), "Host 不应 panic：{stderr}");
+    stop_model.store(true, Ordering::Relaxed);
+    model_thread.join().unwrap();
+    assert_eq!(model_connections.load(Ordering::Relaxed), 0);
+
+    let ledger = fasthi_loop::Ledger::open_readonly(&journal).unwrap();
+    let settlements: Vec<_> = ledger
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::Inbox(InboxEvent::Settled { id, outcome, .. }) if *id == submission_id => {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settlements.len(), 1, "{settlements:?}");
+    assert!(
+        matches!(
+            settlements[0],
+            SettleOutcome::Unanswered { reason } if reason == "aborted"
+        ),
+        "{settlements:?}"
+    );
+    assert!(ledger.records().iter().any(|record| matches!(
+        &record.event,
+        Event::TurnEnded {
+            turn: 1,
+            reason: fasthi_loop::TurnEnd::Aborted { .. }
+        }
+    )));
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
