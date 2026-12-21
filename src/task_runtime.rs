@@ -94,7 +94,7 @@ pub enum TaskExecution {
 /// 时返回 false，调用方应先持久化 abort 标记，让之后的认领走 abort 语义。
 #[derive(Clone, Default)]
 pub struct TaskInvocationCancellation {
-    active: Arc<Mutex<HashMap<String, CancelToken>>>,
+    active: Arc<Mutex<HashMap<String, Arc<CancelToken>>>>,
 }
 
 impl TaskInvocationCancellation {
@@ -124,6 +124,7 @@ impl TaskInvocationCancellation {
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let token = Arc::new(token);
         active.insert(task_id.clone(), token.clone());
         // 在共享表可见后、执行器 future 启动前清理上一轮 local 取消。abort_running 必须
         // 先取得同一把锁才能 clone token，因此不会出现“信号已返回 true 又被启动复位清掉”。
@@ -131,6 +132,7 @@ impl TaskInvocationCancellation {
         drop(active);
         Some(ActiveInvocation {
             task_id,
+            token,
             cancellation: self.clone(),
         })
     }
@@ -138,16 +140,25 @@ impl TaskInvocationCancellation {
 
 struct ActiveInvocation {
     task_id: String,
+    token: Arc<CancelToken>,
     cancellation: TaskInvocationCancellation,
 }
 
 impl Drop for ActiveInvocation {
     fn drop(&mut self) {
-        self.cancellation
+        let mut active = self
+            .cancellation
             .active
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.task_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 与 pi #end 的对象身份检查一致：旧 attempt / 旧 invocation 的 guard
+        // 不得删掉同 task 新登记的取消入口。
+        if active
+            .get(&self.task_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+        {
+            active.remove(&self.task_id);
+        }
     }
 }
 
@@ -1587,6 +1598,30 @@ mod tests {
     use crate::scheduler::{FakeClock, TaskStatus, WakeReason, DEFAULT_RESTART_LIMIT};
     use crate::store::{MemoryStore, Snapshot, StoreTx};
     use serde_json::json;
+
+    #[test]
+    fn stale_invocation_drop_does_not_unregister_current_cancellation() {
+        let cancellation = TaskInvocationCancellation::new();
+        let old_token = CancelToken::default();
+        let new_token = CancelToken::default();
+        let old = cancellation
+            .activate("job".to_string(), Some(old_token.clone()))
+            .unwrap();
+        let new = cancellation
+            .activate("job".to_string(), Some(new_token.clone()))
+            .unwrap();
+
+        drop(old);
+        assert!(
+            cancellation.abort_running("job"),
+            "旧 invocation 注销后，新 invocation 仍必须可接收 abort"
+        );
+        assert!(new_token.is_cancelled());
+        assert!(!old_token.is_cancelled());
+
+        drop(new);
+        assert!(!cancellation.abort_running("job"));
+    }
 
     #[derive(Default)]
     struct FakeExecutor {
