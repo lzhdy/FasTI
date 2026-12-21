@@ -10,11 +10,13 @@
 //! 二者实现同一端口。循环内核尚未切换到本存储（Agent 换接是 004 的下一刀）。
 
 use std::collections::VecDeque;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::inbox::UserInput;
-use crate::ledger::Event;
+use crate::inbox_flow::{FlowStatus, InboxFlow};
+use crate::ledger::{Event, Record};
 use crate::scheduler::TaskRecord;
 
 use super::store::{
@@ -43,9 +45,29 @@ fn queue_kind(mode: QueueMode) -> &'static str {
     }
 }
 
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut names = Vec::new();
+    for name in rows {
+        names.push(name?);
+    }
+    Ok(names)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// SQLite 事务存储。
 pub struct SqliteStore {
     conn: Connection,
+    agent_flow: Option<InboxFlow>,
+    agent_run_id: Option<String>,
 }
 
 impl SqliteStore {
@@ -73,7 +95,9 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS entries (
                 seq        INTEGER PRIMARY KEY,
                 event_json TEXT NOT NULL,
-                actor_json TEXT
+                actor_json TEXT,
+                ts_ms      INTEGER,
+                run_id     TEXT
             );
             CREATE TABLE IF NOT EXISTS submissions (
                 id            INTEGER PRIMARY KEY,
@@ -83,7 +107,10 @@ impl SqliteStore {
                 source_json   TEXT NOT NULL,
                 audience_json TEXT NOT NULL,
                 status_json   TEXT NOT NULL,
-                entry_seq     INTEGER
+                entry_seq     INTEGER,
+                opened        INTEGER NOT NULL DEFAULT 0,
+                turn          INTEGER,
+                created_ts_ms INTEGER
             );
             CREATE TABLE IF NOT EXISTS queue (
                 kind          TEXT NOT NULL,
@@ -105,7 +132,38 @@ impl SqliteStore {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('run_state', ?1)",
             params![run_json],
         )?;
-        Ok(Self { conn })
+        Self::migrate_agent_schema(&conn)?;
+        Ok(Self {
+            conn,
+            agent_flow: None,
+            agent_run_id: None,
+        })
+    }
+
+    fn migrate_agent_schema(conn: &Connection) -> Result<(), StoreError> {
+        let entry_columns = table_columns(conn, "entries")?;
+        if !entry_columns.iter().any(|name| name == "ts_ms") {
+            conn.execute_batch("ALTER TABLE entries ADD COLUMN ts_ms INTEGER;")?;
+        }
+        if !entry_columns.iter().any(|name| name == "run_id") {
+            conn.execute_batch("ALTER TABLE entries ADD COLUMN run_id TEXT;")?;
+        }
+        let submission_columns = table_columns(conn, "submissions")?;
+        if !submission_columns.iter().any(|name| name == "opened") {
+            conn.execute_batch(
+                "ALTER TABLE submissions ADD COLUMN opened INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !submission_columns.iter().any(|name| name == "turn") {
+            conn.execute_batch("ALTER TABLE submissions ADD COLUMN turn INTEGER;")?;
+        }
+        if !submission_columns
+            .iter()
+            .any(|name| name == "created_ts_ms")
+        {
+            conn.execute_batch("ALTER TABLE submissions ADD COLUMN created_ts_ms INTEGER;")?;
+        }
+        Ok(())
     }
 
     fn load_meta_i64(&self, key: &str) -> Result<i64, StoreError> {
@@ -136,6 +194,200 @@ impl SqliteStore {
             params![json],
         )?;
         Ok(())
+    }
+
+    /// 把同一个 SQLite 连接切到 Agent 事件日志模式，并重放已有 entries 为内存缓存。
+    pub fn enable_agent_journal(
+        mut self,
+        run_id: impl Into<String>,
+    ) -> Result<(Self, Vec<Record>), StoreError> {
+        let records = self.replay_agent_records()?;
+        let mut flow = InboxFlow::new();
+        for record in &records {
+            if let Event::Inbox(event) = &record.event {
+                flow.apply_at(event, Some(record.ts_ms))
+                    .map_err(|error| StoreError::Backend(error.to_string()))?;
+            }
+        }
+        let run_id = run_id.into();
+        self.agent_flow = Some(flow);
+        self.agent_run_id = Some(run_id);
+        Ok((self, records))
+    }
+
+    fn replay_agent_records(&self) -> Result<Vec<Record>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, ts_ms, event_json FROM entries
+             WHERE ts_ms IS NOT NULL AND run_id IS NOT NULL
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let seq: i64 = row.get(0)?;
+            let ts_ms: i64 = row.get(1)?;
+            let event_json: String = row.get(2)?;
+            let event = from_json::<Event>(&event_json)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            Ok(Record {
+                seq: seq as u64,
+                ts_ms: ts_ms as u64,
+                event,
+            })
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// 以一个 SQLite 事务追加 Agent 事件，并同步重建 entries / submissions / queue / meta。
+    pub fn append_agent_events(&mut self, events: Vec<Event>) -> Result<Vec<Record>, StoreError> {
+        let run_id = self
+            .agent_run_id
+            .clone()
+            .ok_or_else(|| StoreError::Backend("SQLite Agent 日志尚未启用".into()))?;
+        let old_flow = self
+            .agent_flow
+            .clone()
+            .ok_or_else(|| StoreError::Backend("SQLite Agent 投影尚未初始化".into()))?;
+        let mut next_flow = old_flow.clone();
+        let mut records = Vec::with_capacity(events.len());
+        let result: Result<(), StoreError> = (|| {
+            let tx = self.conn.transaction()?;
+            let mut next_seq: i64 = tx.query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_seq'",
+                [],
+                |row| row.get(0),
+            )?;
+            for event in events {
+                let seq_i64 = next_seq;
+                next_seq = next_seq
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend("Agent 事件序号耗尽".into()))?;
+                let seq = seq_i64 as u64;
+                let ts_ms = now_ms();
+                let event_json = to_json(&event)?;
+                tx.execute(
+                    "INSERT INTO entries(seq, event_json, actor_json, ts_ms, run_id)
+                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                    params![seq_i64, event_json, ts_ms as i64, run_id],
+                )?;
+                if let Event::Inbox(inbox_event) = &event {
+                    next_flow
+                        .apply_at(inbox_event, Some(ts_ms))
+                        .map_err(|error| StoreError::Backend(error.to_string()))?;
+                }
+                records.push(Record { seq, ts_ms, event });
+            }
+            tx.execute(
+                "UPDATE meta SET value=?1 WHERE key='next_seq'",
+                params![next_seq.to_string()],
+            )?;
+            Self::rebuild_agent_relations(&tx, &next_flow)?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('agent_run_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![run_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.agent_flow = Some(next_flow);
+                Ok(records)
+            }
+            Err(error) => {
+                self.agent_flow = Some(old_flow);
+                Err(error)
+            }
+        }
+    }
+
+    fn rebuild_agent_relations(conn: &Connection, flow: &InboxFlow) -> Result<(), StoreError> {
+        conn.execute_batch(
+            "DELETE FROM queue;
+             DELETE FROM submissions;",
+        )?;
+        for (position, id) in flow.step.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO queue(kind, pos, submission_id) VALUES ('step', ?1, ?2)",
+                params![position as i64, *id as i64],
+            )?;
+        }
+        for (position, id) in flow.turn.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO queue(kind, pos, submission_id) VALUES ('turn', ?1, ?2)",
+                params![position as i64, *id as i64],
+            )?;
+        }
+        for submission in flow.submissions.values() {
+            let (status, opened) = match &submission.status {
+                FlowStatus::Queued => (SubmissionStatus::Queued, false),
+                FlowStatus::Claimed { opened } => (SubmissionStatus::Placed, *opened),
+                FlowStatus::Settled(SettleOutcome::Unanswered { reason })
+                    if reason == "aborted" =>
+                {
+                    (
+                        SubmissionStatus::Settled(SettleOutcome::Unanswered {
+                            reason: reason.clone(),
+                        }),
+                        false,
+                    )
+                }
+                FlowStatus::Settled(outcome) => (SubmissionStatus::Settled(outcome.clone()), true),
+            };
+            conn.execute(
+                "INSERT INTO submissions(
+                    id, request_id, input_json, mode_json, source_json, audience_json,
+                    status_json, entry_seq, opened, turn, created_ts_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    submission.id as i64,
+                    submission.request_id,
+                    to_json(&submission.draft.input)?,
+                    to_json(&submission.draft.mode)?,
+                    to_json(&submission.draft.source)?,
+                    to_json(&submission.draft.audience)?,
+                    to_json(&status)?,
+                    submission.entry_seq.map(|seq| seq as i64),
+                    opened as i64,
+                    submission.turn.map(|turn| turn as i64),
+                    submission.created_ts_ms.map(|ts| ts as i64),
+                ],
+            )?;
+        }
+        let pending = flow.pending_ids();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('agent_pending', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![to_json(&pending)?],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn inject_agent_submission_failure(&mut self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_agent_submission
+             BEFORE INSERT ON submissions
+             BEGIN SELECT RAISE(ABORT, 'injected agent submission failure'); END;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn clear_agent_failure_injection(&mut self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("DROP TRIGGER IF EXISTS temp.fail_agent_submission")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn agent_table_count(&self, table: &str) -> Result<u64, StoreError> {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let count: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
+        Ok(count as u64)
     }
 }
 

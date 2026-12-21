@@ -22,6 +22,8 @@ use crate::ports::{
 };
 use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
 use crate::scheduler::AbortReason;
+use crate::sqlite_store::SqliteStore;
+use crate::store::StoreError;
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::types::{
     CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, Stop, ToolCall, ToolOutput,
@@ -77,8 +79,13 @@ struct ProgressMsg {
     text: String,
 }
 
+fn store_io_error(error: StoreError) -> std::io::Error {
+    std::io::Error::other(error.to_string())
+}
+
 pub struct Agent {
     pub ledger: Ledger,
+    durable_store: Option<SqliteStore>,
     /// 仅 step 插队消息的内存队列；turn 队列权威在 `flow` 投影。
     inbox: Inbox,
     /// 收件箱事件 fold 的增量当前态：启动从账本重建，运行期在事件落账后同步。
@@ -307,6 +314,7 @@ impl Agent {
         let cancel = host_cancel.child();
         Self {
             ledger: Ledger::default(),
+            durable_store: None,
             inbox: Inbox::default(),
             flow: InboxFlow::default(),
             model,
@@ -483,6 +491,21 @@ impl Agent {
         run_id: impl Into<String>,
     ) -> std::io::Result<Self> {
         self.ledger = Ledger::open(path, run_id)?;
+        Ok(self)
+    }
+
+    /// 使用 SQLite 作为 Agent 的权威事件与收件箱事务后端；内存 Ledger 只做缓存。
+    pub fn sqlite_journal(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+        run_id: impl Into<String>,
+    ) -> std::io::Result<Self> {
+        let store = SqliteStore::open(path).map_err(store_io_error)?;
+        let (store, records) = store.enable_agent_journal(run_id).map_err(store_io_error)?;
+        self.ledger = Ledger::sqlite_cache(records);
+        self.durable_store = Some(store);
+        self.flow = InboxFlow::default();
+        self.inbox_restored = false;
         Ok(self)
     }
 
@@ -775,10 +798,34 @@ impl Agent {
             .expect("单事件批次必返回其序号"))
     }
 
-    /// 同一持久批次记录多条事实：账本一次 fsync，成功后按序更新收件箱投影并广播。
+    /// 同一持久批次记录多条事实：JSONL 一次 fsync，SQLite 模式则由一个事务提交。
     fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+        let first = self.ledger.records().len();
+        if let Some(store) = self.durable_store.as_mut() {
+            let records = store.append_agent_events(events).map_err(store_io_error)?;
+            let seqs = records.iter().map(|record| record.seq).collect();
+            self.ledger.adopt_sqlite_batch(records);
+            for offset in 0..self.ledger.records().len() - first {
+                let record = &self.ledger.records()[first + offset];
+                let ts_ms = record.ts_ms;
+                let event = record.event.clone();
+                if let Event::Inbox(inbox_event) = &event {
+                    let changed_ids = self.flow.affected_ids(inbox_event);
+                    self.flow
+                        .apply_at(inbox_event, Some(ts_ms))
+                        .expect("SQLite 已校验的收件箱事件在内存投影中必须一致");
+                    self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
+                }
+                self.loop_sink.on_loop_event(&LoopEvent::Recorded {
+                    seq: record.seq,
+                    ts_ms,
+                    event,
+                });
+            }
+            return Ok(seqs);
+        }
+
         let seqs = self.ledger.try_append_batch(events)?;
-        let first = self.ledger.records().len() - seqs.len();
         for (offset, seq) in seqs.iter().copied().enumerate() {
             let record = &self.ledger.records()[first + offset];
             let ts_ms = record.ts_ms;
@@ -2035,7 +2082,8 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelError, ModelStream};
+    use crate::{DoneReason, ModelError, ModelEvent, ModelStream, NoSleep};
+    use futures_util::stream::StreamExt;
 
     struct UnusedModel;
 
@@ -2047,6 +2095,137 @@ mod tests {
         ) -> Result<ModelStream<'a>, ModelError> {
             unreachable!("账本在提交用户输入前失败，不应调用模型")
         }
+    }
+
+    struct OneReply;
+
+    impl Model for OneReply {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a ModelRequest,
+            _cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            Ok(futures_util::stream::iter(vec![
+                ModelEvent::TextStart { index: 0 },
+                ModelEvent::TextDelta {
+                    index: 0,
+                    delta: "已完成".into(),
+                },
+                ModelEvent::TextEnd {
+                    index: 0,
+                    content: "已完成".into(),
+                },
+                ModelEvent::Done {
+                    reason: DoneReason::Stop,
+                    usage: None,
+                    replay: vec![],
+                },
+            ])
+            .boxed_local())
+        }
+    }
+
+    fn temp_sqlite_db(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("fasthi_{tag}_{}_{nanos}.db", std::process::id()))
+    }
+
+    #[test]
+    fn mainline_a1_a3_sqlite_transaction_rolls_back_all_agent_objects() {
+        let path = temp_sqlite_db("rollback");
+        let mut agent = Agent::new(Box::new(UnusedModel))
+            .sqlite_journal(&path, "rollback-run")
+            .unwrap();
+        let store = agent.durable_store.as_mut().unwrap();
+        store.inject_agent_submission_failure().unwrap();
+
+        let error = agent
+            .enqueue(Turn::new("不会提交").request_id("rollback-1"))
+            .expect_err("触发器失败必须让整笔 Agent 事务失败");
+        assert!(error
+            .to_string()
+            .contains("injected agent submission failure"));
+        assert!(agent.ledger.records().is_empty());
+        assert!(agent.flow.submissions.is_empty());
+        assert!(agent.flow.turn.is_empty());
+
+        let store = agent.durable_store.as_mut().unwrap();
+        assert_eq!(store.agent_table_count("entries").unwrap(), 0);
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 0);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+        store.clear_agent_failure_injection().unwrap();
+
+        let id = agent
+            .enqueue(Turn::new("重试提交").request_id("rollback-2"))
+            .unwrap();
+        assert_eq!(id, 0);
+        let store = agent.durable_store.as_ref().unwrap();
+        assert_eq!(store.agent_table_count("entries").unwrap(), 1);
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 1);
+        assert!(store.agent_table_count("meta").unwrap() >= 4);
+    }
+
+    #[tokio::test]
+    async fn mainline_a1_a3_sqlite_agent_reopens_completed_inbox() {
+        let path = temp_sqlite_db("reopen");
+        let record_count;
+        let request_id;
+        {
+            let mut agent = Agent::new(Box::new(OneReply))
+                .sleeper(Box::new(NoSleep))
+                .sqlite_journal(&path, "run-1")
+                .unwrap();
+            assert_eq!(agent.run("持久化一轮").await, RunOutcome::Completed);
+            record_count = agent.ledger.records().len();
+            assert!(record_count >= 8);
+            assert!(agent.flow.turn.is_empty());
+            assert_eq!(agent.flow.submissions.len(), 1);
+            request_id = agent
+                .flow
+                .submissions
+                .values()
+                .next()
+                .unwrap()
+                .request_id
+                .clone();
+        }
+
+        let mut reopened = Agent::new(Box::new(UnusedModel))
+            .sleeper(Box::new(NoSleep))
+            .sqlite_journal(&path, "run-2")
+            .unwrap();
+        assert_eq!(reopened.ledger.records().len(), record_count);
+        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+        assert!(reopened.flow.turn.is_empty());
+        let submission = reopened
+            .flow
+            .submissions
+            .values()
+            .next()
+            .expect("重开后保留提交")
+            .clone();
+        assert_eq!(
+            submission.status,
+            crate::inbox_flow::FlowStatus::Settled(SettleOutcome::Answered)
+        );
+        let repeated = reopened
+            .enqueue(Turn::new("同键重试").request_id(request_id))
+            .unwrap();
+        assert_eq!(repeated, submission.id);
+        assert_eq!(reopened.ledger.records().len(), record_count);
+
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.agent_table_count("entries").unwrap(),
+            record_count as u64
+        );
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+        assert!(store.agent_table_count("meta").unwrap() >= 4);
     }
 
     #[tokio::test]

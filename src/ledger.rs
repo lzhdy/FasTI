@@ -295,6 +295,31 @@ impl Ledger {
         Ok(())
     }
 
+    /// 用 SQLite 已提交事件构造纯内存缓存；SQLite 才是权威事实源。
+    pub(crate) fn sqlite_cache(records: Vec<Record>) -> Self {
+        let next_seq = records.last().map(|record| record.seq + 1).unwrap_or(0);
+        let mut ledger = Self {
+            records,
+            next_seq,
+            ..Self::default()
+        };
+        ledger.rebuild_turn_index();
+        ledger
+    }
+
+    /// 接收一个已由 SQLite 事务提交的事件批次。
+    pub(crate) fn adopt_sqlite_batch(&mut self, records: Vec<Record>) {
+        let first = self.records.len();
+        self.next_seq = records
+            .last()
+            .map(|record| record.seq + 1)
+            .unwrap_or(self.next_seq);
+        self.records.extend(records);
+        for index in first..self.records.len() {
+            self.note_turn_event(index);
+        }
+    }
+
     /// 打开（或创建）一个 JSONL 账本并取得同路径 `.lock` 的 OS 排他锁，
     /// 然后把已有行全部读回，再以追加方式打开。锁随返回的 `Ledger` 释放。
     ///

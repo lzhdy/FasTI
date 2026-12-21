@@ -499,6 +499,10 @@ impl InboxFlow {
     pub fn id_for_request(&self, request_id: &str) -> Option<u64> {
         self.request_ids.get(request_id).copied()
     }
+
+    pub(crate) fn pending_ids(&self) -> Vec<u64> {
+        self.pending.clone()
+    }
 }
 
 /// 未结算提交在崩溃恢复时的安全分类，见 [`InboxFlow::unsettled`]。
