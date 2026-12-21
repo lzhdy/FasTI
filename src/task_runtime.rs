@@ -381,15 +381,21 @@ impl TaskCreateHandle {
 /// 单任务持久读句柄。与跨线程快照不同，它在 Host 的单写者线程上借用存储；
 /// 只能执行短只读查询，不能在模型 / 工具 await 期间持有。
 type TaskReadFn = dyn Fn(&str) -> Result<Option<TaskRecord>, StoreError>;
+type TaskListReadFn = dyn Fn() -> Result<Vec<TaskRecord>, StoreError>;
 
 #[derive(Clone)]
 pub struct TaskReadHandle {
     read: Rc<TaskReadFn>,
+    list: Rc<TaskListReadFn>,
 }
 
 impl TaskReadHandle {
     pub fn get(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
         (self.read)(id)
+    }
+
+    pub fn list(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        (self.list)()
     }
 }
 
@@ -632,24 +638,57 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         let Some(local) = table.get(id).cloned() else {
             return Ok(external);
         };
+        Ok(Some(Self::project_known_task_read(table, local, external)))
+    }
+
+    /// 列表查询使用同一份已提交任务集做窄投影；只返回本地已知 id，不借列表发现
+    /// 未知活跃任务。调用方必须先应用投影，再按 status / kind / after_id 过滤和分页。
+    pub fn read_tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        let external = self
+            .store
+            .try_borrow()
+            .map_err(|_| {
+                StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
+            })?
+            .task_records()?;
+        let external: HashMap<String, TaskRecord> = external
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        let mut tasks = borrow_runtime(&self.tasks)?;
+        let table = table_mut(&mut *tasks);
+        Ok(table
+            .records()
+            .map(|local| {
+                let external = external.get(local.id.as_str()).cloned();
+                Self::project_known_task_read(table, local.clone(), external)
+            })
+            .collect())
+    }
+
+    fn project_known_task_read(
+        table: &TaskTable,
+        local: TaskRecord,
+        external: Option<TaskRecord>,
+    ) -> TaskRecord {
         let Some(external) = external else {
-            return Ok(Some(local));
+            return local;
         };
         if local.status != TaskStatus::Terminal && external.status == TaskStatus::Terminal {
-            return Ok(Some(external));
+            return external;
         }
         if external.status == TaskStatus::Completing
             && external.outcome.is_some()
-            && table.can_apply_completing(id)
+            && table.can_apply_completing(&local.id)
         {
-            return Ok(Some(external));
+            return external;
         }
         if is_external_abort_request(&local, &external) {
             let mut view = local;
             view.abort_requested = true;
-            return Ok(Some(view));
+            return view;
         }
-        Ok(Some(local))
+        local
     }
 
     pub fn read_handle(&self) -> TaskReadHandle
@@ -657,9 +696,11 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         S: 'static,
         T: 'static,
     {
-        let runtime = self.clone();
+        let read = self.clone();
+        let list = self.clone();
         TaskReadHandle {
-            read: Rc::new(move |id| runtime.read_task(id)),
+            read: Rc::new(move |id| read.read_task(id)),
+            list: Rc::new(move || list.read_tasks()),
         }
     }
 

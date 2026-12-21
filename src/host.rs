@@ -5446,12 +5446,34 @@ async fn handle_connection(
             .await;
         };
         let limit = query.limit;
-        let mut tasks = task_query.list(
-            query.after_id.as_deref(),
-            query.kind.as_deref(),
-            query.status,
-            limit + 1,
-        );
+        let mut tasks = if let Some(read) = task_read.as_ref() {
+            match read.list() {
+                Ok(tasks) => tasks,
+                Err(_) => {
+                    return respond_json(
+                        head_request,
+                        &mut sock,
+                        503,
+                        "Service Unavailable",
+                        &error_json("task_read_failed"),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            task_query.list(None, None, None, usize::MAX)
+        };
+        // 外部 Terminal / Completing 可能改变过滤字段，必须先读投影再过滤，
+        // 否则 status、after_id、has_more 与分页游标会基于旧快照。
+        tasks.retain(|task| {
+            query
+                .after_id
+                .as_deref()
+                .is_none_or(|after| task.id.as_str() > after)
+                && query.kind.as_deref().is_none_or(|kind| task.kind == kind)
+                && query.status.is_none_or(|status| task.status == status)
+        });
+        tasks.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         let has_more = tasks.len() > limit;
         tasks.truncate(limit);
         let next_after_id = tasks.last().map(|task| task.id.clone()).or(query.after_id);

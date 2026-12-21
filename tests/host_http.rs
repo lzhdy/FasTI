@@ -865,6 +865,105 @@ async fn sqlite_task_host_get_reads_external_commit_before_discovery() {
 }
 
 #[tokio::test]
+async fn sqlite_task_host_list_projects_external_commit_before_discovery() {
+    LocalSet::new()
+        .run_until(async {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let db = std::env::temp_dir().join(format!(
+                "fasti-task-list-fresh-{}-{unique}.sqlite3",
+                std::process::id()
+            ));
+            let tasks = fasthi_loop::SharedTaskRuntime::open(
+                fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap(),
+            )
+            .unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }));
+            let host = Host::with_task_runtime(agent, tasks.clone()).unwrap();
+            let handle = host.handle();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::task::spawn_local(host.serve(listener));
+
+            let until = fasthi_loop::scheduler::SystemClock.now_ms() + 60_000;
+            for id in ["list-a-abort", "list-b-terminal"] {
+                let body =
+                    format!(r#"{{"id":"{id}","kind":"fasthi.agent-drain","until_ms":{until}}}"#);
+                let (status, response) = post_json(port, "/v1/tasks", &body).await;
+                assert_eq!(status, 202, "body={response}");
+            }
+
+            let mut external = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
+            let mut table = TaskTable::open(&mut external).unwrap();
+            table
+                .transact(&mut external, |table| {
+                    assert!(table.request_abort("list-a-abort"));
+                    assert!(table.complete(
+                        "list-b-terminal",
+                        TaskOutcome::Completed {
+                            result: serde_json::Value::Null,
+                        },
+                    ));
+                })
+                .unwrap();
+            drop(table);
+            drop(external);
+
+            let (status, response) =
+                get_json(port, "/v1/tasks?status=terminal&after_id=list-a-abort").await;
+            assert_eq!(status, 200, "body={response}");
+            let body: Value = serde_json::from_str(&response).unwrap();
+            let ids: Vec<_> = body["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|task| task["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["list-b-terminal"],
+                "列表必须先应用持久 Terminal 投影再过滤 status：{response}"
+            );
+
+            let (status, response) = get_json(port, "/v1/tasks?status=sleeping").await;
+            assert_eq!(status, 200, "body={response}");
+            let body: Value = serde_json::from_str(&response).unwrap();
+            let listed = body["tasks"].as_array().unwrap();
+            assert_eq!(listed.len(), 1, "{response}");
+            assert_eq!(listed[0]["id"], "list-a-abort", "{response}");
+            assert_eq!(listed[0]["abort_requested"], true, "{response}");
+            assert_eq!(body["has_more"], false, "{response}");
+
+            assert!(
+                !tasks.task("list-a-abort").unwrap().unwrap().abort_requested,
+                "列表读投影不得修改本地调度表"
+            );
+            assert_eq!(
+                tasks.task("list-b-terminal").unwrap().unwrap().status,
+                TaskStatus::Sleeping
+            );
+            assert_eq!(calls.get(), 0);
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("Host 应及时停止")
+                .unwrap()
+                .unwrap();
+            for suffix in ["", "-wal", "-shm"] {
+                let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn sqlite_task_host_image_input_reaches_submission() {
     LocalSet::new()
         .run_until(async {
