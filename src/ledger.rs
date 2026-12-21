@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::inbox_flow::{FlowError, InboxEvent, InboxFlow};
 use crate::types::{
-    ErrorCode, ImagePart, Msg, ReasoningBlock, RunStateEvent, Stop, ToolCall, TurnEnd, Usage,
+    ErrorCode, ImagePart, Msg, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop, ToolCall,
+    TurnEnd, Usage,
 };
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
@@ -136,6 +137,8 @@ pub enum Event {
     StepStarted { turn: u64, step: u64 },
     /// 一步结束（只表边界）；本轮成败 / 中止原因统一看 `TurnEnded`，不重复记录。
     StepEnded { turn: u64, step: u64 },
+    /// step 派生投影已经到达的持久安全点；SQLite 模式下与关系投影、meta 同一事务提交。
+    StepCheckpoint(StepCheckpoint),
     /// 压缩检查点：`up_to_seq`（含）之前的事件由 `summary` 替代投影。
     Compaction { up_to_seq: u64, summary: String },
     /// 运行时上下文（时间、目录、环境等），每个 turn 首次入账一次。
@@ -627,6 +630,17 @@ impl Ledger {
         &self.records
     }
 
+    /// 最近一次已提交的 step 安全点。重开后只依据完整重放出的记录返回，撕裂尾行不计入。
+    pub fn last_step_checkpoint(&self) -> Option<StepCheckpoint> {
+        self.records
+            .iter()
+            .rev()
+            .find_map(|record| match record.event {
+                Event::StepCheckpoint(checkpoint) => Some(checkpoint),
+                _ => None,
+            })
+    }
+
     fn rebuild_turn_index(&mut self) {
         self.user_turn_start.clear();
         self.active_turn_start = None;
@@ -767,6 +781,14 @@ impl Ledger {
                     started_calls.clear();
                     answered_calls.clear();
                     tool_scope_closed = false;
+                }
+                Event::StepCheckpoint(checkpoint) => {
+                    if active_step != Some((checkpoint.turn, checkpoint.step)) {
+                        return Err(FlowError::TurnBoundary(format!(
+                            "检查点 ({}, {}) 不在活动步骤内（active_step={active_step:?}）",
+                            checkpoint.turn, checkpoint.step
+                        )));
+                    }
                 }
                 Event::StepEnded { turn, step } => match active_step {
                     None => {
@@ -1308,6 +1330,7 @@ impl Ledger {
             | Event::TurnEnded { .. }
             | Event::StepStarted { .. }
             | Event::StepEnded { .. }
+            | Event::StepCheckpoint(_)
             | Event::Compaction { .. }
             | Event::ModelUsage { .. }
             | Event::Inbox(_)

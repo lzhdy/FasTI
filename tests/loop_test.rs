@@ -197,7 +197,7 @@ fn events(agent: &Agent) -> Vec<Event> {
         .map(|r| r.event.clone())
         // 收件箱控制事件不投影为对话消息；既有断言只看对话 / 工具时序，
         // 提交生命周期由专门的 inbox_flow 接线测试核对。
-        .filter(|e| !matches!(e, Event::Inbox(_)))
+        .filter(|e| !matches!(e, Event::Inbox(_) | Event::StepCheckpoint(_)))
         .collect()
 }
 

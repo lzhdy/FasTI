@@ -18,9 +18,10 @@ use crate::inbox::UserInput;
 use crate::inbox_flow::{FlowStatus, InboxFlow};
 use crate::ledger::{Event, Record};
 use crate::scheduler::TaskRecord;
+use crate::types::StepCheckpointPhase;
 
 use super::store::{
-    Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, QueueMode, RunState,
+    Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, Phase, QueueMode, RunState,
     SettleOutcome, Snapshot, StoreError, StoreTx, Submission, SubmissionStatus,
 };
 
@@ -252,6 +253,7 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::Backend("SQLite Agent 投影尚未初始化".into()))?;
         let mut next_flow = old_flow.clone();
         let mut records = Vec::with_capacity(events.len());
+        let mut checkpoint = None;
         let result: Result<(), StoreError> = (|| {
             let tx = self.conn.transaction()?;
             let mut next_seq: i64 = tx.query_row(
@@ -277,6 +279,9 @@ impl SqliteStore {
                         .apply_at(inbox_event, Some(ts_ms))
                         .map_err(|error| StoreError::Backend(error.to_string()))?;
                 }
+                if let Event::StepCheckpoint(step_checkpoint) = &event {
+                    checkpoint = Some(*step_checkpoint);
+                }
                 records.push(Record { seq, ts_ms, event });
             }
             tx.execute(
@@ -284,6 +289,17 @@ impl SqliteStore {
                 params![next_seq.to_string()],
             )?;
             Self::rebuild_agent_relations(&tx, &next_flow)?;
+            if let Some(checkpoint) = checkpoint {
+                let mut run = load_run_from_conn(&tx)?;
+                run.turn = checkpoint.turn;
+                run.step = checkpoint.step;
+                run.phase = match checkpoint.phase {
+                    StepCheckpointPhase::Claimed => Phase::Claimed,
+                    StepCheckpointPhase::Closed => Phase::Idle,
+                };
+                run.end_reason = None;
+                Self::save_run(&tx, &run)?;
+            }
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES ('agent_run_id', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -377,9 +393,21 @@ impl SqliteStore {
     }
 
     #[cfg(test)]
+    pub fn inject_agent_meta_failure(&mut self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_agent_meta
+             BEFORE UPDATE ON meta
+             BEGIN SELECT RAISE(ABORT, 'injected agent meta failure'); END;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn clear_agent_failure_injection(&mut self) -> Result<(), StoreError> {
-        self.conn
-            .execute_batch("DROP TRIGGER IF EXISTS temp.fail_agent_submission")?;
+        self.conn.execute_batch(
+            "DROP TRIGGER IF EXISTS temp.fail_agent_submission;
+             DROP TRIGGER IF EXISTS temp.fail_agent_meta;",
+        )?;
         Ok(())
     }
 
@@ -388,6 +416,11 @@ impl SqliteStore {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         let count: i64 = self.conn.query_row(&sql, [], |row| row.get(0))?;
         Ok(count as u64)
+    }
+
+    #[cfg(test)]
+    pub fn agent_run_state(&self) -> Result<RunState, StoreError> {
+        self.load_run()
     }
 }
 

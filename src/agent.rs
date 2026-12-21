@@ -27,7 +27,7 @@ use crate::store::StoreError;
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::types::{
     CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
-    Stop, ToolCall, ToolOutput, TurnEnd,
+    StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -875,6 +875,10 @@ impl Agent {
         Ok(())
     }
 
+    fn step_checkpoint(turn: u64, step: u64, phase: StepCheckpointPhase) -> Event {
+        Event::StepCheckpoint(StepCheckpoint { turn, step, phase })
+    }
+
     /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
     fn record(&mut self, event: Event) -> std::io::Result<u64> {
         Ok(self
@@ -1288,10 +1292,9 @@ impl Agent {
     /// 已开步意味着 User 可能已入账、工具可能已执行，不能退回重放（对齐 DSH 开步后
     /// 不 returnClaim、pi placed 提交随 run 结束结算）；未开步（`opened:false`）与已终态
     /// 者跳过——前者由 [`Self::close_claims_before_step`] 的 `ReturnClaimed` 退回队列。
-    fn settle_opened_claims(&mut self, ids: &[u64], outcome: &RunOutcome) -> std::io::Result<()> {
+    fn opened_claim_settlement_events(&self, ids: &[u64], outcome: &RunOutcome) -> Vec<Event> {
         let settle = Self::settle_outcome(outcome);
-        let events: Vec<Event> = ids
-            .iter()
+        ids.iter()
             .filter_map(|id| {
                 let sub = self.flow.submissions.get(id)?;
                 matches!(
@@ -1306,7 +1309,11 @@ impl Agent {
                     })
                 })
             })
-            .collect();
+            .collect()
+    }
+
+    fn settle_opened_claims(&mut self, ids: &[u64], outcome: &RunOutcome) -> std::io::Result<()> {
+        let events = self.opened_claim_settlement_events(ids, outcome);
         if !events.is_empty() {
             self.record_batch(events)?;
         }
@@ -1390,10 +1397,16 @@ impl Agent {
             // 通过准入、确认这一步要真正执行，才开步并把认领消息入账。第一步打开 drain
             // 认领批次，后续有运行中 steer 新批次时同样在此打开；无未开批次则不写空事件。
             step += 1;
-            self.record(Event::StepStarted { turn, step })?;
+            let mut opened = vec![Event::StepStarted { turn, step }];
             if self.flow.has_unopened_claim() {
-                self.record(Event::Inbox(InboxEvent::StepOpened))?;
+                opened.push(Event::Inbox(InboxEvent::StepOpened));
             }
+            opened.push(Self::step_checkpoint(
+                turn,
+                step,
+                StepCheckpointPhase::Claimed,
+            ));
+            self.record_batch(opened)?;
             // 外部 steer 在前、内部派生在后，统一作为本步 step 输入入账。
             let mut step_texts = persisted;
             step_texts.extend(internal_steps);
@@ -1407,7 +1420,7 @@ impl Agent {
                     claimed_ids,
                 )
                 .await?;
-            self.record(Event::StepEnded { turn, step })?;
+            let closed_checkpoint = Self::step_checkpoint(turn, step, StepCheckpointPhase::Closed);
 
             match exit {
                 StepExit::End(mut outcome) => {
@@ -1416,12 +1429,15 @@ impl Agent {
                     }
                     // 能走到 End 说明本步已开步；未开步的取消 / 准入拒绝走
                     // close_claims_before_step 提前返回（未开批次退回 Queued、更早开步
-                    // 批次结算），不会到这里。此处把仍 Claimed 的已开步提交用同一轮结果
-                    // 逐条结算，entry_seq 取 EntryLinked 写进投影的关联（pi place≠settle）。
-                    self.settle_opened_claims(claimed_ids, &outcome)?;
+                    // 批次结算），不会到这里。闭步检查点、StepEnded 与提交结算必须同一批，
+                    // 避免重开时只看到其中一半。
+                    let mut closed = vec![closed_checkpoint, Event::StepEnded { turn, step }];
+                    closed.extend(self.opened_claim_settlement_events(claimed_ids, &outcome));
+                    self.record_batch(closed)?;
                     return Ok(outcome);
                 }
                 StepExit::Continue(info) => {
+                    self.record_batch(vec![closed_checkpoint, Event::StepEnded { turn, step }])?;
                     max_tokens_seen |= info.reply.stop == Stop::MaxTokens;
                     // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
                     // 换模型 / 思考档 / 工具集；返回的 notes 先入账，再应用覆盖。
@@ -1496,7 +1512,10 @@ impl Agent {
                     self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
                     return Ok(StepExit::End(RunOutcome::Blocked { reason }));
                 }
-                self.record(Event::Inbox(InboxEvent::StepOpened))?;
+                self.record_batch(vec![
+                    Event::Inbox(InboxEvent::StepOpened),
+                    Self::step_checkpoint(turn, step, StepCheckpointPhase::Claimed),
+                ])?;
                 claimed_ids.extend(late_ids);
                 for input in late_inputs {
                     self.record_claimed_input(turn, input)?;
@@ -2314,6 +2333,213 @@ mod tests {
         assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
         assert_eq!(store.agent_table_count("queue").unwrap(), 0);
         assert!(store.agent_table_count("meta").unwrap() >= 4);
+    }
+
+    #[tokio::test]
+    async fn mainline_a4_derived_step_checkpoint_commits_with_inbox_relations_and_meta() {
+        let path = temp_sqlite_db("a4-checkpoint");
+        let record_count;
+        {
+            let mut agent = Agent::new(Box::new(OneReply))
+                .sleeper(Box::new(NoSleep))
+                .sqlite_journal(&path, "a4-run-1")
+                .unwrap();
+            agent
+                .enqueue(Turn::new("检查点一轮").request_id("a4-1"))
+                .unwrap();
+            assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+            record_count = agent.ledger.records().len();
+            assert_eq!(
+                agent.ledger.last_step_checkpoint(),
+                Some(StepCheckpoint {
+                    turn: 1,
+                    step: 1,
+                    phase: StepCheckpointPhase::Closed,
+                })
+            );
+            assert_eq!(agent.flow.turn.len(), 0);
+            assert_eq!(agent.flow.submissions.len(), 1);
+            let store = agent.durable_store.as_ref().unwrap();
+            assert_eq!(
+                store.agent_table_count("entries").unwrap(),
+                record_count as u64
+            );
+            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+            assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+            let run = store.agent_run_state().unwrap();
+            assert_eq!(run.turn, 1);
+            assert_eq!(run.step, 1);
+            assert_eq!(run.phase, crate::store::Phase::Idle);
+        }
+
+        let mut reopened = Agent::new(Box::new(UnusedModel))
+            .sleeper(Box::new(NoSleep))
+            .sqlite_journal(&path, "a4-run-2")
+            .unwrap();
+        assert_eq!(
+            reopened.ledger.last_step_checkpoint(),
+            Some(StepCheckpoint {
+                turn: 1,
+                step: 1,
+                phase: StepCheckpointPhase::Closed,
+            })
+        );
+        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+        assert_eq!(reopened.ledger.records().len(), record_count);
+        assert_eq!(reopened.flow.turn.len(), 0);
+        assert_eq!(reopened.flow.submissions.len(), 1);
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.agent_table_count("entries").unwrap(),
+            record_count as u64
+        );
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+        let run = store.agent_run_state().unwrap();
+        assert_eq!(run.turn, 1);
+        assert_eq!(run.step, 1);
+        assert_eq!(run.phase, crate::store::Phase::Idle);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn mainline_a4_derived_submission_failure_rolls_back_checkpoint_and_entries() {
+        let path = temp_sqlite_db("a4-submission-rollback");
+        let baseline_entries;
+        {
+            let mut agent = Agent::new(Box::new(OneReply))
+                .sleeper(Box::new(NoSleep))
+                .sqlite_journal(&path, "a4-submission-failed")
+                .unwrap();
+            agent
+                .enqueue(Turn::new("失败后重试").request_id("a4-s1"))
+                .unwrap();
+            baseline_entries = agent.ledger.records().len();
+            let store = agent.durable_store.as_mut().unwrap();
+            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
+            store.inject_agent_submission_failure().unwrap();
+
+            assert!(matches!(
+                agent.run_pending().await,
+                RunOutcome::Failed {
+                    code: ErrorCode::Server,
+                    ..
+                }
+            ));
+            assert!(agent.ledger.last_step_checkpoint().is_none());
+            assert_eq!(agent.ledger.records().len(), baseline_entries);
+            assert_eq!(agent.flow.submissions.len(), 1);
+            assert_eq!(agent.flow.turn.len(), 1);
+            let store = agent.durable_store.as_ref().unwrap();
+            assert_eq!(
+                store.agent_table_count("entries").unwrap(),
+                baseline_entries as u64
+            );
+            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
+            assert_eq!(
+                store.agent_run_state().unwrap().phase,
+                crate::store::Phase::Idle
+            );
+            agent
+                .durable_store
+                .as_mut()
+                .unwrap()
+                .clear_agent_failure_injection()
+                .unwrap();
+        }
+
+        let mut reopened = Agent::new(Box::new(OneReply))
+            .sleeper(Box::new(NoSleep))
+            .sqlite_journal(&path, "a4-submission-retry")
+            .unwrap();
+        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+        assert_eq!(
+            reopened
+                .ledger
+                .last_step_checkpoint()
+                .map(|point| point.phase),
+            Some(StepCheckpointPhase::Closed)
+        );
+        assert_eq!(reopened.flow.turn.len(), 0);
+        assert_eq!(reopened.flow.submissions.len(), 1);
+        let store = reopened.durable_store.as_ref().unwrap();
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn mainline_a4_derived_meta_failure_rolls_back_checkpoint_and_relations() {
+        let path = temp_sqlite_db("a4-meta-rollback");
+        let baseline_entries;
+        {
+            let mut agent = Agent::new(Box::new(OneReply))
+                .sleeper(Box::new(NoSleep))
+                .sqlite_journal(&path, "a4-meta-failed")
+                .unwrap();
+            agent
+                .enqueue(Turn::new("meta 失败后重试").request_id("a4-m1"))
+                .unwrap();
+            baseline_entries = agent.ledger.records().len();
+            agent
+                .durable_store
+                .as_mut()
+                .unwrap()
+                .inject_agent_meta_failure()
+                .unwrap();
+
+            assert!(matches!(
+                agent.run_pending().await,
+                RunOutcome::Failed {
+                    code: ErrorCode::Server,
+                    ..
+                }
+            ));
+            assert!(agent.ledger.last_step_checkpoint().is_none());
+            assert_eq!(agent.ledger.records().len(), baseline_entries);
+            assert_eq!(agent.flow.turn.len(), 1);
+            let store = agent.durable_store.as_ref().unwrap();
+            assert_eq!(
+                store.agent_table_count("entries").unwrap(),
+                baseline_entries as u64
+            );
+            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
+            assert_eq!(
+                store.agent_run_state().unwrap().phase,
+                crate::store::Phase::Idle
+            );
+            agent
+                .durable_store
+                .as_mut()
+                .unwrap()
+                .clear_agent_failure_injection()
+                .unwrap();
+        }
+
+        let mut reopened = Agent::new(Box::new(OneReply))
+            .sleeper(Box::new(NoSleep))
+            .sqlite_journal(&path, "a4-meta-retry")
+            .unwrap();
+        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+        assert_eq!(
+            reopened.ledger.last_step_checkpoint(),
+            Some(StepCheckpoint {
+                turn: 1,
+                step: 1,
+                phase: StepCheckpointPhase::Closed,
+            })
+        );
+        let store = reopened.durable_store.as_ref().unwrap();
+        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
+        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
+        assert_eq!(
+            store.agent_run_state().unwrap().phase,
+            crate::store::Phase::Idle
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

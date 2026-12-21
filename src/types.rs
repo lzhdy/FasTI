@@ -363,6 +363,23 @@ pub enum RunStateEvent {
     Recovered(RunRecovery),
 }
 
+/// 一个 step 检查点所处的持久阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepCheckpointPhase {
+    /// 提交已认领并打开 step，尚未产生模型副作用。
+    Claimed,
+    /// step 已到达安全闭步边界，可在重开后从后续队列继续。
+    Closed,
+}
+
+/// step 派生状态与收件箱投影共用同一事务提交的恢复检查点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepCheckpoint {
+    pub turn: u64,
+    pub step: u64,
+    pub phase: StepCheckpointPhase,
+}
+
 /// 一轮（turn）的结束原因。`Interrupted` / `Restarted` 只在崩溃恢复时由账本补出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnEnd {
