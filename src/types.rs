@@ -345,7 +345,25 @@ pub enum ModelEvent {
     },
 }
 
-/// 一轮（turn）的结束原因。`Interrupted` 只在崩溃恢复时由账本补出。
+/// 重开账本时，上一轮未闭合事实应采用的恢复分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunRecovery {
+    /// 已持久化的普通用户 / 父级中止。
+    Abort(CancelSource),
+    /// 外层明确标记的重启遗弃；不同于无标记崩溃。
+    Restart,
+}
+
+/// Agent 账本里的持久运行状态迁移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStateEvent {
+    /// 请求在下次安全点 / 重开恢复时按该分类闭合旧事实。
+    Requested(RunRecovery),
+    /// 启动恢复已消费对应请求，后续重开不得重复分类。
+    Recovered(RunRecovery),
+}
+
+/// 一轮（turn）的结束原因。`Interrupted` / `Restarted` 只在崩溃恢复时由账本补出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnEnd {
     Completed,
@@ -363,6 +381,8 @@ pub enum TurnEnd {
         reason: String,
     },
     Interrupted,
+    /// 进程重开时，持久任务 / 宿主状态明确要求按重启遗弃恢复。
+    Restarted,
 }
 
 /// 请求级错误分类。只有可重试的瞬时错误才进退避重试。

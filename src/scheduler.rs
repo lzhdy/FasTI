@@ -318,6 +318,8 @@ pub struct TaskTable {
     /// 共享 Agent 的首个恢复入口据此使用 aborted 结算；多个 Running 时不猜测归属。
     /// 该提示只存在于内存，不写入任务记录，也不表示其他 task 已被 abort。
     startup_user_abort_kinds: HashSet<String>,
+    /// 本次启动重放时，同 kind 恰好只有一个被切断的 Running，且它带 Restart abort。
+    startup_restart_abort_kinds: HashSet<String>,
     /// 当前注册表中各 kind 的定义版本；只保存调度 fit 所需元数据，不是可执行任务表。
     task_versions: HashMap<String, u32>,
     restart_limit: u32,
@@ -334,6 +336,7 @@ impl TaskTable {
             sleeping: HashSet::new(),
             graph_only_running: HashSet::new(),
             startup_user_abort_kinds: HashSet::new(),
+            startup_restart_abort_kinds: HashSet::new(),
             task_versions: HashMap::new(),
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
@@ -547,6 +550,7 @@ impl TaskTable {
         let records = store.replay().tasks;
         let mut running_counts = HashMap::<String, usize>::new();
         let mut abort_candidates = HashSet::<String>::new();
+        let mut restart_candidates = HashSet::<String>::new();
         for record in &records {
             if record.status != TaskStatus::Running {
                 continue;
@@ -555,13 +559,21 @@ impl TaskTable {
             if record.abort_requested && record.abort_reason.is_none() {
                 abort_candidates.insert(record.kind.clone());
             }
+            if record.abort_requested && matches!(record.abort_reason, Some(AbortReason::Restart)) {
+                restart_candidates.insert(record.kind.clone());
+            }
         }
         let startup_user_abort_kinds = abort_candidates
             .into_iter()
             .filter(|kind| running_counts.get(kind) == Some(&1))
             .collect();
+        let startup_restart_abort_kinds = restart_candidates
+            .into_iter()
+            .filter(|kind| running_counts.get(kind) == Some(&1))
+            .collect();
         let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
         table.startup_user_abort_kinds = startup_user_abort_kinds;
+        table.startup_restart_abort_kinds = startup_restart_abort_kinds;
         table.transact(store, |draft| {
             draft.recover_running();
             draft.recover_abandoned();
@@ -574,6 +586,11 @@ impl TaskTable {
     /// 仅供共享 Agent 的执行适配器决定首次崩溃结算口径；不是通用调度优先级。
     pub fn startup_user_abort_recovery(&self, kind: &str) -> bool {
         self.startup_user_abort_kinds.contains(kind)
+    }
+
+    /// 该 kind 启动时是否存在唯一被切断且带 Restart 标记的 Running task。
+    pub fn startup_restart_recovery(&self, kind: &str) -> bool {
+        self.startup_restart_abort_kinds.contains(kind)
     }
 
     /// 幂等修复已持久化记录所蕴含的图效果：先把 owner 的取消意图派生到后代，再传播

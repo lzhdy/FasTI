@@ -26,8 +26,8 @@ use crate::sqlite_store::SqliteStore;
 use crate::store::StoreError;
 use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::types::{
-    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, Stop, ToolCall, ToolOutput,
-    TurnEnd,
+    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
+    Stop, ToolCall, ToolOutput, TurnEnd,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +111,9 @@ pub struct Agent {
     withdrawals: WithdrawHandle,
     /// 运行中跨线程 steer 意图；只存输入，落账 / 认领在步安全点由单写者完成。
     steers: SteerHandle,
+    /// 跨线程持久运行状态请求；接收端只允许 Agent 单写者消费。
+    run_state_tx: RunStateHandle,
+    run_state_rx: mpsc::UnboundedReceiver<RunStateCommand>,
     /// 随每次请求下发的厂商无关调用选项（思考强度 / 缓存 / 工具选择）。
     call_options: CallOptions,
     /// 本次模型的输入上下文窗口（token）。仅在调用方明确知道时启用静默溢出判定；
@@ -215,6 +218,25 @@ impl From<&str> for Turn {
     }
 }
 
+type RunStateCommand = (RunRecovery, oneshot::Sender<std::io::Result<()>>);
+
+/// 跨线程提交持久中止 / 重启状态的句柄。
+#[derive(Clone)]
+pub struct RunStateHandle {
+    tx: mpsc::UnboundedSender<RunStateCommand>,
+}
+
+impl RunStateHandle {
+    pub fn request(&self, recovery: RunRecovery) -> oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        // Agent 持有接收端，Agent 存活时发送侧只会因通道容量失败，不会断开。
+        self.tx
+            .send((recovery, tx))
+            .expect("Agent RunState 接收端不应提前关闭");
+        rx
+    }
+}
+
 /// 待在 turn 安全点由单写者消费的撤回意图：指定键集合与“清空全部排队”标志。
 #[derive(Default)]
 struct PendingWithdrawals {
@@ -312,6 +334,7 @@ impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
         let host_cancel = CancelToken::default();
         let cancel = host_cancel.child();
+        let (run_state_tx, run_state_rx) = mpsc::unbounded_channel();
         Self {
             ledger: Ledger::default(),
             durable_store: None,
@@ -334,6 +357,8 @@ impl Agent {
             host_cancel,
             withdrawals: WithdrawHandle::default(),
             steers: SteerHandle::default(),
+            run_state_tx: RunStateHandle { tx: run_state_tx },
+            run_state_rx,
             call_options: CallOptions::default(),
             context_window: None,
             desired_max_output: None,
@@ -483,6 +508,16 @@ impl Agent {
         self
     }
 
+    /// 持久记录一次普通中止或重启遗弃，并立即设置本次运行取消层。
+    pub fn request_run_state(&mut self, recovery: RunRecovery) -> std::io::Result<()> {
+        self.record(Event::RunState(RunStateEvent::Requested(recovery)))?;
+        match recovery {
+            RunRecovery::Abort(source) => self.cancel.cancel_by(source),
+            RunRecovery::Restart => self.cancel.cancel_by(CancelSource::Parent),
+        }
+        Ok(())
+    }
+
     /// 把账本接到 JSONL 追加文件：已存在则先读回全部事件，再追加新事件。
     /// 重开后首次 `run` 会自动执行冷恢复，闭合上次未完成的工具与轮次。
     pub fn journal(
@@ -537,7 +572,7 @@ impl Agent {
     /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
-        self.run_pending_inner(false, true).await
+        self.run_pending_inner().await
     }
 
     /// 调度 task 的准备阶段：与普通 drive 一样先恢复并广播 RunStarted，再落账首批
@@ -548,13 +583,22 @@ impl Agent {
         abort_before_claim: bool,
         abort_reason: Option<AbortReason>,
         startup_user_abort_recovery: bool,
+        startup_restart_recovery: bool,
     ) -> Result<Vec<u64>, RunOutcome> {
         let result = (|| {
+            // 只有冷启动提示需要写入 Agent 账本；同进程 invocation 取消不伪造重启状态。
+            if !self.inbox_restored {
+                if startup_user_abort_recovery || (abort_before_claim && abort_reason.is_none()) {
+                    self.request_run_state(RunRecovery::Abort(CancelSource::Parent))?;
+                } else if startup_restart_recovery
+                    || (abort_before_claim && matches!(abort_reason, Some(AbortReason::Restart)))
+                {
+                    self.request_run_state(RunRecovery::Restart)?;
+                }
+            }
             // invocation 登记后已由运行时复位 local token，这里不能再次复位，
             // 否则会清掉登记后刚到达的 abort 信号。
-            let user_abort_recovery =
-                startup_user_abort_recovery || (abort_before_claim && abort_reason.is_none());
-            self.begin_run_with_reset(false, user_abort_recovery)?;
+            self.begin_run_with_reset(false)?;
             if abort_before_claim {
                 self.cancel.cancel_by(CancelSource::Parent);
             }
@@ -585,16 +629,9 @@ impl Agent {
         self.finish_run(outcome)
     }
 
-    async fn run_pending_inner(
-        &mut self,
-        abort_before_claim: bool,
-        reset_local: bool,
-    ) -> RunOutcome {
+    async fn run_pending_inner(&mut self) -> RunOutcome {
         let result = async {
-            self.begin_run_with_reset(reset_local, abort_before_claim)?;
-            if abort_before_claim {
-                self.cancel.cancel_by(CancelSource::Parent);
-            }
+            self.begin_run_with_reset(true)?;
             self.drain_turns(None).await
         }
         .await;
@@ -620,7 +657,8 @@ impl Agent {
     /// 跨线程提交（运行中 `&mut Agent` 被循环占用，需另建易失意图句柄，见问题清单 007-S1）。
     pub fn enqueue(&mut self, turn: impl Into<Turn>) -> std::io::Result<u64> {
         let turn = turn.into();
-        self.recover_once(false)?;
+        self.drain_run_state_requests()?;
+        self.recover_once()?;
         self.submit_turn(
             turn.text,
             turn.images,
@@ -642,32 +680,60 @@ impl Agent {
         &self.flow
     }
 
-    /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
-    fn begin_run(&mut self) -> std::io::Result<()> {
-        self.begin_run_with_reset(true, false)
+    /// 单写者安全点消费外部 RunState 请求；每条请求先落账再给出持久回执。
+    fn drain_run_state_requests(&mut self) -> std::io::Result<()> {
+        while let Ok((recovery, receipt)) = self.run_state_rx.try_recv() {
+            let result = self.request_run_state(recovery);
+            if let Err(error) = &result {
+                let _ = receipt.send(Err(std::io::Error::other(error.to_string())));
+                return result;
+            }
+            let _ = receipt.send(Ok(()));
+        }
+        Ok(())
     }
 
-    fn begin_run_with_reset(
-        &mut self,
-        reset_local: bool,
-        user_abort_recovery: bool,
-    ) -> std::io::Result<()> {
+    /// 找最后一条尚未被启动恢复消费的 RunState 请求。
+    fn pending_run_recovery(&self) -> Option<RunRecovery> {
+        let mut pending = None;
+        for record in self.ledger.records() {
+            match record.event {
+                Event::RunState(RunStateEvent::Requested(recovery)) => pending = Some(recovery),
+                Event::RunState(RunStateEvent::Recovered(_)) => pending = None,
+                _ => {}
+            }
+        }
+        pending
+    }
+
+    /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
+    fn begin_run(&mut self) -> std::io::Result<()> {
+        self.begin_run_with_reset(true)
+    }
+
+    fn begin_run_with_reset(&mut self, reset_local: bool) -> std::io::Result<()> {
         // 每次普通驱动对应一个新的易失“本次运行”取消层：上一次用户停止不粘到下一次；
         // builder 注入的父 / 宿主令牌在父链上，reset_local 不会清除它。task drain 会在
         // invocation 登记后统一复位，并传入 false，避免清掉登记后刚到达的 abort 信号。
         if reset_local {
             self.cancel.reset_local();
         }
+        self.drain_run_state_requests()?;
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
-        self.recover_once(user_abort_recovery)
+        self.recover_once()
     }
 
     /// 首次访问持久状态前的幂等恢复：闭合悬空工具 / 轮并重建收件箱投影。
     /// `run` / `run_pending` 经 [`Self::begin_run`] 调用；不驱动队列的管理命令
     /// （如撤回）在查询投影前也调用一次，避免重开后内存为空而静默失败。
-    fn recover_once(&mut self, user_abort_recovery: bool) -> std::io::Result<()> {
-        self.recover_open_calls_with_abort(user_abort_recovery)?;
-        self.restore_inbox_once(user_abort_recovery)
+    fn recover_once(&mut self) -> std::io::Result<()> {
+        let recovery = self.pending_run_recovery();
+        self.recover_open_calls_with_recovery(recovery)?;
+        self.restore_inbox_once(recovery)?;
+        if let Some(recovery) = recovery {
+            self.record(Event::RunState(RunStateEvent::Recovered(recovery)))?;
+        }
+        Ok(())
     }
 
     /// 广播本次驱动结束并把结果原样返回。
@@ -693,6 +759,7 @@ impl Agent {
             // flush 只提交不认领，撤回仍只作用于 Queued，不触碰正在执行的 turn。
             self.flush_steer_requests()?;
             self.apply_withdraw_requests()?;
+            self.drain_run_state_requests()?;
             if self.cancel.is_cancelled() {
                 outcome = self.aborted(String::new());
                 break;
@@ -738,6 +805,7 @@ impl Agent {
             outcome = self
                 .run_turn(turn, primary_input, extra_inputs, &mut ids)
                 .await?;
+            self.ensure_abort_run_state(&outcome)?;
 
             self.record(Event::TurnEnded {
                 turn,
@@ -782,12 +850,29 @@ impl Agent {
         self.steers.clone()
     }
 
+    /// 取得持久中止 / 重启运行状态句柄。
+    pub fn run_state_handle(&self) -> RunStateHandle {
+        self.run_state_tx.clone()
+    }
+
     /// 构造一个带当前取消来源的中止结果。
     fn aborted(&self, partial: String) -> RunOutcome {
         RunOutcome::Aborted {
             source: self.cancel.source().unwrap_or(CancelSource::User),
             partial,
         }
+    }
+
+    /// 干净中止也要留下持久 RunState：若 TurnEnded 落盘前进程被杀，重开可按 abort 恢复。
+    fn ensure_abort_run_state(&mut self, outcome: &RunOutcome) -> std::io::Result<()> {
+        if let RunOutcome::Aborted { source, .. } = outcome {
+            if self.pending_run_recovery().is_none() {
+                self.record(Event::RunState(RunStateEvent::Requested(
+                    RunRecovery::Abort(*source),
+                )))?;
+            }
+        }
+        Ok(())
     }
 
     /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
@@ -932,7 +1017,8 @@ impl Agent {
     pub fn withdraw_queued(&mut self, request_id: &str) -> std::io::Result<bool> {
         // 撤回可能发生在重开后、任何 run 之前（如外层收到取消请求）：先做一次性
         // 启动恢复，从账本重建投影并退回 / 结算崩溃残留认领，再判定是否仍可撤回。
-        self.recover_once(false)?;
+        self.drain_run_state_requests()?;
+        self.recover_once()?;
         self.withdraw_queued_now(request_id)
     }
 
@@ -995,7 +1081,8 @@ impl Agent {
     /// 先完成幂等启动恢复，使重开后尚未驱动的撤回也能作用于投影；顺序与运行期
     /// turn 安全点一致：先提交新输入，再消费撤回。调用方随后应发布脏提交读模型。
     pub(crate) fn flush_external_commands_at_shutdown(&mut self) -> std::io::Result<()> {
-        self.recover_once(false)?;
+        self.drain_run_state_requests()?;
+        self.recover_once()?;
         self.flush_steer_requests()?;
         self.apply_withdraw_requests()
     }
@@ -1045,7 +1132,8 @@ impl Agent {
     /// [`WithdrawHandle::request_all_queued`] 投递、在 turn 安全点经同一内核落账。
     /// 不含运行中任务 abort、持久命令表或 HTTP 入口（属 005 调度 / 命令层）。
     pub fn withdraw_all_queued(&mut self) -> std::io::Result<usize> {
-        self.recover_once(false)?;
+        self.drain_run_state_requests()?;
+        self.recover_once()?;
         self.withdraw_all_queued_now()
     }
 
@@ -1083,21 +1171,23 @@ impl Agent {
     /// - 已认领但**未开步**（User 尚未入账）的批次，追加 `ReturnClaimed` 幂等退回；
     /// - **已开步**未结算（`ClaimAfterStep`）可能已发出模型请求 / 执行工具，
     ///   不退回队列、不重放；悬空工具与打开轮已由 [`Self::recover_open_calls`]
-    ///   先补成 `Interrupted`，这里把遗留提交幂等补结算为
-    ///   `unanswered/interrupted`，`entry_seq` 沿用已落账关联（可能为 `None`，
-    ///   对应崩在 User 与 EntryLinked 两次追加之间的已知窗口）。若 task 持久记录
-    ///   在本次恢复前已有普通 abort，则打开轮与遗留提交分别按 `Aborted(Parent)` /
-    ///   `unanswered/aborted` 闭合；`Restart` 仍按崩溃中断处理。运行期干净中止
-    ///   已在轮末写 `Settled(aborted)`，不会留到这里；崩溃续跑（resume / 重启上限）
-    ///   仍待 RunState，本方法不冒充 resume。
+    ///   按持久 RunState 闭合，这里把遗留提交幂等补结算为
+    ///   `unanswered/interrupted|aborted|restarted`，`entry_seq` 沿用已落账关联
+    ///   （可能为 `None`，对应崩在 User 与 EntryLinked 两次追加之间的已知窗口）。
+    ///   运行期干净中止已在轮末写 `Settled(aborted)`，不会留到这里。
     ///
     /// 每个 Agent 实例至多执行一次：运行期投影由 `record` 在事件落账后增量更新，
     /// 同进程失败 break 后 Queued / 已退回状态已在 `self.flow` 中，不重复补偿。
-    fn restore_inbox_once(&mut self, user_abort_recovery: bool) -> std::io::Result<()> {
+    fn restore_inbox_once(&mut self, recovery: Option<RunRecovery>) -> std::io::Result<()> {
         if self.inbox_restored {
             return Ok(());
         }
         self.inbox_restored = true;
+        match recovery {
+            Some(RunRecovery::Abort(source)) => self.cancel.cancel_by(source),
+            Some(RunRecovery::Restart) => self.cancel.cancel_by(CancelSource::Parent),
+            None => {}
+        }
 
         // 投影已由 recover_open_calls 在任何恢复写入前 fold 并校验；此处只做一次性补偿。
 
@@ -1108,13 +1198,11 @@ impl Agent {
 
         // 已开步却未结算：其打开轮已由 recover_open_calls 闭合；提交不退回重放，
         // 只补保守终态。fold 后已结算者不再属于 ClaimAfterStep，因此重复重开不会
-        // 追加第二条结算（对齐 pi 已 placed 不回 inbox、由轮结束结算的口径；我们在
-        // 无 resume 阶段以“轮已强制结束”为补结算前提）。普通 task abort 已持久化时
-        // 使用 aborted，否则宿主崩溃 / Restart 使用 interrupted。
-        let recovery_reason = if user_abort_recovery {
-            "aborted"
-        } else {
-            "interrupted"
+        // 追加第二条结算（对齐 pi 已 placed 不回 inbox、由轮结束结算的口径）。
+        let recovery_reason = match recovery {
+            Some(RunRecovery::Abort(_)) => "aborted",
+            Some(RunRecovery::Restart) => "restarted",
+            None => "interrupted",
         };
         let opened: Vec<(u64, Option<u64>)> = self
             .flow
@@ -1957,12 +2045,14 @@ impl Agent {
     /// 给打开轮中未结束的步补 `StepEnded`，并给没有结束事件的打开轮补
     /// `Interrupted`。幂等。
     pub fn recover_open_calls(&mut self) -> std::io::Result<()> {
-        self.recover_open_calls_with_abort(false)
+        self.recover_open_calls_with_recovery(None)
     }
 
-    /// task 执行器已在持久记录中看到普通 abort 时，崩溃残留轮按 Parent abort 闭合；
-    /// 无 abort 的崩溃恢复与 Restart 仍使用 `Interrupted`。
-    fn recover_open_calls_with_abort(&mut self, user_abort_recovery: bool) -> std::io::Result<()> {
+    /// 按持久 RunState 闭合崩溃残留轮：普通 abort、重启遗弃与无标记崩溃三者不同口径。
+    fn recover_open_calls_with_recovery(
+        &mut self,
+        recovery: Option<RunRecovery>,
+    ) -> std::io::Result<()> {
         // 首次冷恢复写事件前先验证并重建收件箱投影。否则非法控制事件可能在补出
         // StepEnded / TurnEnded 之后才暴露，旧实现还会在 restore_inbox_once 中 panic。
         // 这里只 fold，不做退回 / 结算；补偿顺序仍是工具与打开轮先闭合。
@@ -2066,12 +2156,10 @@ impl Agent {
             self.record(Event::StepEnded { turn, step })?;
         }
         if let Some(turn) = open_turn {
-            let reason = if user_abort_recovery {
-                TurnEnd::Aborted {
-                    source: CancelSource::Parent,
-                }
-            } else {
-                TurnEnd::Interrupted
+            let reason = match recovery {
+                Some(RunRecovery::Abort(source)) => TurnEnd::Aborted { source },
+                Some(RunRecovery::Restart) => TurnEnd::Restarted,
+                None => TurnEnd::Interrupted,
             };
             self.record(Event::TurnEnded { turn, reason })?;
         }

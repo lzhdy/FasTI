@@ -80,7 +80,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
-use crate::agent::{Agent, SteerHandle, Turn, WithdrawHandle};
+use crate::agent::{Agent, RunStateHandle, SteerHandle, Turn, WithdrawHandle};
 use crate::agent_task::{
     parse_agent_drain_input, AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
 };
@@ -94,7 +94,7 @@ use crate::task_runtime::{
     CreateTaskOutcome, CreateTaskRequest, OwnerRejection, SharedTaskRuntime, TaskAbortHandle,
     TaskCreateHandle, TaskQueryHandle, TaskReadHandle,
 };
-use crate::types::{CancelSource, ImagePart};
+use crate::types::{CancelSource, ImagePart, RunRecovery};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
 type StateTable = Arc<Mutex<HashMap<String, String>>>;
@@ -535,6 +535,7 @@ const HOST_AGENT_TASK_PREFIX: &str = "host-agent-drain-";
 pub struct HostHandle {
     bus: SteerHandle,
     withdrawals: WithdrawHandle,
+    run_state: RunStateHandle,
     cancel: CancelToken,
     /// 宿主级停止信号；位于 `cancel` 父链，不会在下次 run_pending 开头复位。
     shutdown_cancel: CancelToken,
@@ -696,7 +697,7 @@ impl HostHandle {
     /// 直接置位内核“本次运行”取消令牌：模型流 / 步边界 / 退避等待在下个检查点结束当前
     /// turn，已开步提交按 `unanswered(aborted)` 结算，**不删除仍 Queued 的后续提交**。
     /// 该易失运行层在下次 `run_pending` 的 `begin_run` 自动复位，因此停止后可继续提交；
-    /// 不持久化中止标记、不强杀正在执行的同步工具（见 `CancelToken` 文档）。
+    /// 本方法本身只发易失信号，HTTP cancel 会另外等待 Agent RunState 落账。
     /// 驱动空闲时调用只置位，下次驱动开始即复位，无运行可中止。
     pub fn cancel_current(&self) {
         self.cancel.cancel();
@@ -893,6 +894,7 @@ impl<S: DurableStore + 'static> Host<S> {
         let handle = HostHandle {
             bus: agent.steer_handle(),
             withdrawals: agent.withdraw_handle(),
+            run_state: agent.run_state_handle(),
             cancel: agent.cancellation(),
             shutdown_cancel,
             shutdown,
@@ -5846,7 +5848,21 @@ async fn handle_connection(
             abort.request_abort(task_id);
             handle.wake.notify_one();
         } else {
+            let receipt = handle
+                .run_state
+                .request(RunRecovery::Abort(CancelSource::User));
+            handle.wake.notify_one();
             handle.cancel_current();
+            let persisted = matches!(
+                timeout(Duration::from_secs(15), receipt).await,
+                Ok(Ok(Ok(())))
+            );
+            let body = serde_json::json!({
+                "status": "cancel_requested",
+                "run_state_persisted": persisted,
+            })
+            .to_string();
+            return respond_json(head_request, &mut sock, 202, "Accepted", &body).await;
         }
         return respond_json(
             head_request,

@@ -2559,6 +2559,49 @@ async fn task_host_cancel_maps_to_running_task_persistent_abort() {
 }
 
 #[tokio::test]
+async fn host_cancel_without_task_runtime_persists_run_state() {
+    LocalSet::new()
+        .run_until(async {
+            let calls = Rc::new(Cell::new(0));
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let journal = std::env::temp_dir().join(format!(
+                "fasti-host-run-state-{}-{unique}.jsonl",
+                std::process::id()
+            ));
+            LocalSet::new()
+                .run_until(async {
+                    let agent = Agent::new(Box::new(CountModel {
+                        calls: calls.clone(),
+                    }))
+                    .journal(&journal, "host-run-state-cancel")
+                    .unwrap();
+                    let host = Host::new(agent).unwrap();
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    tokio::task::spawn_local(host.serve(listener));
+
+                    let (status, body) = post_json(port, "/v1/cancel", "{}").await;
+                    assert_eq!(status, 202, "body={body}");
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(body["status"], "cancel_requested");
+                    assert_eq!(body["run_state_persisted"], true);
+                })
+                .await;
+            let persisted = std::fs::read_to_string(&journal).unwrap();
+            assert!(persisted.contains("RunState"), "{persisted}");
+            assert!(persisted.contains("Requested"), "{persisted}");
+            assert!(persisted.contains("User"), "{persisted}");
+
+            assert_eq!(calls.get(), 0, "空闲 cancel 不应调用模型");
+            let _ = std::fs::remove_file(&journal);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn task_host_timer_wakes_due_sleep_without_http_submission() {
     LocalSet::new()
         .run_until(async {

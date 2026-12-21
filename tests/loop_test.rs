@@ -4001,6 +4001,282 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
 }
 
 #[tokio::test]
+async fn mainline_a2_resume_persistent_abort_keeps_multiple_queued_claims() {
+    use fasthi_loop::types::{RunRecovery, RunStateEvent};
+
+    let path = temp_journal("mainline-a2-abort-queued");
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "before-abort")
+            .unwrap();
+        agent
+            .enqueue(Turn::new("排队一").request_id("a2-q1"))
+            .unwrap();
+        agent
+            .enqueue(Turn::new("排队二").request_id("a2-q2"))
+            .unwrap();
+        agent
+            .request_run_state(RunRecovery::Abort(CancelSource::User))
+            .unwrap();
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("答一")), Ok(final_reply("答二"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "abort-reopen")
+        .unwrap();
+
+    assert_eq!(
+        agent.run_pending().await,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            partial: String::new(),
+        }
+    );
+    assert_eq!(model.calls(), 0, "恢复 abort 当轮不得认领 Queued");
+    assert_eq!(queued_turn_texts(&agent), vec!["排队一", "排队二"]);
+    assert!(
+        agent.ledger.records().iter().any(|record| matches!(
+            record.event,
+            Event::RunState(RunStateEvent::Recovered(RunRecovery::Abort(
+                CancelSource::User
+            )))
+        )),
+        "abort RunState 必须被持久消费"
+    );
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2, "下一轮应从持久队列继续，不遗漏不重复");
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(flow.turn.is_empty());
+    assert_eq!(flow.submissions.len(), 2);
+    assert!(flow.submissions.values().all(|sub| matches!(
+        sub.status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(fasthi_loop::store::SettleOutcome::Answered)
+    )));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_replay() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    let path = temp_journal("mainline-a2-crash");
+    let old_id;
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        let id = agent.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), "崩溃旧任务");
+        draft.input.flow_id = Some(id);
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        agent.ledger.append(Event::TurnStarted { turn: 1 });
+        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        agent.ledger.append(Event::User("崩溃旧任务".to_string()));
+        old_id = id;
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("答新任务"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "crash-reopen")
+        .unwrap();
+    assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1);
+
+    assert!(agent.ledger.records().iter().any(|record| matches!(
+        record.event,
+        Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Interrupted
+        }
+    )));
+    let old = agent.ledger.inbox_flow().unwrap().submissions[&old_id].clone();
+    assert!(matches!(
+        old.status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(SettleOutcome::Unanswered { reason })
+            if reason == "interrupted"
+    ));
+    let user_texts = |agent: &Agent| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::User(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(user_texts(&agent), vec!["崩溃旧任务", "新任务"]);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+    use fasthi_loop::types::{RunRecovery, RunStateEvent};
+
+    let path = temp_journal("mainline-a2-restart");
+    let old_id;
+    let queued_id;
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "before-restart")
+            .unwrap();
+        let id = agent.ledger.next_seq();
+        let mut draft = NewSubmission::user_text(format!("local-{id}"), "重启旧任务");
+        draft.input.flow_id = Some(id);
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        agent
+            .ledger
+            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        agent.ledger.append(Event::TurnStarted { turn: 1 });
+        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        agent.ledger.append(Event::User("重启旧任务".to_string()));
+        old_id = id;
+
+        queued_id = agent.ledger.next_seq();
+        let mut queued = NewSubmission::user_text(format!("local-{queued_id}"), "重启后排队");
+        queued.input.flow_id = Some(queued_id);
+        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+            id: queued_id,
+            draft: queued,
+        }));
+        agent
+            .ledger
+            .append(Event::RunState(RunStateEvent::Requested(
+                RunRecovery::Restart,
+            )));
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("恢复后回答"))]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "restart-reopen")
+        .unwrap();
+
+    assert!(matches!(
+        agent.run_pending().await,
+        RunOutcome::Aborted {
+            source: CancelSource::Parent,
+            ..
+        }
+    ));
+    assert_eq!(model.calls(), 0);
+    assert!(agent.ledger.records().iter().any(|record| matches!(
+        record.event,
+        Event::TurnEnded {
+            turn: 1,
+            reason: TurnEnd::Restarted
+        }
+    )));
+    let old = agent.ledger.inbox_flow().unwrap().submissions[&old_id].clone();
+    assert!(matches!(
+        old.status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(SettleOutcome::Unanswered { reason })
+            if reason == "restarted"
+    ));
+
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 1, "Restart 不重放可能已有副作用的旧开步任务");
+    let flow = agent.ledger.inbox_flow().unwrap();
+    assert!(matches!(
+        flow.submissions[&queued_id].status,
+        fasthi_loop::inbox_flow::FlowStatus::Settled(fasthi_loop::store::SettleOutcome::Answered)
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::NewSubmission;
+
+    let path = temp_journal("mainline-a2-multi-queued");
+    let mut queued_ids = Vec::new();
+    {
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .journal(&path, "crashed")
+            .unwrap();
+        let opened_id = agent.ledger.next_seq();
+        let mut opened = NewSubmission::user_text(format!("local-{opened_id}"), "已开步旧任务");
+        opened.input.flow_id = Some(opened_id);
+        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+            id: opened_id,
+            draft: opened,
+        }));
+        agent.ledger.append(Event::Inbox(InboxEvent::Claimed {
+            ids: vec![opened_id],
+        }));
+        agent.ledger.append(Event::TurnStarted { turn: 1 });
+        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        agent.ledger.append(Event::User("已开步旧任务".to_string()));
+
+        for text in ["排队一", "排队二"] {
+            let id = agent.ledger.next_seq();
+            let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
+            draft.input.flow_id = Some(id);
+            agent
+                .ledger
+                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            queued_ids.push(id);
+        }
+    }
+
+    let model = ScriptedModel::new(vec![
+        Ok(final_reply("答排队一")),
+        Ok(final_reply("答排队二")),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .sleeper(Box::new(NoSleep))
+        .journal(&path, "reopen")
+        .unwrap();
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2);
+
+    let user_texts = |agent: &Agent| {
+        agent
+            .ledger
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::User(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(user_texts(&agent), vec!["已开步旧任务", "排队一", "排队二"]);
+    let flow = agent.ledger.inbox_flow().unwrap();
+    for id in queued_ids {
+        assert!(matches!(
+            flow.submissions[&id].status,
+            fasthi_loop::inbox_flow::FlowStatus::Settled(
+                fasthi_loop::store::SettleOutcome::Answered
+            )
+        ));
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
     use fasthi_loop::inbox_flow::InboxEvent;
     use fasthi_loop::store::{NewSubmission, SettleOutcome};
@@ -4071,10 +4347,13 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
             .unwrap();
         assert_eq!(report.receipts, 2, "{label}");
         assert_eq!(model.calls(), 0, "{label}");
-        assert!(matches!(
-            tasks.get("000-empty-before-abort").unwrap().outcome,
-            Some(TaskOutcome::Completed { .. })
-        ));
+        assert!(
+            matches!(
+                tasks.get("000-empty-before-abort").unwrap().outcome,
+                Some(TaskOutcome::Aborted { .. })
+            ),
+            "{label}: 首个空 drain 负责消费冷启动中止 / 重启状态"
+        );
         assert!(matches!(
             tasks.get("abort-recovery").unwrap().outcome,
             Some(TaskOutcome::Aborted { .. })
@@ -4090,7 +4369,7 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
                 _ => None,
             })
             .collect();
-        let expected = if restart { "interrupted" } else { "aborted" };
+        let expected = if restart { "restarted" } else { "aborted" };
         assert_eq!(settlements.len(), 1, "{label}: {settlements:?}");
         assert!(
             matches!(
@@ -4105,7 +4384,7 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
             _ => None,
         });
         if restart {
-            assert_eq!(turn_end, Some(&TurnEnd::Interrupted), "{label}");
+            assert_eq!(turn_end, Some(&TurnEnd::Restarted), "{label}");
         } else {
             assert!(
                 matches!(turn_end, Some(TurnEnd::Aborted { .. })),

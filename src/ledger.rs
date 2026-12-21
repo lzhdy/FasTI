@@ -14,7 +14,9 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::inbox_flow::{FlowError, InboxEvent, InboxFlow};
-use crate::types::{ErrorCode, ImagePart, Msg, ReasoningBlock, Stop, ToolCall, TurnEnd, Usage};
+use crate::types::{
+    ErrorCode, ImagePart, Msg, ReasoningBlock, RunStateEvent, Stop, ToolCall, TurnEnd, Usage,
+};
 
 /// 账本文件格式版本；将来事件结构不兼容时按此迁移。
 const JOURNAL_VERSION: u32 = 1;
@@ -152,6 +154,8 @@ pub enum Event {
     /// [`Ledger::inbox_flow`] 从同一日志 fold 出队列、认领与结算态；对齐 DSH
     /// 把 `agent/inbox/*` 变更作为事件写进同一会话日志（而非另起存储）。
     Inbox(InboxEvent),
+    /// 普通中止 / 重启遗弃的持久运行状态及启动消费回执。
+    RunState(RunStateEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1306,7 +1310,8 @@ impl Ledger {
             | Event::StepEnded { .. }
             | Event::Compaction { .. }
             | Event::ModelUsage { .. }
-            | Event::Inbox(_) => {}
+            | Event::Inbox(_)
+            | Event::RunState(_) => {}
         }
     }
 }

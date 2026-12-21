@@ -44,6 +44,8 @@ pub struct TaskProgress<'a> {
     failure: Option<StoreError>,
     /// 启动时同 kind 唯一 Running task 的普通 abort 提示，由共享 Agent 恢复消费。
     pub(crate) startup_user_abort_recovery: bool,
+    /// 启动时同 kind 唯一 Running task 的 Restart abort 提示。
+    pub(crate) startup_restart_recovery: bool,
 }
 
 impl<'a> TaskProgress<'a> {
@@ -54,6 +56,7 @@ impl<'a> TaskProgress<'a> {
             commit_checkpoint,
             failure: None,
             startup_user_abort_recovery: false,
+            startup_restart_recovery: false,
         }
     }
 
@@ -1201,9 +1204,13 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let store_cell = self.store.clone();
             let query = self.query.clone();
             let checkpoint_id = id.clone();
-            let startup_user_abort_recovery = {
+            let (startup_user_abort_recovery, startup_restart_recovery) = {
                 let mut tasks = borrow_runtime(&self.tasks)?;
-                table_mut(&mut *tasks).startup_user_abort_recovery(&task.kind)
+                let table = table_mut(&mut *tasks);
+                (
+                    table.startup_user_abort_recovery(&task.kind),
+                    table.startup_restart_recovery(&task.kind),
+                )
             };
             let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
                 let mut tasks = borrow_runtime(&task_cell)?;
@@ -1222,6 +1229,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 result
             }));
             progress.startup_user_abort_recovery = startup_user_abort_recovery;
+            progress.startup_restart_recovery = startup_restart_recovery;
             let mut abort_error = None;
             let mut discovery_error = None;
             let execution = {
