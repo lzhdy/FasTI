@@ -4001,6 +4001,122 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
 }
 
 #[tokio::test]
+async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
+    use fasthi_loop::inbox_flow::InboxEvent;
+    use fasthi_loop::store::{NewSubmission, SettleOutcome};
+
+    for restart in [false, true] {
+        let label = if restart {
+            "task-restart-recovery"
+        } else {
+            "task-user-abort-recovery"
+        };
+        let journal_path = temp_journal(label);
+        let db_path = journal_path.with_extension("tasks.sqlite");
+        let old_id: u64;
+
+        {
+            let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+                .journal(&journal_path, "crashed")
+                .unwrap();
+            let id = agent.ledger.next_seq();
+            let mut draft = NewSubmission::user_text(format!("local-{id}"), "持久中止前已开步");
+            draft.input.flow_id = Some(id);
+            agent
+                .ledger
+                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            agent
+                .ledger
+                .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+            agent.ledger.append(Event::TurnStarted { turn: 1 });
+            agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
+            agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            agent
+                .ledger
+                .append(Event::User("持久中止前已开步".to_string()));
+            old_id = id;
+        }
+
+        {
+            let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+            let mut tasks = TaskTable::open(&mut store).unwrap();
+            tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+            tasks
+                .transact(&mut store, |table| {
+                    table.add_pending_kind("abort-recovery", AGENT_DRAIN_KIND, None, false);
+                    if restart {
+                        assert!(table.mark_restart_abort("abort-recovery"));
+                    } else {
+                        assert!(table.request_abort("abort-recovery"));
+                    }
+                })
+                .unwrap();
+        }
+
+        let model = ScriptedModel::new(vec![]);
+        let mut store = fasthi_loop::sqlite_store::SqliteStore::open(&db_path).unwrap();
+        let mut tasks = TaskTable::open(&mut store).unwrap();
+        tasks.register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION);
+        let agent = Agent::new(Box::new(model.clone()))
+            .sleeper(Box::new(NoSleep))
+            .journal(&journal_path, "reopened")
+            .unwrap();
+        let mut executor = AgentDrainExecutor::new(agent);
+
+        let report = drain_ready(&mut tasks, &mut store, &mut executor, &FakeClock::new(0))
+            .await
+            .unwrap();
+        assert_eq!(report.receipts, 1, "{label}");
+        assert_eq!(model.calls(), 0, "{label}");
+        assert!(matches!(
+            tasks.get("abort-recovery").unwrap().outcome,
+            Some(TaskOutcome::Aborted { .. })
+        ));
+
+        let records = executor.agent().ledger.records();
+        let settlements: Vec<_> = records
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::Inbox(InboxEvent::Settled { id, outcome, .. }) if *id == old_id => {
+                    Some(outcome)
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = if restart { "interrupted" } else { "aborted" };
+        assert_eq!(settlements.len(), 1, "{label}: {settlements:?}");
+        assert!(
+            matches!(
+                settlements[0],
+                SettleOutcome::Unanswered { reason } if reason == expected
+            ),
+            "{label}: {settlements:?}"
+        );
+
+        let turn_end = records.iter().find_map(|record| match &record.event {
+            Event::TurnEnded { turn: 1, reason } => Some(reason),
+            _ => None,
+        });
+        if restart {
+            assert_eq!(turn_end, Some(&TurnEnd::Interrupted), "{label}");
+        } else {
+            assert!(
+                matches!(turn_end, Some(TurnEnd::Aborted { .. })),
+                "{label}: {turn_end:?}"
+            );
+        }
+
+        drop(executor);
+        drop(tasks);
+        drop(store);
+        let _ = std::fs::remove_file(&journal_path);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+}
+
+#[tokio::test]
 async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
     use fasthi_loop::inbox_flow::InboxEvent;
     use fasthi_loop::store::{NewSubmission, SettleOutcome};
