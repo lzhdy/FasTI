@@ -6,24 +6,19 @@
 //! 一次 [`DurableStore::commit`] 对应一个 SQLite 事务：闭包返回错误或提交失败时
 //! 整体回滚，进程崩溃后已 commit 的事实不丢；WAL 提供单写者下的崩溃恢复。
 //!
-//! 这是当前首个真实持久后端；[`crate::store::MemoryStore`] 用于纯单元测试，
-//! 二者实现同一端口。循环内核尚未切换到本存储（Agent 换接是 004 的下一刀）。
-
-use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use rusqlite::{params, Connection, OptionalExtension};
-
-use crate::inbox::UserInput;
-use crate::inbox_flow::{FlowStatus, InboxFlow};
-use crate::ledger::{Event, Record};
-use crate::scheduler::TaskRecord;
-use crate::types::StepCheckpointPhase;
-
+//! Agent 日志从 entries 重放。通用事务不能改写 Agent 会话，任务事务独立。
 use super::store::{
-    Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, Phase, QueueMode, RunState,
+    Actor, ClaimTarget, Claimed, DurableStore, Entry, NewSubmission, QueueMode, RunState,
     SettleOutcome, Snapshot, StoreError, StoreTx, Submission, SubmissionStatus,
 };
+use crate::contracts::{Event, Record, UserInput};
+use crate::inbox_flow::{FlowStatus, InboxFlow};
+use crate::session::recovery::{advance_run, repair_closed_claim};
+use crate::session::{fold_inbox_records, fold_records, prepare_batch, SessionJournal};
+use crate::task_store::{TaskRecord, TaskTx};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
@@ -57,36 +52,79 @@ fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreErr
     Ok(names)
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+struct AgentJournal {
+    // 仅缓存已确认前缀，避免每次提交都从 SQLite 反序列化整段历史。
+    records: Vec<Record>,
+    data_version: i64,
+    run_id: String,
 }
 
 /// SQLite 事务存储。
 pub struct SqliteStore {
     conn: Connection,
-    agent_flow: Option<InboxFlow>,
-    agent_run_id: Option<String>,
+    journal: Option<AgentJournal>,
+    read_only_path: Option<PathBuf>,
 }
 
 impl SqliteStore {
-    /// 打开（或创建）数据库文件并初始化表结构与 WAL。
-    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        Self::init(conn)
+    /// 新库立即初始化。已有库在确定写入模式前只读，避免拒绝接管时留下迁移或 WAL 改动。
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if path
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            let path = std::path::absolute(path).map_err(|e| StoreError::Backend(e.to_string()))?;
+            let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let (tables, known): (i64, i64) = conn.query_row(
+                "SELECT count(*), count(*) FILTER (WHERE name IN ('entries','submissions','queue','meta'))
+                 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if tables > 0 {
+                if known != 4 {
+                    return Err(StoreError::Backend(
+                        "无法识别完整的 SQLite 会话表结构".into(),
+                    ));
+                }
+                return Ok(Self {
+                    conn,
+                    journal: None,
+                    read_only_path: Some(path),
+                });
+            }
+        }
+        Self::init(Connection::open(path)?)
     }
 
     /// 进程内内存库（测试用；连接关闭即消失，不能验证跨重开持久）。
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::init_schema(&tx)?;
+        tx.commit()?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Ok(Self {
+            conn,
+            journal: None,
+            read_only_path: None,
+        })
+    }
+
+    // 只有确定需要写入的入口才升级连接。既有路径若已消失，不能创建空库代替原库。
+    fn ensure_writer(&mut self) -> Result<(), StoreError> {
+        if let Some(path) = &self.read_only_path {
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            *self = Self::init(conn)?;
+        }
+        Ok(())
+    }
+
+    fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -133,12 +171,7 @@ impl SqliteStore {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('run_state', ?1)",
             params![run_json],
         )?;
-        Self::migrate_agent_schema(&conn)?;
-        Ok(Self {
-            conn,
-            agent_flow: None,
-            agent_run_id: None,
-        })
+        Self::migrate_agent_schema(conn)
     }
 
     fn migrate_agent_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -197,127 +230,340 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 把同一个 SQLite 连接切到 Agent 事件日志模式，并重放已有 entries 为内存缓存。
+    // 只执行查询，预检与持有写锁后的复查使用同一套规则。
+    fn check_agent(conn: &Connection) -> Result<(Vec<Record>, RunState), StoreError> {
+        let next_seq = Self::agent_head(conn)?;
+        let records = if next_seq == 0 {
+            // 旧空库可能没有 ts_ms / run_id，空表可以安全补列。
+            conn.prepare("SELECT seq, event_json, actor_json FROM entries LIMIT 0")?;
+            Vec::new()
+        } else {
+            Self::replay_agent_records(conn)?
+        };
+        if records.len() as u64 != next_seq {
+            return Err(StoreError::Backend("SQLite Agent 事件序号不连续".into()));
+        }
+        let flow = fold_inbox_records(&records).map_err(|e| StoreError::Backend(e.to_string()))?;
+        Self::verify_relations(conn, &flow)?;
+        Ok((records, load_run_from_conn(conn)?))
+    }
+
+    /// 在同一事务内校验模式、版本与已提交记录，修正旧版已结束步的残留阶段。绝不以过滤行的方式打开混合库。
     pub fn enable_agent_journal(
         mut self,
         run_id: impl Into<String>,
     ) -> Result<(Self, Vec<Record>), StoreError> {
-        let records = self.replay_agent_records()?;
-        let mut flow = InboxFlow::new();
-        for record in &records {
-            if let Event::Inbox(event) = &record.event {
-                flow.apply_at(event, Some(record.ts_ms))
-                    .map_err(|error| StoreError::Backend(error.to_string()))?;
-            }
+        if let Some(path) = &self.read_only_path {
+            let preflight = self.conn.transaction()?;
+            Self::check_agent(&preflight)?;
+            preflight.commit()?;
+            self.conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            self.conn.pragma_update(None, "foreign_keys", "ON")?;
         }
-        let run_id = run_id.into();
-        self.agent_flow = Some(flow);
-        self.agent_run_id = Some(run_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (records, mut run) = Self::check_agent(&tx)?;
+        if self.read_only_path.is_some() {
+            Self::init_schema(&tx)?;
+        }
+        let phase = run.phase;
+        repair_closed_claim(&mut run, &records);
+        if run.phase != phase {
+            Self::save_run(&tx, &run)?;
+        }
+        let data_version = Self::data_version(&tx)?;
+        tx.commit()?;
+        if self.read_only_path.take().is_some() {
+            self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        self.journal = Some(AgentJournal {
+            data_version,
+            records: records.clone(),
+            run_id: run_id.into(),
+        });
         Ok((self, records))
     }
 
-    fn replay_agent_records(&self) -> Result<Vec<Record>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, ts_ms, event_json FROM entries
-             WHERE ts_ms IS NOT NULL AND run_id IS NOT NULL
-             ORDER BY seq",
+    fn check_generic(conn: &Connection) -> Result<(), StoreError> {
+        let marked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('agent_run_id','agent_pending'))",
+            [],
+            |r| r.get(0),
         )?;
-        let rows = stmt.query_map([], |row| {
-            let seq: i64 = row.get(0)?;
-            let ts_ms: i64 = row.get(1)?;
-            let event_json: String = row.get(2)?;
-            let event = from_json::<Event>(&event_json)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            Ok(Record {
-                seq: seq as u64,
-                ts_ms: ts_ms as u64,
-                event,
-            })
-        })?;
+        let columns = table_columns(conn, "entries")?;
+        // 旧版通用库可能尚未补列。两个字段只要有一个已被使用，就不能通用写入。
+        let mut owned = marked;
+        for name in ["ts_ms", "run_id"] {
+            if !owned && columns.iter().any(|col| col == name) {
+                owned = conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM entries WHERE {name} IS NOT NULL)"),
+                    [],
+                    |row| row.get(0),
+                )?;
+            }
+        }
+        if owned {
+            return Err(StoreError::Backend(
+                "通用会话事务不能改写 Agent 日志".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // 旧格式不需要新增模式位。空库可能已被通用事务写入队列或运行态，
+    // 因此检查不能只看 entries，也不能只在首次打开时做。
+    fn agent_head(conn: &Connection) -> Result<u64, StoreError> {
+        let (head, pristine_ids, markers, tail): (String, bool, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT (SELECT value FROM meta WHERE key='next_seq'),
+                    (SELECT value='1' FROM meta WHERE key='next_submission_id'),
+                    (SELECT count(*) FROM meta WHERE key IN ('agent_run_id','agent_pending')),
+                    (SELECT MAX(seq) FROM entries)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let tail = tail
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| StoreError::Backend("负数事件序号".into()))?;
+        let head = head
+            .parse::<u64>()
+            .map_err(|_| StoreError::Backend("无效的 next_seq".into()))?;
+        if !pristine_ids
+            || head != tail.map_or(0, |last| last + 1)
+            || markers != if head == 0 { 0 } else { 2 }
+        {
+            return Err(StoreError::Backend("会话写入模式或日志序号不匹配".into()));
+        }
+        if head == 0 {
+            let occupied: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM submissions) OR EXISTS(SELECT 1 FROM queue)",
+                [],
+                |r| r.get(0),
+            )?;
+            if occupied || load_run_from_conn(conn)? != RunState::default() {
+                return Err(StoreError::Backend("无法接管已有通用会话".into()));
+            }
+        }
+        Ok(head)
+    }
+
+    fn replay_agent_records(conn: &Connection) -> Result<Vec<Record>, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT seq, ts_ms, event_json, run_id, actor_json FROM entries ORDER BY seq",
+        )?;
+        let mut rows = stmt.query([])?;
         let mut records = Vec::new();
-        for row in rows {
-            records.push(row?);
+        while let Some(row) = rows.next()? {
+            let _: String = row.get(3)?;
+            if row.get::<_, i64>(0)? != records.len() as i64
+                || row.get::<_, Option<String>>(4)?.is_some()
+            {
+                return Err(StoreError::Backend(
+                    "SQLite Agent 序号不连续或混入通用条目".into(),
+                ));
+            }
+            records.push(Record {
+                seq: u64::try_from(row.get::<_, i64>(0)?)
+                    .map_err(|_| StoreError::Backend("负数事件序号".into()))?,
+                ts_ms: u64::try_from(row.get::<_, i64>(1)?)
+                    .map_err(|_| StoreError::Backend("负数事件时间戳".into()))?,
+                event: from_json(&row.get::<_, String>(2)?)?,
+            });
         }
         Ok(records)
     }
 
-    /// 以一个 SQLite 事务追加 Agent 事件，并同步重建 entries / submissions / queue / meta。
     pub fn append_agent_events(&mut self, events: Vec<Event>) -> Result<Vec<Record>, StoreError> {
-        let run_id = self
-            .agent_run_id
-            .clone()
+        let next = self
+            .journal
+            .as_ref()
+            .ok_or_else(|| StoreError::Backend("SQLite Agent 日志尚未启用".into()))?
+            .records
+            .len() as u64;
+        self.commit_batch(next, events)
+    }
+}
+
+impl SessionJournal for SqliteStore {
+    type Error = StoreError;
+
+    fn commit_batch(
+        &mut self,
+        expected: u64,
+        events: Vec<Event>,
+    ) -> Result<Vec<Record>, StoreError> {
+        let journal = self
+            .journal
+            .as_mut()
             .ok_or_else(|| StoreError::Backend("SQLite Agent 日志尚未启用".into()))?;
-        let old_flow = self
-            .agent_flow
-            .clone()
-            .ok_or_else(|| StoreError::Backend("SQLite Agent 投影尚未初始化".into()))?;
-        let mut next_flow = old_flow.clone();
-        let mut records = Vec::with_capacity(events.len());
-        let mut checkpoint = None;
-        let result: Result<(), StoreError> = (|| {
-            let tx = self.conn.transaction()?;
-            let mut next_seq: i64 = tx.query_row(
-                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='next_seq'",
-                [],
-                |row| row.get(0),
-            )?;
-            for event in events {
-                let seq_i64 = next_seq;
-                next_seq = next_seq
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError::Backend("Agent 事件序号耗尽".into()))?;
-                let seq = seq_i64 as u64;
-                let ts_ms = now_ms();
-                let event_json = to_json(&event)?;
-                tx.execute(
-                    "INSERT INTO entries(seq, event_json, actor_json, ts_ms, run_id)
-                     VALUES (?1, ?2, NULL, ?3, ?4)",
-                    params![seq_i64, event_json, ts_ms as i64, run_id],
-                )?;
-                if let Event::Inbox(inbox_event) = &event {
-                    next_flow
-                        .apply_at(inbox_event, Some(ts_ms))
-                        .map_err(|error| StoreError::Backend(error.to_string()))?;
-                }
-                if let Event::StepCheckpoint(step_checkpoint) = &event {
-                    checkpoint = Some(*step_checkpoint);
-                }
-                records.push(Record { seq, ts_ms, event });
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if expected != journal.records.len() as u64 || Self::agent_head(&tx)? != expected {
+            return Err(StoreError::Backend(
+                "SQLite 会话已被其他写者推进，需重开日志".into(),
+            ));
+        }
+        let data_version = Self::data_version(&tx)?;
+        if data_version != journal.data_version {
+            if Self::replay_agent_records(&tx)? != journal.records {
+                return Err(StoreError::Backend(
+                    "SQLite 会话历史已变化，需重开日志".into(),
+                ));
             }
+            let flow = fold_inbox_records(&journal.records)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Self::verify_relations(&tx, &flow)?;
+        }
+        let records =
+            prepare_batch(expected, events).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let Some(last) = records.last() else {
+            return Ok(records);
+        };
+        let next_seq = i64::try_from(last.seq + 1)
+            .map_err(|_| StoreError::Backend("Agent 事件序号耗尽".into()))?;
+        let next_flow = fold_records(journal.records.iter().chain(&records))
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        for Record { seq, ts_ms, event } in &records {
+            let event_json = to_json(event)?;
             tx.execute(
-                "UPDATE meta SET value=?1 WHERE key='next_seq'",
-                params![next_seq.to_string()],
+                "INSERT INTO entries(seq, event_json, actor_json, ts_ms, run_id)
+                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                params![*seq as i64, event_json, *ts_ms as i64, journal.run_id],
             )?;
-            Self::rebuild_agent_relations(&tx, &next_flow)?;
-            if let Some(checkpoint) = checkpoint {
-                let mut run = load_run_from_conn(&tx)?;
-                run.turn = checkpoint.turn;
-                run.step = checkpoint.step;
-                run.phase = match checkpoint.phase {
-                    StepCheckpointPhase::Claimed => Phase::Claimed,
-                    StepCheckpointPhase::Closed => Phase::Idle,
-                };
-                run.end_reason = None;
+        }
+        tx.execute(
+            "UPDATE meta SET value=?1 WHERE key='next_seq'",
+            params![next_seq.to_string()],
+        )?;
+        Self::rebuild_agent_relations(&tx, &next_flow)?;
+        if records
+            .iter()
+            .any(|r| matches!(r.event, Event::StepCheckpoint(_) | Event::StepEnded { .. }))
+        {
+            let previous = load_run_from_conn(&tx)?;
+            let mut run = previous.clone();
+            for record in &records {
+                advance_run(&mut run, &record.event);
+            }
+            if run != previous {
                 Self::save_run(&tx, &run)?;
             }
-            tx.execute(
-                "INSERT INTO meta(key, value) VALUES ('agent_run_id', ?1)
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('agent_run_id', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![run_id],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                self.agent_flow = Some(next_flow);
-                Ok(records)
-            }
-            Err(error) => {
-                self.agent_flow = Some(old_flow);
-                Err(error)
+            params![journal.run_id],
+        )?;
+
+        tx.commit()?;
+        journal.data_version = data_version;
+        journal.records.extend_from_slice(&records);
+        Ok(records)
+    }
+}
+
+impl SqliteStore {
+    fn data_version(conn: &Connection) -> Result<i64, StoreError> {
+        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    fn submission_status(status: &FlowStatus) -> (SubmissionStatus, bool) {
+        match status {
+            FlowStatus::Queued => (SubmissionStatus::Queued, false),
+            FlowStatus::Claimed { opened } => (SubmissionStatus::Placed, *opened),
+            FlowStatus::Settled(SettleOutcome::Unanswered { reason }) if reason == "aborted" => (
+                SubmissionStatus::Settled(SettleOutcome::Unanswered {
+                    reason: reason.clone(),
+                }),
+                false,
+            ),
+            FlowStatus::Settled(outcome) => (SubmissionStatus::Settled(outcome.clone()), true),
+        }
+    }
+
+    // 重放时、其他连接提交后，先核对即将被重建的投影。单独写入 tasks 不改变投影。
+    fn verify_relations(conn: &Connection, flow: &InboxFlow) -> Result<(), StoreError> {
+        let mismatch = || StoreError::Backend("SQLite 会话投影与事件不一致，拒绝覆盖".into());
+        let pending: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='agent_pending'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if pending
+            .as_deref()
+            .map(from_json::<Vec<u64>>)
+            .transpose()?
+            .unwrap_or_default()
+            != flow.pending_ids()
+        {
+            return Err(mismatch());
+        }
+        let mut queue =
+            conn.prepare("SELECT kind, pos, submission_id FROM queue ORDER BY kind, pos")?;
+        let mut rows = queue.query([])?;
+        for (kind, ids) in [("step", &flow.step), ("turn", &flow.turn)] {
+            for (pos, id) in ids.iter().enumerate() {
+                let row = rows.next()?.ok_or_else(mismatch)?;
+                if row.get::<_, String>(0)? != kind
+                    || row.get::<_, i64>(1)? != pos as i64
+                    || row.get::<_, i64>(2)? != *id as i64
+                {
+                    return Err(mismatch());
+                }
             }
         }
+        if rows.next()?.is_some() {
+            return Err(mismatch());
+        }
+
+        // 旧库在只读预检中使用与 ALTER TABLE 相同的缺列默认值，不写回任何数据。
+        let columns = table_columns(conn, "submissions")?;
+        let column = |name: &'static str, default: &'static str| {
+            if columns.iter().any(|col| col == name) {
+                name
+            } else {
+                default
+            }
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, request_id, input_json, mode_json, source_json, audience_json,
+                    status_json, entry_seq, {}, {}, {} FROM submissions",
+            column("opened", "0"),
+            column("turn", "NULL"),
+            column("created_ts_ms", "NULL")
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)? as u64;
+            let item = flow.submissions.get(&id).ok_or_else(mismatch)?;
+            let (status, opened) = Self::submission_status(&item.status);
+            if row.get::<_, String>(1)? != item.request_id
+                || from_json::<UserInput>(&row.get::<_, String>(2)?)? != item.draft.input
+                || from_json::<QueueMode>(&row.get::<_, String>(3)?)? != item.draft.mode
+                || from_json::<crate::contracts::InputSource>(&row.get::<_, String>(4)?)?
+                    != item.draft.source
+                || from_json::<crate::contracts::Audience>(&row.get::<_, String>(5)?)?
+                    != item.draft.audience
+                || from_json::<SubmissionStatus>(&row.get::<_, String>(6)?)? != status
+                || row.get::<_, Option<i64>>(7)? != item.entry_seq.map(|s| s as i64)
+                || row.get::<_, i64>(8)? != opened as i64
+                || row.get::<_, Option<i64>>(9)? != item.turn.map(|s| s as i64)
+                || row.get::<_, Option<i64>>(10)? != item.created_ts_ms.map(|s| s as i64)
+            {
+                return Err(mismatch());
+            }
+            count += 1;
+        }
+        if count != flow.submissions.len() {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 
     fn rebuild_agent_relations(conn: &Connection, flow: &InboxFlow) -> Result<(), StoreError> {
@@ -338,21 +584,7 @@ impl SqliteStore {
             )?;
         }
         for submission in flow.submissions.values() {
-            let (status, opened) = match &submission.status {
-                FlowStatus::Queued => (SubmissionStatus::Queued, false),
-                FlowStatus::Claimed { opened } => (SubmissionStatus::Placed, *opened),
-                FlowStatus::Settled(SettleOutcome::Unanswered { reason })
-                    if reason == "aborted" =>
-                {
-                    (
-                        SubmissionStatus::Settled(SettleOutcome::Unanswered {
-                            reason: reason.clone(),
-                        }),
-                        false,
-                    )
-                }
-                FlowStatus::Settled(outcome) => (SubmissionStatus::Settled(outcome.clone()), true),
-            };
+            let (status, opened) = Self::submission_status(&submission.status);
             conn.execute(
                 "INSERT INTO submissions(
                     id, request_id, input_json, mode_json, source_json, audience_json,
@@ -382,10 +614,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    // 测试从独立连接注入故障，触发器只在该用例专有的临时数据库内生效。
     #[cfg(test)]
     pub fn inject_agent_submission_failure(&mut self) -> Result<(), StoreError> {
+        self.ensure_writer()?;
         self.conn.execute_batch(
-            "CREATE TEMP TRIGGER fail_agent_submission
+            "CREATE TRIGGER fail_agent_submission
              BEFORE INSERT ON submissions
              BEGIN SELECT RAISE(ABORT, 'injected agent submission failure'); END;",
         )?;
@@ -394,8 +628,9 @@ impl SqliteStore {
 
     #[cfg(test)]
     pub fn inject_agent_meta_failure(&mut self) -> Result<(), StoreError> {
+        self.ensure_writer()?;
         self.conn.execute_batch(
-            "CREATE TEMP TRIGGER fail_agent_meta
+            "CREATE TRIGGER fail_agent_meta
              BEFORE UPDATE ON meta
              BEGIN SELECT RAISE(ABORT, 'injected agent meta failure'); END;",
         )?;
@@ -404,9 +639,10 @@ impl SqliteStore {
 
     #[cfg(test)]
     pub fn clear_agent_failure_injection(&mut self) -> Result<(), StoreError> {
+        self.ensure_writer()?;
         self.conn.execute_batch(
-            "DROP TRIGGER IF EXISTS temp.fail_agent_submission;
-             DROP TRIGGER IF EXISTS temp.fail_agent_meta;",
+            "DROP TRIGGER IF EXISTS fail_agent_submission;
+             DROP TRIGGER IF EXISTS fail_agent_meta;",
         )?;
         Ok(())
     }
@@ -644,6 +880,24 @@ impl StoreTx for SqliteTx<'_> {
     }
 
     fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError> {
+        SqliteTasks { tx: self.tx }.put_task(record)
+    }
+
+    fn task_record(&mut self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        SqliteTasks { tx: self.tx }.task_record(id)
+    }
+
+    fn run_state(&mut self) -> &mut RunState {
+        &mut self.run
+    }
+}
+
+struct SqliteTasks<'a> {
+    tx: &'a Connection,
+}
+
+impl TaskTx for SqliteTasks<'_> {
+    fn put_task(&mut self, record: TaskRecord) -> Result<(), StoreError> {
         let record_json = to_json(&record)?;
         self.tx.execute(
             "INSERT INTO tasks(id, record_json) VALUES (?1, ?2)
@@ -664,24 +918,44 @@ impl StoreTx for SqliteTx<'_> {
             .optional()?;
         record_json.map(|json| from_json(&json)).transpose()
     }
-
-    fn run_state(&mut self) -> &mut RunState {
-        &mut self.run
-    }
 }
-
 impl DurableStore for SqliteStore {
     fn commit<R>(
         &mut self,
         work: impl FnOnce(&mut dyn StoreTx) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let tx = self.conn.transaction()?;
+        if self.journal.is_some() {
+            return Err(StoreError::Backend(
+                "通用会话事务不能改写 Agent 日志".into(),
+            ));
+        }
+        if self.read_only_path.is_some() {
+            Self::check_generic(&self.conn)?;
+            self.ensure_writer()?;
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::check_generic(&tx)?;
         let run = load_run_from_conn(&tx)?;
         let mut handle = SqliteTx { tx: &tx, run };
 
         // work 返回 Err 时 `?` 提前返回，未 commit 的 Transaction 随 drop 回滚。
         let result = work(&mut handle)?;
         SqliteStore::save_run(&tx, &handle.run)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn task_transaction<R>(
+        &mut self,
+        work: impl FnOnce(&mut dyn TaskTx) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        self.ensure_writer()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = work(&mut SqliteTasks { tx: &tx })?;
         tx.commit()?;
         Ok(result)
     }
@@ -707,7 +981,14 @@ fn load_run_from_conn(conn: &Connection) -> Result<RunState, StoreError> {
 }
 
 impl SqliteStore {
+    fn legacy_without_tasks(&self) -> Result<bool, StoreError> {
+        Ok(self.read_only_path.is_some() && table_columns(&self.conn, "tasks")?.is_empty())
+    }
+
     fn load_task(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        if self.legacy_without_tasks()? {
+            return Ok(None);
+        }
         let row = self
             .conn
             .query_row(
@@ -726,6 +1007,9 @@ impl SqliteStore {
     }
 
     fn load_tasks(&self) -> Result<Vec<TaskRecord>, StoreError> {
+        if self.legacy_without_tasks()? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT id, record_json FROM tasks ORDER BY id")?;

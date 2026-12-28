@@ -1,6 +1,6 @@
 //! 持久任务的单进程串行执行端口与一轮排空。
 //!
-//! 每次从 [`TaskTable::reserve_next`] 认领一个任务，经同一 [`DurableStore`] 事务写入
+//! 每次从 [`TaskTable::reserve_next`] 认领一个任务，经同一 [`TaskStore`] 事务写入
 //! Running，再调用 [`TaskExecutor`]；执行器可通过 [`TaskProgress::checkpoint`] 提交
 //! Running 进展，最后以 [`TaskExecution::Complete`] 提交 outcome，或以
 //! [`TaskExecution::Sleep`] / [`TaskExecution::Wait`] 持久挂起到指定时间或依赖。
@@ -27,10 +27,20 @@ use serde_json::Value;
 
 use crate::ports::CancelToken;
 use crate::scheduler::{
-    Clock, TaskCreationSchedule, TaskOutcome, TaskRecord, TaskStatus, TaskTable, WaitMode,
+    Clock, StartupAbort, TaskCreationSchedule, TaskOutcome, TaskRecord, TaskStatus, TaskTable,
+    WaitMode,
 };
-use crate::store::{DurableStore, StoreError};
+use crate::task_store::{StoreError, TaskSnapshot, TaskStore, TaskTx};
 use crate::types::CancelSource;
+
+/// 等待唤醒与活动 invocation 共用同一发现周期，跳过初始 tick，避免补跑积压。
+pub(crate) fn discovery_interval() -> tokio::time::Interval {
+    const PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+    let mut interval = tokio::time::interval(PERIOD);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.reset_after(PERIOD);
+    interval
+}
 
 /// 执行器在一次 invocation 中可使用的持久进展句柄。
 ///
@@ -42,10 +52,8 @@ use crate::types::CancelSource;
 pub struct TaskProgress<'a> {
     commit_checkpoint: Box<dyn FnMut(Value) -> Result<bool, StoreError> + 'a>,
     failure: Option<StoreError>,
-    /// 启动时同 kind 唯一 Running task 的普通 abort 提示，由共享 Agent 恢复消费。
-    pub(crate) startup_user_abort_recovery: bool,
-    /// 启动时同 kind 唯一 Running task 的 Restart abort 提示。
-    pub(crate) startup_restart_recovery: bool,
+    /// 同 kind 唯一被切断任务的启动提示，供共享执行器冷恢复使用。
+    pub(crate) startup_abort: Option<StartupAbort>,
 }
 
 impl<'a> TaskProgress<'a> {
@@ -55,8 +63,7 @@ impl<'a> TaskProgress<'a> {
         TaskProgress {
             commit_checkpoint,
             failure: None,
-            startup_user_abort_recovery: false,
-            startup_restart_recovery: false,
+            startup_abort: None,
         }
     }
 
@@ -284,9 +291,9 @@ pub struct CreateTaskRequest {
     pub abandon_on_restart: Option<bool>,
 }
 
-pub(crate) struct CreateTaskCommand {
-    pub(crate) request: CreateTaskRequest,
-    pub(crate) receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
+struct CreateTaskCommand {
+    request: CreateTaskRequest,
+    receipt: Option<oneshot::Sender<Result<CreateTaskOutcome, String>>>,
 }
 
 /// owner 不允许承接新后代的原因。新建 id 尚不存在，因此自引用 / 环等同于未知 owner。
@@ -381,7 +388,7 @@ impl TaskCreateHandle {
             .pop_front()
     }
 
-    pub(crate) async fn wait(&self) -> CreateTaskCommand {
+    async fn wait(&self) -> CreateTaskCommand {
         loop {
             let notified = self.wake.notified();
             if let Some(command) = self.pop() {
@@ -507,7 +514,7 @@ fn is_external_abort_request(local: &TaskRecord, external: &TaskRecord) -> bool 
 /// 单写者共享的任务表与存储。只在同步事务期间临时借用内部 `RefCell`，因此执行器
 /// await 模型 / 工具时，同一线程仍可通过 clone 句柄提交 checkpoint / abort 等命令；
 /// 其他线程只可通过 [`TaskAbortHandle`] 投递 id，不能直接访问 `Rc<RefCell<_>>`。
-pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
+pub struct SharedTaskRuntime<S: TaskStore, T = TaskTable> {
     tasks: Rc<RefCell<T>>,
     store: Rc<RefCell<S>>,
     query: TaskQueryHandle,
@@ -518,7 +525,7 @@ pub struct SharedTaskRuntime<S: DurableStore, T = TaskTable> {
     reconcile_pending: Rc<Cell<bool>>,
 }
 
-impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
+impl<S: TaskStore, T> Clone for SharedTaskRuntime<S, T> {
     fn clone(&self) -> Self {
         Self {
             tasks: self.tasks.clone(),
@@ -533,7 +540,7 @@ impl<S: DurableStore, T> Clone for SharedTaskRuntime<S, T> {
     }
 }
 
-impl<S: DurableStore> SharedTaskRuntime<S, TaskTable> {
+impl<S: TaskStore> SharedTaskRuntime<S, TaskTable> {
     /// 打开任务表并恢复切断的 Running 记录；kind 注册仍须在每次启动时重新发布。
     pub fn open(mut store: S) -> Result<Self, StoreError> {
         let tasks = TaskTable::open(&mut store)?;
@@ -545,7 +552,7 @@ impl<S: DurableStore> SharedTaskRuntime<S, TaskTable> {
     }
 }
 
-impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S, T> {
+impl<S: TaskStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S, T> {
     /// 复用外部取消表；供旧调用方把命令句柄与 drain 指向同一运行时。
     /// `T` 可以是 TaskTable 或 `&mut TaskTable`，后者用于保留旧函数的所有权签名。
     pub fn with_cancellation(tasks: T, store: S, cancellation: TaskInvocationCancellation) -> Self {
@@ -649,7 +656,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             .map_err(|_| {
                 StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
             })?
-            .task_record(id)?;
+            .task_by_id(id)?;
         let mut tasks = borrow_runtime(&self.tasks)?;
         let table = table_mut(&mut *tasks);
         let Some(local) = table.get(id).cloned() else {
@@ -667,7 +674,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             .map_err(|_| {
                 StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
             })?
-            .task_records()?;
+            .task_snapshot()?
+            .tasks;
         let external: HashMap<String, TaskRecord> = external
             .into_iter()
             .map(|record| (record.id.clone(), record))
@@ -738,7 +746,8 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             .map_err(|_| {
                 StoreError::Backend("任务运行时正在执行同步存储事务或被只读借用".to_string())
             })?
-            .task_records()?
+            .task_snapshot()?
+            .tasks
             .into_iter()
             .find(|record| record.id == id);
         let Some(record) = record else {
@@ -770,7 +779,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
     pub fn discover_external(&self) -> Result<usize, StoreError> {
         let records = {
             let store = borrow_runtime(&self.store)?;
-            store.task_records()?
+            store.task_snapshot()?.tasks
         };
         let mut abort_ids = Vec::new();
         let mut terminal_records = Vec::new();
@@ -916,6 +925,18 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
 
     pub fn create_handle(&self) -> TaskCreateHandle {
         self.create_requests.clone()
+    }
+
+    /// 等待并处理一条创建命令，向提交方回送原有回执。返回 true 时驱动方应唤醒队列。
+    /// 等待时不借用存储，取出命令后到发送回执之间没有挂起点。
+    pub async fn process_next_create(&self) -> bool {
+        let command = self.create_requests.wait().await;
+        let result = self.create_task_from_request(&command.request);
+        let should_wake = result.is_ok();
+        if let Some(receipt) = command.receipt {
+            let _ = receipt.send(result.map_err(|error| error.to_string()));
+        }
+        should_wake
     }
 
     pub fn create_pending(&self, id: &str, kind: &str) -> Result<CreateTaskOutcome, StoreError> {
@@ -1172,9 +1193,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
         clock: &impl Clock,
     ) -> Result<DrainReport, StoreError> {
         let mut report = DrainReport::default();
-        let mut discovery = tokio::time::interval(std::time::Duration::from_secs(1));
-        discovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        discovery.reset_after(std::time::Duration::from_secs(1));
+        let mut discovery = discovery_interval();
         let mut reserve_conflicts = HashSet::new();
         loop {
             self.flush_abort_requests()?;
@@ -1204,13 +1223,9 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
             let store_cell = self.store.clone();
             let query = self.query.clone();
             let checkpoint_id = id.clone();
-            let (startup_user_abort_recovery, startup_restart_recovery) = {
+            let startup_abort = {
                 let mut tasks = borrow_runtime(&self.tasks)?;
-                let table = table_mut(&mut *tasks);
-                (
-                    table.startup_user_abort_recovery(&task.kind),
-                    table.startup_restart_recovery(&task.kind),
-                )
+                table_mut(&mut *tasks).startup_abort(&task.kind)
             };
             let mut progress = TaskProgress::with_commit(Box::new(move |checkpoint| {
                 let mut tasks = borrow_runtime(&task_cell)?;
@@ -1228,8 +1243,7 @@ impl<S: DurableStore, T: std::borrow::BorrowMut<TaskTable>> SharedTaskRuntime<S,
                 }
                 result
             }));
-            progress.startup_user_abort_recovery = startup_user_abort_recovery;
-            progress.startup_restart_recovery = startup_restart_recovery;
+            progress.startup_abort = startup_abort;
             let mut abort_error = None;
             let mut discovery_error = None;
             let execution = {
@@ -1332,7 +1346,7 @@ fn table_mut<T: std::borrow::BorrowMut<TaskTable>>(tasks: &mut T) -> &mut TaskTa
 /// 不再继续认领后续任务。
 pub async fn drain_ready<E: TaskExecutor>(
     tasks: &mut TaskTable,
-    store: &mut impl DurableStore,
+    store: &mut impl TaskStore,
     executor: &mut E,
     clock: &impl Clock,
 ) -> Result<DrainReport, StoreError> {
@@ -1349,16 +1363,38 @@ pub async fn drain_ready<E: TaskExecutor>(
 /// 与 [`drain_ready`] 相同，并把执行器的 invocation 取消 token 登记到共享表。
 pub async fn drain_ready_with_cancellation<E: TaskExecutor>(
     tasks: &mut TaskTable,
-    store: &mut impl DurableStore,
+    store: &mut impl TaskStore,
     executor: &mut E,
     clock: &impl Clock,
     cancellation: &TaskInvocationCancellation,
 ) -> Result<DrainReport, StoreError> {
-    let runtime = SharedTaskRuntime::with_cancellation(tasks, store, cancellation.clone());
+    let runtime =
+        SharedTaskRuntime::with_cancellation(tasks, BorrowedTasks(store), cancellation.clone());
     runtime.drain_ready(executor, clock).await
 }
 
-fn prepare_wait_graph<S: DurableStore>(
+// 让旧排空入口继续借用调用方的存储。直接为 &mut S 实现 TaskStore 会和
+// 已有组合存储的通用实现重叠，因此仅在此处转发借用。
+struct BorrowedTasks<'a, S>(&'a mut S);
+
+impl<S: TaskStore> TaskStore for BorrowedTasks<'_, S> {
+    fn task_snapshot(&self) -> Result<TaskSnapshot, StoreError> {
+        self.0.task_snapshot()
+    }
+
+    fn task_by_id(&self, id: &str) -> Result<Option<TaskRecord>, StoreError> {
+        self.0.task_by_id(id)
+    }
+
+    fn commit_tasks<R>(
+        &mut self,
+        work: impl FnOnce(&mut dyn TaskTx) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        self.0.commit_tasks(work)
+    }
+}
+
+fn prepare_wait_graph<S: TaskStore>(
     tasks: &mut TaskTable,
     store: &mut S,
     on: &[String],
@@ -1366,7 +1402,8 @@ fn prepare_wait_graph<S: DurableStore>(
     // 当前没有 pi 的 owned index；每次 Wait 用一次持久快照补反向 owner 候选。
     // 已知记录不在这里整体覆盖，它们由 CAS 比较旧值并在冲突后窄重载。
     let persisted = store
-        .task_records()?
+        .task_snapshot()?
+        .tasks
         .into_iter()
         .map(|record| (record.id.clone(), record))
         .collect::<HashMap<_, _>>();
@@ -1459,7 +1496,7 @@ fn prepare_wait_graph<S: DurableStore>(
     Ok(read_ids)
 }
 
-fn commit_execution<S: DurableStore>(
+fn commit_execution<S: TaskStore>(
     tasks: &mut TaskTable,
     store: &mut S,
     id: &str,
@@ -1570,7 +1607,7 @@ fn commit_execution<S: DurableStore>(
                         .and_then(|record| record.owner.clone());
                     reload_ids.insert(current_id);
                 }
-                let Ok(records) = store.task_records() else {
+                let Ok(TaskSnapshot { tasks: records }) = store.task_snapshot() else {
                     return Err(error);
                 };
                 let mut found_conflict = false;
@@ -1604,7 +1641,7 @@ fn commit_execution<S: DurableStore>(
 mod tests {
     use super::*;
     use crate::scheduler::{FakeClock, TaskStatus, WakeReason, DEFAULT_RESTART_LIMIT};
-    use crate::store::{MemoryStore, Snapshot, StoreTx};
+    use crate::store::{DurableStore, MemoryStore, Snapshot, StoreTx};
     use serde_json::json;
 
     #[test]
@@ -2161,6 +2198,7 @@ mod tests {
         assert_eq!(pending.checkpoint, Some(first));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn create_pending_reloads_external_same_id_before_classifying() {
         use crate::store::DurableStore;
@@ -2307,6 +2345,7 @@ mod tests {
         assert!(tasks.task("after-abort").unwrap().is_none());
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn owned_create_imports_external_owner_and_reloads_its_abort_mark() {
         let unique = std::time::SystemTime::now()
@@ -2354,6 +2393,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn waiting_create_imports_external_dependency_before_cas() {
         let unique = std::time::SystemTime::now()
@@ -2401,6 +2441,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn waiting_create_retries_through_two_dependency_cas_conflicts() {
         let unique = std::time::SystemTime::now()
@@ -2655,6 +2696,7 @@ mod tests {
             .await;
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_abort_cancels_running_executor_during_await() {
         tokio::task::LocalSet::new()
@@ -2864,6 +2906,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn persisted_attempt_guard_rejects_old_host_after_second_host_rereserves() {
         let unique = std::time::SystemTime::now()
@@ -2961,6 +3004,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn reserve_cas_reloads_winner_and_does_not_execute_same_pending_twice() {
         let unique = std::time::SystemTime::now()
@@ -3021,6 +3065,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn reserve_cas_does_not_overwrite_external_abort_mark() {
         let unique = std::time::SystemTime::now()
@@ -3077,6 +3122,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn abort_cas_reloads_external_checkpoint_and_preserves_it_on_retry() {
         let unique = std::time::SystemTime::now()
@@ -3152,6 +3198,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_imports_missing_external_dependency_and_resumes_after_terminal() {
         let unique = std::time::SystemTime::now()
@@ -3224,6 +3271,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_detects_phantom_owned_child_after_graph_snapshot() {
         let unique = std::time::SystemTime::now()
@@ -3325,6 +3373,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_imports_external_owned_child_and_rejects_cycle() {
         let unique = std::time::SystemTime::now()
@@ -3401,6 +3450,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_cas_reloads_owned_child_before_cycle_retry() {
         let unique = std::time::SystemTime::now()
@@ -3492,6 +3542,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_imports_transitive_dependencies_and_rejects_cycle() {
         let unique = std::time::SystemTime::now()
@@ -3587,6 +3638,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_cas_reloads_transitive_dependency_before_cycle_retry() {
         let unique = std::time::SystemTime::now()
@@ -3686,6 +3738,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_retries_after_two_consecutive_dependency_conflicts() {
         let unique = std::time::SystemTime::now()
@@ -3935,6 +3988,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wait_cas_reloads_external_dependency_terminal_before_retry() {
         let unique = std::time::SystemTime::now()
@@ -4019,6 +4073,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_terminal_dependency_releases_waiting_task() {
         let unique = std::time::SystemTime::now()
@@ -4112,6 +4167,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_failed_dependency_persists_fail_fast_abort_and_drains() {
         let unique = std::time::SystemTime::now()
@@ -4241,6 +4297,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_terminal_child_finalizes_completing_owner() {
         let unique = std::time::SystemTime::now()
@@ -4333,6 +4390,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_external_imports_unknown_terminal_record() {
         let unique = std::time::SystemTime::now()
@@ -4392,6 +4450,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_imports_waiting_with_loaded_direct_dependencies() {
         let unique = std::time::SystemTime::now()
@@ -4485,6 +4544,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_converges_transitive_waiting_chain_in_one_pass() {
         let unique = std::time::SystemTime::now()
@@ -4565,6 +4625,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_new_fail_fast_waiter_reconciles_existing_failed_dependency() {
         let unique = std::time::SystemTime::now()
@@ -4655,6 +4716,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_failed_completing_dependency_triggers_fail_fast_before_terminal() {
         let unique = std::time::SystemTime::now()
@@ -4743,6 +4805,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_graph_only_running_failed_completing_triggers_fail_fast() {
         let unique = std::time::SystemTime::now()
@@ -4832,6 +4895,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_completed_completing_owner_finalizes_after_terminal_child() {
         let unique = std::time::SystemTime::now()
@@ -4912,6 +4976,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_terminal_child_loads_missing_completing_owner_and_finalizes() {
         let unique = std::time::SystemTime::now()
@@ -4983,6 +5048,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_unknown_terminal_child_finalizes_known_completing_owner() {
         let unique = std::time::SystemTime::now()
@@ -5061,6 +5127,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn discover_reconcile_conflict_remains_pending_for_next_discovery() {
         let unique = std::time::SystemTime::now()
@@ -5147,6 +5214,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_abort_marks_completing_owner_and_cascades() {
         let unique = std::time::SystemTime::now()
@@ -5243,6 +5311,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn completion_does_not_overwrite_external_owner_progress() {
         let unique = std::time::SystemTime::now()
@@ -5326,6 +5395,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn receipt_conflict_reloads_all_completing_owners() {
         let unique = std::time::SystemTime::now()
@@ -5430,6 +5500,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn external_abort_releases_waiting_without_importing_dependency_changes() {
         let unique = std::time::SystemTime::now()

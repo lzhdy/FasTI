@@ -1,120 +1,19 @@
-//! 内核对外的稳定插口：模型、工具、压缩、等待、轮末裁决。
-//! 真实 API、子进程 / WASM 插件、磁盘存储都只是这些插口的不同实现。
+//! 单 Agent 循环的钩子、注册表、默认实现与依赖会话投影的观察接口。
+//! 基础端口通过原有路径重导出。
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::Stream;
-use tokio::sync::watch;
-
-use crate::inbox_flow::InboxFlow;
-use crate::ledger::{Event, Ledger, TurnHistory};
-use crate::types::{
-    AssistantReply, CallOptions, CancelSource, ModelError, ModelEvent, ModelRequest, Msg, ToolCall,
-    ToolOutput, ToolSpec,
+use crate::contracts::{AssistantReply, CallOptions, Event, Msg, ToolCall, ToolOutput, ToolSpec};
+pub use crate::contracts::{
+    CancelToken, LoopEvent, Model, ModelStream, Sleeper, StreamSink, Tool, ToolCtx,
+    ToolExecutionMode, ToolOutputLimits, ToolRunner,
 };
-
-/// 一次模型调用的事件流。本地（非 `Send`）流：当前内核是单任务协作式，
-/// 模型流不跨线程；阻塞工具的并发由 [`ToolRunner`] 执行后端负责。
-pub type ModelStream<'a> = Pin<Box<dyn Stream<Item = ModelEvent> + 'a>>;
-
-/// 工具执行期上下文：取消查询与增量进度回报（对齐 pi 传给 `execute` 的
-/// `signal` 与 `onUpdate`）。每个调用独占一个；进度由执行器接到 loop 事件口。
-#[derive(Clone)]
-pub struct ToolCtx {
-    call_id: String,
-    cancel: CancelToken,
-    progress: Arc<dyn Fn(&str) + Send + Sync>,
-}
-
-impl ToolCtx {
-    /// 由执行后端构造；`progress` 收到的是该调用的一段进度文本。
-    pub fn new(
-        call_id: String,
-        cancel: CancelToken,
-        progress: Arc<dyn Fn(&str) + Send + Sync>,
-    ) -> Self {
-        Self {
-            call_id,
-            cancel,
-            progress,
-        }
-    }
-
-    /// 当前调用 id。
-    pub fn call_id(&self) -> &str {
-        &self.call_id
-    }
-
-    /// 调用是否已被取消。同步工具不会被强杀，只应在安全检查点自行提前返回；
-    /// 强杀 / 超时 / 子进程隔离归工具执行后端（问题 002）。
-    ///
-    /// 注意：这个信号代表**整轮 / 整批**取消（用户停止、父任务中止等）。
-    /// 执行后端自己的“单个工具超时”不要去触发它，否则会误伤同批其他调用与后续步骤；
-    /// 单调用超时应在 [`ToolRunner`] 内部收敛成一条 `is_error` 的 [`ToolOutput`] 返回。
-    pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-
-    /// 回报一段执行进度（如“已处理 3/10”）；界面实时可见，不进对话账本。
-    pub fn progress(&self, text: impl Into<String>) {
-        (self.progress)(&text.into());
-    }
-}
-
-/// 一个工具。参数与结果都是 JSON 字符串；`Err` 会被内核转成错误工具结果。
-///
-/// 要求 `Send + Sync`：默认执行后端可把一批工具放到独立线程并发跑；
-/// 工具内部的可变状态请自行加锁。
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &str;
-    fn description(&self) -> &str {
-        ""
-    }
-    fn json_schema(&self) -> &str {
-        "{}"
-    }
-    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String>;
-
-    /// 该工具自身的批次执行偏好；`None` 表示跟随 Agent 的全局模式。
-    /// 对齐 pi：一批里只要有一个工具声明 `Sequential`，整批串行执行，
-    /// 避免有顺序依赖或共享副作用的工具被并发跑。
-    fn execution_mode(&self) -> Option<ToolExecutionMode> {
-        None
-    }
-
-    /// 最终文本结果的保留上限；工具可按自身输出格式覆盖。
-    /// 默认对齐 pi durable harness：保留开头 50 KiB、2000 行。
-    fn output_limits(&self) -> ToolOutputLimits {
-        ToolOutputLimits::DEFAULT
-    }
-}
-
-/// 工具最终文本进入账本和后续模型请求前的截断阈值。
-/// 行数按换行分隔的实际行计算，文件末尾换行不额外制造一个空行。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToolOutputLimits {
-    pub max_bytes: usize,
-    pub max_lines: usize,
-}
-
-impl ToolOutputLimits {
-    pub const DEFAULT: Self = Self {
-        max_bytes: 50 * 1024,
-        max_lines: 2000,
-    };
-}
-
-impl Default for ToolOutputLimits {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
+use crate::inbox_flow::InboxFlow;
+use crate::ledger::{Ledger, TurnHistory};
 
 /// 按完整行保留开头内容；截断提示不计入保留正文阈值。
-/// 在写入 ToolResult 前调用，因此被截掉的原文不会进入 JSONL 或模型历史。
+/// 在写入 ToolResult 前调用，被截掉的原文不会进入会话日志或模型历史。
 pub(crate) fn bound_tool_output(content: &str, limits: ToolOutputLimits) -> String {
     let line_count = if content.is_empty() {
         0
@@ -140,27 +39,6 @@ pub(crate) fn bound_tool_output(content: &str, limits: ToolOutputLimits) -> Stri
         limits.max_lines, limits.max_bytes
     ));
     kept
-}
-
-/// 一批工具的执行模式（对齐 pi `ToolExecutionMode`）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ToolExecutionMode {
-    /// 一个跑完再跑下一个。默认：本仓工具多为有副作用的本地操作，
-    /// 在缺少每工具 `executionMode` 声明前保守串行；需要并发时显式选 [`Self::Parallel`]。
-    #[default]
-    Sequential,
-    /// 准备阶段通过的调用并发执行，结果仍按模型给出的原始顺序回灌。
-    Parallel,
-}
-
-/// 单个工具调用的执行后端端口。
-///
-/// loop 只负责准备（取消 / 未知工具 / before 钩子）、批次调度与收尾（after 钩子、
-/// 落账、回灌）；“工具到底怎么跑”是这一层的事：默认 [`InProcessRunner`] 在进程内
-/// 直接调用并兜底 panic，将来的超时、子进程 / WASM 隔离、远端执行都实现本口替换，
-/// 不改 loop 主干（对应问题 005）。
-pub trait ToolRunner: Send + Sync {
-    fn execute(&self, tool: &dyn Tool, call: &ToolCall, ctx: &ToolCtx) -> ToolOutput;
 }
 
 /// 默认进程内执行器：调用工具，panic 转成错误结果而不是炸掉进程。
@@ -255,98 +133,10 @@ pub struct AllowAll;
 
 impl Admission for AllowAll {}
 
-/// 模型网关（翻译公司前台）：发起一次请求，返回这条响应的统一事件流
-/// （对齐 pi `streamSimple` / DSH `LlmRuntime.stream`）。
-///
-/// - 流是拉模式：调用方（恢复层 / 循环）逐事件消费并决定何时停止；
-/// - `cancel` 直达发起处与块间读取，适配器在等待网络时也应能因取消而以
-///   [`ModelEvent::Error`]（`Aborted`）结束流；
-/// - 同步配置错误（缺密钥、非法模型 / 参数）在拿到流之前直接以 `Err` 返回
-///   （对齐 pi `streamSimple` 同步 throw）；流一旦返回，建连后 / 生成中的失败
-///   一律转成流内 [`ModelEvent::Error`] 终态，不抛异常；
-/// - 重试由 [`crate::recovery`] 决定，适配器不私自重发。
-pub trait Model {
-    fn stream<'a>(
-        &'a self,
-        request: &'a ModelRequest,
-        cancel: &'a CancelToken,
-    ) -> Result<ModelStream<'a>, ModelError>;
-}
-
-/// 流式事件的外发口（界面对应 pi 的 `message_update` / DSH 的 chunk 订阅）。
-///
-/// 循环每收到一个统一事件就回调；这里只负责显示 / 转发，不决定控制流，也不写对话账本。
-/// 默认空实现供无界面运行与测试使用。
-pub trait StreamSink {
-    fn on_event(&mut self, _event: &ModelEvent) {}
-}
-
 /// 不消费任何增量的空出口。
 pub struct NoSink;
 
 impl StreamSink for NoSink {}
-
-/// loop 生命周期与易失实时事件（对应 pi `AgentEvent` 的编排 / 增量部分）。
-///
-/// 与 [`StreamSink`] 的分工：模型原始流块仍先送 [`StreamSink`]；需要让宿主读模型
-/// 统一外发的文本 / 思考增量会额外转成对应的 [`LoopEvent`]。轮次、步、消息入账、
-/// 工具开始 / 进度 / 结束、重试等编排事实走这里。其中落账事实携带与 JSONL 账本一致的
-/// 完整 [`Event`]，前台可直接渲染，不必再回读文件；文本 / 思考 / 模型工具调用流与
-/// 工具执行进度不落账本。
-/// 回调是同步的：慢的外发（网络推送）应由实现内部转异步队列，避免拖慢循环。
-#[derive(Debug, Clone, PartialEq)]
-pub enum LoopEvent {
-    /// 一次 `run` 开始（先于崩溃恢复与认领）。
-    RunStarted,
-    /// 一次 `run` 结束，携带最终轮结束原因。
-    RunEnded { reason: crate::types::TurnEnd },
-    /// 一条事实已写入账本（含全局序号与信封时间）。
-    Recorded { seq: u64, ts_ms: u64, event: Event },
-    /// 模型文本增量（不落账本，仅实时外发；重连后只能由最终 Assistant 事件对齐）。
-    ModelTextDelta {
-        turn: u64,
-        step: u64,
-        index: u32,
-        delta: String,
-    },
-    /// 模型思考增量（不落账本，仅实时外发；重连后不能据此还原完整思考块）。
-    ModelThinkingDelta {
-        turn: u64,
-        step: u64,
-        index: u32,
-        delta: String,
-    },
-    /// 模型开始生成一个工具调用（不落账本；id / name 可能随后补齐）。
-    ModelToolCallStart {
-        turn: u64,
-        step: u64,
-        index: u32,
-        call_id: Option<String>,
-        name: Option<String>,
-    },
-    /// 工具调用参数 JSON 原文增量（不落账本，需按 index 顺序拼接）。
-    ModelToolCallArgumentsDelta {
-        turn: u64,
-        step: u64,
-        index: u32,
-        arguments_delta: String,
-    },
-    /// 工具调用的权威完整形态（不落账本，最终 Assistant 事件负责持久对齐）。
-    ModelToolCallEnd {
-        turn: u64,
-        step: u64,
-        index: u32,
-        call: crate::types::ToolCall,
-    },
-    /// 工具执行中的增量进度（不落账本，仅实时外发）。
-    ToolProgress {
-        turn: u64,
-        step: u64,
-        call_id: String,
-        name: String,
-        text: String,
-    },
-}
 
 /// loop 编排事件的外发口；默认空实现供无界面运行与测试使用。
 pub trait LoopSink {
@@ -362,6 +152,64 @@ pub trait LoopSink {
     fn on_turn_ended(&mut self, _flow: &InboxFlow, _claimed_ids: &[u64], _history: &TurnHistory) {}
 }
 
+/// 只在一次提交或一次模型请求期间借用。普通事件和重试计划共享同一个确认与发布顺序。
+pub(crate) struct LoopRecorder<'a> {
+    ledger: &'a mut Ledger,
+    // 独立的 complete_with_retry 仅写重试计划，不持有 Agent 的收件箱。
+    flow: Option<&'a mut InboxFlow>,
+    pub sink: &'a mut dyn LoopSink,
+}
+
+impl<'a> LoopRecorder<'a> {
+    pub fn for_agent(
+        ledger: &'a mut Ledger,
+        flow: &'a mut InboxFlow,
+        sink: &'a mut dyn LoopSink,
+    ) -> Self {
+        Self {
+            ledger,
+            flow: Some(flow),
+            sink,
+        }
+    }
+
+    pub fn standalone(ledger: &'a mut Ledger, sink: &'a mut dyn LoopSink) -> Self {
+        Self {
+            ledger,
+            flow: None,
+            sink,
+        }
+    }
+
+    pub fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+        let first = self.ledger.records().len();
+        let seqs = if self.flow.is_some() {
+            self.ledger.commit_session_batch(events)?
+        } else {
+            self.ledger.try_append_batch(events)?
+        };
+
+        for record in &self.ledger.records()[first..] {
+            if let Event::Inbox(event) = &record.event {
+                let flow = self
+                    .flow
+                    .as_deref_mut()
+                    .expect("收件箱事件必须由 Agent 提交");
+                let changed_ids = flow.affected_ids(event);
+                flow.apply_at(event, Some(record.ts_ms))
+                    .expect("收件箱事件违反状态机：内存投影与账本不一致");
+                self.sink.on_inbox_changed(flow, &changed_ids);
+            }
+            self.sink.on_loop_event(&LoopEvent::Recorded {
+                seq: record.seq,
+                ts_ms: record.ts_ms,
+                event: record.event.clone(),
+            });
+        }
+        Ok(seqs)
+    }
+}
+
 /// 不消费 loop 事件的空出口。
 pub struct NoLoopSink;
 
@@ -371,7 +219,7 @@ impl LoopSink for NoLoopSink {}
 ///
 /// 异步端口：真正的摘要通常是一次慢模型请求，内核在 `await` 期间让出执行权，
 /// 取消经 `cancel` 透传（对齐 pi 把压缩放在可等待的准备阶段、整轮携带 abort signal）。
-/// 压缩器只产出 `(截止序号, 摘要)`；何时落 [`Event::Compaction`]、
+/// 压缩器只产出 `(截止序号, 摘要)`；何时落 [`crate::contracts::Event::Compaction`]、
 /// 压缩返回后如何二次取插话，由 loop 固定，不在本 trait 内决定。
 #[async_trait::async_trait(?Send)]
 pub trait Compactor {
@@ -407,117 +255,6 @@ impl Compactor for NoCompaction {
     ) -> Option<(u64, String)> {
         None
     }
-}
-
-/// 协作式取消信号。内核在步边界、重试前、退避等待和流式块间检查它；
-/// 适配器在网络等待中也应响应它（或在流被丢弃时中断请求）。
-/// 已经在执行的同步工具不会被强杀，只能等其返回；工具超时 / 隔离归问题 002。
-#[derive(Clone)]
-pub struct CancelToken {
-    /// 本令牌自身的取消状态；`u8::MAX` 表示未取消，其余取值与 [`CancelSource`] 对应。
-    /// watch 同时给异步等待者提供唤醒，状态仍是唯一事实来源。
-    state: Arc<watch::Sender<u8>>,
-    /// 外层（父任务 / 会话 / 宿主）取消源。父取消对子令牌单向级联；
-    /// 子令牌自身的取消或复位都不影响父。
-    parent: Option<Arc<CancelToken>>,
-}
-
-const NOT_CANCELLED: u8 = u8::MAX;
-
-impl Default for CancelToken {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(watch::channel(NOT_CANCELLED).0),
-            parent: None,
-        }
-    }
-}
-
-impl CancelToken {
-    /// 派生一个子取消令牌：父令牌取消会级联到它，子令牌自身的取消 / 复位不影响父。
-    pub fn child(&self) -> CancelToken {
-        CancelToken {
-            state: Arc::new(watch::channel(NOT_CANCELLED).0),
-            parent: Some(Arc::new(self.clone())),
-        }
-    }
-
-    /// 以“用户停止”为来源取消。
-    pub fn cancel(&self) {
-        self.cancel_by(CancelSource::User);
-    }
-
-    /// 以指定来源取消（父任务 / 宿主销毁 / 钩子）；只写本令牌自身，不向父传播。
-    pub fn cancel_by(&self, source: CancelSource) {
-        self.state.send_replace(source as u8);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        if *self.state.borrow() != NOT_CANCELLED {
-            return true;
-        }
-        self.parent
-            .as_ref()
-            .is_some_and(|parent| parent.is_cancelled())
-    }
-
-    /// 异步等待本令牌或任一父层取消。先订阅整条父链再检查状态，避免“检查后、
-    /// 睡眠前”的取消丢失；单纯 reset 会唤醒循环，但未取消时继续等待。
-    pub async fn cancelled(&self) {
-        let mut receivers = Vec::new();
-        let mut current = Some(self);
-        while let Some(token) = current {
-            receivers.push(token.state.subscribe());
-            current = token.parent.as_deref();
-        }
-
-        loop {
-            if self.is_cancelled() {
-                return;
-            }
-            let changes = receivers
-                .iter_mut()
-                .map(|receiver| Box::pin(receiver.changed()));
-            let _ = futures_util::future::select_all(changes).await;
-        }
-    }
-
-    /// 取消来源；父层取消是更根本的原因，优先于子层自身来源。均未取消时为 `None`。
-    pub fn source(&self) -> Option<CancelSource> {
-        if let Some(parent) = self.parent.as_ref() {
-            if let Some(source) = parent.source() {
-                return Some(source);
-            }
-        }
-        Self::decode(*self.state.borrow())
-    }
-
-    /// 清除本令牌自身的取消标记，不影响父令牌。
-    ///
-    /// 仅供内核在一次新的驱动开始时重建易失的“本次运行”取消层（等价于 pi 为每次
-    /// invocation 新建 controller）；不对宿主暴露，避免误清父任务 / 销毁信号。
-    pub(crate) fn reset_local(&self) {
-        self.state.send_replace(NOT_CANCELLED);
-    }
-
-    fn decode(value: u8) -> Option<CancelSource> {
-        match value {
-            NOT_CANCELLED => None,
-            0 => Some(CancelSource::User),
-            1 => Some(CancelSource::Parent),
-            2 => Some(CancelSource::Disposed),
-            _ => Some(CancelSource::Hook),
-        }
-    }
-}
-
-/// 等待口：睡满返回 `true`；等待期间被取消返回 `false`。
-///
-/// 异步等待而不是占线程睡眠：重试退避期间不阻塞执行器，取消在一个分片内可见。
-/// 跨重启的长等待 / 到点唤醒仍归持久化运行时与调度层（004、005）。
-#[async_trait::async_trait(?Send)]
-pub trait Sleeper {
-    async fn sleep(&self, duration: Duration, cancel: &CancelToken) -> bool;
 }
 
 pub struct StdSleeper;
@@ -780,6 +517,7 @@ mod tool_output_tests {
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
+    use crate::contracts::CancelSource;
     use futures_util::FutureExt;
 
     #[tokio::test]

@@ -1,0 +1,370 @@
+//! 从公开接口装配单 Agent，使用脚本模型和独立内存事务日志。
+use super::{call_reply, final_reply, ledger_user_texts, CancelOnWait, CountLines, ScriptedModel};
+use fasthi_loop::{session::SessionJournal, *};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+struct MemoryLog(Arc<Mutex<Vec<Record>>>);
+
+impl MemoryLog {
+    fn snapshot(&self) -> Vec<Record> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn agent(&self, model: ScriptedModel) -> Agent {
+        Agent::new(Box::new(model))
+            .sleeper(Box::new(NoSleep))
+            .session_journal(self.clone(), self.snapshot())
+            .unwrap()
+    }
+}
+
+impl SessionJournal for MemoryLog {
+    type Error = io::Error;
+
+    fn commit_batch(&mut self, next_seq: u64, events: Vec<Event>) -> io::Result<Vec<Record>> {
+        let mut rows = self.0.lock().unwrap();
+        if rows.len() as u64 != next_seq {
+            return Err(io::Error::other("stale writer"));
+        }
+        let batch: Vec<_> = events
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| {
+                let seq = next_seq + i as u64;
+                Record {
+                    seq,
+                    ts_ms: 1000 + seq,
+                    event,
+                }
+            })
+            .collect();
+        rows.extend_from_slice(&batch);
+        Ok(batch)
+    }
+}
+
+#[tokio::test]
+async fn injected_session_runs_retry_tool_steer_and_stop_without_a_runtime() {
+    let log = MemoryLog::default();
+    let model = ScriptedModel::new(vec![
+        Err(ModelError::new(ErrorCode::Server, "503").with_retry_after(0)),
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("done")),
+    ]);
+    let mut agent = log.agent(model.clone()).tool(Box::new(CountLines));
+    let main = agent.enqueue(Turn::new("main").request_id("main")).unwrap();
+    agent
+        .enqueue(Turn::new("note").steer().request_id("s1"))
+        .unwrap();
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 3);
+    assert_eq!(ledger_user_texts(&agent), ["main", "note"]);
+    let rows = log.snapshot();
+    assert_eq!(agent.ledger.records(), rows);
+    assert!(rows.iter().all(|row| row.ts_ms == 1000 + row.seq));
+    assert_eq!(
+        rows.iter()
+            .filter(|r| matches!(r.event, Event::RetryScheduled { .. }))
+            .count(),
+        1
+    );
+    assert!(rows.iter().any(|r|matches!(&r.event,Event::ToolResult{call_id,content,is_error:false} if call_id=="c1" && content=="3")));
+    assert!(matches!(
+        rows.last().unwrap().event,
+        Event::TurnEnded {
+            reason: TurnEnd::Completed,
+            ..
+        }
+    ));
+    let mut reopened = log.agent(ScriptedModel::new(vec![]));
+    assert_eq!(
+        reopened
+            .enqueue(Turn::new("duplicate").request_id("main"))
+            .unwrap(),
+        main
+    );
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(log.snapshot(), rows);
+}
+
+#[tokio::test]
+async fn cancelled_wait_is_not_replayed_on_an_injected_session() {
+    let log = MemoryLog::default();
+    let model = ScriptedModel::new(vec![Err(ModelError::new(ErrorCode::RateLimit, "429"))]);
+    let mut agent = log.agent(model.clone()).sleeper(Box::new(CancelOnWait));
+    assert!(matches!(
+        agent.run("stop").await,
+        RunOutcome::Aborted { .. }
+    ));
+    assert_eq!(model.calls(), 1);
+    let rows = log.snapshot();
+    assert_eq!(agent.ledger.records(), rows);
+    let mut reopened = log.agent(ScriptedModel::new(vec![]));
+    assert!(matches!(
+        reopened.run_pending().await,
+        RunOutcome::Aborted {
+            source: CancelSource::User,
+            ..
+        }
+    ));
+    let recovered = log.snapshot();
+    assert_eq!(recovered.len(), rows.len() + 1);
+    assert!(matches!(
+        recovered.last().unwrap().event,
+        Event::RunState(contracts::RunStateEvent::Recovered(
+            contracts::RunRecovery::Abort(CancelSource::User)
+        ))
+    ));
+    assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
+    assert_eq!(log.snapshot(), recovered);
+}
+
+struct NeverRun;
+
+impl Tool for NeverRun {
+    fn name(&self) -> &str {
+        "count_lines"
+    }
+    fn run(&self, _: &str, _: &ToolCtx) -> Result<ToolOutput, String> {
+        panic!("已启动而结果未知的工具不能再次执行")
+    }
+}
+
+#[tokio::test]
+async fn unknown_tool_result_is_closed_once_without_executing_the_tool() {
+    let mut log = MemoryLog::default();
+    let reply = call_reply("uncertain", "count_lines", "{}");
+    log.commit_batch(
+        0,
+        vec![
+            Event::TurnStarted { turn: 1 },
+            Event::StepStarted { turn: 1, step: 1 },
+            Event::Assistant {
+                text: None,
+                calls: reply.calls,
+                stop: Stop::ToolCalls,
+                reasoning: vec![],
+            },
+            Event::ToolStarted {
+                call_id: "uncertain".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let mut first = log
+        .agent(ScriptedModel::new(vec![]))
+        .tool(Box::new(NeverRun));
+    assert_eq!(first.run_pending().await, RunOutcome::Completed);
+    let closed = log.snapshot();
+    assert_eq!(
+        closed
+            .iter()
+            .filter(
+                |r| matches!(&r.event, Event::ToolResult{call_id,content,is_error:true}
+        if call_id=="uncertain" && content.contains("TOOL_OUTCOME_UNKNOWN"))
+            )
+            .count(),
+        1
+    );
+    let mut second = log
+        .agent(ScriptedModel::new(vec![]))
+        .tool(Box::new(NeverRun));
+    assert_eq!(second.run_pending().await, RunOutcome::Completed);
+    assert_eq!(log.snapshot(), closed);
+}
+
+#[test]
+fn stale_or_invalid_session_never_replaces_confirmed_history() {
+    let log = MemoryLog::default();
+    let mut a = log.agent(ScriptedModel::new(vec![]));
+    let mut b = log.agent(ScriptedModel::new(vec![]));
+    a.enqueue("accepted").unwrap();
+    assert!(b.enqueue("stale").is_err());
+    assert!(b.ledger.records().is_empty());
+    assert_eq!(a.ledger.records(), log.snapshot());
+    assert!(a.ledger.try_append(Event::User("bypass".into())).is_err());
+    assert!(a.session_journal(log.clone(), log.snapshot()).is_err());
+    let mut bad = log.snapshot();
+    bad[0].seq = 99;
+    assert!(Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .session_journal(log, bad)
+        .is_err());
+}
+
+#[test]
+fn legacy_assembler_imports_and_shared_ledger_remain_compatible() {
+    fn shared<T: Send + Sync + std::fmt::Debug>() {}
+    shared::<Ledger>();
+    #[cfg(feature = "llm")]
+    {
+        let a: fasthi_loop::llm::assembler::Assembler = Assembler::default();
+        let b: fasthi_loop::llm::Assembler = a;
+        let _: fasthi_loop::assembler::Assembler = b;
+    }
+}
+
+#[test]
+fn invalid_commit_receipt_stops_the_session_without_publishing() {
+    struct BadReceipt;
+    impl SessionJournal for BadReceipt {
+        type Error = io::Error;
+
+        fn commit_batch(&mut self, next_seq: u64, events: Vec<Event>) -> io::Result<Vec<Record>> {
+            Ok(events
+                .into_iter()
+                .map(|event| Record {
+                    seq: next_seq + 1,
+                    ts_ms: 10,
+                    event,
+                })
+                .collect())
+        }
+    }
+
+    struct NoConfirmation;
+    impl LoopSink for NoConfirmation {
+        fn on_loop_event(&mut self, event: &LoopEvent) {
+            assert!(!matches!(event, LoopEvent::Recorded { .. }));
+        }
+    }
+
+    let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+        .session_journal(BadReceipt, vec![])
+        .unwrap()
+        .loop_sink(Box::new(NoConfirmation));
+    assert_eq!(
+        agent.enqueue("first").unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(agent
+        .enqueue("cannot continue")
+        .unwrap_err()
+        .to_string()
+        .contains("此前写入失败"));
+    assert!(agent.ledger.records().is_empty());
+}
+
+#[tokio::test]
+async fn lifecycle_drives_injected_session_and_tool_without_a_host() {
+    use fasthi_loop::{agent_task::AgentLifecycle, store::MemoryStore};
+    use tokio::sync::{watch, Notify};
+
+    let log = MemoryLog::default();
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("count", "count_lines", "{}")),
+        Ok(final_reply("done")),
+    ]);
+    let mut agent = log.agent(model.clone()).tool(Box::new(CountLines));
+    agent.enqueue("queued").unwrap();
+    let runtime = SharedTaskRuntime::open(MemoryStore::new()).unwrap();
+    runtime
+        .register_task(AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION)
+        .unwrap();
+    let wake = Arc::new(Notify::new());
+    let (stop, rx) = watch::channel(false);
+    let mut lifecycle = AgentLifecycle::new(Some(runtime.clone()), wake.clone(), rx);
+    lifecycle.drive_next(&mut agent).await.unwrap().unwrap();
+    let tasks = runtime.read_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, TaskStatus::Terminal);
+    assert!(
+        matches!(&tasks[0].outcome,Some(TaskOutcome::Completed{result}) if result["end"]=="completed")
+    );
+    assert_eq!(model.calls(), 2);
+    assert!(log.snapshot().iter().any(
+        |r| matches!(&r.event,Event::ToolResult{call_id,is_error:false,..} if call_id=="count")
+    ));
+    assert!(agent.inbox_projection().unsettled().is_empty());
+
+    agent.enqueue("pending").unwrap();
+    let saved = log.snapshot();
+    stop.send(true).unwrap();
+    wake.notify_one();
+    assert!(lifecycle.drive_next(&mut agent).await.is_none());
+    assert_eq!(log.snapshot(), saved);
+    assert_eq!(runtime.read_tasks().unwrap(), tasks);
+    assert_eq!(model.calls(), 2);
+}
+
+#[tokio::test]
+async fn runtime_returns_creation_receipts_without_http() {
+    let runtime = SharedTaskRuntime::open(store::MemoryStore::new()).unwrap();
+    let handle = runtime.create_handle();
+    let submit = || handle.request_create_with_receipt("id", AGENT_DRAIN_KIND, None, None);
+    let created = submit();
+    let replay = submit();
+    assert!(runtime.process_next_create().await);
+    assert!(matches!(
+        created.await.unwrap().unwrap(),
+        CreateTaskOutcome::Created(_)
+    ));
+    assert!(runtime.process_next_create().await);
+    assert!(matches!(
+        replay.await.unwrap().unwrap(),
+        CreateTaskOutcome::Existing(_)
+    ));
+    assert_eq!(runtime.read_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn guard_receipt_rejects_replaced_or_reordered_events_before_publishing() {
+    struct WrongEcho {
+        reorder: bool,
+    }
+    impl SessionJournal for WrongEcho {
+        type Error = io::Error;
+        fn commit_batch(&mut self, next: u64, mut events: Vec<Event>) -> io::Result<Vec<Record>> {
+            if self.reorder {
+                events.reverse();
+            } else {
+                events[0] = Event::User("different".into());
+            }
+            Ok(events
+                .into_iter()
+                .enumerate()
+                .map(|(i, event)| Record {
+                    seq: next + i as u64,
+                    ts_ms: 42,
+                    event,
+                })
+                .collect())
+        }
+    }
+    #[derive(Clone, Default)]
+    struct Published(std::rc::Rc<std::cell::Cell<usize>>);
+    impl LoopSink for Published {
+        fn on_loop_event(&mut self, event: &LoopEvent) {
+            if matches!(event, LoopEvent::Recorded { .. }) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+    }
+    for reorder in [false, true] {
+        let published = Published::default();
+        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
+            .session_journal(WrongEcho { reorder }, vec![])
+            .unwrap()
+            .loop_sink(Box::new(published.clone()));
+        if reorder {
+            agent.enqueue("first").unwrap();
+            agent.enqueue("second").unwrap();
+        }
+        let old = agent.ledger.records().to_vec();
+        let flow = agent.inbox_projection().clone();
+        let status = agent.ledger.storage_status();
+        let err = if reorder {
+            agent.withdraw_all_queued().unwrap_err()
+        } else {
+            agent.enqueue("first").unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(status.failed());
+        assert_eq!(agent.storage_error_kind(), Some(io::ErrorKind::InvalidData));
+        assert!(agent.enqueue("stop").is_err());
+        assert_eq!(agent.ledger.records(), old);
+        assert_eq!(agent.inbox_projection(), &flow);
+        assert_eq!(published.0.get(), old.len());
+    }
+}

@@ -8,6 +8,12 @@ use futures_util::stream::{self, StreamExt};
 
 use fasthi_loop::*;
 
+#[cfg(any(feature = "sqlite", feature = "jsonl"))]
+#[path = "loop_test/persistence.rs"]
+mod persistence;
+#[path = "loop_test/session.rs"]
+mod session;
+
 trait LedgerAppendExt {
     fn append(&mut self, event: Event) -> u64;
 }
@@ -226,6 +232,7 @@ fn count_interrupted(agent: &Agent) -> usize {
         .count()
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn user_entry_and_submission_link_share_one_consecutive_batch() {
     let path = temp_journal("link-batch");
@@ -257,6 +264,7 @@ async fn user_entry_and_submission_link_share_one_consecutive_batch() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
     use fasthi_loop::store::{Audience, InputSource};
@@ -300,6 +308,7 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen() {
     let path = temp_journal("idempotent");
@@ -370,6 +379,7 @@ async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[test]
 fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
     let path = temp_journal("auto-request-id");
@@ -400,6 +410,7 @@ fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[test]
 fn blank_request_ids_are_generated_and_nonblank_whitespace_is_preserved() {
     let path = temp_journal("blank-request-id");
@@ -440,6 +451,7 @@ fn blank_request_ids_are_generated_and_nonblank_whitespace_is_preserved() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[test]
 fn nul_request_id_only_rejects_new_bindings_and_keeps_legacy_idempotency() {
     use fasthi_loop::store::NewSubmission;
@@ -1293,9 +1305,12 @@ async fn tool_additional_context_is_injected_into_next_step() {
     assert!(injected, "工具附加上下文应作为下一步用户消息进入请求");
 }
 
+#[cfg(any(feature = "jsonl", feature = "sqlite"))]
 use std::path::PathBuf;
+#[cfg(any(feature = "jsonl", feature = "sqlite"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(feature = "jsonl", feature = "sqlite"))]
 fn temp_journal(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1304,6 +1319,7 @@ fn temp_journal(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("fasthi_{tag}_{}_{nanos}.jsonl", std::process::id()))
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn journal_writes_versioned_lines_and_replays_on_reopen() {
     let path = temp_journal("replay");
@@ -1351,6 +1367,7 @@ async fn journal_writes_versioned_lines_and_replays_on_reopen() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     let path = temp_journal("recover");
@@ -1470,6 +1487,7 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
     let path = temp_journal("abort-reopen");
@@ -1905,6 +1923,7 @@ async fn parent_cancel_is_not_reset_by_later_drives() {
 }
 
 /// 第一次被模型调用时，经撤回命令句柄投递一个撤回动作；之后每步正常回复。
+#[cfg(feature = "jsonl")]
 #[derive(Clone)]
 struct WithdrawOnFirstCall {
     handle: WithdrawHandle,
@@ -1913,6 +1932,7 @@ struct WithdrawOnFirstCall {
     calls: Rc<Cell<usize>>,
 }
 
+#[cfg(feature = "jsonl")]
 impl WithdrawOnFirstCall {
     fn one(handle: WithdrawHandle, request_id: &str) -> Self {
         Self {
@@ -1935,6 +1955,7 @@ impl WithdrawOnFirstCall {
     }
 }
 
+#[cfg(feature = "jsonl")]
 impl Model for WithdrawOnFirstCall {
     fn stream<'a>(
         &'a self,
@@ -1957,6 +1978,7 @@ impl Model for WithdrawOnFirstCall {
 
 /// 用粘滞 Parent 取消连续提交 m1/m2/m3：三条都在步前退回 Queued、模型 0 调用并落盘，
 /// 供重开后验证运行中撤回。调用方负责删除 `path`。
+#[cfg(feature = "jsonl")]
 async fn seed_three_queued(path: &std::path::Path) {
     let parent = CancelToken::default();
     parent.cancel_by(CancelSource::Parent);
@@ -1988,6 +2010,7 @@ async fn seed_three_queued(path: &std::path::Path) {
     assert_eq!(blocked.calls(), 0);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
     let path = temp_journal("withdraw-during-run");
@@ -2042,6 +2065,7 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
     let path = temp_journal("withdraw-all-during-run");
@@ -2114,12 +2138,14 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
 }
 
 /// 首次准入时同时请求清空排队并取消：模拟“停止当前轮 + 撤回全部排队”一起到达。
+#[cfg(feature = "jsonl")]
 struct CancelAndWithdrawAllInAdmission {
     token: CancelToken,
     handle: WithdrawHandle,
     fired: bool,
 }
 
+#[cfg(feature = "jsonl")]
 impl Admission for CancelAndWithdrawAllInAdmission {
     fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
         if !self.fired {
@@ -2132,6 +2158,7 @@ impl Admission for CancelAndWithdrawAllInAdmission {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_all_flushes_before_drain_exits_when_turn_aborts() {
     // 当前轮步前中止会让 drain 提前 break；已投递的批量撤回必须在退出安全点落账，
@@ -2264,6 +2291,7 @@ async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() 
     ));
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
     let path = temp_journal("pending-resume");
@@ -2335,6 +2363,7 @@ async fn run_pending_on_empty_queue_writes_nothing_and_is_idempotent() {
     );
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
     let path = temp_journal("withdraw-queued");
@@ -2471,6 +2500,7 @@ async fn withdraw_queued_rejects_started_or_unknown_without_event() {
     assert_eq!(withdrawn_count, 0, "非法撤回不得写事件");
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_after_reopen_without_drive_restores_and_skips() {
     let path = temp_journal("withdraw-before-drive");
@@ -2522,6 +2552,7 @@ async fn withdraw_after_reopen_without_drive_restores_and_skips() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
     let path = temp_journal("withdraw-all");
@@ -2600,6 +2631,7 @@ async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn turn_numbers_continue_across_reopen_without_duplicate() {
     let path = temp_journal("turn-seq");
@@ -3716,6 +3748,7 @@ async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
     assert_eq!(returned, 0, "已开步批次不得写 ReturnClaimed 退回事件");
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn reopen_rebuilds_queued_turns_before_new_submission() {
     use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
@@ -3781,6 +3814,7 @@ async fn reopen_rebuilds_queued_turns_before_new_submission() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -3835,6 +3869,7 @@ async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
     use fasthi_loop::inbox_flow::{FlowStatus, InboxEvent};
@@ -3905,6 +3940,7 @@ async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4000,6 +4036,7 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn mainline_a2_resume_persistent_abort_keeps_multiple_queued_claims() {
     use fasthi_loop::types::{RunRecovery, RunStateEvent};
@@ -4058,6 +4095,7 @@ async fn mainline_a2_resume_persistent_abort_keeps_multiple_queued_claims() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_replay() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4122,6 +4160,7 @@ async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_repla
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4203,6 +4242,7 @@ async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4276,6 +4316,7 @@ async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4402,6 +4443,7 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
     use fasthi_loop::inbox_flow::InboxEvent;
@@ -4496,6 +4538,7 @@ fn ledger_user_texts(agent: &Agent) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4552,10 +4595,12 @@ async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 struct RejectFirstAdmission {
     reject_next: bool,
 }
 
+#[cfg(feature = "jsonl")]
 impl fasthi_loop::ports::Admission for RejectFirstAdmission {
     fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
         if self.reject_next {
@@ -4567,6 +4612,7 @@ impl fasthi_loop::ports::Admission for RejectFirstAdmission {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4663,6 +4709,7 @@ impl SteerOnFirstCall {
         }
     }
 
+    #[cfg(feature = "jsonl")]
     fn duplicate(mut self) -> Self {
         self.duplicate_same_id = true;
         self
@@ -4702,6 +4749,7 @@ impl Model for SteerOnFirstCall {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn steer_during_overflow_compaction_enters_retry_request_without_next_step() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4776,6 +4824,7 @@ async fn steer_during_overflow_compaction_enters_retry_request_without_next_step
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4855,6 +4904,7 @@ async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4913,11 +4963,13 @@ async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes(
 }
 
 /// 第 `reject_at` 次准入检查（从 1 计数）拒绝，其余放行；用于卡在工具后续步之前。
+#[cfg(feature = "jsonl")]
 struct RejectNthAdmission {
     reject_at: usize,
     calls: Cell<usize>,
 }
 
+#[cfg(feature = "jsonl")]
 impl fasthi_loop::ports::Admission for RejectNthAdmission {
     fn check(&mut self, _inputs: &[String]) -> Result<(), String> {
         let n = self.calls.get() + 1;
@@ -4930,6 +4982,7 @@ impl fasthi_loop::ports::Admission for RejectNthAdmission {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_queue() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -4998,6 +5051,7 @@ async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn steer_claimed_before_compaction_retry_is_returned_when_late_admission_blocks() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -5054,11 +5108,13 @@ async fn steer_claimed_before_compaction_retry_is_returned_when_late_admission_b
 }
 
 /// 在指定 steer 的 Claimed 已落账、StepOpened 尚未写入时触发取消。
+#[cfg(feature = "jsonl")]
 struct CancelOnLateSteerClaim {
     cancel: CancelToken,
     fired: bool,
 }
 
+#[cfg(feature = "jsonl")]
 impl fasthi_loop::ports::LoopSink for CancelOnLateSteerClaim {
     fn on_inbox_changed(
         &mut self,
@@ -5082,6 +5138,7 @@ impl fasthi_loop::ports::LoopSink for CancelOnLateSteerClaim {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn late_steer_claimed_then_cancelled_before_open_is_returned_to_queue() {
     use fasthi_loop::inbox_flow::FlowStatus;
@@ -5146,6 +5203,7 @@ async fn late_steer_claimed_then_cancelled_before_open_is_returned_to_queue() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn agent_drain_task_recovers_running_claim_and_persists_terminal_outcome() {
     let journal_path = temp_journal("agent-task-drain");
@@ -5347,6 +5405,7 @@ async fn agent_task_rejects_invalid_bind_before_calling_model() {
     }
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn agent_task_input_enqueue_survives_bind_checkpoint_retry() {
     let journal_path = temp_journal("agent-task-input-bind-retry");
@@ -5478,6 +5537,7 @@ async fn agent_task_input_rejects_request_id_collision() {
     assert!(error.message.contains("幂等提交不匹配"), "{error:?}");
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn agent_task_bind_checkpoint_failure_blocks_model_and_complete() {
     let journal_path = temp_journal("agent-task-bind-failure");
@@ -5608,6 +5668,7 @@ async fn agent_task_bind_checkpoint_failure_blocks_model_and_complete() {
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn agent_task_lost_terminal_receipt_reuses_turn_bind_on_retry() {
     let journal_path = temp_journal("agent-task-lost-receipt");
@@ -5774,6 +5835,7 @@ async fn agent_task_lost_terminal_receipt_reuses_turn_bind_on_retry() {
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test]
 async fn agent_task_conflict_exhaustion_requeues_and_reuses_bind_in_same_process() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6126,6 +6188,7 @@ async fn agent_task_invocation_cancellation_stops_running_model_and_is_removed_a
     ));
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn shared_runtime_abort_commits_before_signalling_running_invocation() {
     let db_path = temp_journal("agent-persistent-abort").with_extension("agent-tasks.sqlite");

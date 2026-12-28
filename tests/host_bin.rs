@@ -8,17 +8,28 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+fn isolated_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear();
+    // Windows 的 Winsock 初始化依赖 SystemRoot。仍隔离宿主的模型凭据和用户配置。
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows SystemRoot"),
+    );
+    command
+}
+
 fn host_command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_fasti-host"))
+    isolated_command(env!("CARGO_BIN_EXE_fasti-host"))
 }
 
 fn tool_crash_command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_fasti-tool-crash-fixture"))
+    isolated_command(env!("CARGO_BIN_EXE_fasti-tool-crash-fixture"))
 }
 
 fn run_with_env(envs: &[(&str, &str)]) -> Output {
     let mut command = host_command();
-    command.env_clear();
     for (name, value) in envs {
         command.env(name, value);
     }
@@ -279,7 +290,6 @@ fn second_host_using_same_journal_exits_and_lock_releases_after_stop() {
     let (mut first, _) = HostProcess::start(&journal, model_port);
 
     let mut second = host_command()
-        .env_clear()
         .env("FASTI_API_KEY", "offline-not-a-real-key")
         .env("FASTI_MODEL", "offline-test-model")
         .env(
@@ -346,7 +356,6 @@ fn second_host_using_same_task_db_exits_and_lock_releases_after_stop() {
         HostProcess::start_with(host_command(), &first_journal, model_port, &task_env);
 
     let mut second = host_command()
-        .env_clear()
         .env("FASTI_API_KEY", "offline-not-a-real-key")
         .env("FASTI_MODEL", "offline-test-model")
         .env(
@@ -673,7 +682,6 @@ impl HostProcess {
             Stdio::null()
         };
         let child = command
-            .env_clear()
             .env("FASTI_API_KEY", "offline-not-a-real-key")
             .env("FASTI_MODEL", "offline-test-model")
             .env(
@@ -694,11 +702,17 @@ impl HostProcess {
 
     fn wait_until_up(&mut self, port: u16) {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().unwrap() {
                 panic!("fasti-host 提前退出：{status}");
             }
-            if request_raw(port, "GET", "/v1/submissions/startup-probe", None).is_some() {
+            // Windows 上首次建连可能阻塞超过整个就绪期限。仅对探针限制每次连接时间。
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                .ok()
+                .and_then(|stream| request_on(stream, "GET", "/v1/submissions/startup-probe", None))
+                .is_some()
+            {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
@@ -801,8 +815,104 @@ fn seed_opened_user_claim(journal: &std::path::Path, text: &str) -> u64 {
     id
 }
 
+// Running 的 wake 会被后续 checkpoint 清除。在临时库的同一事务中只记录状态转换，
+// 避免父进程在 Windows 上被延后调度时漏掉短暂的 Running，或把 bind 更新重复计数。
+fn observe_sleep_claims(db: &std::path::Path) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE sleep_claims(id TEXT, previous TEXT, deadline INTEGER, reason TEXT, attempt INTEGER);
+             CREATE TRIGGER observe_sleep_claim AFTER UPDATE ON tasks
+             WHEN json_extract(OLD.record_json, '$.status') <> 'running'
+              AND json_extract(NEW.record_json, '$.status') = 'running'
+             BEGIN
+               INSERT INTO sleep_claims VALUES (
+                 NEW.id, json_extract(OLD.record_json, '$.status'),
+                 json_extract(OLD.record_json, '$.until'),
+                 json_extract(NEW.record_json, '$.wake.reason'),
+                 json_extract(NEW.record_json, '$.attempt'));
+             END;
+
+             CREATE TABLE sleep_probe(at_ms INTEGER, task TEXT);
+             CREATE TRIGGER observe_live_drain AFTER UPDATE ON tasks
+             WHEN NEW.id = 'host-agent-drain-1'
+              AND json_extract(NEW.record_json, '$.status') = 'terminal'
+             BEGIN
+               INSERT INTO sleep_probe
+                 SELECT round(unixepoch('subsec') * 1000), record_json
+                 FROM tasks WHERE id = 'host-sleep-live';
+             END;",
+        )
+        .unwrap();
+}
+
+// 创建任务触发的排空已经结束，此时必须仍在等待原定时限。检查事务内的快照，
+// 即使父进程直到到期后才得到调度，也不会漏检或把正常到期误判成提前执行。
+fn check_before_due(db: &std::path::Path, until: u64) {
+    let connection =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (at, json): (i64, String) = connection
+        .query_row("SELECT at_ms, task FROM sleep_probe", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("创建任务触发的排空应观察到休眠任务");
+    let task: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(
+        at < i64::try_from(until).unwrap(),
+        "缺少到期前的排空观测：{at} >= {until}"
+    );
+    assert_eq!(task["status"], "sleeping", "{task}");
+    assert_eq!(task["until"], until);
+    assert_eq!(task["attempt"], 0);
+    assert!(task["outcome"].is_null());
+}
+
+fn check_sleep_once(db: &std::path::Path, id: &str, until: u64) {
+    let connection =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (total, timed): (i64, i64) = connection
+        .query_row(
+            "SELECT count(*), count(*) FILTER (
+                WHERE previous='sleeping' AND deadline=?2 AND reason='time' AND attempt=1
+             ) FROM sleep_claims WHERE id=?1",
+            rusqlite::params![id, i64::try_from(until).unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((total, timed), (1, 1), "{id} 必须且只能由原定时限唤醒一次");
+}
+
+fn wait_for_timed_task(db: &std::path::Path, id: &str, until: u64) {
+    use fasthi_loop::{Clock, SystemClock};
+    // 墙钟只判断任务是否到期。父进程的单调时钟只用于限制等待，不要求重启在到期前完成。
+    let timeout = Instant::now() + Duration::from_secs(15);
+    loop {
+        let task = read_task_json(db, id).expect("休眠任务应已持久化");
+        // 先取快照再读时钟，避免在一次读取中跨过到期边界而误判。
+        if SystemClock.now_ms() < until {
+            assert_eq!(task["status"], "sleeping", "{id} 提前离开休眠：{task}");
+            assert_eq!(task["until"], until);
+            assert_eq!(task["attempt"], 0);
+            assert!(task["outcome"].is_null());
+        } else if task["status"] == "terminal" {
+            assert_eq!(task["attempt"], 1, "{task}");
+            assert_eq!(
+                task["outcome"]["completed"]["result"]["end"], "completed",
+                "{task}"
+            );
+            return;
+        }
+        assert!(Instant::now() < timeout, "等待 {id} 到期终结超时：{task}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
+    use fasthi_loop::{Clock, SystemClock};
+
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -815,14 +925,55 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
     let journal = dir.join("journal.jsonl");
     let db = dir.join("tasks.sqlite3");
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let until = now + 6_000;
+    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let model_port = model_listener.local_addr().unwrap().port();
+    model_listener.set_nonblocking(true).unwrap();
+    let stop_model = Arc::new(AtomicBool::new(false));
+    let model_connections = Arc::new(AtomicUsize::new(0));
+    let model_thread = {
+        let stop = stop_model.clone();
+        let connections = model_connections.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if model_listener.accept().is_ok() {
+                    connections.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+
+    let task_env = [("FASTI_TASKS_DB", db.to_str().expect("临时路径应为 UTF-8"))];
+    let start =
+        || HostProcess::start_with_inner(host_command(), &journal, model_port, &task_env, true);
+
+    // 第一轮先等真实宿主就绪和启动排空完成，再开始计时。创建后只读 SQLite，
+    // 不发送 turn 或后续 HTTP 唤醒。即使下一次启动很慢，这里也必须观察到未到期的休眠。
+    let boot = Instant::now();
+    let (mut first, port) = start();
+    wait_for_terminal_json(&db, "host-agent-drain-0");
+    eprintln!("首次启动及排空耗时 {:?}", boot.elapsed());
+    observe_sleep_claims(&db);
+    let live_until = SystemClock.now_ms() + 3_000;
+    let body = serde_json::json!({
+        "id": "host-sleep-live",
+        "kind": fasthi_loop::AGENT_DRAIN_KIND,
+        "until_ms": live_until,
+    });
+    let (status, created) = request_json(port, "POST", "/v1/tasks", Some(&body));
+    assert_eq!(status, 202, "{created}");
+    assert_eq!(created["status"], "sleeping");
+    wait_for_timed_task(&db, "host-sleep-live", live_until);
+    check_before_due(&db, live_until);
+    let stderr = first.stop_with_stderr();
+    assert!(!stderr.contains("panicked"), "首个宿主发生 panic：{stderr}");
+
+    // 停机期间准备上次被切断的 Running 与持久 Sleeping。新进程重开同一任务库和账本。
+    let until;
     {
         let store = fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap();
         let tasks = fasthi_loop::SharedTaskRuntime::open(store).unwrap();
+        until = SystemClock.now_ms() + 2_000;
         tasks
             .transact(|table| {
                 table.add_pending_kind(
@@ -843,34 +994,11 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
             .unwrap();
     }
 
-    let model_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let model_port = model_listener.local_addr().unwrap().port();
-    model_listener.set_nonblocking(true).unwrap();
-    let stop_model = Arc::new(AtomicBool::new(false));
-    let model_connections = Arc::new(AtomicUsize::new(0));
-    let model_thread = {
-        let stop = stop_model.clone();
-        let connections = model_connections.clone();
-        thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if model_listener.accept().is_ok() {
-                    connections.fetch_add(1, Ordering::Relaxed);
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        })
-    };
-
-    let (mut host, _port) = HostProcess::start_with_inner(
-        host_command(),
-        &journal,
-        model_port,
-        &[("FASTI_TASKS_DB", db.to_str().expect("临时路径应为 UTF-8"))],
-        true,
-    );
-
+    let restart = Instant::now();
+    let (mut host, _port) = start();
     let running = wait_for_terminal_json(&db, "host-running-recovery");
-    let startup = wait_for_terminal_json(&db, "host-agent-drain-0");
+    let startup = wait_for_terminal_json(&db, "host-agent-drain-2");
+    eprintln!("重启及 Running 恢复耗时 {:?}", restart.elapsed());
     assert!(startup["outcome"].is_object(), "启动排空应有 outcome");
     assert_eq!(
         running["attempt"].as_u64(),
@@ -882,17 +1010,7 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
         Some(0),
         "旧记录首次写入 phase=bind 属于新的持久进展，按通用 checkpoint 规则清零重启计数：{running}"
     );
-    let before_due = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    assert!(
-        before_due < until,
-        "启动与 Running 恢复应在 Sleep 到期前完成"
-    );
-
-    let sleeping = wait_for_terminal_json(&db, "host-sleep-restart");
-    assert!(sleeping["outcome"].is_object(), "到期 Sleep 应有 outcome");
+    wait_for_timed_task(&db, "host-sleep-restart", until);
     let stderr = host.stop_with_stderr();
     assert!(
         !stderr.contains("panicked"),
@@ -906,6 +1024,8 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
         "没有 HTTP turn，空 agent-drain 不应连接模型"
     );
 
+    check_sleep_once(&db, "host-sleep-live", live_until);
+    check_sleep_once(&db, "host-sleep-restart", until);
     let reopened = fasthi_loop::SharedTaskRuntime::open(
         fasthi_loop::sqlite_store::SqliteStore::open(&db).unwrap(),
     )
@@ -913,7 +1033,10 @@ fn task_db_subprocess_recovers_running_and_wakes_sleeping_task() {
     for id in [
         "host-running-recovery",
         "host-sleep-restart",
+        "host-sleep-live",
         "host-agent-drain-0",
+        "host-agent-drain-1",
+        "host-agent-drain-2",
     ] {
         let record = reopened.task(id).unwrap().unwrap();
         assert_eq!(record.status, fasthi_loop::scheduler::TaskStatus::Terminal);
@@ -1044,7 +1167,16 @@ fn request_raw(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    request_on(stream, method, path, body)
+}
+
+fn request_on(
+    mut stream: TcpStream,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Option<(u16, String)> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;

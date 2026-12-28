@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 
-use crate::ledger::{Event, Ledger};
-use crate::llm::Assembler;
-use crate::ports::{CancelToken, LoopEvent, LoopSink, Model, Sleeper, StreamSink};
-use crate::types::{
+use crate::assembler::Assembler;
+use crate::contracts::{
     AssistantReply, ErrorCode, ErrorTerm, ModelError, ModelEvent, ModelRequest, Stop, Usage,
 };
+use crate::ledger::{Event, Ledger};
+use crate::ports::{CancelToken, LoopEvent, LoopRecorder, LoopSink, Model, Sleeper, StreamSink};
 
 /// 有界重试参数，默认参考 DSH normal：最多 5 次重试、退避 500ms–10s。
 /// `jitter_ratio` 是 DSH 比例抖动幅度：实际间隔落在指数值的
@@ -122,7 +122,7 @@ pub struct ModelCompletion {
 /// 发起并消费一次模型流；成功返回聚合后的完整回复。
 ///
 /// 每收到一个事件就外发给 `sink` 并喂给聚合器；块间检查取消，取消时返回已聚合的
-/// 半截回复（[`crate::types::Stop::Aborted`]）而不是错误。
+/// 半截回复（[`crate::contracts::Stop::Aborted`]）而不是错误。
 ///
 /// `output_started` 在收到 `Start` 或任何内容事件后置真。出字 / 出工具分片之后的
 /// 失败不能安全重发（内容可能已外发、参数可能已拼一半），因此直接把错误上交；
@@ -313,7 +313,8 @@ pub(crate) fn is_recoverable_length(
     reply.stop == Stop::MaxTokens && usage.is_some_and(|usage| usage.output_tokens < limit)
 }
 
-/// 按恢复策略跑完一次模型流式调用（含建立阶段重试）。
+/// 在独立可写账本上按恢复策略完成一次模型流式调用（含建立阶段重试）。
+/// 事务会话由 Agent 驱动，直接向其只读缓存写入重试计划会失败。
 ///
 /// 每次等待前先把 `RetryScheduled` 落账，崩溃后不留内存里的孤儿等待；
 /// 等待期间被取消则返回 [`ErrorCode::Aborted`]。同一轮重试不重复写用户消息。
@@ -334,11 +335,57 @@ pub async fn complete_with_retry(
     loop_sink: &mut dyn LoopSink,
     cancel: &CancelToken,
 ) -> Result<ModelCompletion, ModelError> {
+    let recorder = LoopRecorder::standalone(ledger, loop_sink);
+    complete_with_recorder(
+        model,
+        request,
+        context_window,
+        turn,
+        step,
+        policy,
+        recorder,
+        sleeper,
+        sink,
+        cancel,
+    )
+    .await
+    .map_err(|error| match error {
+        CompletionError::Model(error) => error,
+        // 保持独立 Ledger 调用者原有的公开返回类型及错误信息。
+        CompletionError::Storage(error) => ModelError::new(
+            ErrorCode::Server,
+            format!("重试计划未能写入账本（{:?}），停止模型重试", error.kind()),
+        ),
+    })
+}
+
+/// 账本出错必须沿 Agent 的存储错误路径退出，不能继续结算或写入轮次结束事件。
+pub(crate) enum CompletionError {
+    Model(ModelError),
+    Storage(std::io::Error),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_with_recorder(
+    model: &dyn Model,
+    request: &ModelRequest,
+    context_window: Option<u64>,
+    turn: u64,
+    step: u64,
+    policy: &mut dyn RecoveryPolicy,
+    mut recorder: LoopRecorder<'_>,
+    sleeper: &dyn Sleeper,
+    sink: &mut dyn StreamSink,
+    cancel: &CancelToken,
+) -> Result<ModelCompletion, CompletionError> {
     let mut retries_done = 0u32;
 
     loop {
         if cancel.is_cancelled() {
-            return Err(ModelError::new(ErrorCode::Aborted, "调用前已取消"));
+            return Err(CompletionError::Model(ModelError::new(
+                ErrorCode::Aborted,
+                "调用前已取消",
+            )));
         }
 
         let (attempt, output_started) = consume_once(
@@ -347,7 +394,7 @@ pub async fn complete_with_retry(
             context_window,
             cancel,
             sink,
-            loop_sink,
+            recorder.sink,
             turn,
             step,
         )
@@ -356,35 +403,23 @@ pub async fn complete_with_retry(
         match attempt {
             Ok(completion) => return Ok(completion),
             // 已开始出流后的错误不自动重发，避免重复文本 / 残缺工具调用。
-            Err(error) if output_started => return Err(error),
+            Err(error) if output_started => return Err(CompletionError::Model(error)),
             Err(error) => match policy.recover(&error, retries_done) {
-                RecoveryAction::GiveUp => return Err(error),
+                RecoveryAction::GiveUp => return Err(CompletionError::Model(error)),
                 RecoveryAction::Retry { attempt, delay_ms } => {
-                    retries_done = attempt;
-                    let seq = ledger
-                        .try_append(Event::RetryScheduled {
+                    recorder
+                        .record_batch(vec![Event::RetryScheduled {
                             attempt,
                             delay_ms,
                             code: error.code,
-                        })
-                        .map_err(|storage_error| {
-                            ModelError::new(
-                                ErrorCode::Server,
-                                format!(
-                                    "重试计划未能写入账本（{:?}），停止模型重试",
-                                    storage_error.kind()
-                                ),
-                            )
-                        })?;
-                    if let Some(record) = ledger.records().last() {
-                        loop_sink.on_loop_event(&LoopEvent::Recorded {
-                            seq,
-                            ts_ms: record.ts_ms,
-                            event: record.event.clone(),
-                        });
-                    }
+                        }])
+                        .map_err(CompletionError::Storage)?;
+                    retries_done = attempt;
                     if !sleeper.sleep(Duration::from_millis(delay_ms), cancel).await {
-                        return Err(ModelError::new(ErrorCode::Aborted, "重试等待被取消"));
+                        return Err(CompletionError::Model(ModelError::new(
+                            ErrorCode::Aborted,
+                            "重试等待被取消",
+                        )));
                     }
                 }
             },

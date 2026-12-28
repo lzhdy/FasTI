@@ -1,10 +1,4 @@
-//! 事件溯源的收件箱 / 提交状态机（问题 004，对齐 DSH `agent/inbox` 投影）。
-//!
-//! 与 [`crate::store`] 的关系：[`crate::store`] / [`crate::sqlite_store`] 是“关系表 + 短事务”
-//! 的候选后端实验（尚未接 Agent）；当前走 DSH 路线——认领 / 退回 / 结算都是不可变事件，
-//! 作为 [`crate::ledger::Event::Inbox`] 与用户消息、工具调用共用同一只 JSONL 追加账本。
-//! Agent 运行期在账本 fsync 成功后把事件增量 `apply` 进内存投影，启动时由
-//! [`crate::ledger::Ledger::inbox_flow`] 全量 [`fold`] 重建，避免 JSONL 与 SQLite 两套事实源双写。
+//! 从收件箱事件重建提交状态与队列。
 //!
 //! 认领分两段（对应 DSH `claim.pending` 与 `step/start`）：
 //! 1. [`InboxEvent::Claimed`] 把一个步边界批次移出队列，进入“尚未开步”的 pending；
@@ -16,38 +10,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{NewSubmission, QueueMode, SettleOutcome};
-
-/// 收件箱生命周期事件；顺序即事实，重放结果必须确定。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InboxEvent {
-    /// 一条提交被接受并进对应队列；相同 `request_id` 的重放不重复入队。
-    Submitted { id: u64, draft: NewSubmission },
-    /// 一个步边界批次被认领（step 全部，第一步可再带一个 turn 队首）。
-    Claimed { ids: Vec<u64> },
-    /// 认领批次已真正开步（`StepStarted`），pending 清空且不可再退回。
-    StepOpened,
-    /// 把尚未开步的最近认领批次整批按原序退回各队列队首。
-    ReturnClaimed,
-    /// 首条用户条目已写入对话账本，立即关联其序号（不必等到结算）。
-    /// 对齐 pi：输入入账拿到 `entry.id` 后，placed 提交即挂上该关联。
-    EntryLinked {
-        id: u64,
-        entry_seq: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn: Option<u64>,
-    },
-    /// 认领提交结算，并可关联入账的用户条目序号。
-    Settled {
-        id: u64,
-        outcome: SettleOutcome,
-        entry_seq: Option<u64>,
-    },
-    /// 认领开跑前显式撤回一条仍在队列的提交；不经过认领 / 用户入账，
-    /// 直接以未答复撤回原因终态移出队列（对齐 pi 撤回 queued submission、
-    /// DSH 以 `outcome:"canceled"` 的 splice 移除待处理输入）。
-    Withdrawn { id: u64, reason: String },
-}
+pub use crate::contracts::InboxEvent;
+use crate::contracts::{NewSubmission, QueueMode, SettleOutcome};
 
 /// 提交在投影中的状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +464,7 @@ impl InboxFlow {
         self.request_ids.get(request_id).copied()
     }
 
+    #[cfg(feature = "sqlite")]
     pub(crate) fn pending_ids(&self) -> Vec<u64> {
         self.pending.clone()
     }
@@ -525,7 +490,6 @@ pub fn fold(events: impl IntoIterator<Item = InboxEvent>) -> Result<InboxFlow, F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::NewSubmission;
 
     fn input(id: u64, request_id: &str, text: &str, mode: QueueMode) -> InboxEvent {
         let mut draft = NewSubmission::user_text(request_id, text);

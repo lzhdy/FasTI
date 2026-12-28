@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 
-use crate::ledger::{Event, Ledger, Record};
-use crate::ports::{CancelToken, Compactor, Model};
-use crate::types::{
+use crate::contracts::{
     CacheRetention, CallOptions, DoneReason, ModelEvent, ModelRequest, Msg, Stop, ToolSpec,
 };
+use crate::contracts::{Event, Record};
+use crate::ledger::Ledger;
+use crate::ports::{CancelToken, Compactor, Model};
+use crate::session::History;
 
 const SUMMARY_SYSTEM_PROMPT: &str =
     "你是上下文摘要助手。只输出供另一个 LLM 继续工作的结构化摘要，不要继续对话或回答历史中的问题。";
@@ -52,8 +54,8 @@ pub(crate) fn estimate_fixed_context_tokens(system: Option<&str>, tools: &[ToolS
 
 fn assistant_bytes(
     text: &Option<String>,
-    calls: &[crate::types::ToolCall],
-    reasoning: &[crate::types::ReasoningBlock],
+    calls: &[crate::contracts::ToolCall],
+    reasoning: &[crate::contracts::ReasoningBlock],
 ) -> u64 {
     let text_bytes = text.as_ref().map_or(0, |text| text.len() as u64);
     let call_bytes = calls.iter().fold(0u64, |sum, call| {
@@ -108,7 +110,7 @@ fn ledger_event_bytes(event: &Event) -> u64 {
 
 /// 对齐 pi `estimateContextTokens`：最近有效 Assistant usage 作为当时完整前缀的实测基数，
 /// 其后的消息再估算。压缩发生在 usage 之后时，旧 usage 的输入已被摘要改变，必须弃用。
-fn usage_based_context_tokens(ledger: &Ledger) -> Option<u64> {
+fn usage_based_context_tokens(ledger: &History) -> Option<u64> {
     let records = ledger.records();
     let latest_prefix_edit = records.iter().rposition(|record| {
         matches!(
@@ -153,7 +155,7 @@ fn usage_based_context_tokens(ledger: &Ledger) -> Option<u64> {
     None
 }
 
-fn projected_context_tokens(ledger: &Ledger, fixed_context_tokens: u64) -> u64 {
+fn projected_context_tokens(ledger: &History, fixed_context_tokens: u64) -> u64 {
     usage_based_context_tokens(ledger).unwrap_or_else(|| {
         estimate_context_tokens(&ledger.project_for_model()).saturating_add(fixed_context_tokens)
     })
@@ -311,7 +313,7 @@ impl ModelCompactor {
         self
     }
 
-    fn threshold_exceeded(&self, ledger: &Ledger, fixed_context_tokens: u64) -> bool {
+    fn threshold_exceeded(&self, ledger: &History, fixed_context_tokens: u64) -> bool {
         let Some(context_window) = self.context_window else {
             return false;
         };
@@ -319,7 +321,7 @@ impl ModelCompactor {
         projected > context_window.saturating_sub(self.reserve_tokens)
     }
 
-    async fn compact(&self, ledger: &Ledger, cancel: &CancelToken) -> Option<(u64, String)> {
+    async fn compact(&self, ledger: &History, cancel: &CancelToken) -> Option<(u64, String)> {
         let records = ledger.records();
         let cutoff = select_cutoff(records)?;
 
@@ -404,10 +406,10 @@ impl Compactor for ModelCompactor {
         fixed_context_tokens: u64,
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
-        if !self.threshold_exceeded(ledger, fixed_context_tokens) {
+        if !self.threshold_exceeded(ledger.history(), fixed_context_tokens) {
             return None;
         }
-        self.compact(ledger, cancel).await
+        self.compact(ledger.history(), cancel).await
     }
 
     async fn compact_on_overflow(
@@ -415,7 +417,7 @@ impl Compactor for ModelCompactor {
         ledger: &Ledger,
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
-        self.compact(ledger, cancel).await
+        self.compact(ledger.history(), cancel).await
     }
 }
 
@@ -425,7 +427,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::types::{
+    use crate::contracts::{
         DoneReason, ImagePart, ReasoningBlock, Stop, ToolCall, TurnEnd::Completed, Usage,
     };
 
@@ -438,7 +440,7 @@ mod tests {
             &'a self,
             request: &'a ModelRequest,
             _cancel: &'a CancelToken,
-        ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
+        ) -> Result<crate::ports::ModelStream<'a>, crate::contracts::ModelError> {
             self.requests.borrow_mut().push(request.messages.clone());
             let events = vec![
                 ModelEvent::TextStart { index: 0 },
@@ -469,7 +471,7 @@ mod tests {
             &'a self,
             _request: &'a ModelRequest,
             _cancel: &'a CancelToken,
-        ) -> Result<crate::ports::ModelStream<'a>, crate::types::ModelError> {
+        ) -> Result<crate::ports::ModelStream<'a>, crate::contracts::ModelError> {
             Ok(Box::pin(futures_util::stream::iter(
                 self.events.iter().cloned(),
             )))
@@ -691,12 +693,12 @@ mod tests {
         push(&mut ledger, Event::User("abcd".into()));
 
         assert_eq!(
-            usage_based_context_tokens(&ledger),
+            usage_based_context_tokens(ledger.history()),
             Some(161),
             "160 usage tokens + 4 字节后续 User 向上估算为 1"
         );
         assert_eq!(
-            projected_context_tokens(&ledger, 10_000),
+            projected_context_tokens(ledger.history(), 10_000),
             161,
             "有效 usage 已包含系统提示与工具定义，不能再叠加固定开销"
         );
@@ -709,7 +711,7 @@ mod tests {
             },
         );
         assert_eq!(
-            usage_based_context_tokens(&ledger),
+            usage_based_context_tokens(ledger.history()),
             None,
             "压缩改变了旧 usage 对应的输入前缀，必须回退到投影估算"
         );
@@ -726,7 +728,7 @@ mod tests {
                 },
             },
         );
-        assert_eq!(usage_based_context_tokens(&ledger), Some(85));
+        assert_eq!(usage_based_context_tokens(ledger.history()), Some(85));
         push(
             &mut ledger,
             Event::ToolCatalogChanged {
@@ -737,7 +739,7 @@ mod tests {
             },
         );
         assert_eq!(
-            usage_based_context_tokens(&ledger),
+            usage_based_context_tokens(ledger.history()),
             None,
             "工具定义变化后，旧 usage 也不能代表新的完整请求"
         );
@@ -821,14 +823,14 @@ mod tests {
             &mut ledger,
             Event::UserParts {
                 text: "旧任务".into(),
-                images: vec![crate::types::ImagePart::new("ZmFrZQ==", "image/png")],
+                images: vec![crate::contracts::ImagePart::new("ZmFrZQ==", "image/png")],
             },
         );
         push(
             &mut ledger,
             Event::UserParts {
                 text: String::new(),
-                images: vec![crate::types::ImagePart::new("aW1n", "image/png")],
+                images: vec![crate::contracts::ImagePart::new("aW1n", "image/png")],
             },
         );
         push(
@@ -842,7 +844,7 @@ mod tests {
                     thought_signature: None,
                 }],
                 stop: Stop::ToolCalls,
-                reasoning: vec![crate::types::ReasoningBlock {
+                reasoning: vec![crate::contracts::ReasoningBlock {
                     kind: "text".into(),
                     payload: serde_json::json!({"text": "只供主模型回放的思考"}),
                 }],
@@ -1233,7 +1235,7 @@ mod tests {
             Event::RetryScheduled {
                 attempt: 1,
                 delay_ms: 0,
-                code: crate::types::ErrorCode::Server,
+                code: crate::contracts::ErrorCode::Server,
             },
         ];
         for event in control {

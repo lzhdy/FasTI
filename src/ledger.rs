@@ -1,246 +1,66 @@
 //! 账本：只追加、带递增序号的完整事实，是唯一事实源。
 //! 压缩 / 裁剪不删原文，只追加压缩检查点；上下文由投影得到。
 
+pub use crate::contracts::{Event, Record};
+use crate::contracts::{Msg, StepCheckpoint};
+use crate::inbox_flow::{FlowError, InboxFlow};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
-use fs2::FileExt;
+mod memory;
+pub use crate::session::TurnHistory;
+use crate::session::{History, SessionJournal};
+use memory::MemoryJournal;
 
-use serde::{Deserialize, Serialize};
+// 保持 Ledger 的 Sync 属性。写入持有独占借用，用 get_mut 访问，不在回调期间加锁。
+struct Writer(Mutex<Box<dyn SessionJournal<Error = std::io::Error> + Send>>);
 
-use crate::inbox_flow::{FlowError, InboxEvent, InboxFlow};
-use crate::types::{
-    ErrorCode, ImagePart, Msg, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop, ToolCall,
-    TurnEnd, Usage,
-};
-
-/// 账本文件格式版本；将来事件结构不兼容时按此迁移。
-const JOURNAL_VERSION: u32 = 1;
-
-#[cfg(not(test))]
-type JournalFile = File;
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-enum JournalFailure {
-    PartialWrite,
-    Flush,
-    Sync,
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct JournalFile {
-    inner: File,
-    fail_next: Option<JournalFailure>,
-    reject_all_writes: bool,
-}
-
-#[cfg(test)]
-impl JournalFile {
-    fn new(inner: File) -> Self {
-        Self {
-            inner,
-            fail_next: None,
-            reject_all_writes: false,
-        }
+impl Writer {
+    fn new(journal: impl SessionJournal<Error = std::io::Error> + Send + 'static) -> Self {
+        Self(Mutex::new(Box::new(journal)))
     }
-
-    fn sync_all(&mut self) -> std::io::Result<()> {
-        if matches!(self.fail_next, Some(JournalFailure::Sync)) {
-            self.fail_next = None;
-            return Err(std::io::Error::other("注入：fsync 失败"));
-        }
-        self.inner.sync_all()
+    fn commit(&mut self, next: u64, events: Vec<Event>) -> std::io::Result<Vec<Record>> {
+        self.0
+            .get_mut()
+            .map_err(|_| std::io::Error::other("会话写口不可用"))?
+            .commit_batch(next, events)
     }
 }
 
-#[cfg(test)]
-impl Write for JournalFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.reject_all_writes {
-            return Err(std::io::Error::other("注入：拒绝残留缓冲继续写入"));
-        }
-        if matches!(self.fail_next, Some(JournalFailure::PartialWrite)) {
-            if let Some(first_newline) = buf.iter().position(|byte| *byte == b'\n') {
-                // 第一条记录完整落盘，第二条只写一个前缀；随后拒绝 BufWriter
-                // 丢弃时的重试，模拟崩溃后不会再刷剩余缓冲。
-                let prefix_end = first_newline + 1 + 8;
-                if prefix_end < buf.len() {
-                    self.inner.write_all(&buf[..prefix_end])?;
-                    self.inner.flush()?;
-                    self.fail_next = None;
-                    self.reject_all_writes = true;
-                    return Err(std::io::Error::other("注入：第二批记录写到一半失败"));
-                }
-            }
-        }
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        if matches!(self.fail_next, Some(JournalFailure::Flush)) {
-            self.fail_next = None;
-            return Err(std::io::Error::other("注入：flush 失败"));
-        }
-        self.inner.flush()
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Writer")
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Event {
-    /// 用户消息（claim 到任务后才入账，重试不重复写）。
-    User(String),
-    /// 带内联图片的用户消息；旧账本无此变体，反序列化不受影响。
-    UserParts {
-        text: String,
-        #[serde(default)]
-        images: Vec<ImagePart>,
-    },
-    /// 模型一次完整回复。
-    Assistant {
-        text: Option<String>,
-        calls: Vec<ToolCall>,
-        stop: Stop,
-        /// 需在后续多轮请求中回放的厂商块；旧账本缺该字段时按空处理。
-        #[serde(default)]
-        reasoning: Vec<ReasoningBlock>,
-    },
-    /// 与 Assistant 同批持久化的模型用量；`assistant_seq` 指向对应回复。
-    /// 这是上下文估算 / 计量事实，不进入对话投影，也不对前端历史冒充一条消息。
-    ModelUsage { assistant_seq: u64, usage: Usage },
-    /// 工具已开始执行，用于崩溃后区分“结果未知”和“根本没启动”。
-    ToolStarted { call_id: String },
-    /// 工具结果（含错误结果），必须按 call_id 与调用配对。
-    ToolResult {
-        call_id: String,
-        is_error: bool,
-        content: String,
-    },
-    /// 重试计划：退避等待前先落账，崩溃后不留内存孤儿定时器。
-    RetryScheduled {
-        attempt: u32,
-        delay_ms: u64,
-        code: ErrorCode,
-    },
-    /// 一轮开始（先于认领消息入账），与 `TurnEnded` 按 `turn` 配对。
-    TurnStarted { turn: u64 },
-    /// 一轮结束及原因（完成 / 失败 / 中止）；崩溃未闭合的轮在恢复时补 `Interrupted`。
-    TurnEnded { turn: u64, reason: TurnEnd },
-    /// 一步开始：模型一次开口及其触发的工具批次，与 `StepEnded` 配对。
-    /// 重试是同一步内的尝试，不另开步。
-    StepStarted { turn: u64, step: u64 },
-    /// 一步结束（只表边界）；本轮成败 / 中止原因统一看 `TurnEnded`，不重复记录。
-    StepEnded { turn: u64, step: u64 },
-    /// step 派生投影已经到达的持久安全点；SQLite 模式下与关系投影、meta 同一事务提交。
-    StepCheckpoint(StepCheckpoint),
-    /// 压缩检查点：`up_to_seq`（含）之前的事件由 `summary` 替代投影。
-    Compaction { up_to_seq: u64, summary: String },
-    /// 运行时上下文（时间、目录、环境等），每个 turn 首次入账一次。
-    RuntimeContext { turn: u64, text: String },
-    /// 内核钩子（prepareNextTurn 等）注入的上下文，区别于用户原话，投影为 Context。
-    InjectedContext { turn: u64, text: String },
-    /// 可执行工具集相对上次请求发生增删；投影成一条 Context 告知模型（对齐 pi
-    /// declareToolChanges），工具清单本身仍走请求的 tools 字段。
-    ToolCatalogChanged {
-        turn: u64,
-        step: u64,
-        added: Vec<String>,
-        removed: Vec<String>,
-    },
-    /// 收件箱 / 提交状态机控制事实（问题 004）。不投影为对话消息，由
-    /// [`Ledger::inbox_flow`] 从同一日志 fold 出队列、认领与结算态；对齐 DSH
-    /// 把 `agent/inbox/*` 变更作为事件写进同一会话日志（而非另起存储）。
-    Inbox(InboxEvent),
-    /// 普通中止 / 重启遗弃的持久运行状态及启动消费回执。
-    RunState(RunStateEvent),
+#[derive(Debug, Default)]
+enum Backend {
+    #[default]
+    Memory,
+    #[cfg(feature = "jsonl")]
+    ReadOnly,
+    /// 直接追加。失败时已写入的前缀未知，应停止写入并重开。
+    #[cfg(feature = "jsonl")]
+    Append(Writer),
+    /// 通过循环提交，普通 Ledger 调用者只能读取缓存。
+    Transaction(Writer),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
-    pub seq: u64,
-    /// 账本信封中的 Unix 毫秒时间；重开时保留原值，不用于排序或证明先后。
-    pub ts_ms: u64,
-    pub event: Event,
-}
+/// 可跨线程读取的账本写入状态。观察方不能修改或清除故障位。
+#[derive(Clone, Debug)]
+pub struct StorageStatus(Arc<AtomicBool>);
 
-/// 某条用户入账所属 turn 的只读历史切片（含 turn 边界内的原始账本记录）。
-///
-/// 同一 turn 的多条用户输入共享同一份历史；HTTP 等外层可据此投影工具链路，
-/// 不需要给每条 Assistant / Tool 事件硬加 request_id。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnHistory {
-    pub turn: u64,
-    pub text: Option<String>,
-    pub records: Vec<Record>,
-}
-
-impl TurnHistory {
-    /// 从已知 turn 的原始记录构造可发布历史；文本取最后一条非空助手消息。
-    pub(crate) fn from_records(turn: u64, records: Vec<Record>) -> Self {
-        let text = final_assistant_text(&records);
-        Self {
-            turn,
-            text,
-            records,
-        }
+impl StorageStatus {
+    pub fn failed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
-}
-
-fn final_assistant_text(records: &[Record]) -> Option<String> {
-    records.iter().rev().find_map(|record| match &record.event {
-        Event::Assistant {
-            text: Some(text), ..
-        } if !text.is_empty() => Some(text.clone()),
-        _ => None,
-    })
-}
-
-/// turn 在账本数组中的半开区间与区间内用户事件序号。
-struct TurnRange {
-    turn: u64,
-    start: usize,
-    end: usize,
-    user_seqs: Vec<u64>,
-}
-
-impl TurnRange {
-    fn final_text(&self, records: &[Record]) -> Option<String> {
-        final_assistant_text(&records[self.start..self.end])
-    }
-
-    fn history(&self, records: &[Record]) -> TurnHistory {
-        TurnHistory::from_records(self.turn, records[self.start..self.end].to_vec())
-    }
-}
-
-/// 落盘的一行：带格式版本、全局序号、时间与来源运行的事件信封。
-/// 反序列化时 `E = Event`；追加写时借用 `&Event`，避免克隆。
-#[derive(Debug, Serialize, Deserialize)]
-struct JournalLine<E> {
-    v: u32,
-    seq: u64,
-    ts_ms: u64,
-    run: String,
-    event: E,
 }
 
 #[derive(Debug, Default)]
 pub struct Ledger {
-    records: Vec<Record>,
-    next_seq: u64,
-    /// User / UserParts 序号到所属 TurnStarted 在 records 中的下标。
-    /// 打开旧账本时重建，追加时增量维护；只服务外层历史定位，不改变事件语义。
-    user_turn_start: HashMap<u64, usize>,
-    /// 当前未闭轮的起点；遇到 TurnEnded 或下一个 TurnStarted 时切换 / 清空。
-    active_turn_start: Option<usize>,
-    /// 追加文件句柄；`None` 是纯内存账本（单元测试用）。
-    sink: Option<BufWriter<JournalFile>>,
+    backend: Backend,
+    history: History,
     /// 首次写入失败后置位；此后拒绝所有追加，避免调用方把不确定的落盘状态当成成功。
     poisoned: Option<String>,
     /// 仅保留错误类别供宿主输出无路径的运维告警；详细原因不直接对外暴露。
@@ -249,232 +69,59 @@ pub struct Ledger {
     storage_failed: Arc<AtomicBool>,
     #[cfg(test)]
     fail_next_append: Option<std::io::Error>,
-    /// 与账本路径对应的 OS 排他锁；随 Ledger 释放，纯内存 / 只读账本为 `None`。
-    _lock: Option<File>,
-    /// 只读快照不取得写锁、不修复撕裂尾行，并在任何追加前直接拒绝。
-    read_only: bool,
     /// 打开时发现的末尾无换行字节数；只读模式下即本次快照忽略的字节数。
     torn_tail_bytes: usize,
-    /// 本次打开账本的运行标识；新追加的事件都带它，重放的旧行保留原 run。
-    run_id: String,
 }
 
 impl Ledger {
-    fn acquire_lock(path: &Path) -> std::io::Result<File> {
-        // 只确保目标文件存在；取锁前不读取、不截断，避免两个恢复者同时修改尾行。
-        OpenOptions::new().create(true).append(true).open(path)?;
-        let canonical = fs::canonicalize(path)?;
-        let mut lock_path = canonical.into_os_string();
-        lock_path.push(".lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        if let Err(error) = file.try_lock_exclusive() {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "JSONL 账本已被其他 Agent / fasti-host 独占锁定：{}",
-                        path.display()
-                    ),
-                ));
-            }
-            return Err(error);
+    /// 仅读取已确认记录，无提交能力。
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub(crate) fn has_journal(&self) -> bool {
+        !matches!(self.backend, Backend::Memory)
+    }
+
+    pub(crate) fn from_journal(
+        journal: impl SessionJournal<Error = std::io::Error> + Send + 'static,
+        records: Vec<Record>,
+    ) -> std::io::Result<Self> {
+        if records.iter().enumerate().any(|(i, r)| r.seq != i as u64) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "会话重放序号不连续",
+            ));
         }
-        Ok(file)
+        crate::session::fold_inbox_records(&records)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(Self::from_validated_journal(journal, records))
     }
 
-    #[cfg(unix)]
-    fn sync_journal_directory(path: &Path) -> std::io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        File::open(parent)?.sync_all()
-    }
-
-    #[cfg(not(unix))]
-    fn sync_journal_directory(_path: &Path) -> std::io::Result<()> {
-        // Windows 目录句柄不能按普通文件直接 fsync；该平台尚未做实机验证。
-        Ok(())
-    }
-
-    /// 用 SQLite 已提交事件构造纯内存缓存；SQLite 才是权威事实源。
-    pub(crate) fn sqlite_cache(records: Vec<Record>) -> Self {
-        let next_seq = records.last().map(|record| record.seq + 1).unwrap_or(0);
-        let mut ledger = Self {
-            records,
-            next_seq,
+    /// 适配器已在同一读快照内核对序号并完成折叠时，无须再次扫描整个历史。
+    pub(crate) fn from_validated_journal(
+        journal: impl SessionJournal<Error = std::io::Error> + Send + 'static,
+        records: Vec<Record>,
+    ) -> Self {
+        Self {
+            history: History::from_records(records),
+            backend: Backend::Transaction(Writer::new(journal)),
             ..Self::default()
-        };
-        ledger.rebuild_turn_index();
-        ledger
-    }
-
-    /// 接收一个已由 SQLite 事务提交的事件批次。
-    pub(crate) fn adopt_sqlite_batch(&mut self, records: Vec<Record>) {
-        let first = self.records.len();
-        self.next_seq = records
-            .last()
-            .map(|record| record.seq + 1)
-            .unwrap_or(self.next_seq);
-        self.records.extend(records);
-        for index in first..self.records.len() {
-            self.note_turn_event(index);
         }
     }
 
-    /// 打开（或创建）一个 JSONL 账本并取得同路径 `.lock` 的 OS 排他锁，
-    /// 然后把已有行全部读回，再以追加方式打开。锁随返回的 `Ledger` 释放。
-    ///
-    /// 这是当前阶段的结构化文件桩 / 追加事件日志，可重放、可接冷恢复；
-    /// 不是 004 的原子事务存储：撕裂尾行修复、fsync 策略、认领结算原子性由持久运行时负责。
-    pub fn open(path: impl AsRef<Path>, run_id: impl Into<String>) -> std::io::Result<Self> {
-        Self::open_file(path.as_ref(), run_id.into(), false)
-    }
-
-    /// 只读打开一个已存在的 JSONL 账本快照，供检查工具与写宿主并行读取。
-    ///
-    /// 不取得排他写锁、不创建账本或 `.lock` 文件，也不截断末尾未换行的撕裂行；
-    /// 该行只在本次内存重放中忽略。完整行的解析 / 序号校验与可写打开同样严格。
-    /// 返回实例不能追加，也不应交给会执行恢复写操作的 Agent。
-    pub fn open_readonly(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        Self::open_file(path.as_ref(), String::new(), true)
-    }
-
-    fn open_file(path: &Path, run_id: String, read_only: bool) -> std::io::Result<Self> {
-        let lock = if read_only {
-            None
-        } else {
-            Some(Self::acquire_lock(path)?)
-        };
-        let mut records = Vec::new();
-        let mut next_seq = 0u64;
-        let mut previous_seq = None;
-        let mut torn_tail_bytes = 0usize;
-
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if !read_only && error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        if !bytes.is_empty() {
-            // 换行是一行的提交边界：末尾没有换行说明最后一次写入在换行 / flush
-            // 完成前崩溃。这里先只计算完整前缀；待全部完整行通过解析与序号校验后，
-            // 可写打开才按 pi JSONL `readLines` 的口径截掉撕裂尾行。只读打开不修改文件。
-            let valid_len = complete_prefix_len(&bytes);
-            torn_tail_bytes = bytes.len() - valid_len;
-            let text = std::str::from_utf8(&bytes[..valid_len]).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{} 完整行不是合法 UTF-8：{e}", path.display()),
-                )
-            })?;
-            for (idx, raw) in text.split('\n').enumerate() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                let line: JournalLine<Event> = serde_json::from_str(raw).map_err(|e| {
-                    // 能走到这里的行都以换行闭合；闭合行损坏属于更严重的问题，
-                    // fail-closed 报错，不按撕裂尾行静默丢弃（对齐 pi JsonlCorruptionError）。
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("{} 第 {} 行无法解析：{e}", path.display(), idx + 1),
-                    )
-                })?;
-                if line.v != JOURNAL_VERSION {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "{} 第 {} 行格式版本 {} 不受支持（当前仅支持 {JOURNAL_VERSION}）",
-                            path.display(),
-                            idx + 1,
-                            line.v
-                        ),
-                    ));
-                }
-                if let Some(previous) = previous_seq {
-                    if line.seq <= previous {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "{} 第 {} 行序号 {} 未严格大于上一行 {previous}",
-                                path.display(),
-                                idx + 1,
-                                line.seq
-                            ),
-                        ));
-                    }
-                }
-                let successor = line.seq.checked_add(1).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("{} 第 {} 行序号已达 u64 上限", path.display(), idx + 1),
-                    )
-                })?;
-                previous_seq = Some(line.seq);
-                next_seq = next_seq.max(successor);
-                records.push(Record {
-                    seq: line.seq,
-                    ts_ms: line.ts_ms,
-                    event: line.event,
-                });
-            }
-            if !read_only && valid_len < bytes.len() {
-                // 截断会永久丢弃未换行尾部，因此在修改文件前再验证收件箱状态机。
-                // 没有尾行修复时仍保持原有职责划分：Ledger 可打开完整事件，Host / Agent
-                // 在驱动或发布前对同一 fold 错误 fail-closed。
-                Self::fold_inbox_records(&records).map_err(|error| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "{} 收件箱投影校验失败，暂不修复撕裂尾行：{error}",
-                            path.display()
-                        ),
-                    )
-                })?;
-                let trunc = OpenOptions::new().write(true).open(path)?;
-                trunc.set_len(valid_len as u64)?;
-                trunc.sync_all()?;
-            }
-        }
-
-        if !read_only {
-            // 文件 sync_all 不保证新建文件的目录项已持久。每次可写打开都补一次，
-            // 既覆盖本次创建，也会重试上次打开后未完成的目录项刷盘；只读快照不写目录。
-            Self::sync_journal_directory(path)?;
-        }
-
-        let sink = if read_only {
-            None
-        } else {
-            let file = OpenOptions::new().create(true).append(true).open(path)?;
-            #[cfg(test)]
-            let file = JournalFile::new(file);
-            Some(BufWriter::new(file))
-        };
-
-        let mut ledger = Self {
-            records,
-            next_seq,
-            user_turn_start: HashMap::new(),
-            active_turn_start: None,
-            sink,
-            poisoned: None,
-            poison_kind: None,
-            storage_failed: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            fail_next_append: None,
-            _lock: lock,
-            read_only,
+    #[cfg(feature = "jsonl")]
+    pub(crate) fn from_append_log(
+        records: Vec<Record>,
+        torn_tail_bytes: usize,
+        journal: Option<impl SessionJournal<Error = std::io::Error> + Send + 'static>,
+    ) -> Self {
+        Self {
+            history: History::from_records(records),
             torn_tail_bytes,
-            run_id,
-        };
-        ledger.rebuild_turn_index();
-        Ok(ledger)
+            backend: journal.map_or(Backend::ReadOnly, |j| Backend::Append(Writer::new(j))),
+            ..Self::default()
+        }
     }
 
     /// 库内单元测试的追加入口；文件写入失败时让测试 panic。正式库只暴露
@@ -503,17 +150,6 @@ impl Ledger {
         self.storage_failed.store(true, Ordering::Release);
     }
 
-    fn allocate_seq(next_seq: &mut u64) -> std::io::Result<u64> {
-        let seq = *next_seq;
-        let Some(following) = seq.checked_add(1) else {
-            return Err(std::io::Error::other(
-                "账本序号空间已耗尽：u64::MAX 不能作为下一条记录序号",
-            ));
-        };
-        *next_seq = following;
-        Ok(seq)
-    }
-
     #[cfg(test)]
     pub(crate) fn fail_next_append_for_test(&mut self) {
         self.fail_next_append = Some(std::io::Error::other("注入的账本写盘失败"));
@@ -523,19 +159,31 @@ impl Ledger {
     ///
     /// 用于必须同时落盘的相邻事实（当前是 User 入账与其提交关联 `EntryLinked`），
     /// 消除两次逐事件 fsync 之间“只留下 User、没有关联”的应用层崩溃窗口。
-    /// 注意这不是关系数据库事务：跨步骤的认领 / 结算配对仍靠上层幂等恢复，
-    /// 完整多对象原子提交留待 SQLite 事务（见问题 004；pi durable 由存储事务统一提交）。
+    /// 文件崩溃恢复以完整行为边界，跨步骤的认领与结算由上层幂等恢复。
     ///
     /// 任一步写盘 / flush / fsync 失败都会毒化账本：不发布本批 records，后续追加直接
     /// 返回错误。失败时操作系统实际保存了多少前缀并不确定，因此不能继续把内存状态
     /// 当成已持久事实；重开时只接受完整且序号严格递增的前缀。
     pub fn try_append_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
-        if self.read_only {
+        let direct = match self.backend {
+            Backend::Memory => true,
+            Backend::Transaction(_) => false,
+            #[cfg(feature = "jsonl")]
+            Backend::ReadOnly => false,
+            #[cfg(feature = "jsonl")]
+            Backend::Append(_) => true,
+        };
+        if !direct {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "只读账本快照不能追加；需要恢复或写入时请以可写模式重新打开",
             ));
         }
+        self.commit_session_batch(events)
+    }
+
+    /// 唯一提交口。事务失败可安全回滚，追加日志写入失败则必须先重开。
+    pub(crate) fn commit_session_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
         if let Some(reason) = &self.poisoned {
             return Err(std::io::Error::other(format!(
                 "账本此前写入失败，已停止追加：{reason}"
@@ -555,53 +203,44 @@ impl Ledger {
             return Err(error);
         }
 
-        let mut seqs = Vec::with_capacity(events.len());
-        let mut timestamps = Vec::with_capacity(events.len());
-        let mut next_seq = self.next_seq;
-        let write_result: std::io::Result<()> = (|| {
-            if let Some(writer) = self.sink.as_mut() {
-                for event in &events {
-                    let seq = Self::allocate_seq(&mut next_seq)?;
-                    let ts_ms = now_ms();
-                    let line: JournalLine<&Event> = JournalLine {
-                        v: JOURNAL_VERSION,
-                        seq,
-                        ts_ms,
-                        run: self.run_id.clone(),
-                        event,
-                    };
-                    serde_json::to_writer(writer.by_ref(), &line).map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                    })?;
-                    writer.write_all(b"\n")?;
-                    seqs.push(seq);
-                    timestamps.push(ts_ms);
-                }
-                writer.flush()?;
-                writer.get_mut().sync_all()?;
-            } else {
-                for _ in &events {
-                    let seq = Self::allocate_seq(&mut next_seq)?;
-                    seqs.push(seq);
-                    timestamps.push(now_ms());
-                }
-            }
-            Ok(())
-        })();
-        self.next_seq = next_seq;
-
-        if let Err(error) = write_result {
+        let next = self.next_seq();
+        let count = events.len();
+        // 事务写入器取得事件所有权。保留本批原值直到回执校验完成，不能仅凭序号
+        // 确认入账。时间戳由写入器分配，不参与事件比较。
+        let expected = matches!(self.backend, Backend::Transaction(_)).then(|| events.clone());
+        let result = match &mut self.backend {
+            Backend::Transaction(journal) => journal.commit(next, events),
+            #[cfg(feature = "jsonl")]
+            Backend::Append(journal) => journal
+                .commit(next, events)
+                .inspect_err(|error| self.mark_poisoned(error)),
+            Backend::Memory => MemoryJournal
+                .commit_batch(next, events)
+                .inspect_err(|error| self.mark_poisoned(error)),
+            #[cfg(feature = "jsonl")]
+            Backend::ReadOnly => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "只读账本快照不能追加",
+            )),
+        };
+        let records = result?;
+        if records.len() != count
+            || records.iter().enumerate().any(|(i, record)| {
+                record.seq == u64::MAX || next.checked_add(i as u64) != Some(record.seq)
+            })
+            || expected
+                .as_ref()
+                .is_some_and(|events| records.iter().map(|r| &r.event).ne(events))
+        {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "会话提交回执与请求批次不一致",
+            );
             self.mark_poisoned(&error);
             return Err(error);
         }
-
-        let first_new_index = self.records.len();
-        for ((seq, ts_ms), event) in seqs.iter().copied().zip(timestamps).zip(events) {
-            self.records.push(Record { seq, ts_ms, event });
-        }
-        for index in first_new_index..self.records.len() {
-            self.note_turn_event(index);
-        }
+        let seqs = records.iter().map(|r| r.seq).collect();
+        self.history.accept(records);
         Ok(seqs)
     }
 
@@ -611,13 +250,13 @@ impl Ledger {
     }
 
     /// 宿主与账本共享的故障位；失败在 `try_append*` 返回前即可被其他线程看到。
-    pub(crate) fn storage_failure_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.storage_failed)
+    pub fn storage_status(&self) -> StorageStatus {
+        StorageStatus(Arc::clone(&self.storage_failed))
     }
 
     /// 下一条追加事件的全局序号；重开时从日志最大 `seq+1` 恢复，可作提交 id。
     pub fn next_seq(&self) -> u64 {
-        self.next_seq
+        self.history.next_seq()
     }
 
     /// 打开时末尾无换行、未作为完整记录重放的字节数。
@@ -627,741 +266,50 @@ impl Ledger {
     }
 
     pub fn records(&self) -> &[Record] {
-        &self.records
+        self.history.records()
     }
-
-    /// 最近一次已提交的 step 安全点。重开后只依据完整重放出的记录返回，撕裂尾行不计入。
     pub fn last_step_checkpoint(&self) -> Option<StepCheckpoint> {
-        self.records
-            .iter()
-            .rev()
-            .find_map(|record| match record.event {
-                Event::StepCheckpoint(checkpoint) => Some(checkpoint),
-                _ => None,
-            })
+        self.history.last_step_checkpoint()
     }
-
-    fn rebuild_turn_index(&mut self) {
-        self.user_turn_start.clear();
-        self.active_turn_start = None;
-        for index in 0..self.records.len() {
-            self.note_turn_event(index);
-        }
-    }
-
-    fn note_turn_event(&mut self, index: usize) {
-        let seq = self.records[index].seq;
-        match &self.records[index].event {
-            Event::TurnStarted { .. } => self.active_turn_start = Some(index),
-            Event::TurnEnded { .. } => self.active_turn_start = None,
-            Event::User(_) | Event::UserParts { .. } => {
-                if let Some(start) = self.active_turn_start {
-                    // 与 turn_ranges 一样，异常重复 seq 时后出现的归属覆盖先前值。
-                    self.user_turn_start.insert(seq, start);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// 从已知 turn 起点找到半开结束下标：包含首个 TurnEnded；若先遇到下一个
-    /// TurnStarted，则不包含后者；未闭轮延伸到当前账本末尾。
-    fn turn_end_from(&self, start: usize) -> usize {
-        let mut end = start + 1;
-        while end < self.records.len() {
-            match &self.records[end].event {
-                Event::TurnEnded { .. } => return end + 1,
-                Event::TurnStarted { .. } => break,
-                _ => end += 1,
-            }
-        }
-        end
-    }
-
-    /// 从账本中的收件箱控制事件重放当前队列 / 认领 / 结算投影（问题 004）。
-    ///
-    /// 只取 [`Event::Inbox`]，对话与工具事件不影响收件箱；非法状态流转由 fold
-    /// 返回 [`FlowError`]，重放 fail-closed。当前为全量重放，含历史运行已结算
-    /// 提交；按 turn / 崩溃边界截断与真正检查点 resume 尚未实现。开步后未结算
-    /// 提交由 Agent 启动恢复补 `interrupted`，这不等于从模型 / 工具检查点续跑。
     pub fn inbox_flow(&self) -> Result<InboxFlow, FlowError> {
-        Self::fold_inbox_records(&self.records)
+        self.history.inbox_flow()
     }
-
-    fn fold_inbox_records(records: &[Record]) -> Result<InboxFlow, FlowError> {
-        let mut flow = InboxFlow::new();
-        let mut user_events: HashMap<u64, &Event> = HashMap::new();
-        let mut entry_owners = HashMap::new();
-        let mut user_turns = HashMap::new();
-        let mut active_turn = None;
-        let mut active_step = None;
-        let mut last_started_step: Option<u64> = None;
-        let mut step_lifecycle_seen = false;
-        let mut last_started_turn = None;
-        let mut runtime_context_turns = HashSet::new();
-        let mut latest_compaction_target = None;
-        // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
-        // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
-        // 但不会执行其中任何一个；因此一旦出现对应工具事件就必须拒绝。
-        let mut declared_calls: HashMap<String, usize> = HashMap::new();
-        let mut started_calls = HashSet::new();
-        let mut answered_calls = HashSet::new();
-        let mut tool_scope_closed = false;
-        for (index, record) in records.iter().enumerate() {
-            match &record.event {
-                Event::TurnStarted { turn } => {
-                    if let Some(open) = active_turn {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "上一轮 {open} 尚未结束，不能开始 turn {turn}"
-                        )));
-                    }
-                    if let Some(previous) = last_started_turn {
-                        if *turn <= previous {
-                            return Err(FlowError::TurnBoundary(format!(
-                                "turn {turn} 必须大于上一轮 {previous}"
-                            )));
-                        }
-                    }
-                    last_started_turn = Some(*turn);
-                    active_turn = Some(*turn);
-                    active_step = None;
-                    last_started_step = None;
-                    declared_calls.clear();
-                    started_calls.clear();
-                    answered_calls.clear();
-                    tool_scope_closed = false;
-                }
-                Event::TurnEnded { turn, .. } => match active_turn {
-                    None => {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "turn {turn} 结束时没有活动 turn"
-                        )));
-                    }
-                    Some(open) if open != *turn => {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "活动 turn {open} 收到 turn {turn} 的结束事件"
-                        )));
-                    }
-                    Some(_) => {
-                        if let Some((step_turn, step)) = active_step {
-                            return Err(FlowError::TurnBoundary(format!(
-                                "turn {turn} 结束时步骤 ({step_turn}, {step}) 尚未结束"
-                            )));
-                        }
-                        active_turn = None;
-                        tool_scope_closed = true;
-                    }
-                },
-                Event::StepStarted { turn, step } => {
-                    if active_turn != Some(*turn) {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "步骤 ({turn}, {step}) 启动时活动 turn 为 {active_turn:?}"
-                        )));
-                    }
-                    if let Some((open_turn, open_step)) = active_step {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "上一步 ({open_turn}, {open_step}) 尚未结束，不能开始步骤 ({turn}, {step})"
-                        )));
-                    }
-                    let expected = match last_started_step {
-                        None => 1,
-                        Some(previous) => previous.checked_add(1).ok_or_else(|| {
-                            FlowError::TurnBoundary(format!("turn {turn} 的 step 号已耗尽"))
-                        })?,
-                    };
-                    if *step != expected {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "turn {turn} 的 step 号不连续：应为 {expected}，实际为 {step}"
-                        )));
-                    }
-                    last_started_step = Some(*step);
-                    step_lifecycle_seen = true;
-                    active_step = Some((*turn, *step));
-                    declared_calls.clear();
-                    started_calls.clear();
-                    answered_calls.clear();
-                    tool_scope_closed = false;
-                }
-                Event::StepCheckpoint(checkpoint) => {
-                    if active_step != Some((checkpoint.turn, checkpoint.step)) {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "检查点 ({}, {}) 不在活动步骤内（active_step={active_step:?}）",
-                            checkpoint.turn, checkpoint.step
-                        )));
-                    }
-                }
-                Event::StepEnded { turn, step } => match active_step {
-                    None => {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "步骤 ({turn}, {step}) 结束时没有活动步骤"
-                        )));
-                    }
-                    Some(open) if open != (*turn, *step) => {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "活动步骤 ({}, {}) 收到结束 ({turn}, {step})",
-                            open.0, open.1
-                        )));
-                    }
-                    Some(_) => {
-                        // 正常 Agent 会在 StepEnded 前为每个合法声明写入结果，包括未知工具、
-                        // 步前拒绝、取消和残参。空 id 与同批重复 id 是拒绝执行整批的故障证据，
-                        // 本来就没有可唯一闭合的结果，继续豁免。
-                        let missing = declared_calls
-                            .iter()
-                            .filter(|(id, count)| {
-                                **count == 1
-                                    && !id.trim().is_empty()
-                                    && !answered_calls.contains(*id)
-                            })
-                            .map(|(id, _)| id.as_str())
-                            .min();
-                        if let Some(call_id) = missing {
-                            return Err(FlowError::ToolBoundary(format!(
-                                "步骤 ({turn}, {step}) 的工具调用 {call_id} 在闭步前尚未收到 ToolResult（序号 {}）",
-                                record.seq
-                            )));
-                        }
-                        active_step = None;
-                        // 保留本步声明与结果集合到下一步开始，以便识别闭步后的迟到事件。
-                        tool_scope_closed = true;
-                    }
-                },
-                Event::Assistant { calls, stop, .. } => {
-                    // 早期账本没有 step 生命周期；一旦使用 StepStarted，模型消息就
-                    // 必须属于当前活动步骤，不能在 StepEnded / TurnEnded 后补写。
-                    if step_lifecycle_seen && active_step.is_none() {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 Assistant 出现在活动步骤之外（active_turn={active_turn:?}）",
-                            record.seq
-                        )));
-                    }
-                    if *stop != Stop::Aborted {
-                        for call in calls {
-                            *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                Event::RuntimeContext { turn, .. } => {
-                    // 写侧只在每轮首个主输入前落一次；未配置 runtime_context 时允许缺失。
-                    if !runtime_context_turns.insert(*turn) {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "turn {turn} 出现重复 RuntimeContext，每轮最多一次（序号 {}）",
-                            record.seq
-                        )));
-                    }
-                    // 运行时上下文随首个用户输入在步骤内写入，不能在闭步后补写。
-                    if step_lifecycle_seen
-                        && !matches!(active_step, Some((active_turn, _)) if active_turn == *turn)
-                    {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 RuntimeContext 引用 turn {turn}，但当前活动步骤为 {active_step:?}",
-                            record.seq
-                        )));
-                    }
-                }
-                Event::InjectedContext { turn, .. } => {
-                    // prepare_next_step 在 StepEnded 后、下一 StepStarted 前返回 notes。
-                    // 它是下一步的准备消息，因此允许位于步骤间隙，但不能跨出当前
-                    // 活动 turn；从未使用 StepStarted 的早期账本继续兼容。
-                    if step_lifecycle_seen && active_turn != Some(*turn) {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 InjectedContext 引用 turn {turn}，但当前活动 turn 为 {active_turn:?}",
-                            record.seq
-                        )));
-                    }
-                }
-                Event::ToolCatalogChanged { turn, step, .. } => {
-                    if step_lifecycle_seen && active_step != Some((*turn, *step)) {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 ToolCatalogChanged 引用步骤 ({turn}, {step})，但当前活动步骤为 {active_step:?}",
-                            record.seq
-                        )));
-                    }
-                }
-                Event::Compaction { up_to_seq, summary } => {
-                    if summary.trim().is_empty() {
-                        return Err(FlowError::CompactionBoundary(format!(
-                            "序号 {} 的 Compaction 摘要不能为空白",
-                            record.seq
-                        )));
-                    }
-                    let target_index = records[..index]
-                        .iter()
-                        .position(|target| target.seq == *up_to_seq);
-                    let Some(target_index) = target_index else {
-                        let message = if *up_to_seq >= record.seq {
-                            format!("up_to_seq={up_to_seq} 必须早于压缩事件 seq={}", record.seq)
-                        } else {
-                            format!("找不到 up_to_seq={up_to_seq} 对应的历史记录")
-                        };
-                        return Err(FlowError::CompactionBoundary(message));
-                    };
-                    // pi 的切点不落在 ToolResult 上。摘要已吞掉调用、却把首个保留的
-                    // 对话消息留成工具结果，会让后续模型请求出现无调用的孤立结果。
-                    let starts_with_orphan_result = records[target_index + 1..]
-                        .iter()
-                        .find_map(|following| match &following.event {
-                            Event::ToolResult { .. } => Some(true),
-                            Event::User(_)
-                            | Event::UserParts { .. }
-                            | Event::Assistant { .. }
-                            | Event::RuntimeContext { .. }
-                            | Event::InjectedContext { .. } => Some(false),
-                            _ => None,
-                        })
-                        .unwrap_or(false);
-                    if starts_with_orphan_result {
-                        return Err(FlowError::CompactionBoundary(format!(
-                            "up_to_seq={up_to_seq} 会把首个保留对话消息变成孤立 ToolResult"
-                        )));
-                    }
-                    if let Some(previous) = latest_compaction_target {
-                        if *up_to_seq <= previous {
-                            return Err(FlowError::CompactionBoundary(format!(
-                                "序号 {} 的检查点 up_to_seq={up_to_seq} 必须晚于上一检查点 {previous}",
-                                record.seq
-                            )));
-                        }
-                    }
-                    latest_compaction_target = Some(*up_to_seq);
-                }
-                Event::ModelUsage { assistant_seq, .. } => {
-                    let previous = index.checked_sub(1).and_then(|i| records.get(i));
-                    let valid = previous.is_some_and(|previous| {
-                        previous.seq == *assistant_seq
-                            && matches!(&previous.event, Event::Assistant { .. })
-                    });
-                    if !valid {
-                        return Err(FlowError::UsageBoundary(format!(
-                            "序号 {} 的 ModelUsage 必须紧跟其 assistant_seq={assistant_seq} 的 Assistant，且每个 Assistant 至多一条用量",
-                            record.seq
-                        )));
-                    }
-                }
-                Event::ToolStarted { call_id } | Event::ToolResult { call_id, .. } => {
-                    if tool_scope_closed {
-                        return Err(FlowError::ToolBoundary(format!(
-                            "序号 {} 的工具事件 {call_id} 出现在步骤 / 轮次已结束之后",
-                            record.seq
-                        )));
-                    }
-                    if declared_calls.get(call_id) != Some(&1) {
-                        return Err(FlowError::ToolBoundary(format!(
-                            "序号 {} 的工具事件引用了当前步骤未唯一声明的 call_id {call_id}",
-                            record.seq
-                        )));
-                    }
-                    let is_started = matches!(&record.event, Event::ToolStarted { .. });
-                    if is_started {
-                        if answered_calls.contains(call_id) {
-                            return Err(FlowError::ToolBoundary(format!(
-                                "call_id {call_id} 已记录结果，不能再次 ToolStarted"
-                            )));
-                        }
-                        if !started_calls.insert(call_id.clone()) {
-                            return Err(FlowError::ToolBoundary(format!(
-                                "call_id {call_id} 出现重复的 ToolStarted"
-                            )));
-                        }
-                    } else if !answered_calls.insert(call_id.clone()) {
-                        return Err(FlowError::ToolBoundary(format!(
-                            "call_id {call_id} 出现重复的工具结果"
-                        )));
-                    }
-                }
-                Event::User(_) | Event::UserParts { .. } => {
-                    // 主输入、steer 和步骤附加消息都在已打开步骤内入账。没有 step
-                    // 字段的 User/UserParts 借此避免在闭步后被补进旧 turn；早期
-                    // 完全没有 StepStarted 的账本仍按原格式重放。
-                    if step_lifecycle_seen && active_step.is_none() {
-                        return Err(FlowError::TurnBoundary(format!(
-                            "序号 {} 的 User/UserParts 出现在活动步骤之外（active_turn={active_turn:?}）",
-                            record.seq
-                        )));
-                    }
-                    user_events.insert(record.seq, &record.event);
-                    if let Some(turn) = active_turn {
-                        user_turns.insert(record.seq, turn);
-                    }
-                }
-                Event::Inbox(event) => {
-                    if let InboxEvent::Submitted { id, draft } = event {
-                        // Agent 从首次提交起就把同一 id 写入 UserInput；开步后
-                        // record_claimed_input 靠它决定是否写 EntryLinked。缺失或
-                        // 错号会让重开后的外部提交退化成无关联的内部 User。
-                        if draft.input.flow_id != Some(*id) {
-                            return Err(FlowError::Invalid(
-                                *id,
-                                format!(
-                                    "Submitted 草稿的 flow_id 必须等于提交 id {id}，实际为 {:?}",
-                                    draft.input.flow_id
-                                ),
-                            ));
-                        }
-                    }
-                    let linked = match event {
-                        InboxEvent::EntryLinked { id, entry_seq, .. } => Some((*id, *entry_seq)),
-                        InboxEvent::Settled {
-                            id,
-                            entry_seq: Some(entry_seq),
-                            ..
-                        } => Some((*id, *entry_seq)),
-                        _ => None,
-                    };
-                    if let Some((id, entry_seq)) = linked {
-                        // User 与 EntryLinked 同批且 User 在前；恢复补结算也只能引用
-                        // 已存在的 User。缺失通常意味着错行、损坏或旧实现关联错位。
-                        let Some(user_event) = user_events.get(&entry_seq) else {
-                            return Err(FlowError::Invalid(
-                                id,
-                                format!("关联的用户条目 {entry_seq} 不存在或不是 User/UserParts"),
-                            ));
-                        };
-                        if let InboxEvent::EntryLinked {
-                            turn: Some(declared_turn),
-                            ..
-                        } = event
-                        {
-                            if Some(*declared_turn) != active_turn {
-                                return Err(FlowError::Invalid(
-                                    id,
-                                    format!(
-                                        "EntryLinked 声明 turn {declared_turn}，但活动 turn 为 {active_turn:?}"
-                                    ),
-                                ));
-                            }
-                        }
-                        if matches!(event, InboxEvent::EntryLinked { .. }) {
-                            let user_turn = user_turns.get(&entry_seq);
-                            if user_turn != active_turn.as_ref() {
-                                return Err(FlowError::Invalid(
-                                    id,
-                                    format!(
-                                        "用户条目 {entry_seq} 所属 turn {user_turn:?} 与关联时的活动 turn {active_turn:?} 不一致"
-                                    ),
-                                ));
-                            }
-                        }
-                        if let Some(owner) = entry_owners.get(&entry_seq) {
-                            if *owner != id {
-                                return Err(FlowError::Invalid(
-                                    id,
-                                    format!(
-                                        "用户条目 {entry_seq} 已关联提交 {owner}，不能重复关联到提交 {id}"
-                                    ),
-                                ));
-                            }
-                        } else {
-                            entry_owners.insert(entry_seq, id);
-                        }
-                        if let Some(submission) = flow.submissions.get(&id) {
-                            let input = &submission.draft.input;
-                            let matches = match (*user_event, input.images.is_empty()) {
-                                (Event::User(text), true) => text == &input.text,
-                                (Event::UserParts { text, images }, false) => {
-                                    text == &input.text && images == &input.images
-                                }
-                                _ => false,
-                            };
-                            if !matches {
-                                return Err(FlowError::Invalid(
-                                    id,
-                                    format!("用户条目 {entry_seq} 与提交草稿的文本或图片不一致"),
-                                ));
-                            }
-                        }
-                    }
-                    flow.apply_at(event, Some(record.ts_ms))?;
-                }
-                _ => {}
-            }
-        }
-        Ok(flow)
-    }
-
-    /// 建立“用户入账序号 → 其所属 turn 最后一条非空助手文本”的只读映射。
-    ///
-    /// `Assistant` 事件本身不带 turn 号，但事件按全局序号追加，且
-    /// `TurnStarted` 先于该轮任何 User 入账、`TurnEnded` 在轮末写入，因此用 turn
-    /// 边界把同一轮内的所有 `User` / `UserParts` 序号映射到该轮最终助手文本。
-    /// 同一批共享一次模型回复的多条提交（各自关联首条 User 序号）由此得到相同
-    /// result，而不是按 request_id 伪造各自独立回答。
-    ///
-    /// 中止 / 失败轮若已流出半截文本也会进入映射；是否对外返回由上层按结算状态
-    /// 决定（HTTP 宿主只对 answered/done 暴露）。未闭合的末轮同样参与，便于驱动
-    /// 结束后的只读投影；调用方应自行确认其结算态。
     pub fn reply_text_by_user_seq(&self) -> HashMap<u64, String> {
-        let mut out = HashMap::new();
-        for range in self.turn_ranges() {
-            let Some(text) = range.final_text(&self.records) else {
-                continue;
-            };
-            for seq in range.user_seqs {
-                out.insert(seq, text.clone());
-            }
-        }
-        out
+        self.history.reply_text_by_user_seq()
     }
-
-    /// 建立指定“用户入账序号 → 所属 turn 历史”的只读映射，供宿主按需重放。
-    ///
-    /// 通过 `user_turn_start` 直接定位轮次起点，只向后读取命中的 turn，不扫描
-    /// 无关旧轮；未闭合的末轮也包含。只复制 `wanted` 命中的 turn 记录，同一轮
-    /// 多个 User 序号共享一个 `Arc<TurnHistory>`。返回原始记录而不是 HTTP JSON。
     pub fn turn_histories_for_user_seqs(
         &self,
         wanted: &HashSet<u64>,
     ) -> HashMap<u64, Arc<TurnHistory>> {
-        let mut by_start: HashMap<usize, Vec<u64>> = HashMap::new();
-        for seq in wanted {
-            if let Some(start) = self.user_turn_start.get(seq) {
-                by_start.entry(*start).or_default().push(*seq);
-            }
-        }
-
-        let mut out = HashMap::new();
-        for (start, matched) in by_start {
-            let turn = match &self.records[start].event {
-                Event::TurnStarted { turn } => *turn,
-                _ => continue,
-            };
-            let history = Arc::new(
-                TurnRange {
-                    turn,
-                    start,
-                    end: self.turn_end_from(start),
-                    user_seqs: Vec::new(),
-                }
-                .history(&self.records),
-            );
-            for seq in matched {
-                out.insert(seq, history.clone());
-            }
-        }
-        out
+        self.history.turn_histories_for_user_seqs(wanted)
     }
-
-    /// 从调用方在 `TurnStarted` 前记录的 `start` 位置构造刚结束 turn 的历史。
-    /// 只复制这一轮记录，供轮末发布使用；不扫描或重建此前全部 turn。
     pub(crate) fn turn_history_from(&self, turn: u64, start: usize) -> TurnHistory {
-        debug_assert!(matches!(
-            self.records.get(start).map(|record| &record.event),
-            Some(Event::TurnStarted { turn: started }) if *started == turn
-        ));
-        TurnRange {
-            turn,
-            start,
-            end: self.records.len(),
-            user_seqs: Vec::new(),
-        }
-        .history(&self.records)
+        self.history.turn_history_from(turn, start)
     }
-
-    fn turn_ranges(&self) -> Vec<TurnRange> {
-        let mut out = Vec::new();
-        let mut current: Option<TurnRange> = None;
-
-        for (index, record) in self.records.iter().enumerate() {
-            match &record.event {
-                Event::TurnStarted { turn } => {
-                    // 异常未闭合就开新一轮：先交出上一轮，不丢已入账事实。
-                    if let Some(mut previous) = current.take() {
-                        previous.end = index;
-                        out.push(previous);
-                    }
-                    current = Some(TurnRange {
-                        turn: *turn,
-                        start: index,
-                        end: index + 1,
-                        user_seqs: Vec::new(),
-                    });
-                }
-                Event::User(_) | Event::UserParts { .. } => {
-                    if let Some(range) = current.as_mut() {
-                        range.user_seqs.push(record.seq);
-                    }
-                }
-                Event::TurnEnded { .. } => {
-                    if let Some(mut range) = current.take() {
-                        range.end = index + 1;
-                        out.push(range);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(mut range) = current.take() {
-            range.end = self.records.len();
-            out.push(range);
-        }
-        out
-    }
-
-    /// 由账本投影出当前上下文。若存在压缩检查点，最早的那个生效区间用摘要替代。
     pub fn project(&self) -> Vec<Msg> {
-        self.project_inner(false, None)
+        self.history.project()
     }
-
-    /// 构造发给模型的历史。中止回复仍由 `project()` 保留给界面 / 账本读模型，
-    /// 但整个 Assistant 不进入后续请求，避免半截 reasoning / 文本破坏厂商前缀配对。
     pub fn project_for_model(&self) -> Vec<Msg> {
-        self.project_inner(true, None)
+        self.history.project_for_model()
     }
-
-    /// 只投影 `up_to_seq`（含）之前的记录，并应用当前账本中覆盖该前缀的最新压缩检查点。
-    /// 检查点事件本身可能晚于 `up_to_seq` 落账，因此选择检查点时不要求其事件序号也不超过前缀。
-    /// 供压缩器选择“当前轮之前”的摘要素材；不是跨轮 HTTP 分页接口。
-    pub(crate) fn project_for_model_through(&self, up_to_seq: u64) -> Vec<Msg> {
-        self.project_inner(true, Some(up_to_seq))
-    }
-
-    fn project_inner(&self, skip_aborted_assistant: bool, end_seq: Option<u64>) -> Vec<Msg> {
-        let checkpoint = self.records.iter().rev().find_map(|r| match &r.event {
-            Event::Compaction { up_to_seq, summary }
-                if end_seq.is_none_or(|end| *up_to_seq <= end) =>
-            {
-                Some((*up_to_seq, summary.clone()))
-            }
-            Event::Compaction { .. } => None,
-            _ => None,
-        });
-
-        // 流出中断的助手消息里，未派发的残片工具调用不进模型历史；
-        // 对应结果（正常不会产生）也一并隐藏，避免出现没有请求配对的工具消息。
-        let hidden_calls: HashSet<&str> = self
-            .records
-            .iter()
-            .filter(|r| end_seq.is_none_or(|end| r.seq <= end))
-            .filter_map(|r| match &r.event {
-                Event::Assistant {
-                    calls,
-                    stop: Stop::Aborted,
-                    ..
-                } => Some(calls.iter().map(|c| c.id.as_str())),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-
-        let mut out = Vec::new();
-        if let Some((up_to_seq, summary)) = checkpoint {
-            out.push(Msg::Summary(summary));
-            for r in &self.records {
-                if end_seq.is_some_and(|end| r.seq > end) || r.seq <= up_to_seq {
-                    continue;
-                }
-                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
-            }
-        } else {
-            for r in &self.records {
-                if end_seq.is_some_and(|end| r.seq > end) {
-                    continue;
-                }
-                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
-            }
-        }
-        out
-    }
-
-    fn map_event(
-        event: &Event,
-        out: &mut Vec<Msg>,
-        hidden_calls: &HashSet<&str>,
-        skip_aborted_assistant: bool,
-    ) {
-        match event {
-            Event::User(text) => out.push(Msg::User(text.clone())),
-            Event::UserParts { text, images } => out.push(Msg::UserParts {
-                text: text.clone(),
-                images: images.clone(),
-            }),
-            Event::RuntimeContext { text, .. } => out.push(Msg::Context(text.clone())),
-            Event::InjectedContext { text, .. } => out.push(Msg::Context(text.clone())),
-            Event::ToolCatalogChanged { added, removed, .. } => {
-                let mut text = String::from("可用工具集已变更。");
-                if !added.is_empty() {
-                    text.push_str(&format!("新增：{}。", added.join(", ")));
-                }
-                if !removed.is_empty() {
-                    text.push_str(&format!("移除：{}。", removed.join(", ")));
-                }
-                out.push(Msg::Context(text));
-            }
-            // 普通读模型保留中止文本但清空 calls，避免孤立工具请求；原始 calls 仍留在账本。
-            // 发给模型时，上方分支跳过整个事件（包括 reasoning），不回放未完成轮次。
-            Event::Assistant {
-                text,
-                calls,
-                stop,
-                reasoning,
-            } => {
-                if skip_aborted_assistant && *stop == Stop::Aborted {
-                    return;
-                }
-                out.push(Msg::Assistant {
-                    text: text.clone(),
-                    calls: if *stop == Stop::Aborted {
-                        Vec::new()
-                    } else {
-                        calls.clone()
-                    },
-                    // 普通读模型让思考块与中止正文一起保留；模型出站已在上方整体跳过。
-                    reasoning: reasoning.clone(),
-                });
-            }
-            Event::ToolResult {
-                call_id,
-                is_error,
-                content,
-            } => {
-                if hidden_calls.contains(call_id.as_str()) {
-                    return;
-                }
-                out.push(Msg::Tool {
-                    call_id: call_id.clone(),
-                    is_error: *is_error,
-                    content: content.clone(),
-                })
-            }
-            // 控制类事件不直接作为对话消息投影。
-            Event::ToolStarted { .. }
-            | Event::RetryScheduled { .. }
-            | Event::TurnStarted { .. }
-            | Event::TurnEnded { .. }
-            | Event::StepStarted { .. }
-            | Event::StepEnded { .. }
-            | Event::StepCheckpoint(_)
-            | Event::Compaction { .. }
-            | Event::ModelUsage { .. }
-            | Event::Inbox(_)
-            | Event::RunState(_) => {}
-        }
-    }
-}
-
-/// 返回以换行闭合的完整前缀长度。末尾若不是换行，最后一行视为未闭合的撕裂写入，
-/// 回退到最后一个换行之后；整个文件没有换行时返回 0（全部是未完成尾行）。
-fn complete_prefix_len(bytes: &[u8]) -> usize {
-    if bytes.is_empty() || bytes[bytes.len() - 1] == b'\n' {
-        return bytes.len();
-    }
-    bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map(|i| i + 1)
-        .unwrap_or(0)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "jsonl")]
+    use crate::contracts::ReasoningBlock;
+    use crate::contracts::Stop;
+    use crate::contracts::{ErrorCode, ImagePart, ToolCall, TurnEnd, Usage};
+    #[cfg(feature = "jsonl")]
+    use crate::jsonl::{JournalFailure, JournalLine, JOURNAL_VERSION};
+    #[cfg(feature = "jsonl")]
+    use std::fs::{self, OpenOptions};
+    #[cfg(feature = "jsonl")]
+    use std::io::Write;
+    #[cfg(feature = "jsonl")]
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn ledger_tool_call(id: &str) -> ToolCall {
         ToolCall {
@@ -1379,7 +327,7 @@ mod tests {
             images: vec![ImagePart::new("QUJD", "image/png")],
         };
         let mut out = Vec::new();
-        Ledger::map_event(&event, &mut out, &HashSet::new(), false);
+        History::map_event(&event, &mut out, &HashSet::new(), false);
         assert_eq!(
             out[0],
             Msg::UserParts {
@@ -1414,6 +362,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jsonl")]
     fn temp_journal(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1427,6 +376,7 @@ mod tests {
         path
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn file_ledger_is_exclusively_locked_until_drop() {
         let path = temp_journal("exclusive-lock");
@@ -1445,6 +395,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn record_timestamp_is_retained_by_writable_and_readonly_reopen() {
         let path = temp_journal("record-timestamp");
@@ -1470,6 +421,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn model_usage_survives_reopen_without_entering_message_projection() {
         let path = temp_journal("model-usage");
@@ -1573,7 +525,7 @@ mod tests {
                 summary: String::new(),
             },
         });
-        let error = Ledger::fold_inbox_records(&records).unwrap_err();
+        let error = crate::session::fold_inbox_records(&records).unwrap_err();
         assert!(error.to_string().contains("摘要不能为空白"), "{error}");
     }
 
@@ -1692,6 +644,7 @@ mod tests {
         assert!(error.to_string().contains("必须晚于上一检查点"), "{error}");
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn readonly_snapshot_coexists_with_writer_and_rejects_append() {
         let path = temp_journal("readonly-live");
@@ -1723,6 +676,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn readonly_snapshot_ignores_but_does_not_repair_torn_tail() {
         let path = temp_journal("readonly-torn");
@@ -1751,6 +705,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn reopened_journal_rejects_non_increasing_sequence() {
         let path = temp_journal("duplicate-seq");
@@ -1778,6 +733,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn append_at_sequence_exhaustion_returns_error_without_overflow() {
         let path = temp_journal("sequence-exhaustion");
@@ -1815,6 +771,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn reopened_journal_rejects_unsupported_format_version_in_any_complete_line() {
         let path = temp_journal("unsupported-version");
@@ -1851,6 +808,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn invalid_complete_lines_are_rejected_before_torn_tail_repair() {
         for corruption in ["malformed", "version", "sequence", "inbox"] {
@@ -1905,6 +863,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn torn_unterminated_tail_is_truncated_and_journal_continues() {
         let path = temp_journal("torn");
@@ -1941,6 +900,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn append_batch_assigns_consecutive_seqs_and_reopens_all_lines() {
         let path = temp_journal("batch");
@@ -1959,13 +919,13 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn failed_batch_with_complete_first_line_and_torn_second_recovers_only_complete_prefix() {
         let path = temp_journal("partial-batch");
         {
-            let mut ledger = Ledger::open(&path, "writer").unwrap();
-            ledger.append(Event::User("已提交".into()));
-            ledger.sink.as_mut().unwrap().get_mut().fail_next = Some(JournalFailure::PartialWrite);
+            let mut ledger =
+                crate::jsonl::fault_after_first(&path, "已提交", JournalFailure::PartialWrite);
 
             let error = ledger
                 .try_append_batch(vec![
@@ -2013,6 +973,7 @@ mod tests {
         let _ = fs::remove_file(lock_path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn flush_and_sync_failures_poison_instance_but_complete_lines_reopen() {
         for (failure, tag) in [
@@ -2021,9 +982,7 @@ mod tests {
         ] {
             let path = temp_journal(tag);
             {
-                let mut ledger = Ledger::open(&path, "writer").unwrap();
-                ledger.append(Event::User("旧记录".into()));
-                ledger.sink.as_mut().unwrap().get_mut().fail_next = Some(failure);
+                let mut ledger = crate::jsonl::fault_after_first(&path, "旧记录", failure);
 
                 let error = ledger
                     .try_append_batch(vec![
@@ -2065,6 +1024,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn file_without_any_newline_resets_to_empty_prefix() {
         let path = temp_journal("only-torn");
@@ -2085,6 +1045,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn corrupt_closed_line_fails_closed_instead_of_truncation() {
         let path = temp_journal("corrupt");
@@ -2104,6 +1065,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn inbox_events_persist_replay_and_stay_out_of_dialog_projection() {
         use crate::inbox_flow::{FlowStatus, InboxEvent};
@@ -2179,6 +1141,7 @@ mod tests {
         assert!(ledger.inbox_flow().is_ok());
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn duplicate_submission_id_with_new_request_is_rejected_during_replay() {
         use crate::inbox_flow::{FlowError, InboxEvent};
@@ -2205,6 +1168,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn same_request_id_with_a_new_submission_id_is_rejected_during_replay() {
         use crate::inbox_flow::{FlowError, InboxEvent};
@@ -2941,6 +1905,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn entry_link_before_settle_survives_reopen_for_crash_classification() {
         use crate::inbox_flow::{InboxEvent, UnsettledKind};
@@ -2986,6 +1951,7 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn assistant_provider_replay_blocks_survive_reopen_and_projection() {
         let path = temp_journal("provider-message-replay");
@@ -3113,6 +2079,7 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn turn_index_rebuilds_on_open_and_tracks_new_unclosed_turn() {
         let path = temp_journal("turn-index");

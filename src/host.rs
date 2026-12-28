@@ -6,7 +6,7 @@
 //! 不并发排空）；任务记录、CAS、Sleep/Wait 与恢复由可选的持久 task runtime 负责。
 //!
 //! 所有权模型（见 `docs/问题清单.md` 卡 005-H1）：
-//! - [`Model`] 是 `?Send` 本地流，[`Agent`] 不能进多线程 runtime；[`Host::serve`] 必须
+//! - [`Model`](crate::contracts::Model) 返回本地流，[`Agent`] 不能进多线程 runtime；[`Host::serve`] 必须
 //!   跑在 current-thread runtime 的 `LocalSet` 里，驱动任务独占 `&mut Agent`。
 //! - HTTP 连接任务只持有可 Clone 的 [`HostHandle`]，经既有易失 [`SteerHandle`] 投递
 //!   [`Turn`] 并 [`tokio::sync::Notify`] 唤醒，不直接碰 `Agent` / 账本。
@@ -82,18 +82,22 @@ use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, RunStateHandle, SteerHandle, Turn, WithdrawHandle};
 use crate::agent_task::{
-    parse_agent_drain_input, AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
+    parse_agent_drain_input, AgentLifecycle, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
 };
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
-use crate::scheduler::{Clock, SystemClock, TaskOutcome, TaskRecord, TaskStatus, WaitMode};
-use crate::sqlite_store::SqliteStore;
-use crate::store::{Audience, DurableStore, InputSource, QueueMode, SettleOutcome, StoreError};
+use crate::scheduler::{TaskStatus, WaitMode};
+#[cfg(feature = "sqlite")]
+use crate::sqlite_store::SqliteStore as DefaultHostStore;
+#[cfg(not(feature = "sqlite"))]
+use crate::store::MemoryStore as DefaultHostStore;
+use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
 use crate::task_runtime::{
     CreateTaskOutcome, CreateTaskRequest, OwnerRejection, SharedTaskRuntime, TaskAbortHandle,
     TaskCreateHandle, TaskQueryHandle, TaskReadHandle,
 };
+use crate::task_store::{StoreError, TaskStore};
 use crate::types::{CancelSource, ImagePart, RunRecovery};
 
 /// request_id → 已序列化的 GET 响应 JSON；连接任务与驱动任务间的短锁共享表。
@@ -526,10 +530,6 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_DRIVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// 当前轮收尾后等待已有 HTTP / SSE 连接自行结束的上限，避免不读响应的客户端拖住退出。
 const SHUTDOWN_CONNECTIONS_TIMEOUT: Duration = Duration::from_secs(10);
-/// 单活动 Host 对外部新建任务的低频发现间隔；不是 SQLite watch 或多写者选举。
-const TASK_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
-const HOST_AGENT_TASK_PREFIX: &str = "host-agent-drain-";
-
 /// 可跨连接任务 Clone 的提交句柄：投递输入并唤醒单写者驱动。
 #[derive(Clone)]
 pub struct HostHandle {
@@ -551,7 +551,7 @@ pub struct HostHandle {
     #[cfg(test)]
     submit_send_barriers: Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>,
     /// 与账本共享的故障位；追加失败后立即拒绝新的持久写入意图，不影响已发布读模型。
-    storage_failed: Arc<AtomicBool>,
+    storage_failed: crate::ledger::StorageStatus,
     state: StateTable,
     task_query: Option<TaskQueryHandle>,
     task_abort: Option<TaskAbortHandle>,
@@ -664,7 +664,7 @@ impl HostHandle {
     }
 
     fn ensure_storage_writable(&self) -> std::io::Result<()> {
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.storage_failed.failed() {
             return Err(std::io::Error::other(
                 "账本此前持久化失败，需检查存储并重启宿主",
             ));
@@ -749,10 +749,9 @@ impl HostHandle {
 }
 
 /// 独占 Agent 的常驻宿主；在 `LocalSet` 内 [`Host::serve`] 运行。
-pub struct Host<S: DurableStore = SqliteStore> {
+pub struct Host<S: TaskStore = DefaultHostStore> {
     agent: Agent,
     tasks: Option<SharedTaskRuntime<S>>,
-    next_task_id: u64,
     wake: Arc<Notify>,
     state: StateTable,
     replays: ReplayTable,
@@ -813,7 +812,7 @@ fn drain_external_commands_at_shutdown(
     result
 }
 
-impl Host<SqliteStore> {
+impl Host<DefaultHostStore> {
     /// 用一个已装配模型 / 工具 / 账本的 [`Agent`] 构造宿主，沿用直接 `run_pending` 驱动。
     ///
     /// 启动投影损坏时返回 [`FlowError`]，而不是跳过首屏、把已有提交当成不存在。
@@ -821,15 +820,19 @@ impl Host<SqliteStore> {
         Self::build(agent, None)
     }
 
+    #[cfg(feature = "sqlite")]
     /// 启用 SQLite 持久 task runtime；每次唤醒经一个 agent-drain task 驱动同一 Agent。
     /// 构造时恢复被切断的 Running task 并注册当前 kind/version。
-    pub fn with_task_store(agent: Agent, store: SqliteStore) -> Result<Self, HostTaskError> {
+    pub fn with_task_store(
+        agent: Agent,
+        store: crate::sqlite_store::SqliteStore,
+    ) -> Result<Self, HostTaskError> {
         let tasks = SharedTaskRuntime::open(store)?;
         Self::with_task_runtime(agent, tasks)
     }
 }
 
-impl<S: DurableStore + 'static> Host<S> {
+impl<S: TaskStore + 'static> Host<S> {
     /// 同上，但允许调用方保留 runtime 句柄，用于同一进程内的命令或状态查询。
     pub fn with_task_runtime(
         agent: Agent,
@@ -866,7 +869,7 @@ impl<S: DurableStore + 'static> Host<S> {
                 .collect(),
         ));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
-        let storage_failed = agent.ledger.storage_failure_flag();
+        let storage_failed = agent.ledger.storage_status();
         let (changes, _) = watch::channel(0);
         let (shutdown, _) = watch::channel(false);
         let (driver_done, _) = watch::channel(false);
@@ -926,7 +929,6 @@ impl<S: DurableStore + 'static> Host<S> {
             task_read: tasks.as_ref().map(|tasks| tasks.read_handle()),
             agent,
             tasks,
-            next_task_id: 0,
             wake,
             state,
             replays,
@@ -962,7 +964,6 @@ impl<S: DurableStore + 'static> Host<S> {
         let Host {
             mut agent,
             tasks,
-            mut next_task_id,
             wake,
             state,
             replays,
@@ -971,32 +972,16 @@ impl<S: DurableStore + 'static> Host<S> {
             task_read,
         } = self;
 
-        // 初始许可：重开 / 装配前账本里可能已有持久 Queued，启动即排空一次。
-        wake.notify_one();
-        let driver_wake = wake.clone();
-        let requeue_wake = tasks
-            .as_ref()
-            .map(|runtime| Arc::clone(runtime.requeue_wake()));
-        let mut driver_shutdown = handle.shutdown.subscribe();
         let driver_handle = handle.clone();
-        let create_worker = match (tasks.as_ref(), driver_handle.task_create.clone()) {
-            (Some(tasks), Some(commands)) => {
+        let create_worker = match tasks.as_ref() {
+            Some(tasks) => {
                 let tasks = tasks.clone();
                 let wake = driver_handle.wake.clone();
                 let mut shutdown = driver_handle.shutdown.subscribe();
                 Some(tokio::task::spawn_local(async move {
                     loop {
                         tokio::select! {
-                            mut command = commands.wait() => {
-                                let result = tasks.create_task_from_request(&command.request);
-                                let should_wake = result.is_ok();
-                                if let Some(receipt) = command.receipt.take() {
-                                    let response = match result {
-                                        Ok(outcome) => Ok(outcome),
-                                        Err(error) => Err(error.to_string()),
-                                    };
-                                    let _ = receipt.send(response);
-                                }
+                            should_wake = tasks.process_next_create() => {
                                 if should_wake {
                                     wake.notify_one();
                                 }
@@ -1014,139 +999,10 @@ impl<S: DurableStore + 'static> Host<S> {
         };
         let mut storage_warning_emitted = false;
         let mut task_warning_emitted = false;
-        let mut last_agent_task = None;
-        if let Some(tasks) = tasks.as_ref() {
-            if let Some((id, number)) = tasks.latest_numeric_suffix(HOST_AGENT_TASK_PREFIX) {
-                last_agent_task = Some(id);
-                next_task_id = number.wrapping_add(1);
-            }
-        }
-        let mut next_wake_ms: Option<u64> = None;
-        let mut discovery = tasks.as_ref().map(|_| {
-            let mut interval = tokio::time::interval(TASK_DISCOVERY_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.reset_after(TASK_DISCOVERY_INTERVAL);
-            interval
-        });
+        let mut lifecycle = AgentLifecycle::new(tasks, wake, handle.shutdown.subscribe());
         let driver = tokio::task::spawn_local(async move {
-            loop {
-                if *driver_shutdown.borrow_and_update() {
-                    break;
-                }
-                let timer = async move {
-                    if let Some(at) = next_wake_ms {
-                        let wait_ms = at.saturating_sub(SystemClock.now_ms());
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                tokio::pin!(timer);
-                let mut create_agent_task = true;
-                let mut discovery_error = false;
-                tokio::select! {
-                    _ = driver_wake.notified() => {}
-                    _ = timer => {
-                        if !agent_has_unsettled_input(&agent) {
-                            create_agent_task = false;
-                        }
-                    }
-                    _ = async {
-                        if let Some(wake) = requeue_wake.as_ref() {
-                            wake.notified().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        if !agent_has_unsettled_input(&agent) {
-                            create_agent_task = false;
-                        }
-                    }
-                    _ = async {
-                        if let Some(interval) = discovery.as_mut() {
-                            interval.tick().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        if let Some(tasks) = tasks.as_ref() {
-                            match tasks.discover_external() {
-                                Ok(0) => create_agent_task = false,
-                                Ok(_) => {
-                                    // 外部任务 / 终态变化本身不需要再合成一个空 Agent turn。
-                                    // 已有未终结宿主 task 仍由下面的 drain_ready 认领；
-                                    // 本地有 Queued turn 时保留 ensure，以免漏掉提交唤醒。
-                                    if agent.inbox_projection().turn.is_empty() {
-                                        create_agent_task = false;
-                                    }
-                                }
-                                Err(_) => {
-                                    create_agent_task = false;
-                                    discovery_error = true;
-                                }
-                            }
-                        }
-                    }
-                    changed = driver_shutdown.changed() => {
-                        if changed.is_err() || *driver_shutdown.borrow_and_update() {
-                            break;
-                        }
-                    }
-                }
-                // shutdown 与初始 / 提交唤醒可能同时就绪；run_pending 会复位易失取消层，
-                // 因此进入它之前必须再检查一次，不能在停止后又把旧 Queued 全部跑起来。
-                if *driver_shutdown.borrow() {
-                    break;
-                }
-                // 一次排空到无 turn / step。Agent 取消 / 失败不在这里忙等自动重跑：
-                // 未开步提交退回 Queued，等下一次 submit / kick；持久 Sleep 的最早到期
-                // 则由本轮末尾计算的 next_wake_ms 定时唤醒。
-                let task_result = if let Some(tasks) = tasks.as_ref() {
-                    let ensured = if create_agent_task {
-                        ensure_host_agent_task(tasks, &mut last_agent_task, &mut next_task_id)
-                    } else {
-                        Ok(())
-                    };
-                    match ensured {
-                        Ok(()) => {
-                            let mut executor = AgentDrainExecutor::new(&mut agent);
-                            tasks
-                                .drain_ready(&mut executor, &SystemClock)
-                                .await
-                                .map(|_| ())
-                        }
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    agent.run_pending().await;
-                    Ok(())
-                };
-                let mut task_failed = task_result.is_err() || discovery_error;
-                if let Some(tasks) = tasks.as_ref() {
-                    match tasks.next_wake(SystemClock.now_ms()) {
-                        Ok(wake) => next_wake_ms = wake,
-                        Err(_) => {
-                            next_wake_ms = None;
-                            task_failed = true;
-                        }
-                    }
-                }
-                let mut schedule_successor = false;
-                if !task_failed && !agent.inbox_projection().turn.is_empty() {
-                    if let (Some(tasks), Some(id)) = (tasks.as_ref(), last_agent_task.as_deref()) {
-                        match tasks.task(id) {
-                            Ok(Some(record)) if host_agent_task_finished_normally(&record) => {
-                                // 旧 task 的 bind 排除了执行中新增的 next-turn。
-                                // 正常完成后允许下一轮 ensure 新 task；Failed / Aborted
-                                // 即使留有 Queued 队首也不在此自动忙重试。
-                                schedule_successor = true;
-                            }
-                            Ok(_) => {}
-                            Err(_) => task_failed = true,
-                        }
-                    }
-                }
-                if task_failed && !task_warning_emitted {
+            while let Some(result) = lifecycle.drive_next(&mut agent).await {
+                if result.is_err() && !task_warning_emitted {
                     task_warning_emitted = true;
                     let mut stderr = std::io::stderr().lock();
                     let _ = std::io::Write::write_fmt(
@@ -1174,17 +1030,11 @@ impl<S: DurableStore + 'static> Host<S> {
                 // 启动首屏已全量发布；这里只对账本次驱动实际变化的提交，
                 // 崩溃补结算所需的历史也只针对这些 rid 按需构建。
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
-                if schedule_successor {
-                    wake.notify_one();
-                }
-                if *driver_shutdown.borrow() {
-                    break;
-                }
             }
 
             // 停止后不再调用 run_pending（它会复位易失取消层并可能执行 Queued），
             // 但已通过 HTTP 进入通道的新提交 / 撤回应尽量在退出前持久化。
-            if *driver_shutdown.borrow() {
+            if lifecycle.stopping() {
                 let _ = drain_external_commands_at_shutdown(&mut agent, &driver_handle);
                 publish_dirty_flow(&state, &replays, &dirty, agent.inbox_projection(), &agent);
             }
@@ -1262,65 +1112,6 @@ impl<S: DurableStore + 'static> Host<S> {
             }
         }
         Ok(())
-    }
-}
-
-/// 只有正常排空到 Completed / MaxTokens 的宿主 drain 才能在仍有 turn 时自动续建。
-/// Failed、Aborted、Blocked、Sleep、Wait 和 Completing 都不满足此条件。
-fn host_agent_task_finished_normally(record: &TaskRecord) -> bool {
-    record.status == TaskStatus::Terminal
-        && matches!(
-            &record.outcome,
-            Some(TaskOutcome::Completed { result })
-                if matches!(result.get("end").and_then(|value| value.as_str()), Some("completed" | "max_tokens"))
-        )
-}
-
-/// 是否仍有排队或崩溃恢复中的提交；已 Settled 的历史输入不算待处理工作。
-fn agent_has_unsettled_input(agent: &Agent) -> bool {
-    !agent.inbox_projection().unsettled().is_empty()
-}
-
-/// 每个唤醒批次至多保留一个未终结的宿主 drain task；终结后下一次唤醒再建新 id。
-/// Host 启动时从持久快照恢复最大数字编号，重开后先接续该 id，不从 0 重复建号。
-/// 真正的互斥仍由单写者 Host 保证。
-fn ensure_host_agent_task<S: DurableStore>(
-    tasks: &SharedTaskRuntime<S>,
-    last: &mut Option<String>,
-    next_id: &mut u64,
-) -> Result<(), StoreError> {
-    if let Some(id) = last.as_deref() {
-        if let Some(record) = tasks.task(id)? {
-            if record.status != TaskStatus::Terminal {
-                return Ok(());
-            }
-        }
-    }
-
-    let mut remaining_attempts = 8;
-    loop {
-        let mut created = None;
-        let result = tasks.transact_checked(|table| loop {
-            let id = format!("{HOST_AGENT_TASK_PREFIX}{next_id}");
-            *next_id = next_id.wrapping_add(1);
-            if table.get(&id).is_some() {
-                continue;
-            }
-            table.add_pending_kind(id.clone(), AGENT_DRAIN_KIND, None, true);
-            created = Some(id);
-            break;
-        });
-        match result {
-            Ok(()) => {
-                *last = created;
-                return Ok(());
-            }
-            Err(error) if remaining_attempts > 1 && error.conflict_task_id().is_some() => {
-                // 冲突 id 已由其他 Host 创建；next_id 在闭包内已前进，下一轮换号。
-                remaining_attempts -= 1;
-            }
-            Err(error) => return Err(error),
-        }
     }
 }
 
@@ -4961,7 +4752,7 @@ async fn handle_connection(
             )
             .await;
         }
-        let storage_failed = handle.storage_failed.load(Ordering::Acquire);
+        let storage_failed = handle.storage_failed.failed();
         let shutting_down = handle.is_shutting_down();
         let (status, reason, body) = if storage_failed {
             (
@@ -7477,58 +7268,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_agent_task_creation_cas_advances_id_after_conflict() {
-        use crate::store::DurableStore;
-
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let db = std::env::temp_dir().join(format!(
-            "fasti-host-create-cas-{}-{unique}.sqlite3",
-            std::process::id()
-        ));
-        let first =
-            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
-        let second =
-            SharedTaskRuntime::open(crate::sqlite_store::SqliteStore::open(&db).unwrap()).unwrap();
-
-        let mut first_last = None;
-        let mut first_next = 0;
-        ensure_host_agent_task(&first, &mut first_last, &mut first_next).unwrap();
-        assert_eq!(first_last.as_deref(), Some("host-agent-drain-0"));
-        assert!(first.abort("host-agent-drain-0").unwrap());
-
-        let mut second_last = None;
-        let mut second_next = 0;
-        ensure_host_agent_task(&second, &mut second_last, &mut second_next).unwrap();
-        assert_eq!(second_last.as_deref(), Some("host-agent-drain-1"));
-        assert_eq!(second_next, 2);
-
-        let verifier = crate::sqlite_store::SqliteStore::open(&db).unwrap();
-        let records = verifier.task_records().unwrap();
-        let zero = records
-            .iter()
-            .find(|record| record.id == "host-agent-drain-0")
-            .unwrap();
-        assert!(
-            zero.abort_requested,
-            "冲突创建不得用全新的 Pending 记录覆盖甲的 abort"
-        );
-        assert!(records
-            .iter()
-            .any(|record| record.id == "host-agent-drain-1"));
-
-        drop(first);
-        drop(second);
-        drop(verifier);
-        for suffix in ["", "-wal", "-shm"] {
-            let path = std::path::PathBuf::from(format!("{}{suffix}", db.display()));
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
     async fn raw_roundtrip(addr: std::net::SocketAddr, request: &[u8]) -> String {
         let mut stream = TcpStream::connect(addr).await.expect("测试应能连接宿主");
         stream.write_all(request).await.expect("测试请求应能写出");
@@ -7683,6 +7422,11 @@ mod tests {
         for mime in ["", "   "] {
             assert!(!normalize_http_images(&mut [ImagePart::new("QUJD", mime)]));
         }
+    }
+
+    #[test]
+    fn http_image_validation_png() {
+        use base64::Engine as _;
 
         // 仅 PNG 签名、缺 IHDR chunk 的前缀不能通过。
         assert!(!normalize_http_images(&mut [ImagePart::new(
@@ -9792,6 +9536,12 @@ mod tests {
             indexed_sbit_after_plte_b64,
             "image/png"
         )]));
+    }
+
+    #[test]
+    fn http_image_validation_gif() {
+        use base64::Engine as _;
+
         let mut large_pixels_gif = b"GIF89a".to_vec();
         large_pixels_gif.extend_from_slice(&8_001u16.to_le_bytes());
         large_pixels_gif.extend_from_slice(&8_001u16.to_le_bytes());
@@ -9837,6 +9587,12 @@ mod tests {
             overflow_background_gif_b64,
             "image/gif"
         )]));
+    }
+
+    #[test]
+    fn http_image_validation_webp() {
+        use base64::Engine as _;
+
         let mut large_vp8_webp = Vec::new();
         large_vp8_webp.extend_from_slice(b"RIFF");
         large_vp8_webp.extend_from_slice(&22u32.to_le_bytes());
@@ -10293,6 +10049,12 @@ mod tests {
             bad_size_vp8x_b64,
             "image/webp"
         )]));
+    }
+
+    #[test]
+    fn http_image_validation_jpeg() {
+        use base64::Engine as _;
+
         let large_jpeg = [
             0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x1f, 0x41, 0x1f, 0x41, 0x01, 0x01, 0x11,
             0x00,
@@ -11224,6 +10986,12 @@ mod tests {
             "iVBORw0KGgo=",
             "image/jpeg"
         )]));
+    }
+
+    #[test]
+    fn http_image_validation_bmp_and_mime_aliases() {
+        use base64::Engine as _;
+
         const BMP_HEADER: [u8; 54] = [
             b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             1, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -11633,7 +11401,7 @@ mod tests {
                 "image/bmp"
             )]));
         }
-        use base64::Engine as _;
+
         let rejected_jpeg =
             base64::engine::general_purpose::STANDARD.encode([0xff, 0xd8, 0xff, 0xf7]);
         assert!(!normalize_http_images(&mut [ImagePart::new(
@@ -11651,7 +11419,6 @@ mod tests {
             ("image/bmp", "image/bmp", &valid_bmp),
         ];
         for (mime, canonical, bytes) in cases {
-            use base64::Engine as _;
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             let mut images = [ImagePart::new(data, *mime)];
             assert!(normalize_http_images(&mut images), "{mime} 文件头应通过");
@@ -11686,6 +11453,7 @@ mod tests {
         assert!(!body.contains("image-base64-must-not-be-listed"));
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn legacy_submission_turn_is_inferred_from_linked_user_history() {
         let unique = format!(
@@ -11785,6 +11553,7 @@ mod tests {
         assert_eq!(page["has_more"], false);
     }
 
+    #[cfg(feature = "jsonl")]
     #[test]
     fn startup_rejects_invalid_inbox_projection_instead_of_serving_without_it() {
         let path = std::env::temp_dir().join(format!(
@@ -12141,7 +11910,7 @@ mod tests {
         let host = Host::new(agent).expect("失败的提交未发布，启动投影仍应合法");
         let handle = host.handle();
         assert!(
-            handle.storage_failed.load(Ordering::Acquire),
+            handle.storage_failed.failed(),
             "Host 应直接继承账本已发生的毒化，而不是等首轮驱动结束"
         );
         handle
@@ -12172,7 +11941,7 @@ mod tests {
                 tokio::task::spawn_local(host.serve(listener));
 
                 timeout(Duration::from_secs(2), async {
-                    while !handle.storage_failed.load(Ordering::Acquire) {
+                    while !handle.storage_failed.failed() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })

@@ -4,7 +4,7 @@
 //! 的纯函数，以及纯内存任务表与睡眠专用索引。重启计数、abort、owner 级联、abort 后等待
 //! 普通前台子工作退出，outcome 先 held 在 completing、子工作清空后再 terminal 的
 //! 两阶段收尾，以及 kind/version 注册表 fit 已接入候选 / 认领判定；checkpoint（phase/attempt）
-//! 与完整记录的 Serde 格式已落地，可经 [`crate::store::StoreTx::put_task`] 随事务保存；
+//! 与完整记录的 Serde 格式已落地，可经 [`crate::task_store::TaskTx::put_task`] 随事务保存；
 //! [`TaskTable::open`] 恢复被切断的 Running 任务，[`TaskTable::transact`] 在存储提交成功后
 //! 才替换内存草稿。直接调用各状态转移方法仍只改内存，宿主 / Agent 尚未统一接入 transact；
 //! failFast / Completing 的完整 open 重扫、到期排空唤醒执行仍未接线，不依赖真实模型。
@@ -18,10 +18,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::store::{DurableStore, StoreError};
+pub use crate::task_store::{
+    AbortReason, TaskCreationSchedule, TaskOutcome, TaskOutcomeError, TaskRecord, TaskStatus,
+    WaitMode, WakeReason,
+};
+use crate::task_store::{StoreError, TaskStore};
 
 /// 可注入时钟：生产实现取墙上时钟毫秒，测试注入固定值以离线锁定到期判定。
 pub trait Clock {
@@ -77,25 +80,6 @@ pub fn sleep_due(now_ms: u64, until: Option<u64>) -> bool {
     matches!(until, Some(until) if now_ms >= until)
 }
 
-/// 任务所处的调度阶段（对齐 pi `TaskState.status`：pending/running/waiting/sleeping/
-/// completing/terminal）。此处只描述记录在内存表中的调度阶段，不绑定 Agent 运行状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    /// 已入表、等待被调度（pi pending）。
-    Pending,
-    /// 正在执行中（pi running）。
-    Running,
-    /// 等待其它任务 / 信号（pi waiting），不按时间到期。
-    Waiting,
-    /// 睡眠到 `until` 或只等信号（pi sleeping）。
-    Sleeping,
-    /// 结果已决定，但仍在等普通前台 owned work 清空；不再执行代码或参与认领。
-    Completing,
-    /// 已终结，保留持久结果回执，不再参与排空。
-    Terminal,
-}
-
 /// 连续被崩溃 / 驱逐 / 复位切断的次数上限默认值。对齐 pi `DEFAULT_RESTART_LIMIT = 5`
 ///（`packages/durable/src/harness/agent.ts:61`）；配置非法时由调用方回退到此值，纯判定函数
 /// 本身不做配置校验。
@@ -105,70 +89,6 @@ pub const DEFAULT_RESTART_LIMIT: u32 = 5;
 /// 的 `record.restarts >= this.#restartLimit()` 判定（`scheduler.ts:2030`）。
 pub fn restart_limit_reached(restarts: u32, limit: u32) -> bool {
     restarts >= limit
-}
-
-/// 持久化的任务错误快照，对齐 pi `TaskOutcomeError`：不保存运行时异常对象。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskOutcomeError {
-    pub message: String,
-    pub detail: Option<Value>,
-}
-
-/// 非用户主动 abort 的原因。当前只有 pi 的 `restart`：任务在重启后被遗弃并等待
-/// abort handler；它与普通 abort 的调度差别是不能绕过任务定义 fit。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AbortReason {
-    /// 任务因宿主重启 / 崩溃恢复被遗弃，而不是收到普通取消请求。
-    Restart,
-}
-
-/// 任务结束时决定的持久结果，对齐 pi `TaskOutcome` 五种状态。结果使用 JSON 值，
-/// 与整条任务记录一起序列化进持久存储。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskOutcome {
-    /// 正常完成，`result` 为任务实现给出的 JSON 结果（显式 null 与无结果不同）。
-    Completed { result: Value },
-    /// 任务实现明确提交的可预期失败，可携带部分结果。
-    Failed {
-        error: TaskOutcomeError,
-        result: Option<Value>,
-    },
-    /// 任务 abort 协议已显式处理取消，可携带原因与部分结果。
-    Aborted {
-        reason: Option<String>,
-        result: Option<Value>,
-    },
-    /// 定义或迁移不可用，无法恢复执行。
-    Orphaned { reason: String },
-    /// 运行时检测到的契约失败，例如未捕获异常或没有持久进展。
-    Faulted { error: TaskOutcomeError },
-}
-
-/// 等待依赖的满足方式。对齐 pi `state.policy`：`All` 对应 `allSettled`，全部依赖离开
-/// live 后才唤醒；`Any` 任一依赖结束即唤醒；`FailFast` 同样等全部依赖收尾，但任一依赖
-/// 的 outcome 不是 `completed` 时，会 abort 其余仍 live 的依赖。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaitMode {
-    /// 所有列出的依赖都不再处于非终态时才可运行。
-    #[default]
-    All,
-    /// 任一依赖不再处于非终态即可运行；全部仍存活时才阻塞。
-    Any,
-    /// 像 All 一样等待全部依赖，但失败结果会触发其余依赖的取消级联。
-    FailFast,
-}
-
-/// 本次运行从持久等待中恢复的原因。`Tasks` 对应依赖等待；`Time` 对应没有 signal
-/// 的 Sleep 在绝对 `until` 到期后被认领。普通 abort 不伪造唤醒原因。该信息随
-/// Running / Pending 记录保留，任务提交不同 checkpoint、再次 park 或终结时清除。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
-pub enum WakeReason {
-    Time,
-    Tasks { ended: Vec<String> },
 }
 
 /// 当前注册版本不能接管任务的原因。对齐 pi `BlockedReason` 的 `missing_task` /
@@ -185,117 +105,6 @@ pub enum TaskBlockReason {
     MigrationUnavailable,
 }
 
-/// 显式创建请求中的初始调度约束。与运行态 `until` / `waiting_on` 不同，任务进入
-/// Running / Terminal 后也不清空，供同 id 重放核对。旧记录和非创建入口产生的记录为 None。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskCreationSchedule {
-    pub until_ms: Option<u64>,
-    pub waiting_on: Vec<String>,
-    #[serde(default)]
-    pub wait_mode: WaitMode,
-}
-
-/// 调度任务记录。字段覆盖依赖等待、abort / restart、checkpoint、outcome 与 owner 边；
-/// `restarts` 对齐 pi `TaskRecord.restarts`
-///（`types.ts:781`）：连续被切断且状态未推进的次数，重开时累加，到上限由调度终结。
-/// `kind` 对齐 pi `TaskRecord.kind`：任务种类，供 `limitsRestarts` 回调判断该种类到上限
-/// 时是否由自身收尾（`scheduler.ts:2032,250`），并作为 `task_versions` 注册表 fit 的
-/// 查找键；缺省 `"task"`。`outcome` 从进入
-/// [`TaskStatus::Completing`] 起保留，到 [`TaskStatus::Terminal`] 不变；其他状态为 `None`。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskRecord {
-    pub id: String,
-    pub status: TaskStatus,
-    pub kind: String,
-    /// 创建 / 最近一次迁移时的定义版本。注册版本必须与之相等才可在当前精简内核直接
-    /// 接管；更新版本的迁移尚不可用。对齐 pi `TaskRecord.version` 与 `#fit`。
-    pub version: u32,
-    /// 仅 [`TaskStatus::Sleeping`] 有意义；`None` 表示只等信号、不按时间到期。
-    pub until: Option<u64>,
-    /// 连续被切断重启的次数；新入表为 0。
-    pub restarts: u32,
-    /// 每次新的 Running 认领单调递增的执行 fencing token；旧记录缺省为 0。
-    /// 执行器提交进展 / 回执时必须携带本次认领拿到的值，避免旧执行覆盖新认领。
-    #[serde(default)]
-    pub attempt: u64,
-    /// 已决定的结果；仅 [`TaskStatus::Completing`] / [`TaskStatus::Terminal`] 有值。
-    pub outcome: Option<TaskOutcome>,
-    /// [`TaskStatus::Waiting`] 时等待的依赖任务 id；离开等待态后清空。
-    pub waiting_on: Vec<String>,
-    /// 依赖满足方式；仅 [`TaskStatus::Waiting`] 且 `waiting_on` 非空时有意义。
-    pub wait_mode: WaitMode,
-    /// 创建请求的初始 until / waiting 约束；离开 Sleeping / Waiting 不清空。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub creation_schedule: Option<TaskCreationSchedule>,
-    /// 最近一次从 Waiting 被认领时的唤醒原因；Pending 恢复与 Running 重执行期间保留。
-    /// 旧记录缺字段时按 `None` 反序列化。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wake: Option<WakeReason>,
-    /// 用户 / 父级请求中止。置位后任务以 abort 模式优先运行：绕过普通睡眠与 `waiting_on`
-    /// 依赖，但必须等其普通前台后代均离开 live，以实现自底向上的取消收尾。
-    /// 对齐 pi `TaskRecord.abortRequested` 与 `#waitingOn` 的 abort 分支。
-    pub abort_requested: bool,
-    /// abort 标记的非普通来源；`None` 表示用户 / 父级普通取消。对齐 pi
-    /// `TaskRecordBase.abortReason`，当前仅建模 `restart`。普通 abort 请求会清除它。
-    pub abort_reason: Option<AbortReason>,
-    /// 不可变任务输入，与可恢复 checkpoint 分开；对齐 pi `TaskRecord.input`。
-    /// 旧记录与未携带输入的创建请求缺省为 Null，由具体 kind 解释。
-    #[serde(default)]
-    pub input: Value,
-    /// 完整的可恢复阶段状态。pi 要求 Pending/Running/Waiting/Sleeping 都携带 checkpoint，
-    /// Completing/Terminal 不携带；本仓用 `Option` 兼容尚未接入初始 checkpoint 的
-    /// 内存任务与旧记录。通用 JSON 至少必须有字符串 `phase`，`attempt` 等字段由具体
-    /// 任务定义解释，调度器不虚构各 kind 的阶段结构。
-    pub checkpoint: Option<Value>,
-    /// 所属父任务；`None` 表示会话根任务。创建后不变，对齐 pi `TaskRecordBase.owner`。
-    /// 当前只建模任务间拥有关系，未建模 conversation / fork 边。
-    pub owner: Option<String>,
-    /// 是否为后台任务。后台任务自身不参与祖先取消级联，也会阻断取消向其后代传播，
-    /// 对齐 pi `TaskRecordBase.background` 与 `#cancellingOwner` 的 background 边界。
-    pub background: bool,
-    /// 创建者只在内存中等待、不能在新 Harness 重启后继续的任务。重开时仍 live 的该类
-    /// 任务获得 `abort_reason=Restart`，再按 owner 图级联；不可变，旧记录缺省 false。
-    #[serde(default)]
-    pub abandon_on_restart: bool,
-    /// 普通前台 child 的创建代次。Wait 决策已读取 owner 记录，因此新 child 即使尚未
-    /// 被逐 id 读集发现，也会通过 owner 的旧值 CAS 暴露。它是 pi `ownedKey` 集合的
-    /// 粗粒度替代，不是 child 列表本身；旧记录缺省为 0，import/replay 不递增。
-    #[serde(default)]
-    pub owned_child_version: u64,
-}
-
-impl TaskRecord {
-    pub fn pending(id: impl Into<String>) -> Self {
-        Self::pending_with_kind(id, "task")
-    }
-
-    /// 以指定任务种类入表；种类标识由调度 / 编排层在创建任务时给出。
-    pub fn pending_with_kind(id: impl Into<String>, kind: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            status: TaskStatus::Pending,
-            kind: kind.into(),
-            version: 1,
-            until: None,
-            restarts: 0,
-            attempt: 0,
-            outcome: None,
-            waiting_on: Vec::new(),
-            wait_mode: WaitMode::All,
-            creation_schedule: None,
-            wake: None,
-            abort_requested: false,
-            abort_reason: None,
-            input: Value::Null,
-            checkpoint: None,
-            owner: None,
-            background: false,
-            abandon_on_restart: false,
-            owned_child_version: 0,
-        }
-    }
-}
-
 /// 调度决策快照（对齐 pi `wake()` 返回的 `{ active, at }`）：现在是否有可运行任务，
 /// 以及最早仍未到期睡眠的唤醒时刻；`next_wake` 为 `None` 表示没有按时间等待的睡眠。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,8 +113,45 @@ pub struct WakeDecision {
     pub next_wake: Option<u64>,
 }
 
+/// 仅在本次启动期间传递，不新增持久字段。普通中止未设置 abort_reason。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupAbort {
+    User,
+    Restart,
+}
+
+impl StartupAbort {
+    pub(crate) fn requested_by(record: &TaskRecord) -> Option<Self> {
+        if !record.abort_requested {
+            return None;
+        }
+        Some(match record.abort_reason {
+            None => Self::User,
+            Some(AbortReason::Restart) => Self::Restart,
+        })
+    }
+
+    /// 共享执行器只能归因于同 kind 唯一被切断的 Running。先统计，再做重排和遗弃。
+    fn unique_by_kind(records: &[TaskRecord]) -> HashMap<String, Self> {
+        let mut running = HashMap::new();
+        for task in records
+            .iter()
+            .filter(|task| task.status == TaskStatus::Running)
+        {
+            running
+                .entry(&task.kind)
+                .and_modify(|hint| *hint = None)
+                .or_insert_with(|| Self::requested_by(task));
+        }
+        running
+            .into_iter()
+            .filter_map(|(kind, hint)| hint.map(|reason| (kind.clone(), reason)))
+            .collect()
+    }
+}
+
 /// 调度表：内存状态机 + 睡眠索引；通过 [`TaskTable::transact`] 可把一次草稿上的全部
-/// 记录变更原子写回 DurableStore。到期排空只遍历睡眠索引，不扫全表。
+/// 记录变更原子写回 TaskStore。到期排空只遍历睡眠索引，不扫全表。
 #[derive(Clone)]
 pub struct TaskTable {
     tasks: HashMap<String, TaskRecord>,
@@ -314,12 +160,7 @@ pub struct TaskTable {
     /// 本地活跃快照整体覆盖；但远端转为 Waiting 且依赖已加载时，允许在 `import_new` 中
     /// 做一次图状态窄升级。该集合只存在于本次进程，不写入任务记录。
     graph_only_running: HashSet<String>,
-    /// 本次启动重放时，同 kind 恰好只有一个被切断的 Running，且它已持久普通 abort。
-    /// 共享 Agent 的首个恢复入口据此使用 aborted 结算；多个 Running 时不猜测归属。
-    /// 该提示只存在于内存，不写入任务记录，也不表示其他 task 已被 abort。
-    startup_user_abort_kinds: HashSet<String>,
-    /// 本次启动重放时，同 kind 恰好只有一个被切断的 Running，且它带 Restart abort。
-    startup_restart_abort_kinds: HashSet<String>,
+    startup_aborts: HashMap<String, StartupAbort>,
     /// 当前注册表中各 kind 的定义版本；只保存调度 fit 所需元数据，不是可执行任务表。
     task_versions: HashMap<String, u32>,
     restart_limit: u32,
@@ -335,8 +176,7 @@ impl TaskTable {
             tasks: HashMap::new(),
             sleeping: HashSet::new(),
             graph_only_running: HashSet::new(),
-            startup_user_abort_kinds: HashSet::new(),
-            startup_restart_abort_kinds: HashSet::new(),
+            startup_aborts: HashMap::new(),
             task_versions: HashMap::new(),
             restart_limit: DEFAULT_RESTART_LIMIT,
             limits_restarts: |_: &str| false,
@@ -546,34 +386,11 @@ impl TaskTable {
     /// keepsAbandoned 例外与 extension cleanup 回调。
     ///
     /// 当前假设单个可写宿主；`replay` 与恢复 commit 之间没有跨进程锁。
-    pub fn open(store: &mut impl DurableStore) -> Result<Self, StoreError> {
-        let records = store.replay().tasks;
-        let mut running_counts = HashMap::<String, usize>::new();
-        let mut abort_candidates = HashSet::<String>::new();
-        let mut restart_candidates = HashSet::<String>::new();
-        for record in &records {
-            if record.status != TaskStatus::Running {
-                continue;
-            }
-            *running_counts.entry(record.kind.clone()).or_default() += 1;
-            if record.abort_requested && record.abort_reason.is_none() {
-                abort_candidates.insert(record.kind.clone());
-            }
-            if record.abort_requested && matches!(record.abort_reason, Some(AbortReason::Restart)) {
-                restart_candidates.insert(record.kind.clone());
-            }
-        }
-        let startup_user_abort_kinds = abort_candidates
-            .into_iter()
-            .filter(|kind| running_counts.get(kind) == Some(&1))
-            .collect();
-        let startup_restart_abort_kinds = restart_candidates
-            .into_iter()
-            .filter(|kind| running_counts.get(kind) == Some(&1))
-            .collect();
+    pub fn open(store: &mut impl TaskStore) -> Result<Self, StoreError> {
+        let records = store.task_snapshot()?.tasks;
+        let startup_aborts = StartupAbort::unique_by_kind(&records);
         let mut table = Self::from_records(records).map_err(StoreError::Backend)?;
-        table.startup_user_abort_kinds = startup_user_abort_kinds;
-        table.startup_restart_abort_kinds = startup_restart_abort_kinds;
+        table.startup_aborts = startup_aborts;
         table.transact(store, |draft| {
             draft.recover_running();
             draft.recover_abandoned();
@@ -582,15 +399,19 @@ impl TaskTable {
         Ok(table)
     }
 
+    pub(crate) fn startup_abort(&self, kind: &str) -> Option<StartupAbort> {
+        self.startup_aborts.get(kind).copied()
+    }
+
     /// 该 kind 启动时是否存在唯一被切断且带普通 abort 的 Running task。
     /// 仅供共享 Agent 的执行适配器决定首次崩溃结算口径；不是通用调度优先级。
     pub fn startup_user_abort_recovery(&self, kind: &str) -> bool {
-        self.startup_user_abort_kinds.contains(kind)
+        self.startup_abort(kind) == Some(StartupAbort::User)
     }
 
     /// 该 kind 启动时是否存在唯一被切断且带 Restart 标记的 Running task。
     pub fn startup_restart_recovery(&self, kind: &str) -> bool {
-        self.startup_restart_abort_kinds.contains(kind)
+        self.startup_abort(kind) == Some(StartupAbort::Restart)
     }
 
     /// 幂等修复已持久化记录所蕴含的图效果：先把 owner 的取消意图派生到后代，再传播
@@ -611,7 +432,7 @@ impl TaskTable {
     /// 便于既有纯状态机测试和尚未接线的宿主渐进迁移。
     pub fn transact<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         self.transact_inner(store, None, false, &[], None, work)
@@ -621,7 +442,7 @@ impl TaskTable {
     /// abort 级联等整记录写回同样需要它，避免用陈旧 JSON 覆盖外部 checkpoint / outcome。
     pub fn transact_checked<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         self.transact_inner(store, None, true, &[], None, work)
@@ -632,7 +453,7 @@ impl TaskTable {
     /// Host 用同一份旧 Pending / Sleeping 快照互相覆盖。它不是租约或选举。
     pub fn transact_reserve<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
         self.transact_checked(store, work)
@@ -643,7 +464,7 @@ impl TaskTable {
     /// owner 级联产生的其他修改执行旧记录 CAS 后落盘。
     pub fn transact_external_abort<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         id: &str,
         work: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, StoreError> {
@@ -655,7 +476,7 @@ impl TaskTable {
     /// 受本次请求所带 owner 的影响。即使没有字段写入，也能发现外部刚提交的变化。
     pub fn transact_create<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         id: &str,
         owner: Option<&str>,
         wait_read_ids: &[String],
@@ -676,7 +497,7 @@ impl TaskTable {
     /// 推进后，旧 Host 用未同步的旧本地表覆盖新记录。它不是多写者互斥或租约。
     pub fn transact_for_attempt<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         id: &str,
         attempt: u64,
         work: impl FnOnce(&mut Self) -> R,
@@ -688,7 +509,7 @@ impl TaskTable {
     /// 纳入同一 CAS 读集。直接/传递 waiting_on 与已发现的 owned children 由调用方提供。
     pub fn transact_wait_for_attempt<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         id: &str,
         attempt: u64,
         wait_read_ids: &[String],
@@ -700,7 +521,7 @@ impl TaskTable {
 
     fn transact_inner<R>(
         &mut self,
-        store: &mut impl DurableStore,
+        store: &mut impl TaskStore,
         guard: Option<(&str, u64)>,
         compare_before: bool,
         guarded_ids: &[&str],
@@ -743,7 +564,7 @@ impl TaskTable {
             || !guarded_ids.is_empty()
             || external_abort_id.is_some()
         {
-            store.commit(move |tx| {
+            store.commit_tasks(move |tx| {
                 if let Some(id) = external_abort_id {
                     let current = tx.task_record(id)?;
                     let valid = current.as_ref().is_some_and(|record| {
@@ -1770,6 +1591,7 @@ impl Default for TaskTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DurableStore;
 
     fn test_table() -> TaskTable {
         let mut table = TaskTable::new();
@@ -1791,6 +1613,41 @@ mod tests {
             panic!("restart limit must be a faulted outcome");
         };
         assert_eq!(error.detail, Some(json!({ "reason": "restart_limit" })));
+    }
+
+    #[test]
+    fn startup_hints_require_one_running_task_and_expire_after_reopen() {
+        let mut store = crate::store::MemoryStore::new();
+        store
+            .commit(|tx| {
+                for (id, kind, abort, reason) in [
+                    ("a", "user", true, None),
+                    ("b", "restart", true, Some(AbortReason::Restart)),
+                    ("c", "shared", true, None),
+                    ("d", "shared", false, None),
+                    ("e", "shared", true, Some(AbortReason::Restart)),
+                ] {
+                    let mut record = TaskRecord::pending_with_kind(id, kind);
+                    record.status = TaskStatus::Running;
+                    record.abort_requested = abort;
+                    record.abort_reason = reason;
+                    tx.put_task(record)?;
+                }
+                tx.put_task(TaskRecord::pending_with_kind("queued", "user"))?;
+                Ok(())
+            })
+            .unwrap();
+        let table = TaskTable::open(&mut store).unwrap();
+        assert!(table.startup_user_abort_recovery("user"));
+        assert!(!table.startup_restart_recovery("user"));
+        assert!(table.startup_restart_recovery("restart"));
+        assert!(!table.startup_user_abort_recovery("restart"));
+        assert_eq!(table.startup_abort("shared"), None);
+        let reopened = TaskTable::open(&mut store).unwrap();
+        assert!(reopened.startup_aborts.is_empty());
+        for id in ["a", "b", "c", "d", "e"] {
+            assert_eq!(reopened.get(id).unwrap().restarts, 1);
+        }
     }
 
     #[test]

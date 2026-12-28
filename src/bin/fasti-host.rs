@@ -140,7 +140,12 @@ fn acquire_task_db_lock(path: &str) -> Result<Option<File>, String> {
         .open(lock_path)
         .map_err(|error| format!("打开任务库锁文件失败：{error}"))?;
     if let Err(error) = file.try_lock_exclusive() {
-        if error.kind() == std::io::ErrorKind::WouldBlock {
+        // Windows 的锁冲突可能映射为 Uncategorized，按 fs2 的平台错误码精确识别。
+        if error.kind() == std::io::ErrorKind::WouldBlock
+            || error
+                .raw_os_error()
+                .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+        {
             return Err("SQLite 任务库已被其他 fasti-host 独占锁定".to_string());
         }
         return Err(format!("锁定 SQLite 任务库失败：{error}"));

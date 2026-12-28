@@ -7,28 +7,41 @@ edition = "2021"
 name = "fasthi_loop"
 path = "src/lib.rs"
 
+[features]
+# 默认保留原装配。关闭默认项后仍可注入模型、工具和会话日志，使用内存任务运行时。
+default = ["jsonl", "sqlite", "file-tools", "llm", "host"]
+jsonl = ["dep:fs2"]
+sqlite = ["dep:rusqlite"]
+file-tools = []
+host = ["dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
+llm = [
+    "dep:httpdate", "dep:reqwest", "dep:bytes", "dep:google-cloud-auth",
+    "dep:aws-config", "dep:aws-sigv4", "dep:aws-smithy-eventstream",
+    "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types",
+]
+
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 futures-util = "0.3"
-httpdate = "1.0"
+httpdate = { version = "1.0", optional = true }
 async-trait = "0.1"
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net", "io-util", "signal"] }
-google-cloud-auth = { version = "1.19.0", default-features = false, features = ["default-rustls-provider"] }
-aws-config = "1.15.0"
-aws-sigv4 = "1.7.1"
-aws-smithy-eventstream = "0.61.6"
-aws-credential-types = "1.4.0"
-bytes = "1.12.2"
-base64 = "0.23.1"
-aws-smithy-runtime-api = "1.23.0"
-aws-smithy-types = "1.10.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
-fs2 = "0.4.3"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+google-cloud-auth = { version = "1.19.0", default-features = false, features = ["default-rustls-provider"], optional = true }
+aws-config = { version = "1.15.0", optional = true }
+aws-sigv4 = { version = "1.7.1", optional = true }
+aws-smithy-eventstream = { version = "0.61.6", optional = true }
+aws-credential-types = { version = "1.4.0", optional = true }
+bytes = { version = "1.12.2", optional = true }
+base64 = { version = "0.23.1", optional = true }
+aws-smithy-runtime-api = { version = "1.23.0", optional = true }
+aws-smithy-types = { version = "1.10.0", optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
+rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
+fs2 = { version = "0.4.3", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2.191"
@@ -37,3 +50,40 @@ libc = "0.2.191"
 name = "fasti-tool-crash-fixture"
 path = "tests/fixtures/tool_crash_host.rs"
 test = false
+required-features = ["host", "llm", "jsonl"]
+
+[[bin]]
+name = "fasti-host"
+required-features = ["host", "llm", "file-tools", "jsonl", "sqlite"]
+
+[[bin]]
+name = "fasti-inspect"
+required-features = ["jsonl"]
+
+[[example]]
+name = "host_http"
+required-features = ["host"]
+
+[[example]]
+name = "scripted_loop"
+required-features = ["jsonl"]
+
+[[example]]
+name = "live_chat"
+required-features = ["llm", "file-tools", "jsonl"]
+
+[[test]]
+name = "host_bin"
+required-features = ["host", "llm", "file-tools", "jsonl", "sqlite"]
+
+[[test]]
+name = "host_http"
+required-features = ["host"]
+
+[[test]]
+name = "inspect_bin"
+required-features = ["jsonl"]
+
+[[test]]
+name = "http_tool_loop"
+required-features = ["llm", "file-tools", "jsonl"]

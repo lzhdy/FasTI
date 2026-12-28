@@ -11,24 +11,22 @@ use std::sync::{Arc, Mutex};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::contracts::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
+use crate::contracts::{
+    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
+    StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
+};
 use crate::inbox::{Inbox, UserInput};
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
     bound_tool_output, Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider,
-    HookUpdate, InProcessRunner, LoopEvent, LoopSink, Model, NoCompaction, NoHook, NoHooks,
-    NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink, ToolCtx,
-    ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
+    HookUpdate, InProcessRunner, LoopEvent, LoopRecorder, LoopSink, Model, NoCompaction, NoHook,
+    NoHooks, NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink,
+    ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
-use crate::recovery::{self, BoundedRetry, RecoveryPolicy, RetryConfig};
-use crate::scheduler::AbortReason;
-use crate::sqlite_store::SqliteStore;
-use crate::store::StoreError;
-use crate::store::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
-use crate::types::{
-    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
-    StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
-};
+use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
+use crate::session::{recovery as session_recovery, SessionJournal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -79,13 +77,8 @@ struct ProgressMsg {
     text: String,
 }
 
-fn store_io_error(error: StoreError) -> std::io::Error {
-    std::io::Error::other(error.to_string())
-}
-
 pub struct Agent {
     pub ledger: Ledger,
-    durable_store: Option<SqliteStore>,
     /// 仅 step 插队消息的内存队列；turn 队列权威在 `flow` 投影。
     inbox: Inbox,
     /// 收件箱事件 fold 的增量当前态：启动从账本重建，运行期在事件落账后同步。
@@ -196,7 +189,7 @@ impl Turn {
 
 /// 新幂等键的存储可移植性检查。旧账本中的 NUL 键仍允许重放和幂等命中，
 /// 因此只在未命中已有提交、即将分配新提交 id 前调用。
-pub(crate) fn ensure_valid_new_request_id(request_id: &str) -> std::io::Result<()> {
+pub fn ensure_valid_new_request_id(request_id: &str) -> std::io::Result<()> {
     if request_id.contains('\0') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -337,7 +330,6 @@ impl Agent {
         let (run_state_tx, run_state_rx) = mpsc::unbounded_channel();
         Self {
             ledger: Ledger::default(),
-            durable_store: None,
             inbox: Inbox::default(),
             flow: InboxFlow::default(),
             model,
@@ -518,30 +510,33 @@ impl Agent {
         Ok(())
     }
 
-    /// 把账本接到 JSONL 追加文件：已存在则先读回全部事件，再追加新事件。
-    /// 重开后首次 `run` 会自动执行冷恢复，闭合上次未完成的工具与轮次。
-    pub fn journal(
-        mut self,
-        path: impl AsRef<std::path::Path>,
-        run_id: impl Into<String>,
-    ) -> std::io::Result<Self> {
-        self.ledger = Ledger::open(path, run_id)?;
-        Ok(self)
+    pub(crate) fn ensure_journal_unset(&self) -> std::io::Result<()> {
+        if self.ledger.has_journal() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Agent 已配置会话日志，不能重复指定后端",
+            ));
+        }
+        Ok(())
     }
 
-    /// 使用 SQLite 作为 Agent 的权威事件与收件箱事务后端；内存 Ledger 只做缓存。
-    pub fn sqlite_journal(
-        mut self,
-        path: impl AsRef<std::path::Path>,
-        run_id: impl Into<String>,
+    /// 绑定独立的事务日志和该日志在同一版本上的完整重放结果。
+    /// 重放记录从序号 0 开始连续编号。写者须在同一事务核对 next_seq，按原顺序返回
+    /// 已提交的原事件和时间戳。返回错误须保证已回滚，回执数量、序号或内容异常时必须重开。
+    pub fn session_journal(
+        self,
+        journal: impl SessionJournal<Error = std::io::Error> + Send + 'static,
+        records: Vec<crate::contracts::Record>,
     ) -> std::io::Result<Self> {
-        let store = SqliteStore::open(path).map_err(store_io_error)?;
-        let (store, records) = store.enable_agent_journal(run_id).map_err(store_io_error)?;
-        self.ledger = Ledger::sqlite_cache(records);
-        self.durable_store = Some(store);
+        self.ensure_journal_unset()?;
+        Ok(self.attach_session(Ledger::from_journal(journal, records)?))
+    }
+
+    pub(crate) fn attach_session(mut self, ledger: Ledger) -> Self {
+        self.ledger = ledger;
         self.flow = InboxFlow::default();
         self.inbox_restored = false;
-        Ok(self)
+        self
     }
 
     /// 放入一轮用户输入并把队列跑完；可直接传文本，或传 [`Turn`] 指定来源 / 定向 /
@@ -569,38 +564,32 @@ impl Agent {
     ///
     /// 启动恢复与 [`Agent::run`] 相同，随后直接消费收件箱投影中的 Queued；队列为空时
     /// 返回 [`RunOutcome::Completed`] 且不写任何提交 / 用户事件。已开步却被中断的提交
-    /// 仍按 `Agent::restore_inbox_once` 的既有语义补结算、不自动重放（可能已有副作用）。
+    /// 仍按启动恢复语义补结算、不自动重放（可能已有副作用）。
     /// 本方法只提供“驱动一次队列”的执行接缝，不含定时 / 到期 / 重启计数等调度策略。
     pub async fn run_pending(&mut self) -> RunOutcome {
         self.run_pending_inner().await
     }
 
-    /// 调度 task 的准备阶段：与普通 drive 一样先恢复并广播 RunStarted，再落账首批
+    /// 准备限定输入范围的一次驱动。先恢复并广播 RunStarted，再落账首批
     /// 跨线程命令、应用撤回，返回此刻 `next-turn` 的内部 submission id。调用方必须在
-    /// 模型调用前持久化或校验这组 id，随后调用 [`Self::drain_prepared_task`]。
-    pub(crate) fn begin_task_run(
+    /// 模型调用前持久化或校验这组 id，随后调用 [`Self::drain_prepared`]。
+    pub(crate) fn begin_scoped_run(
         &mut self,
-        abort_before_claim: bool,
-        abort_reason: Option<AbortReason>,
-        startup_user_abort_recovery: bool,
-        startup_restart_recovery: bool,
+        cancel_before_claim: Option<CancelSource>,
+        startup: Option<RunRecovery>,
     ) -> Result<Vec<u64>, RunOutcome> {
         let result = (|| {
             // 只有冷启动提示需要写入 Agent 账本；同进程 invocation 取消不伪造重启状态。
             if !self.inbox_restored {
-                if startup_user_abort_recovery || (abort_before_claim && abort_reason.is_none()) {
-                    self.request_run_state(RunRecovery::Abort(CancelSource::Parent))?;
-                } else if startup_restart_recovery
-                    || (abort_before_claim && matches!(abort_reason, Some(AbortReason::Restart)))
-                {
-                    self.request_run_state(RunRecovery::Restart)?;
+                if let Some(recovery) = startup {
+                    self.request_run_state(recovery)?;
                 }
             }
             // invocation 登记后已由运行时复位 local token，这里不能再次复位，
             // 否则会清掉登记后刚到达的 abort 信号。
             self.begin_run_with_reset(false)?;
-            if abort_before_claim {
-                self.cancel.cancel_by(CancelSource::Parent);
+            if let Some(source) = cancel_before_claim {
+                self.cancel.cancel_by(source);
             }
             self.flush_steer_requests()?;
             self.apply_withdraw_requests()?;
@@ -615,17 +604,17 @@ impl Agent {
         }
     }
 
-    /// 驱动已由 [`Self::begin_task_run`] 准备好的 task。只允许 `turn_scope` 内的
-    /// next-turn 成为主输入；运行中新增的 follow-up 留给下一 task，next-step 不冻结。
-    pub(crate) async fn drain_prepared_task(&mut self, turn_scope: HashSet<u64>) -> RunOutcome {
+    /// 驱动已由 [`Self::begin_scoped_run`] 准备好的会话。只允许 `turn_scope` 内的
+    /// next-turn 成为主输入；运行中新增的 follow-up 留给下次驱动，next-step 不冻结。
+    pub(crate) async fn drain_prepared(&mut self, turn_scope: HashSet<u64>) -> RunOutcome {
         let result = self.drain_turns(Some(turn_scope)).await;
         let outcome = Self::run_result(result);
         self.finish_run(outcome)
     }
 
-    /// task 在准备后、模型调用前因 checkpoint 无效或持久化失败退出时，仍闭合本次
+    /// 准备后、模型调用前提前退出时，仍闭合本次
     /// RunStarted 对应的 RunEnded。
-    pub(crate) fn finish_prepared_task(&mut self, outcome: RunOutcome) -> RunOutcome {
+    pub(crate) fn finish_prepared(&mut self, outcome: RunOutcome) -> RunOutcome {
         self.finish_run(outcome)
     }
 
@@ -670,13 +659,13 @@ impl Agent {
     }
 
     /// 账本写盘 / flush / fsync 失败后的错误类别；宿主据此报告存储故障。
-    pub(crate) fn storage_error_kind(&self) -> Option<std::io::ErrorKind> {
+    pub fn storage_error_kind(&self) -> Option<std::io::ErrorKind> {
         self.ledger.poison_kind()
     }
 
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
     /// 宿主收尾直接复用，不必再扫描全部控制事件重建同一状态。
-    pub(crate) fn inbox_projection(&self) -> &InboxFlow {
+    pub fn inbox_projection(&self) -> &InboxFlow {
         &self.flow
     }
 
@@ -691,19 +680,6 @@ impl Agent {
             let _ = receipt.send(Ok(()));
         }
         Ok(())
-    }
-
-    /// 找最后一条尚未被启动恢复消费的 RunState 请求。
-    fn pending_run_recovery(&self) -> Option<RunRecovery> {
-        let mut pending = None;
-        for record in self.ledger.records() {
-            match record.event {
-                Event::RunState(RunStateEvent::Requested(recovery)) => pending = Some(recovery),
-                Event::RunState(RunStateEvent::Recovered(_)) => pending = None,
-                _ => {}
-            }
-        }
-        pending
     }
 
     /// 一次驱动会话的共同起步：广播开始、闭合悬空工具 / 轮、重建收件箱投影。
@@ -727,13 +703,7 @@ impl Agent {
     /// `run` / `run_pending` 经 [`Self::begin_run`] 调用；不驱动队列的管理命令
     /// （如撤回）在查询投影前也调用一次，避免重开后内存为空而静默失败。
     fn recover_once(&mut self) -> std::io::Result<()> {
-        let recovery = self.pending_run_recovery();
-        self.recover_open_calls_with_recovery(recovery)?;
-        self.restore_inbox_once(recovery)?;
-        if let Some(recovery) = recovery {
-            self.record(Event::RunState(RunStateEvent::Recovered(recovery)))?;
-        }
-        Ok(())
+        self.apply_recovery(true)
     }
 
     /// 广播本次驱动结束并把结果原样返回。
@@ -797,10 +767,10 @@ impl Agent {
             self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }))?;
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
-            self.turn_no += 1;
-            let turn = self.turn_no;
+            let turn = self.turn_no + 1;
             let turn_start = self.ledger.records().len();
             self.record(Event::TurnStarted { turn })?;
+            self.turn_no = turn;
 
             outcome = self
                 .run_turn(turn, primary_input, extra_inputs, &mut ids)
@@ -836,7 +806,7 @@ impl Agent {
     }
 
     /// 取得宿主停止使用的持久父层；它比每次驱动的运行层多一层，复位运行取消不会清除它。
-    pub(crate) fn host_cancellation(&self) -> CancelToken {
+    pub fn host_cancellation(&self) -> CancelToken {
         self.host_cancel.clone()
     }
 
@@ -866,7 +836,7 @@ impl Agent {
     /// 干净中止也要留下持久 RunState：若 TurnEnded 落盘前进程被杀，重开可按 abort 恢复。
     fn ensure_abort_run_state(&mut self, outcome: &RunOutcome) -> std::io::Result<()> {
         if let RunOutcome::Aborted { source, .. } = outcome {
-            if self.pending_run_recovery().is_none() {
+            if session_recovery::pending_request(self.ledger.records()).is_none() {
                 self.record(Event::RunState(RunStateEvent::Requested(
                     RunRecovery::Abort(*source),
                 )))?;
@@ -887,50 +857,10 @@ impl Agent {
             .expect("单事件批次必返回其序号"))
     }
 
-    /// 同一持久批次记录多条事实：JSONL 一次 fsync，SQLite 模式则由一个事务提交。
+    /// 一批事件确认后才更新收件箱并发布。
     fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
-        let first = self.ledger.records().len();
-        if let Some(store) = self.durable_store.as_mut() {
-            let records = store.append_agent_events(events).map_err(store_io_error)?;
-            let seqs = records.iter().map(|record| record.seq).collect();
-            self.ledger.adopt_sqlite_batch(records);
-            for offset in 0..self.ledger.records().len() - first {
-                let record = &self.ledger.records()[first + offset];
-                let ts_ms = record.ts_ms;
-                let event = record.event.clone();
-                if let Event::Inbox(inbox_event) = &event {
-                    let changed_ids = self.flow.affected_ids(inbox_event);
-                    self.flow
-                        .apply_at(inbox_event, Some(ts_ms))
-                        .expect("SQLite 已校验的收件箱事件在内存投影中必须一致");
-                    self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
-                }
-                self.loop_sink.on_loop_event(&LoopEvent::Recorded {
-                    seq: record.seq,
-                    ts_ms,
-                    event,
-                });
-            }
-            return Ok(seqs);
-        }
-
-        let seqs = self.ledger.try_append_batch(events)?;
-        for (offset, seq) in seqs.iter().copied().enumerate() {
-            let record = &self.ledger.records()[first + offset];
-            let ts_ms = record.ts_ms;
-            let event = record.event.clone();
-            // 先持久确认，再增量更新内存收件箱投影（运行期认领 / 退回的权威状态）。
-            if let Event::Inbox(inbox_event) = &event {
-                let changed_ids = self.flow.affected_ids(inbox_event);
-                self.flow
-                    .apply_at(inbox_event, Some(ts_ms))
-                    .expect("收件箱事件违反状态机：内存投影与账本不一致");
-                self.loop_sink.on_inbox_changed(&self.flow, &changed_ids);
-            }
-            self.loop_sink
-                .on_loop_event(&LoopEvent::Recorded { seq, ts_ms, event });
-        }
-        Ok(seqs)
+        LoopRecorder::for_agent(&mut self.ledger, &mut self.flow, self.loop_sink.as_mut())
+            .record_batch(events)
     }
 
     /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
@@ -1084,7 +1014,7 @@ impl Agent {
     ///
     /// 先完成幂等启动恢复，使重开后尚未驱动的撤回也能作用于投影；顺序与运行期
     /// turn 安全点一致：先提交新输入，再消费撤回。调用方随后应发布脏提交读模型。
-    pub(crate) fn flush_external_commands_at_shutdown(&mut self) -> std::io::Result<()> {
+    pub fn flush_external_commands_at_shutdown(&mut self) -> std::io::Result<()> {
         self.drain_run_state_requests()?;
         self.recover_once()?;
         self.flush_steer_requests()?;
@@ -1164,70 +1094,6 @@ impl Agent {
             .collect();
         self.record_batch(events)?;
         Ok(ids.len())
-    }
-
-    /// 启动 / 重开时一次性恢复收件箱投影（004 崩溃恢复），先于本次新提交执行。
-    ///
-    /// 对齐 DSH agent 挂载后只调用一次的 `restoreInterrupted()`（启动恢复），
-    /// 区别于运行期步前取消 / 准入拒绝时的 `ReturnClaimed` 事件：
-    /// - 先从账本 fold 出 `self.flow`；Queued 提交本就在投影 turn 队列中，
-    ///   `run` 认领时直接读取，无需再灌回内存 turn 队列；
-    /// - 已认领但**未开步**（User 尚未入账）的批次，追加 `ReturnClaimed` 幂等退回；
-    /// - **已开步**未结算（`ClaimAfterStep`）可能已发出模型请求 / 执行工具，
-    ///   不退回队列、不重放；悬空工具与打开轮已由 [`Self::recover_open_calls`]
-    ///   按持久 RunState 闭合，这里把遗留提交幂等补结算为
-    ///   `unanswered/interrupted|aborted|restarted`，`entry_seq` 沿用已落账关联
-    ///   （可能为 `None`，对应崩在 User 与 EntryLinked 两次追加之间的已知窗口）。
-    ///   运行期干净中止已在轮末写 `Settled(aborted)`，不会留到这里。
-    ///
-    /// 每个 Agent 实例至多执行一次：运行期投影由 `record` 在事件落账后增量更新，
-    /// 同进程失败 break 后 Queued / 已退回状态已在 `self.flow` 中，不重复补偿。
-    fn restore_inbox_once(&mut self, recovery: Option<RunRecovery>) -> std::io::Result<()> {
-        if self.inbox_restored {
-            return Ok(());
-        }
-        self.inbox_restored = true;
-        match recovery {
-            Some(RunRecovery::Abort(source)) => self.cancel.cancel_by(source),
-            Some(RunRecovery::Restart) => self.cancel.cancel_by(CancelSource::Parent),
-            None => {}
-        }
-
-        // 投影已由 recover_open_calls 在任何恢复写入前 fold 并校验；此处只做一次性补偿。
-
-        // 未开步认领先落退回事实（record 同步更新投影），这些 id 回到 turn 队首。
-        if self.flow.has_unopened_claim() {
-            self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
-        }
-
-        // 已开步却未结算：其打开轮已由 recover_open_calls 闭合；提交不退回重放，
-        // 只补保守终态。fold 后已结算者不再属于 ClaimAfterStep，因此重复重开不会
-        // 追加第二条结算（对齐 pi 已 placed 不回 inbox、由轮结束结算的口径）。
-        let recovery_reason = match recovery {
-            Some(RunRecovery::Abort(_)) => "aborted",
-            Some(RunRecovery::Restart) => "restarted",
-            None => "interrupted",
-        };
-        let opened: Vec<(u64, Option<u64>)> = self
-            .flow
-            .unsettled()
-            .into_iter()
-            .filter(|(_, kind)| *kind == UnsettledKind::ClaimAfterStep)
-            .map(|(id, _)| {
-                let entry_seq = self.flow.submissions.get(&id).and_then(|sub| sub.entry_seq);
-                (id, entry_seq)
-            })
-            .collect();
-        for (id, entry_seq) in opened {
-            self.record(Event::Inbox(InboxEvent::Settled {
-                id,
-                outcome: SettleOutcome::Unanswered {
-                    reason: recovery_reason.to_string(),
-                },
-                entry_seq,
-            }))?;
-        }
-        Ok(())
     }
 
     /// 运行结果到收件箱结算终态的映射；未产生答复的结束统一记 `unanswered` 短码。
@@ -1548,17 +1414,16 @@ impl Agent {
                 options: self.call_options.clone(),
             };
 
-            match recovery::complete_with_retry(
+            match recovery::complete_with_recorder(
                 self.model.as_ref(),
                 &request,
                 self.context_window,
                 turn,
                 step,
                 self.recovery.as_mut(),
-                &mut self.ledger,
+                LoopRecorder::for_agent(&mut self.ledger, &mut self.flow, self.loop_sink.as_mut()),
                 self.sleeper.as_ref(),
                 self.sink.as_mut(),
-                self.loop_sink.as_mut(),
                 &self.cancel,
             )
             .await
@@ -1589,11 +1454,14 @@ impl Agent {
                     break (completion.reply, completion.usage);
                 }
                 Ok(completion) => break (completion.reply, completion.usage),
+                Err(CompletionError::Storage(error)) => return Err(error),
                 // 取消不是模型故障：记中止并退出，不写 TurnFailed。
-                Err(error) if error.code == ErrorCode::Aborted => {
+                Err(CompletionError::Model(error)) if error.code == ErrorCode::Aborted => {
                     return Ok(StepExit::End(self.aborted(String::new())));
                 }
-                Err(error) if error.code == ErrorCode::ContextTooLong && !overflow_retried => {
+                Err(CompletionError::Model(error))
+                    if error.code == ErrorCode::ContextTooLong && !overflow_retried =>
+                {
                     overflow_retried = true;
                     let checkpoint = self
                         .compactor
@@ -1612,7 +1480,7 @@ impl Agent {
                         message: error.message,
                     }));
                 }
-                Err(error) => {
+                Err(CompletionError::Model(error)) => {
                     // 请求错不伪装成工具结果：到顶 / 不可重试即结束本轮；
                     // 失败原因由 run 统一落成 TurnEnded::Failed。
                     return Ok(StepExit::End(RunOutcome::Failed {
@@ -2064,17 +1932,11 @@ impl Agent {
     /// 给打开轮中未结束的步补 `StepEnded`，并给没有结束事件的打开轮补
     /// `Interrupted`。幂等。
     pub fn recover_open_calls(&mut self) -> std::io::Result<()> {
-        self.recover_open_calls_with_recovery(None)
+        self.apply_recovery(false)
     }
 
-    /// 按持久 RunState 闭合崩溃残留轮：普通 abort、重启遗弃与无标记崩溃三者不同口径。
-    fn recover_open_calls_with_recovery(
-        &mut self,
-        recovery: Option<RunRecovery>,
-    ) -> std::io::Result<()> {
-        // 首次冷恢复写事件前先验证并重建收件箱投影。否则非法控制事件可能在补出
-        // StepEnded / TurnEnded 之后才暴露，旧实现还会在 restore_inbox_once 中 panic。
-        // 这里只 fold，不做退回 / 结算；补偿顺序仍是工具与打开轮先闭合。
+    /// 单独闭合工具与轮时不消费持久请求，也不提前退回或结算收件箱。
+    fn apply_recovery(&mut self, resume: bool) -> std::io::Result<()> {
         if !self.inbox_restored {
             self.flow = self.ledger.inbox_flow().map_err(|error| {
                 std::io::Error::new(
@@ -2083,104 +1945,41 @@ impl Agent {
                 )
             })?;
         }
-
-        let mut order = Vec::new();
-        let mut started = HashSet::new();
-        let mut answered = HashSet::new();
-        let mut open_turn: Option<u64> = None;
-        let mut open_step: Option<(u64, u64)> = None;
-        let mut max_turn = 0u64;
-
-        for record in self.ledger.records() {
-            match &record.event {
-                // 流出中断的残片调用从未派发，不补闭合结果；
-                // 只有进入工具批次或已开始执行的调用才需要恢复。
-                Event::Assistant { calls, stop, .. } if *stop != Stop::Aborted => {
-                    for call in calls {
-                        if !order.contains(&call.id) {
-                            order.push(call.id.clone());
-                        }
-                    }
-                }
-                Event::ToolStarted { call_id } if order.contains(call_id) => {
-                    started.insert(call_id.clone());
-                }
-                Event::ToolResult { call_id, .. } if order.contains(call_id) => {
-                    answered.insert(call_id.clone());
-                }
-                Event::TurnStarted { turn } => {
-                    max_turn = max_turn.max(*turn);
-                    open_turn = Some(*turn);
-                    open_step = None;
-                    order.clear();
-                    started.clear();
-                    answered.clear();
-                }
-                Event::StepStarted { turn, step } if open_turn == Some(*turn) => {
-                    open_step = Some((*turn, *step));
-                }
-                Event::StepEnded { turn, step } if open_step == Some((*turn, *step)) => {
-                    open_step = None;
-                    // 已闭合 step 的调用不再参与尾部恢复；否则跨 step 复用的
-                    // call_id 会让 answered 集合误吞当前未闭合调用。
-                    order.clear();
-                    started.clear();
-                    answered.clear();
-                }
-                Event::TurnEnded { turn, .. } => {
-                    max_turn = max_turn.max(*turn);
-                    open_turn = None;
-                    open_step = None;
-                    order.clear();
-                    started.clear();
-                    answered.clear();
-                }
-                _ => {}
+        let records = self.ledger.records();
+        let recovery = if resume {
+            session_recovery::pending_request(records)
+        } else {
+            None
+        };
+        let (max_turn, mut events) = session_recovery::close_open_calls(records, recovery);
+        let cold_start = resume && !self.inbox_restored;
+        // 事务回滚只撤销失败批次，此前已提交的认领仍留在投影中。下一次驱动
+        // 按开步状态退回或结算；即使补偿再次回滚，也能从同一投影重试。
+        // 不重置冷启动标记，避免重复应用启动时的中止或重启提示。
+        if resume
+            && self
+                .flow
+                .submissions
+                .values()
+                .any(|s| matches!(s.status, crate::inbox_flow::FlowStatus::Claimed { .. }))
+        {
+            session_recovery::restore_inbox(&self.flow, recovery, &mut events);
+        }
+        if let Some(request) = recovery {
+            events.push(Event::RunState(RunStateEvent::Recovered(request)));
+        }
+        // 先提交再发布，事务失败后保留冷恢复资格。JSONL 仍能从任意完整行前缀续补。
+        if !events.is_empty() {
+            self.record_batch(events)?;
+        }
+        self.turn_no = self.turn_no.max(max_turn);
+        if cold_start {
+            self.inbox_restored = true;
+            match recovery {
+                Some(RunRecovery::Abort(source)) => self.cancel.cancel_by(source),
+                Some(RunRecovery::Restart) => self.cancel.cancel_by(CancelSource::Parent),
+                None => {}
             }
-        }
-
-        // turn 是同一会话日志内的序号，进程重开后不能从 0 重新编号，否则新轮会与
-        // 历史 TurnStarted/TurnEnded 撞号、让按 (turn,step) 的批次投影与恢复配对歧义。
-        // 续到账本已知最大值；重复恢复取 max 不回退，保持幂等。对齐 DSH 创建/恢复
-        // agent 时以 turnBoundaryOf(session).lastTurn 作为起始 turn
-        // （packages/core/agent-loop/src/index.ts:337，新轮 phase.turn+1 见 agent.ts:322，
-        // 参考源码 HEAD d87fa15）。
-        if max_turn > self.turn_no {
-            self.turn_no = max_turn;
-        }
-
-        for call_id in order {
-            if answered.contains(&call_id) {
-                continue;
-            }
-            let (code, message) = if started.contains(&call_id) {
-                (
-                    "TOOL_OUTCOME_UNKNOWN",
-                    "工具可能已执行，但结果在中断中丢失；不自动重放，交由模型或用户确认",
-                )
-            } else {
-                ("TOOL_NOT_STARTED", "工具未启动即中断，可安全重试")
-            };
-            self.record(Event::ToolResult {
-                call_id,
-                is_error: true,
-                content: format!("[{code}] {message}"),
-            })?;
-        }
-
-        // 工具结果先闭合，再补步边界，最后结束崩溃时仍打开的轮次。顺序对齐 DSH
-        // step/end 的 finally 先于 turn/end 的外层 finally（agent.ts:373-375,407-410，
-        // 参考源码 HEAD d87fa15）。
-        if let Some((turn, step)) = open_step {
-            self.record(Event::StepEnded { turn, step })?;
-        }
-        if let Some(turn) = open_turn {
-            let reason = match recovery {
-                Some(RunRecovery::Abort(source)) => TurnEnd::Aborted { source },
-                Some(RunRecovery::Restart) => TurnEnd::Restarted,
-                None => TurnEnd::Interrupted,
-            };
-            self.record(Event::TurnEnded { turn, reason })?;
         }
         Ok(())
     }
@@ -2189,8 +1988,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DoneReason, ModelError, ModelEvent, ModelStream, NoSleep};
-    use futures_util::stream::StreamExt;
+    use crate::contracts::{ModelError, ModelStream};
 
     struct UnusedModel;
 
@@ -2202,344 +2000,6 @@ mod tests {
         ) -> Result<ModelStream<'a>, ModelError> {
             unreachable!("账本在提交用户输入前失败，不应调用模型")
         }
-    }
-
-    struct OneReply;
-
-    impl Model for OneReply {
-        fn stream<'a>(
-            &'a self,
-            _request: &'a ModelRequest,
-            _cancel: &'a CancelToken,
-        ) -> Result<ModelStream<'a>, ModelError> {
-            Ok(futures_util::stream::iter(vec![
-                ModelEvent::TextStart { index: 0 },
-                ModelEvent::TextDelta {
-                    index: 0,
-                    delta: "已完成".into(),
-                },
-                ModelEvent::TextEnd {
-                    index: 0,
-                    content: "已完成".into(),
-                },
-                ModelEvent::Done {
-                    reason: DoneReason::Stop,
-                    usage: None,
-                    replay: vec![],
-                },
-            ])
-            .boxed_local())
-        }
-    }
-
-    fn temp_sqlite_db(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("fasthi_{tag}_{}_{nanos}.db", std::process::id()))
-    }
-
-    #[test]
-    fn mainline_a1_a3_sqlite_transaction_rolls_back_all_agent_objects() {
-        let path = temp_sqlite_db("rollback");
-        let mut agent = Agent::new(Box::new(UnusedModel))
-            .sqlite_journal(&path, "rollback-run")
-            .unwrap();
-        let store = agent.durable_store.as_mut().unwrap();
-        store.inject_agent_submission_failure().unwrap();
-
-        let error = agent
-            .enqueue(Turn::new("不会提交").request_id("rollback-1"))
-            .expect_err("触发器失败必须让整笔 Agent 事务失败");
-        assert!(error
-            .to_string()
-            .contains("injected agent submission failure"));
-        assert!(agent.ledger.records().is_empty());
-        assert!(agent.flow.submissions.is_empty());
-        assert!(agent.flow.turn.is_empty());
-
-        let store = agent.durable_store.as_mut().unwrap();
-        assert_eq!(store.agent_table_count("entries").unwrap(), 0);
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 0);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-        store.clear_agent_failure_injection().unwrap();
-
-        let id = agent
-            .enqueue(Turn::new("重试提交").request_id("rollback-2"))
-            .unwrap();
-        assert_eq!(id, 0);
-        let store = agent.durable_store.as_ref().unwrap();
-        assert_eq!(store.agent_table_count("entries").unwrap(), 1);
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 1);
-        assert!(store.agent_table_count("meta").unwrap() >= 4);
-    }
-
-    #[tokio::test]
-    async fn mainline_a1_a3_sqlite_agent_reopens_completed_inbox() {
-        let path = temp_sqlite_db("reopen");
-        let record_count;
-        let request_id;
-        {
-            let mut agent = Agent::new(Box::new(OneReply))
-                .sleeper(Box::new(NoSleep))
-                .sqlite_journal(&path, "run-1")
-                .unwrap();
-            assert_eq!(agent.run("持久化一轮").await, RunOutcome::Completed);
-            record_count = agent.ledger.records().len();
-            assert!(record_count >= 8);
-            assert!(agent.flow.turn.is_empty());
-            assert_eq!(agent.flow.submissions.len(), 1);
-            request_id = agent
-                .flow
-                .submissions
-                .values()
-                .next()
-                .unwrap()
-                .request_id
-                .clone();
-        }
-
-        let mut reopened = Agent::new(Box::new(UnusedModel))
-            .sleeper(Box::new(NoSleep))
-            .sqlite_journal(&path, "run-2")
-            .unwrap();
-        assert_eq!(reopened.ledger.records().len(), record_count);
-        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
-        assert!(reopened.flow.turn.is_empty());
-        let submission = reopened
-            .flow
-            .submissions
-            .values()
-            .next()
-            .expect("重开后保留提交")
-            .clone();
-        assert_eq!(
-            submission.status,
-            crate::inbox_flow::FlowStatus::Settled(SettleOutcome::Answered)
-        );
-        let repeated = reopened
-            .enqueue(Turn::new("同键重试").request_id(request_id))
-            .unwrap();
-        assert_eq!(repeated, submission.id);
-        assert_eq!(reopened.ledger.records().len(), record_count);
-
-        let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(
-            store.agent_table_count("entries").unwrap(),
-            record_count as u64
-        );
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-        assert!(store.agent_table_count("meta").unwrap() >= 4);
-    }
-
-    #[tokio::test]
-    async fn mainline_a4_derived_step_checkpoint_commits_with_inbox_relations_and_meta() {
-        let path = temp_sqlite_db("a4-checkpoint");
-        let record_count;
-        {
-            let mut agent = Agent::new(Box::new(OneReply))
-                .sleeper(Box::new(NoSleep))
-                .sqlite_journal(&path, "a4-run-1")
-                .unwrap();
-            agent
-                .enqueue(Turn::new("检查点一轮").request_id("a4-1"))
-                .unwrap();
-            assert_eq!(agent.run_pending().await, RunOutcome::Completed);
-            record_count = agent.ledger.records().len();
-            assert_eq!(
-                agent.ledger.last_step_checkpoint(),
-                Some(StepCheckpoint {
-                    turn: 1,
-                    step: 1,
-                    phase: StepCheckpointPhase::Closed,
-                })
-            );
-            assert_eq!(agent.flow.turn.len(), 0);
-            assert_eq!(agent.flow.submissions.len(), 1);
-            let store = agent.durable_store.as_ref().unwrap();
-            assert_eq!(
-                store.agent_table_count("entries").unwrap(),
-                record_count as u64
-            );
-            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-            assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-            let run = store.agent_run_state().unwrap();
-            assert_eq!(run.turn, 1);
-            assert_eq!(run.step, 1);
-            assert_eq!(run.phase, crate::store::Phase::Idle);
-        }
-
-        let mut reopened = Agent::new(Box::new(UnusedModel))
-            .sleeper(Box::new(NoSleep))
-            .sqlite_journal(&path, "a4-run-2")
-            .unwrap();
-        assert_eq!(
-            reopened.ledger.last_step_checkpoint(),
-            Some(StepCheckpoint {
-                turn: 1,
-                step: 1,
-                phase: StepCheckpointPhase::Closed,
-            })
-        );
-        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
-        assert_eq!(reopened.ledger.records().len(), record_count);
-        assert_eq!(reopened.flow.turn.len(), 0);
-        assert_eq!(reopened.flow.submissions.len(), 1);
-        let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(
-            store.agent_table_count("entries").unwrap(),
-            record_count as u64
-        );
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-        let run = store.agent_run_state().unwrap();
-        assert_eq!(run.turn, 1);
-        assert_eq!(run.step, 1);
-        assert_eq!(run.phase, crate::store::Phase::Idle);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[tokio::test]
-    async fn mainline_a4_derived_submission_failure_rolls_back_checkpoint_and_entries() {
-        let path = temp_sqlite_db("a4-submission-rollback");
-        let baseline_entries;
-        {
-            let mut agent = Agent::new(Box::new(OneReply))
-                .sleeper(Box::new(NoSleep))
-                .sqlite_journal(&path, "a4-submission-failed")
-                .unwrap();
-            agent
-                .enqueue(Turn::new("失败后重试").request_id("a4-s1"))
-                .unwrap();
-            baseline_entries = agent.ledger.records().len();
-            let store = agent.durable_store.as_mut().unwrap();
-            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
-            store.inject_agent_submission_failure().unwrap();
-
-            assert!(matches!(
-                agent.run_pending().await,
-                RunOutcome::Failed {
-                    code: ErrorCode::Server,
-                    ..
-                }
-            ));
-            assert!(agent.ledger.last_step_checkpoint().is_none());
-            assert_eq!(agent.ledger.records().len(), baseline_entries);
-            assert_eq!(agent.flow.submissions.len(), 1);
-            assert_eq!(agent.flow.turn.len(), 1);
-            let store = agent.durable_store.as_ref().unwrap();
-            assert_eq!(
-                store.agent_table_count("entries").unwrap(),
-                baseline_entries as u64
-            );
-            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
-            assert_eq!(
-                store.agent_run_state().unwrap().phase,
-                crate::store::Phase::Idle
-            );
-            agent
-                .durable_store
-                .as_mut()
-                .unwrap()
-                .clear_agent_failure_injection()
-                .unwrap();
-        }
-
-        let mut reopened = Agent::new(Box::new(OneReply))
-            .sleeper(Box::new(NoSleep))
-            .sqlite_journal(&path, "a4-submission-retry")
-            .unwrap();
-        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
-        assert_eq!(
-            reopened
-                .ledger
-                .last_step_checkpoint()
-                .map(|point| point.phase),
-            Some(StepCheckpointPhase::Closed)
-        );
-        assert_eq!(reopened.flow.turn.len(), 0);
-        assert_eq!(reopened.flow.submissions.len(), 1);
-        let store = reopened.durable_store.as_ref().unwrap();
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[tokio::test]
-    async fn mainline_a4_derived_meta_failure_rolls_back_checkpoint_and_relations() {
-        let path = temp_sqlite_db("a4-meta-rollback");
-        let baseline_entries;
-        {
-            let mut agent = Agent::new(Box::new(OneReply))
-                .sleeper(Box::new(NoSleep))
-                .sqlite_journal(&path, "a4-meta-failed")
-                .unwrap();
-            agent
-                .enqueue(Turn::new("meta 失败后重试").request_id("a4-m1"))
-                .unwrap();
-            baseline_entries = agent.ledger.records().len();
-            agent
-                .durable_store
-                .as_mut()
-                .unwrap()
-                .inject_agent_meta_failure()
-                .unwrap();
-
-            assert!(matches!(
-                agent.run_pending().await,
-                RunOutcome::Failed {
-                    code: ErrorCode::Server,
-                    ..
-                }
-            ));
-            assert!(agent.ledger.last_step_checkpoint().is_none());
-            assert_eq!(agent.ledger.records().len(), baseline_entries);
-            assert_eq!(agent.flow.turn.len(), 1);
-            let store = agent.durable_store.as_ref().unwrap();
-            assert_eq!(
-                store.agent_table_count("entries").unwrap(),
-                baseline_entries as u64
-            );
-            assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-            assert_eq!(store.agent_table_count("queue").unwrap(), 1);
-            assert_eq!(
-                store.agent_run_state().unwrap().phase,
-                crate::store::Phase::Idle
-            );
-            agent
-                .durable_store
-                .as_mut()
-                .unwrap()
-                .clear_agent_failure_injection()
-                .unwrap();
-        }
-
-        let mut reopened = Agent::new(Box::new(OneReply))
-            .sleeper(Box::new(NoSleep))
-            .sqlite_journal(&path, "a4-meta-retry")
-            .unwrap();
-        assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
-        assert_eq!(
-            reopened.ledger.last_step_checkpoint(),
-            Some(StepCheckpoint {
-                turn: 1,
-                step: 1,
-                phase: StepCheckpointPhase::Closed,
-            })
-        );
-        let store = reopened.durable_store.as_ref().unwrap();
-        assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
-        assert_eq!(store.agent_table_count("queue").unwrap(), 0);
-        assert_eq!(
-            store.agent_run_state().unwrap().phase,
-            crate::store::Phase::Idle
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

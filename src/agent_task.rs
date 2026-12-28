@@ -1,17 +1,21 @@
 //! Agent 队列排空与持久任务调度器的最小适配器。
 
+mod lifecycle;
+pub use lifecycle::AgentLifecycle;
+
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, RunOutcome, Turn};
+use crate::contracts::{Audience, InputSource, NewSubmission, QueueMode};
+use crate::contracts::{CancelSource, ErrorCode, ImagePart, RunRecovery};
 use crate::inbox_flow::{FlowStatus, InboxFlow};
 use crate::ports::CancelToken;
-use crate::scheduler::{TaskOutcome, TaskOutcomeError, TaskRecord};
-use crate::store::{Audience, InputSource, NewSubmission, QueueMode};
+use crate::scheduler::StartupAbort;
 use crate::task_runtime::{TaskExecution, TaskExecutor, TaskProgress};
-use crate::types::{ErrorCode, ImagePart};
+use crate::task_store::{TaskOutcome, TaskOutcomeError, TaskRecord};
 
 /// 一次执行驱动一次 `Agent` task drive：首次运行前把 next-turn 内部 id 集合持久化为
 /// `phase=bind`，重试复用同一集合；运行中新增 follow-up 留给下一 task，next-step 不冻结。
@@ -104,6 +108,16 @@ pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'
         source,
         audience,
     }))
+}
+
+// 用户中止优先于重启提示。这里只翻译已有信号，不改变任务生命周期。
+fn startup_recovery(task: &TaskRecord, hint: Option<StartupAbort>) -> Option<RunRecovery> {
+    use StartupAbort::{Restart, User};
+    match (hint, StartupAbort::requested_by(task)) {
+        (Some(User), _) | (_, Some(User)) => Some(RunRecovery::Abort(CancelSource::Parent)),
+        (Some(Restart), _) | (_, Some(Restart)) => Some(RunRecovery::Restart),
+        (None, None) => None,
+    }
 }
 
 /// 串行任务执行器持有一个 Agent。任务的 Running 恢复与至少一次语义由调度器负责；
@@ -205,7 +219,7 @@ impl<A: std::borrow::BorrowMut<Agent>> AgentDrainExecutor<A> {
     }
 
     fn preparation_failure(agent: &mut Agent, code: ErrorCode, message: String) -> TaskExecution {
-        let outcome = agent.finish_prepared_task(RunOutcome::Failed { code, message });
+        let outcome = agent.finish_prepared(RunOutcome::Failed { code, message });
         TaskExecution::Complete(Self::outcome(outcome, Vec::new()))
     }
 
@@ -258,11 +272,9 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         task: TaskRecord,
         progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
-        let prepared = self.agent.borrow_mut().begin_task_run(
-            task.abort_requested,
-            task.abort_reason,
-            progress.startup_user_abort_recovery,
-            progress.startup_restart_recovery,
+        let prepared = self.agent.borrow_mut().begin_scoped_run(
+            task.abort_requested.then_some(CancelSource::Parent),
+            startup_recovery(&task, progress.startup_abort),
         );
         let mut prepared_turn_ids = match prepared {
             Ok(ids) => ids,
@@ -374,12 +386,37 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         let outcome = self
             .agent
             .borrow_mut()
-            .drain_prepared_task(turn_ids.iter().copied().collect())
+            .drain_prepared(turn_ids.iter().copied().collect())
             .await;
         let request_ids = {
             let agent = self.agent.borrow();
             Self::changed_request_ids(agent, &before, &turn_ids)
         };
         TaskExecution::Complete(Self::outcome(outcome, request_ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_signals_preserve_parent_abort_priority_over_restart() {
+        use crate::task_store::AbortReason;
+        let mut task = TaskRecord::pending("boundary");
+        let parent = Some(RunRecovery::Abort(CancelSource::Parent));
+        assert_eq!(startup_recovery(&task, None), None);
+        assert_eq!(
+            startup_recovery(&task, Some(StartupAbort::Restart)),
+            Some(RunRecovery::Restart)
+        );
+        assert_eq!(startup_recovery(&task, Some(StartupAbort::User)), parent);
+        task.abort_requested = true;
+        assert_eq!(startup_recovery(&task, Some(StartupAbort::Restart)), parent);
+        task.abort_reason = Some(AbortReason::Restart);
+        assert_eq!(startup_recovery(&task, None), Some(RunRecovery::Restart));
+        assert_eq!(startup_recovery(&task, Some(StartupAbort::User)), parent);
+        task.abort_requested = false;
+        assert_eq!(startup_recovery(&task, None), None);
     }
 }

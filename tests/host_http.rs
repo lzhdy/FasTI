@@ -5,7 +5,9 @@
 //! - 相同 request_id 重试不重复调用模型（内核幂等）；
 //! - 非法 source 在入队前被拒为 400，不触发模型。
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(feature = "jsonl")]
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -60,6 +62,7 @@ impl Model for CountModel {
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[derive(Clone)]
 struct FollowUpOnFirstCall {
     calls: Rc<Cell<usize>>,
@@ -67,6 +70,7 @@ struct FollowUpOnFirstCall {
     fail_first: bool,
 }
 
+#[cfg(feature = "sqlite")]
 impl Model for FollowUpOnFirstCall {
     fn stream<'a>(
         &'a self,
@@ -86,11 +90,13 @@ impl Model for FollowUpOnFirstCall {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[derive(Clone)]
 struct CapturingModel {
     requests: Rc<RefCell<Vec<ModelRequest>>>,
 }
 
+#[cfg(feature = "jsonl")]
 impl Model for CapturingModel {
     fn stream<'a>(
         &'a self,
@@ -472,6 +478,7 @@ async fn http_submit_drives_agent_and_dedupes_request_id() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
     LocalSet::new()
@@ -531,6 +538,7 @@ async fn sqlite_task_host_drives_http_turn_through_persistent_agent_task() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_creates_agent_input_and_replays_idempotently() {
     LocalSet::new()
@@ -587,6 +595,7 @@ async fn sqlite_task_host_creates_agent_input_and_replays_idempotently() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_background_create_controls_abort_cascade() {
     LocalSet::new()
@@ -668,6 +677,7 @@ async fn sqlite_task_host_background_create_controls_abort_cascade() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_input_source_and_audience_reach_submission() {
     LocalSet::new()
@@ -741,6 +751,7 @@ async fn sqlite_task_host_input_source_and_audience_reach_submission() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_abandon_on_restart_create_replay_conflict() {
     LocalSet::new()
@@ -792,6 +803,7 @@ async fn sqlite_task_host_abandon_on_restart_create_replay_conflict() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_get_reads_external_commit_before_discovery() {
     LocalSet::new()
@@ -864,6 +876,7 @@ async fn sqlite_task_host_get_reads_external_commit_before_discovery() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_list_projects_external_commit_before_discovery() {
     LocalSet::new()
@@ -963,6 +976,7 @@ async fn sqlite_task_host_list_projects_external_commit_before_discovery() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_image_input_reaches_submission() {
     LocalSet::new()
@@ -1035,6 +1049,7 @@ async fn sqlite_task_host_image_input_reaches_submission() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_task_host_rejects_changed_initial_schedule_on_replay() {
     LocalSet::new()
@@ -1108,6 +1123,7 @@ async fn sqlite_task_host_rejects_changed_initial_schedule_on_replay() {
         .await;
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test(start_paused = true)]
 async fn task_host_requeue_wake_finishes_before_discovery_tick() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1246,6 +1262,7 @@ async fn task_host_requeue_wake_finishes_before_discovery_tick() {
         .await;
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test(start_paused = true)]
 async fn task_host_reopens_and_reuses_interrupted_agent_drain() {
     use fasthi_loop::scheduler::{TaskOutcome, TaskStatus, TaskTable};
@@ -1358,6 +1375,7 @@ async fn task_host_reopens_and_reuses_interrupted_agent_drain() {
         .await;
 }
 
+#[cfg(all(feature = "sqlite", feature = "jsonl"))]
 #[tokio::test(start_paused = true)]
 async fn task_host_reopens_after_lost_terminal_receipt_without_model_replay() {
     use std::sync::atomic::AtomicUsize;
@@ -1559,6 +1577,7 @@ async fn task_host_reopens_after_lost_terminal_receipt_without_model_replay() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
     LocalSet::new()
@@ -1670,6 +1689,7 @@ async fn post_tasks_creates_idempotent_agent_drain_without_overwriting_kind() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn post_tasks_accepts_absolute_until_and_uses_existing_sleep_scheduler() {
     LocalSet::new()
@@ -1745,6 +1765,7 @@ async fn post_tasks_accepts_absolute_until_and_uses_existing_sleep_scheduler() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn post_tasks_creates_waiting_task_and_rejects_unknown_or_self_dependency() {
     LocalSet::new()
@@ -1860,6 +1881,7 @@ async fn post_tasks_creates_waiting_task_and_rejects_unknown_or_self_dependency(
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn post_tasks_validates_owner_and_rejects_conflicting_idempotent_owner() {
     LocalSet::new()
@@ -1974,6 +1996,7 @@ async fn post_tasks_validates_owner_and_rejects_conflicting_idempotent_owner() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
     LocalSet::new()
@@ -2075,6 +2098,7 @@ async fn task_query_returns_record_and_distinguishes_disabled_or_missing() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn host_discovers_external_pending_task_without_http_wake() {
     LocalSet::new()
@@ -2162,6 +2186,7 @@ async fn host_discovers_external_pending_task_without_http_wake() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn host_discovers_external_abort_without_merging_other_fields() {
     LocalSet::new()
@@ -2279,6 +2304,7 @@ async fn host_discovers_external_abort_without_merging_other_fields() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_list_filters_sorts_and_paginates_snapshot() {
     LocalSet::new()
@@ -2385,6 +2411,7 @@ async fn task_list_filters_sorts_and_paginates_snapshot() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
     LocalSet::new()
@@ -2468,6 +2495,7 @@ async fn task_abort_http_wakes_sleep_and_persists_aborted_outcome() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_host_cancel_maps_to_running_task_persistent_abort() {
     LocalSet::new()
@@ -2558,6 +2586,7 @@ async fn task_host_cancel_maps_to_running_task_persistent_abort() {
         .await;
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn host_cancel_without_task_runtime_persists_run_state() {
     LocalSet::new()
@@ -2601,6 +2630,7 @@ async fn host_cancel_without_task_runtime_persists_run_state() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_host_timer_wakes_due_sleep_without_http_submission() {
     LocalSet::new()
@@ -2670,6 +2700,7 @@ async fn task_host_timer_wakes_due_sleep_without_http_submission() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn task_host_creates_successor_for_follow_up_left_by_completed_bind() {
     LocalSet::new()
@@ -2729,6 +2760,7 @@ async fn task_host_creates_successor_for_follow_up_left_by_completed_bind() {
         .await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn failed_task_does_not_auto_retry_follow_up_left_in_turn_queue() {
     LocalSet::new()
@@ -2800,6 +2832,7 @@ async fn automatic_request_id_new_submission_returns_202_and_runs() {
         .await;
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn http_image_parts_reach_model_and_ledger() {
     LocalSet::new()
@@ -4920,10 +4953,12 @@ async fn incomplete_requests_time_out_even_when_slowly_trickling_bytes() {
         .await;
 }
 
+#[cfg(feature = "jsonl")]
 struct ShutdownAwareModel {
     entered: Arc<Notify>,
 }
 
+#[cfg(feature = "jsonl")]
 impl Model for ShutdownAwareModel {
     fn stream<'a>(
         &'a self,
@@ -4943,6 +4978,7 @@ impl Model for ShutdownAwareModel {
     }
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn graceful_shutdown_settles_active_turn_and_persists_next_queued_without_running_it() {
     LocalSet::new()
@@ -5186,6 +5222,7 @@ async fn submission_index_pages_persisted_ids_and_supports_head_and_validation()
         .await;
 }
 
+#[cfg(feature = "jsonl")]
 #[tokio::test(flavor = "current_thread")]
 async fn global_events_page_across_turns_with_turn_ids_and_validation() {
     LocalSet::new()

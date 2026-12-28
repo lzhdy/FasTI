@@ -1,40 +1,48 @@
-//! FasTI agent loop 内核（对应 pi-agent-core / DSH agent-loop 一层）。
+//! FasTI 单 Agent 循环、会话状态及可选宿主。
 //!
-//! 单 crate 内分层，依赖只允许向下、可跨层、不成环：
-//! - L0 契约 [`types`]：消息、工具调用、错误码、模型与工具 IO；
-//! - L1 事实与队列 [`ledger`]、[`inbox`]、[`inbox_flow`]：只追加账本与投影、两队列、事件溯源收件箱 fold；
-//! - L2 端口 [`ports`]：模型流式调用、工具、压缩、等待、裁决、增量出口与注册表；
-//! - L2.5 模型恢复 [`recovery`]：流消费、有界重试 / 退避决策（可替换）；
-//! - L2.6 模型协议 [`llm`]：分片聚合等与具体厂商无关的流式零件；
-//! - L3 循环 [`agent`]：turn/step 编排、停止裁决与崩溃恢复。
-//!
-//! 模型提供方、工具后端、持久化、压缩与界面是外层适配器，实现 [`ports`]，
-//! 依赖指向内核；内核不依赖任何具体厂商传输。
+//! L0 [`contracts`] 集中定义共享值、事件、模型和工具调用契约。
+//! 默认启用全部适配器，保留原有模块路径。关闭默认特性时保留 L0–L3、内存存储及注入接口。
+//! 可独立启用 `jsonl`、`sqlite`、`file-tools`、`llm` 和 `host`，无需引入产品入口。
 
 pub mod agent;
+#[cfg(feature = "sqlite")]
+mod agent_storage;
 pub mod agent_task;
+pub mod assembler;
 pub mod compaction;
+pub mod contracts;
+#[cfg(feature = "host")]
 pub mod host;
 pub mod inbox;
 pub mod inbox_flow;
+#[cfg(feature = "jsonl")]
+#[path = "ledger/jsonl.rs"]
+mod jsonl;
 pub mod ledger;
+#[cfg(feature = "llm")]
 pub mod llm;
 pub mod ports;
 pub mod recovery;
 pub mod scheduler;
+pub mod session;
+#[cfg(feature = "sqlite")]
 pub mod sqlite_store;
+mod storage_error;
 pub mod store;
 pub mod task_runtime;
+pub mod task_store;
+#[cfg(feature = "file-tools")]
 pub mod tools;
 pub mod types;
 
 pub use agent::{Agent, RunOutcome, SteerHandle, Turn, WithdrawHandle};
 pub use agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION};
+pub use assembler::Assembler;
 pub use compaction::ModelCompactor;
+#[cfg(feature = "host")]
 pub use host::{Host, HostHandle, HostTaskError};
 pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
-pub use llm::Assembler;
 pub use ports::{
     Admission, AllowAll, BatchDecision, CancelToken, Compactor, Decider, Decision, DefaultDecider,
     HookUpdate, InProcessRunner, LoopEvent, LoopSink, Model, ModelStream, NoCompaction, NoHook,
@@ -56,6 +64,7 @@ pub use task_runtime::{
     OwnerRejection, SharedTaskRuntime, TaskAbortHandle, TaskCreateHandle, TaskExecution,
     TaskExecutor, TaskInvocationCancellation, TaskProgress, TaskQueryHandle,
 };
+#[cfg(feature = "file-tools")]
 pub use tools::{ReadFile, RootedReadFile};
 pub use types::{
     AssistantReply, CacheRetention, CallOptions, CancelSource, DoneReason, ErrorCode, ErrorTerm,
