@@ -16,7 +16,7 @@ use crate::contracts::{
     CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
     StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
 };
-use crate::inbox::{Inbox, UserInput};
+use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ledger::{Event, Ledger};
 use crate::ports::{
@@ -27,6 +27,7 @@ use crate::ports::{
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
 use crate::session::{recovery as session_recovery, SessionJournal};
+use crate::session_state::SessionState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -78,11 +79,7 @@ struct ProgressMsg {
 }
 
 pub struct Agent {
-    pub ledger: Ledger,
-    /// 仅 step 插队消息的内存队列；turn 队列权威在 `flow` 投影。
-    inbox: Inbox,
-    /// 收件箱事件 fold 的增量当前态：启动从账本重建，运行期在事件落账后同步。
-    flow: InboxFlow,
+    pub session: SessionState,
     model: Box<dyn Model>,
     tools: Arc<Registry>,
     compactor: Box<dyn Compactor>,
@@ -121,10 +118,6 @@ pub struct Agent {
     runtime_context: Option<String>,
     /// 已向模型声明过的工具名集合；`None` 表示首个请求前尚未建立基线。
     announced_tools: Option<BTreeSet<String>>,
-    /// 本次进程内已开启的轮序号；跨重启的全局 id / RunState 归持久层（004）。
-    turn_no: u64,
-    /// 启动收件箱恢复是否已在本实例执行过（对齐 DSH 挂载时只 restore 一次）。
-    inbox_restored: bool,
 }
 
 /// 一轮外部输入的内容与提交元数据（问题 007 来源 / 定向、004 幂等键）。
@@ -329,9 +322,7 @@ impl Agent {
         let cancel = host_cancel.child();
         let (run_state_tx, run_state_rx) = mpsc::unbounded_channel();
         Self {
-            ledger: Ledger::default(),
-            inbox: Inbox::default(),
-            flow: InboxFlow::default(),
+            session: SessionState::default(),
             model,
             tools: Arc::new(Registry::new()),
             compactor: Box::new(NoCompaction),
@@ -357,8 +348,6 @@ impl Agent {
             system_prompt: None,
             runtime_context: None,
             announced_tools: None,
-            turn_no: 0,
-            inbox_restored: false,
         }
     }
 
@@ -511,7 +500,7 @@ impl Agent {
     }
 
     pub(crate) fn ensure_journal_unset(&self) -> std::io::Result<()> {
-        if self.ledger.has_journal() {
+        if self.session.ledger().has_journal() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Agent 已配置会话日志，不能重复指定后端",
@@ -533,9 +522,7 @@ impl Agent {
     }
 
     pub(crate) fn attach_session(mut self, ledger: Ledger) -> Self {
-        self.ledger = ledger;
-        self.flow = InboxFlow::default();
-        self.inbox_restored = false;
+        self.session.attach_ledger(ledger);
         self
     }
 
@@ -581,7 +568,7 @@ impl Agent {
     ) -> Result<Vec<u64>, RunOutcome> {
         let result = (|| {
             // 只有冷启动提示需要写入 Agent 账本；同进程 invocation 取消不伪造重启状态。
-            if !self.inbox_restored {
+            if !self.session.is_restored() {
                 if let Some(recovery) = startup {
                     self.request_run_state(recovery)?;
                 }
@@ -594,7 +581,7 @@ impl Agent {
             }
             self.flush_steer_requests()?;
             self.apply_withdraw_requests()?;
-            Ok(self.flow.turn.to_vec())
+            Ok(self.session.inbox_projection().turn.to_vec())
         })();
         match result {
             Ok(turn_ids) => Ok(turn_ids),
@@ -663,13 +650,13 @@ impl Agent {
 
     /// 账本写盘 / flush / fsync 失败后的错误类别；宿主据此报告存储故障。
     pub fn storage_error_kind(&self) -> Option<std::io::ErrorKind> {
-        self.ledger.poison_kind()
+        self.session.ledger().poison_kind()
     }
 
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
     /// 宿主收尾直接复用，不必再扫描全部控制事件重建同一状态。
     pub fn inbox_projection(&self) -> &InboxFlow {
-        &self.flow
+        self.session.inbox_projection()
     }
 
     /// 单写者安全点消费外部 RunState 请求；每条请求先落账再给出持久回执。
@@ -737,43 +724,36 @@ impl Agent {
                 outcome = self.aborted(String::new());
                 break;
             }
-            // 收件箱投影为权威（对齐 DSH claim：每个步边界取全部 next-step，需要时再取
+            // 从账本派生的收件箱投影读取队首（对齐 DSH claim：每个步边界取全部 next-step，需要时再取
             // 一个 next-turn；pi applyBoundary 同构）。有 turn 队首时以它为主输入并带上
             // 当前全部 steer；没有 turn 但有 steer（空闲插话）时，最早一条 steer 开轮，
             // 其余 steer 同批并入。两者皆空才结束本次排空。
-            let turn_head = self.flow.turn.first().copied().filter(|id| {
+            let flow = self.session.inbox_projection();
+            let turn_head = flow.turn.first().copied().filter(|id| {
                 turn_scope
                     .as_ref()
                     .is_none_or(|allowed| allowed.contains(id))
             });
-            let step_head = self.flow.step.first().copied();
+            let step_head = flow.step.first().copied();
             let Some(primary) = turn_head.or(step_head) else {
                 break;
             };
-            let mut ids = self.flow.boundary_ids(turn_head.is_some());
+            let mut ids = flow.boundary_ids(turn_head.is_some());
             let primary_input = self
-                .flow
-                .submissions
-                .get(&primary)
-                .map(|sub| sub.draft.input.clone())
+                .session
+                .submitted_input(primary)
                 .expect("认领主 id 在投影中必有提交");
             let extra_inputs: Vec<UserInput> = ids
                 .iter()
                 .filter(|id| **id != primary)
-                .filter_map(|id| {
-                    self.flow
-                        .submissions
-                        .get(id)
-                        .map(|sub| sub.draft.input.clone())
-                })
+                .filter_map(|id| self.session.submitted_input(*id))
                 .collect();
             self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }))?;
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
-            let turn = self.turn_no + 1;
-            let turn_start = self.ledger.records().len();
+            let turn = self.session.next_turn();
+            let turn_start = self.session.history().records().len();
             self.record(Event::TurnStarted { turn })?;
-            self.turn_no = turn;
 
             outcome = self
                 .run_turn(turn, primary_input, extra_inputs, &mut ids)
@@ -786,8 +766,9 @@ impl Agent {
             })?;
             // 结算在 run_turn 的 StepExit::End 已完成，TurnEnded 也已持久化；
             // 立刻允许外层发布本轮结果 / 历史，不被后续 turn 的模型调用阻塞。
-            let history = self.ledger.turn_history_from(turn, turn_start);
-            self.loop_sink.on_turn_ended(&self.flow, &ids, &history);
+            let history = self.session.history().turn_history_from(turn, turn_start);
+            self.loop_sink
+                .on_turn_ended(self.session.inbox_projection(), &ids, &history);
 
             // 失败到顶 / 中止即停，不自动重放同一条用户消息；后续任务仍留在队列。
             // MaxTokens 已有回答落账，按 Completed 一样继续处理后续提交，只保留轮原因。
@@ -839,7 +820,7 @@ impl Agent {
     /// 干净中止也要留下持久 RunState：若 TurnEnded 落盘前进程被杀，重开可按 abort 恢复。
     fn ensure_abort_run_state(&mut self, outcome: &RunOutcome) -> std::io::Result<()> {
         if let RunOutcome::Aborted { source, .. } = outcome {
-            if session_recovery::pending_request(self.ledger.records()).is_none() {
+            if session_recovery::pending_request(self.session.history().records()).is_none() {
                 self.record(Event::RunState(RunStateEvent::Requested(
                     RunRecovery::Abort(*source),
                 )))?;
@@ -862,8 +843,7 @@ impl Agent {
 
     /// 一批事件确认后才更新收件箱并发布。
     fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
-        LoopRecorder::for_agent(&mut self.ledger, &mut self.flow, self.loop_sink.as_mut())
-            .record_batch(events)
+        LoopRecorder::for_agent(&mut self.session, self.loop_sink.as_mut()).record_batch(events)
     }
 
     /// 应用准备钩子返回的运行时覆盖（`None` 字段保持现值）。
@@ -912,20 +892,25 @@ impl Agent {
         // 以 "" 或纯空白作为共享幂等键而互相吞掉新输入。非空键不做 trim。
         let request_id = request_id.filter(|rid| !rid.trim().is_empty());
         if let Some(rid) = request_id.as_deref() {
-            if let Some(existing) = self.flow.id_for_request(rid) {
+            if let Some(existing) = self.session.inbox_projection().id_for_request(rid) {
                 return Ok(existing);
             }
             ensure_valid_new_request_id(rid)?;
         }
 
-        let id = self.ledger.next_seq();
+        let id = self.session.history().next_seq();
         let generated = request_id.is_none();
         let mut rid = request_id.unwrap_or_else(|| format!("local-{id}"));
         if generated {
             // 显式键可以恰好形如 local-<未来序号>；自动键必须避开它，否则会被
             // 下一次提交前的幂等查询误判为已知请求并吞掉新输入。
             let mut suffix = 2;
-            while self.flow.id_for_request(&rid).is_some() {
+            while self
+                .session
+                .inbox_projection()
+                .id_for_request(&rid)
+                .is_some()
+            {
                 rid = format!("local-{id}-{suffix}");
                 suffix += 1;
             }
@@ -962,11 +947,15 @@ impl Agent {
     /// 撤回单条排队提交的实际判定与落账，不重复启动恢复；调用方须已完成
     /// [`Self::recover_once`]（公开命令）或处于已恢复的 drain 安全点。
     fn withdraw_queued_now(&mut self, request_id: &str) -> std::io::Result<bool> {
-        let Some(id) = self.flow.id_for_request(request_id) else {
+        let Some(id) = self.session.inbox_projection().id_for_request(request_id) else {
             return Ok(false);
         };
         let queued = matches!(
-            self.flow.submissions.get(&id).map(|s| &s.status),
+            self.session
+                .inbox_projection()
+                .submissions
+                .get(&id)
+                .map(|s| &s.status),
             Some(crate::inbox_flow::FlowStatus::Queued)
         );
         if !queued {
@@ -1033,22 +1022,17 @@ impl Agent {
     /// 不与首批抢认领（inbox 状态机要求上一批先开步或退回才能再次 claim）。
     fn claim_step_steers(&mut self) -> std::io::Result<(Vec<UserInput>, Vec<u64>)> {
         self.flush_steer_requests()?;
-        if self.flow.has_unopened_claim() {
+        if self.session.inbox_projection().has_unopened_claim() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let ids = self.flow.boundary_ids(false);
+        let ids = self.session.inbox_projection().boundary_ids(false);
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         self.record(Event::Inbox(InboxEvent::Claimed { ids: ids.clone() }))?;
         let inputs = ids
             .iter()
-            .filter_map(|id| {
-                self.flow
-                    .submissions
-                    .get(id)
-                    .map(|sub| sub.draft.input.clone())
-            })
+            .filter_map(|id| self.session.submitted_input(*id))
             .collect();
         Ok((inputs, ids))
     }
@@ -1077,7 +1061,8 @@ impl Agent {
     /// 批量撤回的实际收集与一批落账，不重复启动恢复（同 [`Self::withdraw_queued_now`]）。
     fn withdraw_all_queued_now(&mut self) -> std::io::Result<usize> {
         let ids: Vec<u64> = self
-            .flow
+            .session
+            .inbox_projection()
             .unsettled()
             .into_iter()
             .filter(|(_, kind)| *kind == UnsettledKind::Queued)
@@ -1115,45 +1100,9 @@ impl Agent {
         }
     }
 
-    /// 构造一条用户入账事件（纯映射，便于与依赖其序号的关联事件组成同一批次）。
-    fn user_event(input: &UserInput) -> Event {
-        if input.images.is_empty() {
-            Event::User(input.text.clone())
-        } else {
-            Event::UserParts {
-                text: input.text.clone(),
-                images: input.images.clone(),
-            }
-        }
-    }
-
-    /// 把一条已认领的内存派生步输入入账，返回该用户条目在账本中的序号。
-    fn record_user_input(&mut self, input: UserInput) -> std::io::Result<u64> {
-        self.record(Self::user_event(&input))
-    }
-
-    /// 入账一条步输入并关联其持久提交，返回 User 条目序号。
-    ///
-    /// 带 `flow_id`（外部 turn / steer 提交）时，把 User 事件与 `EntryLinked` 合并为
-    /// 同一持久批次（一次 fsync，对齐 pi placed 即挂 entry 的单事务提交），消除崩在两次
-    /// 追加之间、只留下没有 entry_seq 的 User 的窗口；内部派生 step 无提交 id，只写 User。
-    fn record_claimed_input(&mut self, turn: u64, input: UserInput) -> std::io::Result<u64> {
-        match input.flow_id {
-            Some(id) => {
-                let user_seq = self.ledger.next_seq();
-                let seqs = self.record_batch(vec![
-                    Self::user_event(&input),
-                    Event::Inbox(InboxEvent::EntryLinked {
-                        id,
-                        entry_seq: user_seq,
-                        turn: Some(turn),
-                    }),
-                ])?;
-                debug_assert_eq!(seqs.first().copied(), Some(user_seq));
-                Ok(user_seq)
-            }
-            None => self.record(Self::user_event(&input)),
-        }
+    fn record_claimed_input(&mut self, turn: u64, input: UserInput) -> std::io::Result<()> {
+        self.record_batch(self.session.input_events(turn, input))?;
+        Ok(())
     }
 
     /// 把给定批次中仍处于“已开步认领”的提交按本轮结果批量结算。
@@ -1165,7 +1114,7 @@ impl Agent {
         let settle = Self::settle_outcome(outcome);
         ids.iter()
             .filter_map(|id| {
-                let sub = self.flow.submissions.get(id)?;
+                let sub = self.session.inbox_projection().submissions.get(id)?;
                 matches!(
                     sub.status,
                     crate::inbox_flow::FlowStatus::Claimed { opened: true }
@@ -1204,11 +1153,11 @@ impl Agent {
         outcome: RunOutcome,
     ) -> std::io::Result<RunOutcome> {
         // 先退回未开批次：ReturnClaimed 后这些 id 回到 Queued，不会被下面的已开步结算命中。
-        if self.flow.has_unopened_claim() {
+        if self.session.inbox_projection().has_unopened_claim() {
             self.record(Event::Inbox(InboxEvent::ReturnClaimed))?;
         }
         self.settle_opened_claims(claimed_ids, &outcome)?;
-        self.inbox.return_steps_front(internal_steps);
+        self.session.return_internal_steps_front(internal_steps);
         Ok(outcome)
     }
 
@@ -1240,7 +1189,7 @@ impl Agent {
             claimed_ids.extend(live_ids);
 
             // 内存派生插队消息（无提交 id）只在进程内传递，不走进件箱状态机。
-            let internal_steps = self.inbox.drain_steps();
+            let internal_steps = self.session.drain_internal_steps();
 
             // 认领后、开步前是“可退回窗口”：取消或准入拒绝都不写 User、不开 Step。
             // 持久批次（主输入 + steer）由 ReturnClaimed 按模式退回，内存派生单独退回。
@@ -1267,7 +1216,7 @@ impl Agent {
             // 认领批次，后续有运行中 steer 新批次时同样在此打开；无未开批次则不写空事件。
             step += 1;
             let mut opened = vec![Event::StepStarted { turn, step }];
-            if self.flow.has_unopened_claim() {
+            if self.session.inbox_projection().has_unopened_claim() {
                 opened.push(Event::Inbox(InboxEvent::StepOpened));
             }
             opened.push(Self::step_checkpoint(
@@ -1392,8 +1341,8 @@ impl Agent {
             }
 
             // 压缩 / 异步准备期间也可能产生内部派生消息，在本次请求前入账。
-            for input in self.inbox.drain_steps() {
-                self.record_user_input(input)?;
+            for input in self.session.drain_internal_steps() {
+                self.record_claimed_input(turn, input)?;
             }
 
             // 每次请求前钩子：可换系统提示 / 选项 / 模型 / 工具集。
@@ -1407,7 +1356,7 @@ impl Agent {
 
             // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
             // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
-            let mut messages = self.ledger.project_for_model();
+            let mut messages = self.session.history().project_for_model();
             messages = self.hooks.transform_messages(messages, &self.cancel).await;
 
             let request = ModelRequest {
@@ -1424,7 +1373,7 @@ impl Agent {
                 turn,
                 step,
                 self.recovery.as_mut(),
-                LoopRecorder::for_agent(&mut self.ledger, &mut self.flow, self.loop_sink.as_mut()),
+                LoopRecorder::for_agent(&mut self.session, self.loop_sink.as_mut()),
                 self.sleeper.as_ref(),
                 self.sink.as_mut(),
                 &self.cancel,
@@ -1444,7 +1393,7 @@ impl Agent {
                     overflow_retried = true;
                     let checkpoint = self
                         .compactor
-                        .compact_on_overflow(&self.ledger, &self.cancel)
+                        .compact_on_overflow(self.session.ledger(), &self.cancel)
                         .await;
                     if self.cancel.is_cancelled() {
                         return Ok(StepExit::End(self.aborted(String::new())));
@@ -1468,7 +1417,7 @@ impl Agent {
                     overflow_retried = true;
                     let checkpoint = self
                         .compactor
-                        .compact_on_overflow(&self.ledger, &self.cancel)
+                        .compact_on_overflow(self.session.ledger(), &self.cancel)
                         .await;
                     if self.cancel.is_cancelled() {
                         return Ok(StepExit::End(self.aborted(String::new())));
@@ -1496,7 +1445,7 @@ impl Agent {
 
         // 模型这一次开口先完整落账（含中止半截）；投影层负责规整残片调用。
         // 非零 usage 与 Assistant 同批一次 fsync；旧账本没有该事件时退回逐消息估算。
-        let assistant_seq = self.ledger.next_seq();
+        let assistant_seq = self.session.history().next_seq();
         let mut assistant_events = vec![Event::Assistant {
             text: reply.text.clone(),
             calls: reply.calls.clone(),
@@ -1544,7 +1493,7 @@ impl Agent {
 
             if !decision.inject_steps.is_empty() {
                 for text in decision.inject_steps {
-                    self.inbox.push_step(text);
+                    self.session.push_internal_step(text);
                 }
                 return Ok(StepExit::Continue(StepInfo {
                     turn,
@@ -1665,7 +1614,7 @@ impl Agent {
 
         // 工具附加上下文进入下一步插队，下一个步边界入账。
         for context in contexts {
-            self.inbox.push_step(context);
+            self.session.push_internal_step(context);
         }
 
         // 批次执行期间收到取消：剩余调用已补闭合结果，不再发起下一次模型请求。
@@ -1695,7 +1644,7 @@ impl Agent {
             }
             if !decision.inject_steps.is_empty() {
                 for text in decision.inject_steps {
-                    self.inbox.push_step(text);
+                    self.session.push_internal_step(text);
                 }
                 return Ok(StepExit::Continue(info));
             }
@@ -1923,7 +1872,7 @@ impl Agent {
         );
         let checkpoint = self
             .compactor
-            .maybe_compact(&self.ledger, fixed_context_tokens, &self.cancel)
+            .maybe_compact(self.session.ledger(), fixed_context_tokens, &self.cancel)
             .await;
         if let Some((up_to_seq, summary)) = checkpoint {
             self.record(Event::Compaction { up_to_seq, summary })?;
@@ -1940,33 +1889,27 @@ impl Agent {
 
     /// 单独闭合工具与轮时不消费持久请求，也不提前退回或结算收件箱。
     fn apply_recovery(&mut self, resume: bool) -> std::io::Result<()> {
-        if !self.inbox_restored {
-            self.flow = self.ledger.inbox_flow().map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("收件箱控制事件重放失败，账本状态不一致：{error}"),
-                )
-            })?;
-        }
-        let records = self.ledger.records();
+        self.session.restore_projection()?;
+        let records = self.session.history().records();
         let recovery = if resume {
             session_recovery::pending_request(records)
         } else {
             None
         };
         let (max_turn, mut events) = session_recovery::close_open_calls(records, recovery);
-        let cold_start = resume && !self.inbox_restored;
+        let cold_start = resume && !self.session.is_restored();
         // 事务回滚只撤销失败批次，此前已提交的认领仍留在投影中。下一次驱动
         // 按开步状态退回或结算；即使补偿再次回滚，也能从同一投影重试。
         // 不重置冷启动标记，避免重复应用启动时的中止或重启提示。
         if resume
             && self
-                .flow
+                .session
+                .inbox_projection()
                 .submissions
                 .values()
                 .any(|s| matches!(s.status, crate::inbox_flow::FlowStatus::Claimed { .. }))
         {
-            session_recovery::restore_inbox(&self.flow, recovery, &mut events);
+            session_recovery::restore_inbox(self.session.inbox_projection(), recovery, &mut events);
         }
         if let Some(request) = recovery {
             events.push(Event::RunState(RunStateEvent::Recovered(request)));
@@ -1975,9 +1918,8 @@ impl Agent {
         if !events.is_empty() {
             self.record_batch(events)?;
         }
-        self.turn_no = self.turn_no.max(max_turn);
+        self.session.finish_recovery(max_turn, resume);
         if cold_start {
-            self.inbox_restored = true;
             match recovery {
                 Some(RunRecovery::Abort(source)) => self.cancel.cancel_by(source),
                 Some(RunRecovery::Restart) => self.cancel.cancel_by(CancelSource::Parent),
@@ -2011,7 +1953,7 @@ mod tests {
         let submission_id = agent
             .enqueue(Turn::new("已持久入队").request_id("durable-before-failure"))
             .unwrap();
-        agent.ledger.fail_next_append_for_test();
+        agent.session.fail_next_append_for_test();
 
         let outcome = agent.run_pending().await;
         match outcome {
@@ -2022,18 +1964,18 @@ mod tests {
             other => panic!("认领写盘失败应结束本次驱动，实际为 {other:?}"),
         }
         assert_eq!(
-            agent.ledger.records().len(),
+            agent.session.history().records().len(),
             1,
             "只有失败前的 Submitted 可发布"
         );
         assert_eq!(
-            agent.flow.turn,
+            agent.inbox_projection().turn,
             vec![submission_id],
             "认领失败后仍保持 Queued"
         );
         assert!(
             matches!(
-                agent.flow.submissions[&submission_id].status,
+                agent.inbox_projection().submissions[&submission_id].status,
                 crate::inbox_flow::FlowStatus::Queued
             ),
             "不能把未落盘的 Claimed 当成当前状态"

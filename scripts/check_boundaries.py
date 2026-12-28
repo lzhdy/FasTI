@@ -59,7 +59,7 @@ def isolated_core(directory):
     modules = []
     for layer in [
         "contracts types storage_error",
-        "inbox inbox_flow session ledger",
+        "inbox inbox_flow session ledger session_state",
         "assembler ports compaction recovery agent",
         # 按依赖顺序单独加入 L3 模块，避免任务契约和调度器反向依赖运行时。
         "task_store",

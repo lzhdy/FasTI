@@ -96,12 +96,12 @@ impl RetryProbe {
 
     fn assert_replay(&self, agent: Agent, expected_waits: &[u64]) -> Vec<Record> {
         assert_eq!(self.waits.borrow().as_slice(), expected_waits);
-        let live = agent.ledger.records().to_vec();
+        let live = agent.session.history().records().to_vec();
         assert_eq!(self.recorded.borrow().as_slice(), live);
         drop(agent);
         let reopened = self.open(empty_agent());
-        assert_eq!(reopened.ledger.records(), live);
-        reopened.ledger.inbox_flow().unwrap();
+        assert_eq!(reopened.session.history().records(), live);
+        reopened.session.history().inbox_flow().unwrap();
         for (i, record) in live.iter().enumerate() {
             assert_eq!(record.seq, i as u64);
         }
@@ -374,13 +374,13 @@ async fn assert_recovery_stable(probe: &RetryProbe, mut agent: Agent) {
     assert!(agent.inbox_projection().unsettled().is_empty());
     assert_eq!(
         agent.inbox_projection(),
-        &agent.ledger.inbox_flow().unwrap()
+        &agent.session.history().inbox_flow().unwrap()
     );
     let saved = SqliteStore::open(&probe.path).unwrap().replay();
     assert_eq!(saved.run.phase, Phase::Idle);
-    let count = agent.ledger.records().len();
+    let count = agent.session.history().records().len();
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
-    assert_eq!(agent.ledger.records().len(), count);
+    assert_eq!(agent.session.history().records().len(), count);
     // 包括失败轮，所有 Recorded 必须与连续、可重放的已提交记录逐条一致。
     probe.assert_replay(agent, &[]);
     let mut reopened = probe.open(empty_agent());
@@ -416,7 +416,7 @@ async fn same_agent_rollback_before_step_returns_claim_in_order() {
     db.execute_batch("DROP TRIGGER reject_event").unwrap();
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2);
-    let rows = agent.ledger.records();
+    let rows = agent.session.history().records();
     assert!(matches!(
         rows[before.entries.len()].event,
         Event::Inbox(InboxEvent::ReturnClaimed)
@@ -478,7 +478,7 @@ async fn same_agent_rollback_after_step_settles_without_retrying_model() {
             reason: "interrupted".into()
         })
     );
-    let events: Vec<_> = agent.ledger.records()[before.entries.len()..]
+    let events: Vec<_> = agent.session.history().records()[before.entries.len()..]
         .iter()
         .map(|r| &r.event)
         .collect();
@@ -528,7 +528,7 @@ async fn same_agent_rollback_during_recovery_never_replays_started_tool() {
     db.execute_batch("DROP TRIGGER reject_event").unwrap();
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert!(matches!(
-        &agent.ledger.records()[before.entries.len()].event,
+        &agent.session.history().records()[before.entries.len()].event,
         Event::ToolResult { call_id, is_error: true, content }
             if call_id == "c1" && content.contains("TOOL_OUTCOME_UNKNOWN")
     ));
@@ -569,8 +569,8 @@ async fn standalone_retry_keeps_ledger_api_and_stops_on_readonly_failure() {
     assert_eq!(model.calls(), 2);
     let mut readonly = Ledger::open_readonly(&probe.path).unwrap();
     let sql = RetryProbe::new(&dir, Journal::Sqlite);
-    let mut agent = sql.open(empty_agent());
-    for restricted in [&mut readonly, &mut agent.ledger] {
+    let mut transactional = sql.open(empty_agent()).session.into_ledger();
+    for restricted in [&mut readonly, &mut transactional] {
         let failing = ScriptedModel::new(vec![Err(transient(9))]);
         let error = complete_with_retry(
             &failing,
@@ -592,8 +592,13 @@ async fn standalone_retry_keeps_ledger_api_and_stops_on_readonly_failure() {
         assert!(error.message.contains("PermissionDenied"));
         assert_eq!(failing.calls(), 1);
     }
-    assert!(agent.ledger.records().is_empty());
-    assert!(sql.open(empty_agent()).ledger.records().is_empty());
+    assert!(transactional.records().is_empty());
+    assert!(sql
+        .open(empty_agent())
+        .session
+        .history()
+        .records()
+        .is_empty());
     assert_eq!(*probe.waits.borrow(), [3]);
     assert_eq!(ledger.records(), readonly.records());
     assert_eq!(ledger.records(), probe.recorded.borrow().as_slice());
@@ -613,7 +618,7 @@ fn stale_writer_cannot_overwrite_an_accepted_submission() {
         .ok();
     drop(first);
     let reopened = empty_agent().sqlite_journal(&path, "reopen").unwrap();
-    let flow = reopened.ledger.inbox_flow().unwrap();
+    let flow = reopened.session.history().inbox_flow().unwrap();
     assert_eq!(flow.id_for_request("one"), Some(one));
     assert_eq!(flow.id_for_request("two"), two);
     assert_ne!(two, Some(one));
@@ -674,9 +679,14 @@ async fn interrupted_step_resets_phase_without_replaying_the_model() {
     for run in ["recover", "again"] {
         let mut agent = empty_agent().sqlite_journal(&path, run).unwrap();
         assert_eq!(agent.run_pending().await, RunOutcome::Completed);
-        assert_eq!(agent.ledger.records().len(), 5);
+        assert_eq!(agent.session.history().records().len(), 5);
         assert_eq!(
-            agent.ledger.last_step_checkpoint().unwrap().phase,
+            agent
+                .session
+                .history()
+                .last_step_checkpoint()
+                .unwrap()
+                .phase,
             StepCheckpointPhase::Claimed
         );
         // 绕过启用日志时的旧库修复，独立检查恢复事务本身。
@@ -855,7 +865,7 @@ async fn recovery_rollback_keeps_open_claim_then_settles_and_consumes_restart_on
         }
     ));
     assert!(probe.recorded.borrow().is_empty());
-    assert_eq!(agent.ledger.records(), original);
+    assert_eq!(agent.session.history().records(), original);
     assert_eq!(SqliteStore::open(&probe.path).unwrap().replay(), before);
     db.execute_batch("DROP TRIGGER fail_phase;").unwrap();
     assert!(matches!(
@@ -1003,7 +1013,7 @@ fn memory_jsonl_and_sqlite_agree_on_order_withdrawal_and_idempotence() {
         );
         assert!(a.withdraw_queued("three").unwrap());
         assert!(!a.withdraw_queued("three").unwrap());
-        let history = a.ledger.history();
+        let history = a.session.history();
         let flow = history.inbox_flow().unwrap();
         assert_eq!(flow.turn, [first]);
         assert_eq!(flow.step, [step]);
@@ -1021,14 +1031,14 @@ fn memory_jsonl_and_sqlite_agree_on_order_withdrawal_and_idempotence() {
         (json, empty_agent().journal(&file, "next").unwrap()),
         (sql, empty_agent().sqlite_journal(&db, "next").unwrap()),
     ] {
-        assert_eq!(reopened.ledger.records(), expected);
+        assert_eq!(reopened.session.history().records(), expected);
         assert_eq!(
             reopened
                 .enqueue(Turn::new("ignored").request_id("one"))
                 .unwrap(),
             0
         );
-        assert_eq!(reopened.ledger.records(), expected);
+        assert_eq!(reopened.session.history().records(), expected);
         for (i, (actual, original)) in expected.iter().zip(&memory).enumerate() {
             assert_eq!(actual.seq, i as u64);
             assert_eq!(actual.event, original.event);
@@ -1049,7 +1059,7 @@ fn generic_queue_created_after_agent_open_prevents_first_append() {
     let before = generic.replay();
     assert!(before.entries.is_empty());
     assert!(agent.enqueue("second").is_err());
-    assert!(agent.ledger.records().is_empty());
+    assert!(agent.session.history().records().is_empty());
     assert_eq!(generic.replay(), before);
     assert!(generic.enable_agent_journal("retry").is_err());
 }
@@ -1114,7 +1124,7 @@ fn inconsistent_projection_is_never_rebuilt_over_existing_data() {
     let before = SqliteStore::open(&path).unwrap().replay();
     assert_eq!(before.turn_queue.front(), Some(&99));
     assert!(writer.enqueue("reject stale projection").is_err());
-    assert_eq!(writer.ledger.records().len(), 1);
+    assert_eq!(writer.session.history().records().len(), 1);
     assert!(empty_agent().sqlite_journal(&path, "reopen").is_err());
     assert_eq!(SqliteStore::open(&path).unwrap().replay(), before);
 }
@@ -1439,7 +1449,8 @@ fn guard_preflight_accepts_compatible_empty_legacy_schema() {
         empty_agent()
             .sqlite_journal(&path, "again")
             .unwrap()
-            .ledger
+            .session
+            .history()
             .records()
             .len(),
         1

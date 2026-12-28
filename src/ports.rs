@@ -11,6 +11,7 @@ pub use crate::contracts::{
 };
 use crate::inbox_flow::InboxFlow;
 use crate::ledger::{Ledger, TurnHistory};
+use crate::session_state::SessionState;
 
 /// 按完整行保留开头内容；截断提示不计入保留正文阈值。
 /// 在写入 ToolResult 前调用，被截掉的原文不会进入会话日志或模型历史。
@@ -154,59 +155,54 @@ pub trait LoopSink {
 
 /// 只在一次提交或一次模型请求期间借用。普通事件和重试计划共享同一个确认与发布顺序。
 pub(crate) struct LoopRecorder<'a> {
-    ledger: &'a mut Ledger,
-    // 独立的 complete_with_retry 仅写重试计划，不持有 Agent 的收件箱。
-    flow: Option<&'a mut InboxFlow>,
+    target: RecordTarget<'a>,
     pub sink: &'a mut dyn LoopSink,
 }
 
+enum RecordTarget<'a> {
+    Session(&'a mut SessionState),
+    // 独立的 complete_with_retry 仅写重试计划，不持有 Agent 的收件箱。
+    Standalone(&'a mut Ledger),
+}
+
 impl<'a> LoopRecorder<'a> {
-    pub fn for_agent(
-        ledger: &'a mut Ledger,
-        flow: &'a mut InboxFlow,
-        sink: &'a mut dyn LoopSink,
-    ) -> Self {
+    pub fn for_agent(session: &'a mut SessionState, sink: &'a mut dyn LoopSink) -> Self {
         Self {
-            ledger,
-            flow: Some(flow),
+            target: RecordTarget::Session(session),
             sink,
         }
     }
 
     pub fn standalone(ledger: &'a mut Ledger, sink: &'a mut dyn LoopSink) -> Self {
         Self {
-            ledger,
-            flow: None,
+            target: RecordTarget::Standalone(ledger),
             sink,
         }
     }
 
     pub fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
-        let first = self.ledger.records().len();
-        let seqs = if self.flow.is_some() {
-            self.ledger.commit_session_batch(events)?
-        } else {
-            self.ledger.try_append_batch(events)?
-        };
-
-        for record in &self.ledger.records()[first..] {
-            if let Event::Inbox(event) = &record.event {
-                let flow = self
-                    .flow
-                    .as_deref_mut()
-                    .expect("收件箱事件必须由 Agent 提交");
-                let changed_ids = flow.affected_ids(event);
-                flow.apply_at(event, Some(record.ts_ms))
-                    .expect("收件箱事件违反状态机：内存投影与账本不一致");
-                self.sink.on_inbox_changed(flow, &changed_ids);
+        let mut publish = |record: &crate::contracts::Record,
+                           change: Option<(&InboxFlow, &[u64])>| {
+            if let Some((flow, ids)) = change {
+                self.sink.on_inbox_changed(flow, ids);
             }
             self.sink.on_loop_event(&LoopEvent::Recorded {
                 seq: record.seq,
                 ts_ms: record.ts_ms,
                 event: record.event.clone(),
             });
+        };
+        match &mut self.target {
+            RecordTarget::Session(session) => session.commit_batch(events, publish),
+            RecordTarget::Standalone(ledger) => {
+                let first = ledger.records().len();
+                let seqs = ledger.try_append_batch(events)?;
+                for record in &ledger.records()[first..] {
+                    publish(record, None);
+                }
+                Ok(seqs)
+            }
         }
-        Ok(seqs)
     }
 }
 

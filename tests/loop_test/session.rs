@@ -62,7 +62,7 @@ async fn injected_session_runs_retry_tool_steer_and_stop_without_a_runtime() {
     assert_eq!(model.calls(), 3);
     assert_eq!(ledger_user_texts(&agent), ["main", "note"]);
     let rows = log.snapshot();
-    assert_eq!(agent.ledger.records(), rows);
+    assert_eq!(agent.session.history().records(), rows);
     assert!(rows.iter().all(|row| row.ts_ms == 1000 + row.seq));
     assert_eq!(
         rows.iter()
@@ -100,7 +100,7 @@ async fn cancelled_wait_is_not_replayed_on_an_injected_session() {
     ));
     assert_eq!(model.calls(), 1);
     let rows = log.snapshot();
-    assert_eq!(agent.ledger.records(), rows);
+    assert_eq!(agent.session.history().records(), rows);
     let mut reopened = log.agent(ScriptedModel::new(vec![]));
     assert!(matches!(
         reopened.run_pending().await,
@@ -182,10 +182,17 @@ fn stale_or_invalid_session_never_replaces_confirmed_history() {
     let mut b = log.agent(ScriptedModel::new(vec![]));
     a.enqueue("accepted").unwrap();
     assert!(b.enqueue("stale").is_err());
-    assert!(b.ledger.records().is_empty());
-    assert_eq!(a.ledger.records(), log.snapshot());
-    assert!(a.ledger.try_append(Event::User("bypass".into())).is_err());
-    assert!(a.session_journal(log.clone(), log.snapshot()).is_err());
+    assert!(b.session.history().records().is_empty());
+    assert_eq!(a.session.history().records(), log.snapshot());
+    assert!(a
+        .session
+        .into_ledger()
+        .try_append(Event::User("bypass".into()))
+        .is_err());
+    assert!(log
+        .agent(ScriptedModel::new(vec![]))
+        .session_journal(log.clone(), log.snapshot())
+        .is_err());
     let mut bad = log.snapshot();
     bad[0].seq = 99;
     assert!(Agent::new(Box::new(ScriptedModel::new(vec![])))
@@ -243,7 +250,7 @@ fn invalid_commit_receipt_stops_the_session_without_publishing() {
         .unwrap_err()
         .to_string()
         .contains("此前写入失败"));
-    assert!(agent.ledger.records().is_empty());
+    assert!(agent.session.history().records().is_empty());
 }
 
 #[cfg(feature = "task-runtime")]
@@ -353,9 +360,9 @@ fn guard_receipt_rejects_replaced_or_reordered_events_before_publishing() {
             agent.enqueue("first").unwrap();
             agent.enqueue("second").unwrap();
         }
-        let old = agent.ledger.records().to_vec();
+        let old = agent.session.history().records().to_vec();
         let flow = agent.inbox_projection().clone();
-        let status = agent.ledger.storage_status();
+        let status = agent.session.ledger().storage_status();
         let err = if reorder {
             agent.withdraw_all_queued().unwrap_err()
         } else {
@@ -365,7 +372,7 @@ fn guard_receipt_rejects_replaced_or_reordered_events_before_publishing() {
         assert!(status.failed());
         assert_eq!(agent.storage_error_kind(), Some(io::ErrorKind::InvalidData));
         assert!(agent.enqueue("stop").is_err());
-        assert_eq!(agent.ledger.records(), old);
+        assert_eq!(agent.session.history().records(), old);
         assert_eq!(agent.inbox_projection(), &flow);
         assert_eq!(published.0.get(), old.len());
     }

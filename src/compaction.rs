@@ -640,7 +640,7 @@ mod tests {
         let mut agent = Agent::new(model())
             .system("s".repeat(400))
             .compactor(Box::new(compactor));
-        agent.ledger = ledger;
+        agent.session = crate::session_state::SessionState::from_ledger(ledger);
 
         let outcome = agent.run(Turn::new("当前任务")).await;
         assert!(
@@ -653,7 +653,8 @@ mod tests {
             "大系统提示应触发一次摘要和一次主请求"
         );
         assert!(agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .any(|record| matches!(record.event, Event::Compaction { .. })));

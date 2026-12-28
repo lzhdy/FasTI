@@ -27,6 +27,7 @@ pub mod recovery;
 #[cfg(feature = "task-runtime")]
 pub mod scheduler;
 pub mod session;
+pub mod session_state;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_store;
 #[cfg(feature = "task-runtime")]

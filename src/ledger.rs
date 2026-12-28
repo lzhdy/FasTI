@@ -283,9 +283,6 @@ impl Ledger {
     ) -> HashMap<u64, Arc<TurnHistory>> {
         self.history.turn_histories_for_user_seqs(wanted)
     }
-    pub(crate) fn turn_history_from(&self, turn: u64, start: usize) -> TurnHistory {
-        self.history.turn_history_from(turn, start)
-    }
     pub fn project(&self) -> Vec<Msg> {
         self.history.project()
     }

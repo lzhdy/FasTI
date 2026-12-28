@@ -844,22 +844,22 @@ impl<S: TaskStore + 'static> Host<S> {
 
     fn build(agent: Agent, tasks: Option<SharedTaskRuntime<S>>) -> Result<Self, FlowError> {
         // 在创建任何共享状态前 fail-closed；损坏的控制事件不能被静默忽略。
-        let startup_flow = agent.ledger.inbox_flow()?;
+        let startup_flow = agent.session.history().inbox_flow()?;
         let wake = Arc::new(Notify::new());
         let state: StateTable = Arc::new(Mutex::new(HashMap::new()));
         let replays: ReplayTable = Arc::new(Mutex::new(HashMap::new()));
-        let last_turn =
-            agent
-                .ledger
-                .records()
-                .iter()
-                .rev()
-                .find_map(|record| match &record.event {
-                    Event::TurnStarted { turn } => Some(*turn),
-                    _ => None,
-                });
+        let last_turn = agent
+            .session
+            .history()
+            .records()
+            .iter()
+            .rev()
+            .find_map(|record| match &record.event {
+                Event::TurnStarted { turn } => Some(*turn),
+                _ => None,
+            });
         let global_events = Arc::new(Mutex::new(global_events_from_records(
-            agent.ledger.records(),
+            agent.session.history().records(),
         )));
         let entries: EntryTable = Arc::new(Mutex::new(
             startup_flow
@@ -869,7 +869,7 @@ impl<S: TaskStore + 'static> Host<S> {
                 .collect(),
         ));
         let dirty: DirtyTable = Arc::new(Mutex::new(HashSet::new()));
-        let storage_failed = agent.ledger.storage_status();
+        let storage_failed = agent.session.ledger().storage_status();
         let (changes, _) = watch::channel(0);
         let (shutdown, _) = watch::channel(false);
         let (driver_done, _) = watch::channel(false);
@@ -6804,7 +6804,10 @@ fn publish_selected_flow(
     let wanted: HashSet<u64> = pending.iter().filter_map(|sub| sub.entry_seq).collect();
     // 即使启动首屏需要全部 rid，也只物化它们实际命中的 turn；正常脏收尾通常只有
     // 当前恢复 / 结束轮，不再复制账本里所有旧 turn 的 records。
-    let histories = agent.ledger.turn_histories_for_user_seqs(&wanted);
+    let histories = agent
+        .session
+        .history()
+        .turn_histories_for_user_seqs(&wanted);
     let mut projected_turns: HashMap<u64, SharedEvents> = HashMap::new();
     for sub in pending {
         let history = sub
@@ -11471,31 +11474,27 @@ mod tests {
         lock_path.push(".lock");
 
         {
-            let mut agent = Agent::new(Box::new(UnusedModel))
-                .journal(&journal, "legacy-writer")
-                .unwrap();
-            agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+            let mut ledger = crate::ledger::Ledger::open(&journal, "legacy-writer").unwrap();
+            ledger.append(Event::Inbox(InboxEvent::Submitted {
                 id: 1,
                 draft: NewSubmission::user_text_for_submission(1, "legacy-rid", "旧输入"),
             }));
-            agent
-                .ledger
-                .append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
-            agent.ledger.append(Event::TurnStarted { turn: 7 });
-            agent.ledger.append(Event::StepStarted { turn: 7, step: 1 });
-            agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-            let user_seq = agent.ledger.append(Event::User("旧输入".into()));
-            agent.ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+            ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![1] }));
+            ledger.append(Event::TurnStarted { turn: 7 });
+            ledger.append(Event::StepStarted { turn: 7, step: 1 });
+            ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            let user_seq = ledger.append(Event::User("旧输入".into()));
+            ledger.append(Event::Inbox(InboxEvent::EntryLinked {
                 id: 1,
                 entry_seq: user_seq,
                 turn: None,
             }));
-            agent.ledger.append(Event::StepEnded { turn: 7, step: 1 });
-            agent.ledger.append(Event::TurnEnded {
+            ledger.append(Event::StepEnded { turn: 7, step: 1 });
+            ledger.append(Event::TurnEnded {
                 turn: 7,
                 reason: crate::types::TurnEnd::Interrupted,
             });
-            agent.ledger.append(Event::Inbox(InboxEvent::Settled {
+            ledger.append(Event::Inbox(InboxEvent::Settled {
                 id: 1,
                 outcome: SettleOutcome::Unanswered {
                     reason: "interrupted".into(),
@@ -11507,7 +11506,7 @@ mod tests {
         let agent = Agent::new(Box::new(UnusedModel))
             .journal(&journal, "legacy-recovery")
             .unwrap();
-        let flow = agent.ledger.inbox_flow().unwrap();
+        let flow = agent.session.history().inbox_flow().unwrap();
         let state = StateTable::default();
         let replays = ReplayTable::default();
         publish_flow(&state, &replays, &flow, &agent);
@@ -11564,17 +11563,14 @@ mod tests {
                 .expect("系统时钟应晚于 Unix epoch")
                 .as_nanos()
         ));
-        let mut agent = Agent::new(Box::new(UnusedModel))
-            .journal(&path, "invalid-inbox-test")
-            .expect("临时账本应能打开");
-        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+        let mut ledger =
+            crate::ledger::Ledger::open(&path, "invalid-inbox-test").expect("临时账本应能打开");
+        ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: 1,
             draft: NewSubmission::user_text_for_submission(1, "rid-1", "hello"),
         }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![999] }));
-        drop(agent);
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![999] }));
+        drop(ledger);
 
         let reopened = Agent::new(Box::new(UnusedModel))
             .journal(&path, "invalid-inbox-test-reopen")
@@ -11901,7 +11897,7 @@ mod tests {
     #[test]
     fn host_inherits_ledger_poison_before_first_driver_pass() {
         let mut agent = Agent::new(Box::new(UnusedModel));
-        agent.ledger.fail_next_append_for_test();
+        agent.session.fail_next_append_for_test();
         agent
             .enqueue(Turn::new("failed-before-host"))
             .expect_err("注入的首次提交必须失败并毒化账本");
@@ -11933,7 +11929,7 @@ mod tests {
                     .enqueue(Turn::new("queued").request_id("rid-storage"))
                     .expect("测试提交应先成功");
                 // 首次驱动在 Claimed 前失败；UnusedModel 若被调用会直接 panic。
-                agent.ledger.fail_next_append_for_test();
+                agent.session.fail_next_append_for_test();
                 let host = Host::new(agent).expect("启动投影应合法");
                 let handle = host.handle();
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

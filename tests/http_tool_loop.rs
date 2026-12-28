@@ -373,14 +373,24 @@ async fn http_early_length_compacts_and_retries_once() {
     );
     drop(sent);
 
-    assert!(agent.ledger.records().iter().any(|record| matches!(
-        &record.event,
-        Event::Assistant { text: Some(text), .. } if text == "HTTP 压缩后完整回答"
-    )));
-    assert!(!agent.ledger.records().iter().any(|record| matches!(
-        &record.event,
-        Event::Assistant { text: Some(text), .. } if text == "HTTP 提前撞顶不应入账"
-    )));
+    assert!(agent
+        .session
+        .history()
+        .records()
+        .iter()
+        .any(|record| matches!(
+            &record.event,
+            Event::Assistant { text: Some(text), .. } if text == "HTTP 压缩后完整回答"
+        )));
+    assert!(!agent
+        .session
+        .history()
+        .records()
+        .iter()
+        .any(|record| matches!(
+            &record.event,
+            Event::Assistant { text: Some(text), .. } if text == "HTTP 提前撞顶不应入账"
+        )));
 
     drop(agent);
     let _ = std::fs::remove_file(journal_path);
@@ -443,10 +453,15 @@ async fn model_compactor_summarizes_previous_turn_and_retries_without_old_user()
     assert!(retried.contains("生产摘要内容"), "{retried}");
     assert!(retried.contains("当前轮必须保留"), "{retried}");
     assert!(!retried.contains("需要被摘要的旧任务"), "{retried}");
-    assert!(agent.ledger.records().iter().any(|record| matches!(
-        &record.event,
-        Event::Compaction { summary, .. } if summary == "生产摘要内容"
-    )));
+    assert!(agent
+        .session
+        .history()
+        .records()
+        .iter()
+        .any(|record| matches!(
+            &record.event,
+            Event::Compaction { summary, .. } if summary == "生产摘要内容"
+        )));
 
     drop(agent);
     let _ = std::fs::remove_file(journal_path);
@@ -486,7 +501,8 @@ async fn longer_request_too_large_code_does_not_trigger_compaction() {
     assert_eq!(bodies.borrow().len(), 1, "不可重试错误不应自动重发");
     assert!(
         !agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .any(|record| matches!(record.event, Event::Compaction { .. })),

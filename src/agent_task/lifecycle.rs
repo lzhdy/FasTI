@@ -233,11 +233,11 @@ mod tests {
         let mut driver = AgentLifecycle::new(Some(tasks.clone()), wake.clone(), rx);
         let mut agent = Agent::new(Box::new(UnusedModel));
         agent.enqueue("pending").unwrap();
-        let before = agent.ledger.next_seq();
+        let before = agent.session.history().next_seq();
         wake.notify_one();
         tx.send(true).unwrap();
         assert!(driver.drive_next(&mut agent).await.is_none());
-        assert_eq!(agent.ledger.next_seq(), before);
+        assert_eq!(agent.session.history().next_seq(), before);
         assert!(tasks.read_tasks().unwrap().is_empty());
     }
 

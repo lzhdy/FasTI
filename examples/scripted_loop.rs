@@ -198,7 +198,7 @@ async fn main() {
         report.push_str(&format!("USER {user:?} -> {outcome:?}\n"));
     }
 
-    let count = agent.ledger.records().len();
+    let count = agent.session.history().records().len();
     println!("{report}");
     println!("事件流（{count} 条）已写入 {output_path}");
 }

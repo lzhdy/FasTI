@@ -256,7 +256,7 @@ async fn run() -> Result<(), String> {
         agent = agent
             .journal(path, format!("host-{stamp}"))
             .map_err(|e| format!("打开 JSONL 账本失败：{e}"))?;
-        torn_tail_bytes = agent.ledger.torn_tail_bytes();
+        torn_tail_bytes = agent.session.ledger().torn_tail_bytes();
     }
 
     // 先完成收件箱投影等启动校验，再占用端口或宣称已监听；损坏账本不应让

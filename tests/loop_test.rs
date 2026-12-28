@@ -197,7 +197,8 @@ fn output_usage(output_tokens: u64) -> Usage {
 
 fn events(agent: &Agent) -> Vec<Event> {
     agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .map(|r| r.event.clone())
@@ -209,7 +210,11 @@ fn events(agent: &Agent) -> Vec<Event> {
 
 /// 投影中仍在 turn 队列（Queued）的文本，按队列顺序；用于断言步前退回 / 认领前保留。
 fn queued_turn_texts(agent: &Agent) -> Vec<String> {
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    let flow = agent
+        .session
+        .history()
+        .inbox_flow()
+        .expect("收件箱投影重放");
     flow.turn
         .iter()
         .filter_map(|id| flow.submissions.get(id))
@@ -244,7 +249,7 @@ async fn user_entry_and_submission_link_share_one_consecutive_batch() {
 
     assert_eq!(agent.run("你好").await, RunOutcome::Completed);
 
-    let records = agent.ledger.records();
+    let records = agent.session.history().records();
     let user_at = records
         .iter()
         .position(|r| matches!(r.event, Event::User(_)))
@@ -288,7 +293,7 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
     );
     assert_eq!(model.calls(), 1, "带来源 / 定向不应改变正常执行次数");
 
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    let flow = agent.session.history().inbox_flow().expect("收件箱投影");
     let sub = flow
         .submissions
         .values()
@@ -333,7 +338,8 @@ async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen
 
     let count_submitted = |agent: &Agent| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter(|r| match &r.event {
@@ -350,13 +356,14 @@ async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen
         "同一 request_id 只落一条 Submitted"
     );
     let user_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
         .count();
     assert_eq!(user_count, 1, "首次 User 不重复入账");
-    let records_before_reopen = agent.ledger.records().len();
+    let records_before_reopen = agent.session.history().records().len();
     drop(agent);
 
     // 重开后投影由账本重建，同键仍命中且幂等路径不追加任何账本事件。
@@ -371,7 +378,7 @@ async fn repeated_request_id_reuses_submission_without_rerun_and_survives_reopen
     );
     assert_eq!(count_submitted(&reopened), 1);
     assert_eq!(
-        reopened.ledger.records().len(),
+        reopened.session.history().records().len(),
         records_before_reopen,
         "幂等命中不应追加账本事件"
     );
@@ -387,7 +394,7 @@ fn automatic_request_id_avoids_collision_with_earlier_explicit_key() {
         .journal(&path, "auto-rid-1")
         .unwrap();
     // 第一条占用第二条即将生成的内部键；第二条未显式给键，不能因此被误判为重试。
-    let trapped = format!("local-{}", agent.ledger.next_seq() + 1);
+    let trapped = format!("local-{}", agent.session.history().next_seq() + 1);
 
     let first_id = agent
         .enqueue(Turn::new("第一条").request_id(trapped))
@@ -437,7 +444,7 @@ fn blank_request_ids_are_generated_and_nonblank_whitespace_is_preserved() {
     assert_ne!(newline, whitespace);
     assert_ne!(preserved, newline);
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert_eq!(flow.submissions.len(), 5);
     assert!(flow.id_for_request("").is_none());
     assert!(flow.id_for_request(" \t ").is_none());
@@ -459,13 +466,11 @@ fn nul_request_id_only_rejects_new_bindings_and_keeps_legacy_idempotency() {
     let path = temp_journal("nul-request-id");
     let legacy_id;
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "nul-rid-seed")
-            .unwrap();
-        legacy_id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "nul-rid-seed").unwrap();
+        legacy_id = ledger.next_seq();
         let draft =
             NewSubmission::user_text_for_submission(legacy_id, "legacy\0request", "旧 NUL 键提交");
-        agent.ledger.append(Event::Inbox(
+        ledger.append(Event::Inbox(
             fasthi_loop::inbox_flow::InboxEvent::Submitted {
                 id: legacy_id,
                 draft,
@@ -485,7 +490,16 @@ fn nul_request_id_only_rejects_new_bindings_and_keeps_legacy_idempotency() {
         .enqueue(Turn::new("旧键重试正文以首次为准").request_id("legacy\0request"))
         .expect("旧账本已有 NUL 键仍须支持幂等重试");
     assert_eq!(reused, legacy_id);
-    assert_eq!(agent.ledger.inbox_flow().unwrap().submissions.len(), 1);
+    assert_eq!(
+        agent
+            .session
+            .history()
+            .inbox_flow()
+            .unwrap()
+            .submissions
+            .len(),
+        1
+    );
 
     let _ = std::fs::remove_file(&path);
 }
@@ -741,8 +755,8 @@ async fn retry_gives_up_at_limit_and_records_failure() {
 
 #[tokio::test]
 async fn recovery_closes_dangling_calls_and_is_idempotent() {
-    let mut agent = Agent::new(Box::new(AlwaysFail));
-    agent.ledger.append(Event::Assistant {
+    let mut ledger = Ledger::default();
+    ledger.append(Event::Assistant {
         text: None,
         calls: vec![
             ToolCall {
@@ -761,10 +775,12 @@ async fn recovery_closes_dangling_calls_and_is_idempotent() {
         stop: Stop::ToolCalls,
         reasoning: vec![],
     });
-    agent.ledger.append(Event::ToolStarted {
+    ledger.append(Event::ToolStarted {
         call_id: "started-unknown".into(),
     });
 
+    let mut agent = Agent::new(Box::new(AlwaysFail));
+    agent.session = session_state::SessionState::from_ledger(ledger);
     agent.recover_open_calls().unwrap();
 
     let results: Vec<(String, String)> = events(&agent)
@@ -794,38 +810,38 @@ async fn recovery_closes_dangling_calls_and_is_idempotent() {
 
 #[tokio::test]
 async fn recovery_does_not_let_answered_call_id_from_closed_step_hide_new_pending_call() {
-    let mut agent = Agent::new(Box::new(AlwaysFail));
+    let mut ledger = Ledger::default();
     let call = || ToolCall {
         id: "shared-call-id".into(),
         name: "count_lines".into(),
         arguments: "{}".into(),
         thought_signature: None,
     };
-    agent.ledger.append(Event::TurnStarted { turn: 1 });
+    ledger.append(Event::TurnStarted { turn: 1 });
 
     // 第一轮和第二轮第一步都完整闭合，并复用同一个调用 ID。
     for turn in 1..=2 {
         if turn == 2 {
-            agent.ledger.append(Event::TurnStarted { turn: 2 });
+            ledger.append(Event::TurnStarted { turn: 2 });
         }
-        agent.ledger.append(Event::StepStarted { turn, step: 1 });
-        agent.ledger.append(Event::Assistant {
+        ledger.append(Event::StepStarted { turn, step: 1 });
+        ledger.append(Event::Assistant {
             text: None,
             calls: vec![call()],
             stop: Stop::ToolCalls,
             reasoning: Vec::new(),
         });
-        agent.ledger.append(Event::ToolStarted {
+        ledger.append(Event::ToolStarted {
             call_id: "shared-call-id".into(),
         });
-        agent.ledger.append(Event::ToolResult {
+        ledger.append(Event::ToolResult {
             call_id: "shared-call-id".into(),
             is_error: false,
             content: "已有结果".into(),
         });
-        agent.ledger.append(Event::StepEnded { turn, step: 1 });
+        ledger.append(Event::StepEnded { turn, step: 1 });
         if turn == 1 {
-            agent.ledger.append(Event::TurnEnded {
+            ledger.append(Event::TurnEnded {
                 turn: 1,
                 reason: TurnEnd::Completed,
             });
@@ -833,17 +849,19 @@ async fn recovery_does_not_let_answered_call_id_from_closed_step_hide_new_pendin
     }
 
     // 第二轮第二步崩溃在工具启动后；不能因为前两个 Step 已有同 ID 结果而跳过。
-    agent.ledger.append(Event::StepStarted { turn: 2, step: 2 });
-    agent.ledger.append(Event::Assistant {
+    ledger.append(Event::StepStarted { turn: 2, step: 2 });
+    ledger.append(Event::Assistant {
         text: None,
         calls: vec![call()],
         stop: Stop::ToolCalls,
         reasoning: Vec::new(),
     });
-    agent.ledger.append(Event::ToolStarted {
+    ledger.append(Event::ToolStarted {
         call_id: "shared-call-id".into(),
     });
 
+    let mut agent = Agent::new(Box::new(AlwaysFail));
+    agent.session = session_state::SessionState::from_ledger(ledger);
     agent.recover_open_calls().unwrap();
     let recovery_results: Vec<(String, String)> = events(&agent)
         .into_iter()
@@ -872,9 +890,11 @@ async fn recovery_does_not_let_answered_call_id_from_closed_step_hide_new_pendin
 
 #[tokio::test]
 async fn recovery_closes_open_turn_as_interrupted_and_is_idempotent() {
-    let mut agent = Agent::new(Box::new(AlwaysFail));
-    agent.ledger.append(Event::TurnStarted { turn: 1 });
+    let mut ledger = Ledger::default();
+    ledger.append(Event::TurnStarted { turn: 1 });
 
+    let mut agent = Agent::new(Box::new(AlwaysFail));
+    agent.session = session_state::SessionState::from_ledger(ledger);
     agent.recover_open_calls().unwrap();
     assert_eq!(count_interrupted(&agent), 1);
 
@@ -953,7 +973,7 @@ async fn aborted_partial_is_projected_as_assistant_text() {
         RunOutcome::Aborted { .. }
     ));
 
-    let projected = agent.ledger.project();
+    let projected = agent.session.history().project();
     assert!(projected.iter().any(|m| matches!(
         m,
         Msg::Assistant {
@@ -1001,12 +1021,17 @@ async fn next_model_request_skips_aborted_assistant_but_ledger_projection_keeps_
             text: Some(text), ..
         } if text == "中止的半截回复"
     )));
-    assert!(agent.ledger.project().iter().any(|message| matches!(
-        message,
-        Msg::Assistant {
-            text: Some(text), ..
-        } if text == "中止的半截回复"
-    )));
+    assert!(agent
+        .session
+        .history()
+        .project()
+        .iter()
+        .any(|message| matches!(
+            message,
+            Msg::Assistant {
+                text: Some(text), ..
+            } if text == "中止的半截回复"
+        )));
 }
 
 #[tokio::test]
@@ -1028,7 +1053,8 @@ async fn aborted_undispatched_calls_are_not_closed_by_recovery() {
         .iter()
         .any(|e| matches!(e, Event::ToolResult { .. })));
     assert!(!agent
-        .ledger
+        .session
+        .history()
         .project()
         .iter()
         .any(|m| matches!(m, Msg::Tool { .. })));
@@ -1190,7 +1216,8 @@ async fn opened_then_cancelled_turn_is_settled_and_not_replayed_after_reset() {
     assert_eq!(model.calls(), 1);
 
     let settled_aborted = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -1353,9 +1380,12 @@ async fn journal_writes_versioned_lines_and_replays_on_reopen() {
         .journal(&path, "run-2")
         .unwrap();
 
-    let count = agent.ledger.records().len();
+    let count = agent.session.history().records().len();
     assert_eq!(count, line_count);
-    assert_eq!(agent.ledger.records().last().unwrap().seq, count as u64 - 1);
+    assert_eq!(
+        agent.session.history().records().last().unwrap().seq,
+        count as u64 - 1
+    );
 
     assert_eq!(agent.run("再问一句").await, RunOutcome::Completed);
     let raw2 = std::fs::read_to_string(&path).unwrap();
@@ -1374,12 +1404,10 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
 
     // 模拟崩溃：工具已开始但没有结果，轮次也没有结束事件。
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Assistant {
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Assistant {
             text: None,
             calls: vec![ToolCall {
                 id: "c9".to_string(),
@@ -1390,7 +1418,7 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
             stop: Stop::ToolCalls,
             reasoning: vec![],
         });
-        agent.ledger.append(Event::ToolStarted {
+        ledger.append(Event::ToolStarted {
             call_id: "c9".to_string(),
         });
     }
@@ -1405,7 +1433,8 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
 
     let c9_results = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(&r.event, Event::ToolResult { call_id, .. } if call_id == "c9"))
@@ -1413,7 +1442,8 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     assert_eq!(c9_results, 1, "未闭合工具应补恰好一次结果");
 
     let interrupted = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -1430,7 +1460,8 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
     assert_eq!(interrupted, 1, "打开的旧轮应补一次 Interrupted");
 
     let step_ended_positions: Vec<usize> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .enumerate()
@@ -1444,7 +1475,8 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
         "崩溃步应补恰好一次 StepEnded"
     );
     let turn_ended_position = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .position(|record| {
@@ -1470,14 +1502,16 @@ async fn reopen_journal_runs_cold_recovery_once_and_persists() {
         .unwrap();
     again.recover_open_calls().unwrap();
     let c9_after = again
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(&r.event, Event::ToolResult { call_id, .. } if call_id == "c9"))
         .count();
     assert_eq!(c9_after, 1, "恢复必须幂等");
     let step_after = again
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(&r.event, Event::StepEnded { turn: 1, step: 1 }))
@@ -1518,7 +1552,7 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
         .unwrap();
     reopened.recover_open_calls().unwrap();
 
-    let has_partial = reopened.ledger.project().iter().any(|m| {
+    let has_partial = reopened.session.history().project().iter().any(|m| {
         matches!(
             m,
             Msg::Assistant {
@@ -1531,7 +1565,8 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
     assert!(has_partial, "中止半截助手文本应跨重开保留在模型投影中");
 
     let aborted_ends = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -1547,7 +1582,8 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
     assert_eq!(aborted_ends, 1, "中止轮应保留恰好一个 Aborted 结束事件");
 
     let interrupted = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -1629,7 +1665,7 @@ async fn max_tokens_without_tool_calls_is_visible_but_partial_answer_is_settled(
             ..
         }
     )));
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    let flow = agent.session.history().inbox_flow().expect("收件箱投影");
     assert!(flow.submissions.values().any(|sub| matches!(
         sub.status,
         fasthi_loop::inbox_flow::FlowStatus::Settled(fasthi_loop::store::SettleOutcome::Answered)
@@ -2031,7 +2067,8 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
 
     // 第二条开步前撤回，从未入账 User；第一、三条按序各入账一次。
     let user_texts: Vec<String> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -2042,7 +2079,8 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
     assert_eq!(user_texts, vec!["第一条".to_string(), "第三条".to_string()]);
 
     let withdrawn: Vec<u64> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -2053,7 +2091,11 @@ async fn withdraw_request_during_run_applies_at_next_turn_boundary() {
     assert_eq!(withdrawn.len(), 1, "恰好落一条 Withdrawn");
 
     // m2 在投影中为撤回终态，外部 request_id 仍可反查到该提交。
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    let flow = agent
+        .session
+        .history()
+        .inbox_flow()
+        .expect("收件箱投影重放");
     let m2 = flow.id_for_request("m2").expect("m2 提交仍在投影");
     assert!(matches!(
         flow.submissions.get(&m2).map(|s| &s.status),
@@ -2085,7 +2127,8 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
     assert!(queued_turn_texts(&agent).is_empty());
 
     let user_texts: Vec<String> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -2100,7 +2143,8 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
     );
 
     let withdrawn: Vec<u64> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -2110,7 +2154,11 @@ async fn withdraw_all_request_during_run_keeps_current_turn_and_clears_rest() {
         .collect();
     assert_eq!(withdrawn.len(), 2, "m2/m3 各一条 Withdrawn");
 
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影重放");
+    let flow = agent
+        .session
+        .history()
+        .inbox_flow()
+        .expect("收件箱投影重放");
     for rid in ["m2", "m3"] {
         let id = flow.id_for_request(rid).expect("提交仍在投影");
         assert!(
@@ -2193,7 +2241,8 @@ async fn withdraw_all_flushes_before_drain_exits_when_turn_aborts() {
     assert_eq!(model.calls(), 0);
 
     let withdrawn = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2206,7 +2255,8 @@ async fn withdraw_all_flushes_before_drain_exits_when_turn_aborts() {
     assert_eq!(withdrawn, 3, "m1 步前退回后与 m2/m3 一批撤回");
 
     let user_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
@@ -2244,7 +2294,8 @@ async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() 
     // 空闲期投递：意图只在句柄内存，尚未到 turn 安全点，账本不写 Withdrawn。
     handle.request_queued("m1");
     let withdrawn_before = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2263,7 +2314,8 @@ async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() 
     assert!(queued_turn_texts(&agent).is_empty());
 
     let user_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
@@ -2271,7 +2323,8 @@ async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() 
     assert_eq!(user_count, 0, "步前退回后撤回，User 从未入账");
 
     let withdrawn: Vec<u64> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -2281,7 +2334,7 @@ async fn withdraw_request_between_drives_applies_before_reclaim_on_next_drive() 
         .collect();
     assert_eq!(withdrawn.len(), 1, "恰好落一条 Withdrawn");
 
-    let flow = agent.ledger.inbox_flow().expect("收件箱投影");
+    let flow = agent.session.history().inbox_flow().expect("收件箱投影");
     let m1 = flow.id_for_request("m1").expect("m1 提交仍在投影");
     assert!(matches!(
         flow.submissions.get(&m1).map(|s| &s.status),
@@ -2326,7 +2379,8 @@ async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
     assert!(queued_turn_texts(&agent).is_empty());
 
     let submitted = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2338,7 +2392,8 @@ async fn run_pending_resumes_queued_turn_after_reopen_without_new_submission() {
         .count();
     assert_eq!(submitted, 1, "run_pending 不得新增提交");
     let user_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
@@ -2358,7 +2413,7 @@ async fn run_pending_on_empty_queue_writes_nothing_and_is_idempotent() {
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 0);
     assert!(
-        agent.ledger.records().is_empty(),
+        agent.session.history().records().is_empty(),
         "空队列驱动只广播内存事件，不写账本"
     );
 }
@@ -2394,7 +2449,8 @@ async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
     assert!(queued_turn_texts(&first).is_empty());
 
     let withdrawn_count = first
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2406,7 +2462,7 @@ async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
         .count();
     assert_eq!(withdrawn_count, 1);
 
-    let flow = first.ledger.inbox_flow().unwrap();
+    let flow = first.session.history().inbox_flow().unwrap();
     let id = flow
         .submissions
         .values()
@@ -2432,7 +2488,8 @@ async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
     assert!(queued_turn_texts(&reopened).is_empty());
 
     let submitted = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2443,13 +2500,15 @@ async fn withdraw_queued_before_claim_persists_and_skips_after_reopen() {
         })
         .count();
     let user_count = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
         .count();
     let claimed = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2487,7 +2546,8 @@ async fn withdraw_queued_rejects_started_or_unknown_without_event() {
     );
 
     let withdrawn_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2542,7 +2602,8 @@ async fn withdraw_after_reopen_without_drive_restores_and_skips() {
     assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 0);
     let user_count = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
@@ -2586,7 +2647,8 @@ async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
     assert_eq!(first.withdraw_all_queued().unwrap(), 0);
 
     let withdrawn_count = first
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2598,7 +2660,8 @@ async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
         .count();
     assert_eq!(withdrawn_count, 2, "每条排队提交各落一条 Withdrawn");
     let claimed_count = first
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| {
@@ -2609,7 +2672,8 @@ async fn withdraw_all_queued_clears_pending_and_skips_after_reopen() {
         })
         .count();
     let user_count = first
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(r.event, Event::User(_)))
@@ -2655,7 +2719,8 @@ async fn turn_numbers_continue_across_reopen_without_duplicate() {
     assert_eq!(reopened.run("第二条").await, RunOutcome::Completed);
 
     let started: Vec<u64> = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match r.event {
@@ -2670,7 +2735,8 @@ async fn turn_numbers_continue_across_reopen_without_duplicate() {
     );
 
     let ended: Vec<u64> = reopened
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match r.event {
@@ -3410,7 +3476,8 @@ async fn prepare_next_step_swaps_tools_and_declares_changes() {
     // prepare_next_step 在 StepEnded 后、下一 StepStarted 前写 notes；
     // 同一份真实生产序列必须能通过冷恢复前的收件箱 fold。
     agent
-        .ledger
+        .session
+        .history()
         .inbox_flow()
         .expect("两步之间的钩子上下文应可重放");
 }
@@ -3614,7 +3681,7 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
     assert_eq!(agent.run("你好").await, RunOutcome::Completed);
 
     // 控制事件与对话共用账本；fold 出的提交走完认领 / 开步 / 结算。
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(flow.turn.is_empty() && flow.step.is_empty());
     assert_eq!(flow.submissions.len(), 1);
     let sub = flow.submissions.values().next().unwrap();
@@ -3626,7 +3693,8 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
     ));
     let entry_seq = sub.entry_seq.expect("首条 User 入账序号应回填到结算");
     let entry_event = &agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .find(|r| r.seq == entry_seq)
@@ -3640,7 +3708,8 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
     // 关联应在 User 入账后立即落账、早于结算，而不是只在 Settled 才出现。
     use fasthi_loop::inbox_flow::InboxEvent;
     let links: Vec<(u64, u64)> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -3655,7 +3724,8 @@ async fn turn_submission_lifecycle_folds_to_settled_answered() {
     assert_eq!(linked_entry_seq, entry_seq);
     assert!(link_seq > entry_seq, "关联事件应在 User 入账之后");
     let settled_seq = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .rfind(|r| {
@@ -3682,7 +3752,7 @@ async fn blocked_turn_returns_claim_and_stays_queued_in_flow() {
     ));
 
     // 步前拒绝：Submitted → Claimed → ReturnClaimed，提交回到 Queued，未结算。
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert_eq!(flow.submissions.len(), 1);
     let sub = flow.submissions.values().next().unwrap();
     assert!(matches!(sub.status, FlowStatus::Queued));
@@ -3711,7 +3781,7 @@ async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
     ));
 
     // 对齐 DSH：开步后的中止不把认领批次退回队列，而是结算为未答复并保留入账关联。
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(flow.turn.is_empty() && flow.step.is_empty());
     assert_eq!(flow.submissions.len(), 1);
     let sub = flow.submissions.values().next().unwrap();
@@ -3728,7 +3798,8 @@ async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
         .entry_seq
         .expect("开步后中止已写入 User，应回填 entry_seq");
     let entry_event = &agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .find(|r| r.seq == entry_seq)
@@ -3740,7 +3811,8 @@ async fn aborted_after_step_opens_settles_unanswered_without_return_claim() {
     );
 
     let returned = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(&r.event, Event::Inbox(InboxEvent::ReturnClaimed)))
@@ -3758,16 +3830,12 @@ async fn reopen_rebuilds_queued_turns_before_new_submission() {
 
     // 模拟崩溃：两条 turn 已 Submitted 落账但从未认领，内存队列随进程消失。
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
         for text in ["旧一", "旧二"] {
-            let id = agent.ledger.next_seq();
+            let id = ledger.next_seq();
             let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
             draft.input.flow_id = Some(id);
-            agent
-                .ledger
-                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
         }
     }
 
@@ -3786,7 +3854,8 @@ async fn reopen_rebuilds_queued_turns_before_new_submission() {
 
     let user_texts = |agent: &Agent| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter_map(|r| match &r.event {
@@ -3801,7 +3870,7 @@ async fn reopen_rebuilds_queued_turns_before_new_submission() {
     assert_eq!(agent.run("再一句").await, RunOutcome::Completed);
     assert_eq!(user_texts(&agent), vec!["旧一", "旧二", "新任务", "再一句"]);
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(flow.turn.is_empty() && flow.step.is_empty());
     assert_eq!(flow.submissions.len(), 4);
     for sub in flow.submissions.values() {
@@ -3833,7 +3902,7 @@ async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
     let mut agent = Agent::new(Box::new(model.clone()))
         .journal(&path, "recovery")
         .unwrap();
-    let before = agent.ledger.records().len();
+    let before = agent.session.history().records().len();
 
     let outcome = agent.run_pending().await;
     assert!(
@@ -3848,15 +3917,20 @@ async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
     );
     assert_eq!(model.calls(), 0);
     assert_eq!(
-        agent.ledger.records().len(),
+        agent.session.history().records().len(),
         before,
         "投影校验失败前不得写入 StepEnded / TurnEnded 等冷恢复事件"
     );
     assert!(
-        !agent.ledger.records().iter().any(|record| matches!(
-            record.event,
-            Event::StepEnded { .. } | Event::TurnEnded { .. }
-        )),
+        !agent
+            .session
+            .history()
+            .records()
+            .iter()
+            .any(|record| matches!(
+                record.event,
+                Event::StepEnded { .. } | Event::TurnEnded { .. }
+            )),
         "不得先修补打开轮"
     );
 
@@ -3864,7 +3938,7 @@ async fn invalid_inbox_is_rejected_before_open_turn_recovery_writes() {
         .enqueue(Turn::new("不应入队"))
         .expect_err("非法投影也必须阻止管理命令继续提交");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(agent.ledger.records().len(), before);
+    assert_eq!(agent.session.history().records().len(), before);
 
     let _ = std::fs::remove_file(&path);
 }
@@ -3879,18 +3953,12 @@ async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
 
     // 崩溃在 Claimed 之后、StepOpened / 首条 User 入账之前。
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        let id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        let id = ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), "认领后崩溃");
         draft.input.flow_id = Some(id);
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
     }
 
     let model = ScriptedModel::new(vec![Ok(final_reply("答旧")), Ok(final_reply("答新"))]);
@@ -3902,7 +3970,8 @@ async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
     assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
 
     let user_texts: Vec<String> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -3914,14 +3983,15 @@ async fn reopen_returns_unopened_claim_and_executes_without_duplicate_user() {
     assert_eq!(user_texts, vec!["认领后崩溃", "新任务"]);
 
     let return_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|r| matches!(&r.event, Event::Inbox(InboxEvent::ReturnClaimed)))
         .count();
     assert_eq!(return_count, 1, "启动恢复应恰好退回一次未开步认领");
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(flow.turn.is_empty() && flow.step.is_empty());
     let sub = flow
         .submissions
@@ -3952,23 +4022,17 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
 
     // 崩溃在 StepOpened、User 与 EntryLinked 落账之后，但 Settled / TurnEnded 之前。
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        let id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        let id = ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), "开步后崩溃");
         draft.input.flow_id = Some(id);
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-        let user_seq = agent.ledger.append(Event::User("开步后崩溃".to_string()));
-        agent.ledger.append(Event::Inbox(InboxEvent::EntryLinked {
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        let user_seq = ledger.append(Event::User("开步后崩溃".to_string()));
+        ledger.append(Event::Inbox(InboxEvent::EntryLinked {
             id,
             entry_seq: user_seq,
             turn: None,
@@ -3979,7 +4043,8 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
 
     let settlements_for = |agent: &Agent, id: u64| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter_map(|r| match &r.event {
@@ -3994,7 +4059,8 @@ async fn reopen_settles_opened_claim_as_interrupted_without_replay() {
     };
     let user_texts = |agent: &Agent| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter_map(|r| match &r.event {
@@ -4073,18 +4139,23 @@ async fn mainline_a2_resume_persistent_abort_keeps_multiple_queued_claims() {
     assert_eq!(model.calls(), 0, "恢复 abort 当轮不得认领 Queued");
     assert_eq!(queued_turn_texts(&agent), vec!["排队一", "排队二"]);
     assert!(
-        agent.ledger.records().iter().any(|record| matches!(
-            record.event,
-            Event::RunState(RunStateEvent::Recovered(RunRecovery::Abort(
-                CancelSource::User
-            )))
-        )),
+        agent
+            .session
+            .history()
+            .records()
+            .iter()
+            .any(|record| matches!(
+                record.event,
+                Event::RunState(RunStateEvent::Recovered(RunRecovery::Abort(
+                    CancelSource::User
+                )))
+            )),
         "abort RunState 必须被持久消费"
     );
 
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2, "下一轮应从持久队列继续，不遗漏不重复");
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(flow.turn.is_empty());
     assert_eq!(flow.submissions.len(), 2);
     assert!(flow.submissions.values().all(|sub| matches!(
@@ -4104,22 +4175,16 @@ async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_repla
     let path = temp_journal("mainline-a2-crash");
     let old_id;
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        let id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        let id = ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), "崩溃旧任务");
         draft.input.flow_id = Some(id);
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-        agent.ledger.append(Event::User("崩溃旧任务".to_string()));
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        ledger.append(Event::User("崩溃旧任务".to_string()));
         old_id = id;
     }
 
@@ -4131,14 +4196,19 @@ async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_repla
     assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 1);
 
-    assert!(agent.ledger.records().iter().any(|record| matches!(
-        record.event,
-        Event::TurnEnded {
-            turn: 1,
-            reason: TurnEnd::Interrupted
-        }
-    )));
-    let old = agent.ledger.inbox_flow().unwrap().submissions[&old_id].clone();
+    assert!(agent
+        .session
+        .history()
+        .records()
+        .iter()
+        .any(|record| matches!(
+            record.event,
+            Event::TurnEnded {
+                turn: 1,
+                reason: TurnEnd::Interrupted
+            }
+        )));
+    let old = agent.session.history().inbox_flow().unwrap().submissions[&old_id].clone();
     assert!(matches!(
         old.status,
         fasthi_loop::inbox_flow::FlowStatus::Settled(SettleOutcome::Unanswered { reason })
@@ -4146,7 +4216,8 @@ async fn mainline_a2_resume_crash_classifies_open_turn_interrupted_without_repla
     ));
     let user_texts = |agent: &Agent| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter_map(|record| match &record.event {
@@ -4171,36 +4242,28 @@ async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
     let old_id;
     let queued_id;
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "before-restart")
-            .unwrap();
-        let id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "before-restart").unwrap();
+        let id = ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), "重启旧任务");
         draft.input.flow_id = Some(id);
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-        agent.ledger.append(Event::User("重启旧任务".to_string()));
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        ledger.append(Event::User("重启旧任务".to_string()));
         old_id = id;
 
-        queued_id = agent.ledger.next_seq();
+        queued_id = ledger.next_seq();
         let mut queued = NewSubmission::user_text(format!("local-{queued_id}"), "重启后排队");
         queued.input.flow_id = Some(queued_id);
-        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+        ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: queued_id,
             draft: queued,
         }));
-        agent
-            .ledger
-            .append(Event::RunState(RunStateEvent::Requested(
-                RunRecovery::Restart,
-            )));
+        ledger.append(Event::RunState(RunStateEvent::Requested(
+            RunRecovery::Restart,
+        )));
     }
 
     let model = ScriptedModel::new(vec![Ok(final_reply("恢复后回答"))]);
@@ -4217,14 +4280,19 @@ async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
         }
     ));
     assert_eq!(model.calls(), 0);
-    assert!(agent.ledger.records().iter().any(|record| matches!(
-        record.event,
-        Event::TurnEnded {
-            turn: 1,
-            reason: TurnEnd::Restarted
-        }
-    )));
-    let old = agent.ledger.inbox_flow().unwrap().submissions[&old_id].clone();
+    assert!(agent
+        .session
+        .history()
+        .records()
+        .iter()
+        .any(|record| matches!(
+            record.event,
+            Event::TurnEnded {
+                turn: 1,
+                reason: TurnEnd::Restarted
+            }
+        )));
+    let old = agent.session.history().inbox_flow().unwrap().submissions[&old_id].clone();
     assert!(matches!(
         old.status,
         fasthi_loop::inbox_flow::FlowStatus::Settled(SettleOutcome::Unanswered { reason })
@@ -4233,7 +4301,7 @@ async fn mainline_a2_resume_restart_classifies_open_turn_and_keeps_queued() {
 
     assert_eq!(agent.run_pending().await, RunOutcome::Completed);
     assert_eq!(model.calls(), 1, "Restart 不重放可能已有副作用的旧开步任务");
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(matches!(
         flow.submissions[&queued_id].status,
         fasthi_loop::inbox_flow::FlowStatus::Settled(fasthi_loop::store::SettleOutcome::Answered)
@@ -4251,31 +4319,27 @@ async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order
     let path = temp_journal("mainline-a2-multi-queued");
     let mut queued_ids = Vec::new();
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        let opened_id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        let opened_id = ledger.next_seq();
         let mut opened = NewSubmission::user_text(format!("local-{opened_id}"), "已开步旧任务");
         opened.input.flow_id = Some(opened_id);
-        agent.ledger.append(Event::Inbox(InboxEvent::Submitted {
+        ledger.append(Event::Inbox(InboxEvent::Submitted {
             id: opened_id,
             draft: opened,
         }));
-        agent.ledger.append(Event::Inbox(InboxEvent::Claimed {
+        ledger.append(Event::Inbox(InboxEvent::Claimed {
             ids: vec![opened_id],
         }));
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-        agent.ledger.append(Event::User("已开步旧任务".to_string()));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        ledger.append(Event::User("已开步旧任务".to_string()));
 
         for text in ["排队一", "排队二"] {
-            let id = agent.ledger.next_seq();
+            let id = ledger.next_seq();
             let mut draft = NewSubmission::user_text(format!("local-{id}"), text);
             draft.input.flow_id = Some(id);
-            agent
-                .ledger
-                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
             queued_ids.push(id);
         }
     }
@@ -4293,7 +4357,8 @@ async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order
 
     let user_texts = |agent: &Agent| {
         agent
-            .ledger
+            .session
+            .history()
             .records()
             .iter()
             .filter_map(|record| match &record.event {
@@ -4303,7 +4368,7 @@ async fn mainline_a2_resume_multiple_queued_submissions_keep_ownership_and_order
             .collect::<Vec<_>>()
     };
     assert_eq!(user_texts(&agent), vec!["已开步旧任务", "排队一", "排队二"]);
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     for id in queued_ids {
         assert!(matches!(
             flow.submissions[&id].status,
@@ -4333,24 +4398,16 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
         let old_id: u64;
 
         {
-            let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-                .journal(&journal_path, "crashed")
-                .unwrap();
-            let id = agent.ledger.next_seq();
+            let mut ledger = Ledger::open(&journal_path, "crashed").unwrap();
+            let id = ledger.next_seq();
             let mut draft = NewSubmission::user_text(format!("local-{id}"), "持久中止前已开步");
             draft.input.flow_id = Some(id);
-            agent
-                .ledger
-                .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-            agent
-                .ledger
-                .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-            agent.ledger.append(Event::TurnStarted { turn: 1 });
-            agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-            agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-            agent
-                .ledger
-                .append(Event::User("持久中止前已开步".to_string()));
+            ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+            ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+            ledger.append(Event::TurnStarted { turn: 1 });
+            ledger.append(Event::StepStarted { turn: 1, step: 1 });
+            ledger.append(Event::Inbox(InboxEvent::StepOpened));
+            ledger.append(Event::User("持久中止前已开步".to_string()));
             old_id = id;
         }
 
@@ -4400,7 +4457,7 @@ async fn task_recovery_uses_persisted_abort_reason_for_opened_claim() {
             Some(TaskOutcome::Aborted { .. })
         ));
 
-        let records = executor.agent().ledger.records();
+        let records = executor.agent().session.history().records();
         let settlements: Vec<_> = records
             .iter()
             .filter_map(|record| match &record.event {
@@ -4455,22 +4512,16 @@ async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
     // 崩溃窗口：StepOpened 与 User 已落账，但 EntryLinked 尚未追加（两次 fsync 之间），
     // 也没有 Settled / TurnEnded。恢复不得因缺少关联序号而报错或重放该 User。
     {
-        let mut agent = Agent::new(Box::new(ScriptedModel::new(vec![])))
-            .journal(&path, "crashed")
-            .unwrap();
-        let id = agent.ledger.next_seq();
+        let mut ledger = Ledger::open(&path, "crashed").unwrap();
+        let id = ledger.next_seq();
         let mut draft = NewSubmission::user_text(format!("local-{id}"), "关联前崩溃");
         draft.input.flow_id = Some(id);
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Submitted { id, draft }));
-        agent
-            .ledger
-            .append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
-        agent.ledger.append(Event::TurnStarted { turn: 1 });
-        agent.ledger.append(Event::StepStarted { turn: 1, step: 1 });
-        agent.ledger.append(Event::Inbox(InboxEvent::StepOpened));
-        agent.ledger.append(Event::User("关联前崩溃".to_string()));
+        ledger.append(Event::Inbox(InboxEvent::Submitted { id, draft }));
+        ledger.append(Event::Inbox(InboxEvent::Claimed { ids: vec![id] }));
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::Inbox(InboxEvent::StepOpened));
+        ledger.append(Event::User("关联前崩溃".to_string()));
         old_id = id;
     }
 
@@ -4481,7 +4532,8 @@ async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
     assert_eq!(agent.run("新任务").await, RunOutcome::Completed);
 
     let settled: Vec<_> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -4506,7 +4558,8 @@ async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
     assert_eq!(settled[0].1, None, "没有 EntryLinked 时不得编造关联序号");
 
     let user_texts: Vec<_> = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -4527,7 +4580,8 @@ async fn reopen_without_entry_link_settles_opened_claim_with_none_seq() {
 
 fn ledger_user_texts(agent: &Agent) -> Vec<String> {
     agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter_map(|r| match &r.event {
@@ -4566,7 +4620,7 @@ async fn queued_steer_claims_with_turn_links_entries_and_settles_together() {
         "主输入先入账，steer 作为本步补充随后入账"
     );
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     for (rid, id) in [("main", main_id), ("s1", steer_id)] {
         let sub = flow.submissions.get(&id).expect(rid);
         assert!(
@@ -4640,7 +4694,7 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
         "开步前拒绝不得写入任何 User"
     );
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     let main_id = flow.id_for_request("main").unwrap();
     let steer_id = flow.id_for_request("s1").unwrap();
     assert!(matches!(
@@ -4663,7 +4717,7 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
         "被撤回的 steer 不入账"
     );
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(matches!(
         flow.submissions[&main_id].status,
         FlowStatus::Settled(SettleOutcome::Answered)
@@ -4791,7 +4845,8 @@ async fn steer_during_overflow_compaction_enters_retry_request_without_next_step
         vec!["主任务".to_string(), "压缩期补充".to_string()]
     );
     let step_count = agent
-        .ledger
+        .session
+        .history()
         .records()
         .iter()
         .filter(|record| matches!(record.event, Event::StepStarted { .. }))
@@ -4809,7 +4864,7 @@ async fn steer_during_overflow_compaction_enters_retry_request_without_next_step
         _ => false,
     }));
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     let live_id = flow.id_for_request("live-retry").unwrap();
     for id in [main_id, live_id] {
         let submission = &flow.submissions[&id];
@@ -4879,7 +4934,7 @@ async fn live_steer_between_tool_steps_enters_next_request_and_settles_with_turn
     };
     assert!(has_steer, "第二步模型请求应包含运行中插话");
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     let live_id = flow.id_for_request("live1").unwrap();
     for (rid, id) in [("main", main_id), ("live1", live_id)] {
         let sub = flow.submissions.get(&id).expect(rid);
@@ -4944,7 +4999,7 @@ async fn steer_arriving_on_final_call_waits_for_next_drain_boundary_and_dedupes(
         "重复 request_id 只保留首次提交文本"
     );
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     let live_id = flow.id_for_request("live1").unwrap();
     for (rid, id) in [("main", main_id), ("live1", live_id)] {
         assert!(
@@ -5024,7 +5079,7 @@ async fn opened_turn_settles_when_later_step_blocked_while_new_steer_returns_to_
     );
     assert_eq!(model.calls(), 1, "收尾模型请求被准入拦截，不再调用模型");
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     let main = flow.submissions.get(&main_id).expect("主提交存在");
     assert!(
         matches!(
@@ -5094,7 +5149,7 @@ async fn steer_claimed_before_compaction_retry_is_returned_when_late_admission_b
     assert_eq!(model.calls(), 1, "准入拒绝后不得发起压缩重试");
     assert_eq!(forced.get(), 1);
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(matches!(
         flow.submissions[&main_id].status,
         FlowStatus::Settled(SettleOutcome::Unanswered { ref reason }) if reason == "blocked"
@@ -5186,7 +5241,7 @@ async fn late_steer_claimed_then_cancelled_before_open_is_returned_to_queue() {
     assert_eq!(model.calls(), 1, "取消后不得发起压缩重试");
     assert_eq!(forced.get(), 1);
 
-    let flow = agent.ledger.inbox_flow().unwrap();
+    let flow = agent.session.history().inbox_flow().unwrap();
     assert!(matches!(
         flow.submissions[&main_id].status,
         FlowStatus::Settled(SettleOutcome::Unanswered { ref reason }) if reason == "aborted"

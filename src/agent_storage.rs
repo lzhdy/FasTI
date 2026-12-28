@@ -110,7 +110,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("injected agent submission failure"));
-        assert!(agent.ledger.records().is_empty());
+        assert!(agent.session.history().records().is_empty());
         assert!(agent.inbox_projection().submissions.is_empty());
         assert!(agent.inbox_projection().turn.is_empty());
 
@@ -142,7 +142,7 @@ mod tests {
                 .sqlite_journal(&path, "run-1")
                 .unwrap();
             assert_eq!(agent.run("持久化一轮").await, RunOutcome::Completed);
-            record_count = agent.ledger.records().len();
+            record_count = agent.session.history().records().len();
             assert!(record_count >= 8);
             assert!(agent.inbox_projection().turn.is_empty());
             assert_eq!(agent.inbox_projection().submissions.len(), 1);
@@ -160,7 +160,7 @@ mod tests {
             .sleeper(Box::new(NoSleep))
             .sqlite_journal(&path, "run-2")
             .unwrap();
-        assert_eq!(reopened.ledger.records().len(), record_count);
+        assert_eq!(reopened.session.history().records().len(), record_count);
         assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
         assert!(reopened.inbox_projection().turn.is_empty());
         let submission = reopened
@@ -178,7 +178,7 @@ mod tests {
             .enqueue(Turn::new("同键重试").request_id(request_id))
             .unwrap();
         assert_eq!(repeated, submission.id);
-        assert_eq!(reopened.ledger.records().len(), record_count);
+        assert_eq!(reopened.session.history().records().len(), record_count);
 
         let store = SqliteStore::open(&path).unwrap();
         assert_eq!(
@@ -203,9 +203,9 @@ mod tests {
                 .enqueue(Turn::new("检查点一轮").request_id("a4-1"))
                 .unwrap();
             assert_eq!(agent.run_pending().await, RunOutcome::Completed);
-            record_count = agent.ledger.records().len();
+            record_count = agent.session.history().records().len();
             assert_eq!(
-                agent.ledger.last_step_checkpoint(),
+                agent.session.history().last_step_checkpoint(),
                 Some(StepCheckpoint {
                     turn: 1,
                     step: 1,
@@ -232,7 +232,7 @@ mod tests {
             .sqlite_journal(&path, "a4-run-2")
             .unwrap();
         assert_eq!(
-            reopened.ledger.last_step_checkpoint(),
+            reopened.session.history().last_step_checkpoint(),
             Some(StepCheckpoint {
                 turn: 1,
                 step: 1,
@@ -240,7 +240,7 @@ mod tests {
             })
         );
         assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
-        assert_eq!(reopened.ledger.records().len(), record_count);
+        assert_eq!(reopened.session.history().records().len(), record_count);
         assert_eq!(reopened.inbox_projection().turn.len(), 0);
         assert_eq!(reopened.inbox_projection().submissions.len(), 1);
         let store = SqliteStore::open(&path).unwrap();
@@ -269,7 +269,7 @@ mod tests {
             agent
                 .enqueue(Turn::new("失败后重试").request_id("a4-s1"))
                 .unwrap();
-            baseline_entries = agent.ledger.records().len();
+            baseline_entries = agent.session.history().records().len();
             let mut store = SqliteStore::open(&path).unwrap();
             assert_eq!(store.agent_table_count("submissions").unwrap(), 1);
             assert_eq!(store.agent_table_count("queue").unwrap(), 1);
@@ -282,8 +282,8 @@ mod tests {
                     ..
                 }
             ));
-            assert!(agent.ledger.last_step_checkpoint().is_none());
-            assert_eq!(agent.ledger.records().len(), baseline_entries);
+            assert!(agent.session.history().last_step_checkpoint().is_none());
+            assert_eq!(agent.session.history().records().len(), baseline_entries);
             assert_eq!(agent.inbox_projection().submissions.len(), 1);
             assert_eq!(agent.inbox_projection().turn.len(), 1);
             let store = SqliteStore::open(&path).unwrap();
@@ -310,7 +310,8 @@ mod tests {
         assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
         assert_eq!(
             reopened
-                .ledger
+                .session
+                .history()
                 .last_step_checkpoint()
                 .map(|point| point.phase),
             Some(StepCheckpointPhase::Closed)
@@ -335,7 +336,7 @@ mod tests {
             agent
                 .enqueue(Turn::new("meta 失败后重试").request_id("a4-m1"))
                 .unwrap();
-            baseline_entries = agent.ledger.records().len();
+            baseline_entries = agent.session.history().records().len();
             SqliteStore::open(&path)
                 .unwrap()
                 .inject_agent_meta_failure()
@@ -348,8 +349,8 @@ mod tests {
                     ..
                 }
             ));
-            assert!(agent.ledger.last_step_checkpoint().is_none());
-            assert_eq!(agent.ledger.records().len(), baseline_entries);
+            assert!(agent.session.history().last_step_checkpoint().is_none());
+            assert_eq!(agent.session.history().records().len(), baseline_entries);
             assert_eq!(agent.inbox_projection().turn.len(), 1);
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(
@@ -374,7 +375,7 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.run_pending().await, RunOutcome::Completed);
         assert_eq!(
-            reopened.ledger.last_step_checkpoint(),
+            reopened.session.history().last_step_checkpoint(),
             Some(StepCheckpoint {
                 turn: 1,
                 step: 1,
