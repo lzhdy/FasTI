@@ -76,7 +76,7 @@ def isolated_core(directory):
             modules.append(f"pub mod {name};")
         (src / "lib.rs").write_text("\n".join(modules) + "\n", encoding="utf-8")
         print("Checking through", layer, flush=True)
-        check_fixture(directory)
+        check_fixture(directory, "task-runtime" if layer == "agent_task" else "")
 
 
 def external_consumer(directory):
@@ -86,6 +86,7 @@ def external_consumer(directory):
 [dependencies.fasthi-loop]
 path = {json.dumps(ROOT.as_posix(), ensure_ascii=False)}
 default-features = false
+features = ["task-runtime"]
 """,
     )
     src = directory / "src"

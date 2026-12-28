@@ -246,6 +246,7 @@ fn invalid_commit_receipt_stops_the_session_without_publishing() {
     assert!(agent.ledger.records().is_empty());
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn lifecycle_drives_injected_session_and_tool_without_a_host() {
     use fasthi_loop::{agent_task::AgentLifecycle, store::MemoryStore};
@@ -288,6 +289,7 @@ async fn lifecycle_drives_injected_session_and_tool_without_a_host() {
     assert_eq!(model.calls(), 2);
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn runtime_returns_creation_receipts_without_http() {
     let runtime = SharedTaskRuntime::open(store::MemoryStore::new()).unwrap();

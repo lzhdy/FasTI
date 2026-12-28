@@ -573,6 +573,7 @@ impl Agent {
     /// 准备限定输入范围的一次驱动。先恢复并广播 RunStarted，再落账首批
     /// 跨线程命令、应用撤回，返回此刻 `next-turn` 的内部 submission id。调用方必须在
     /// 模型调用前持久化或校验这组 id，随后调用 [`Self::drain_prepared`]。
+    #[cfg(feature = "task-runtime")]
     pub(crate) fn begin_scoped_run(
         &mut self,
         cancel_before_claim: Option<CancelSource>,
@@ -606,6 +607,7 @@ impl Agent {
 
     /// 驱动已由 [`Self::begin_scoped_run`] 准备好的会话。只允许 `turn_scope` 内的
     /// next-turn 成为主输入；运行中新增的 follow-up 留给下次驱动，next-step 不冻结。
+    #[cfg(feature = "task-runtime")]
     pub(crate) async fn drain_prepared(&mut self, turn_scope: HashSet<u64>) -> RunOutcome {
         let result = self.drain_turns(Some(turn_scope)).await;
         let outcome = Self::run_result(result);
@@ -614,6 +616,7 @@ impl Agent {
 
     /// 准备后、模型调用前提前退出时，仍闭合本次
     /// RunStarted 对应的 RunEnded。
+    #[cfg(feature = "task-runtime")]
     pub(crate) fn finish_prepared(&mut self, outcome: RunOutcome) -> RunOutcome {
         self.finish_run(outcome)
     }

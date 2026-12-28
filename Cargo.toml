@@ -8,12 +8,13 @@ name = "fasthi_loop"
 path = "src/lib.rs"
 
 [features]
-# 默认保留原装配。关闭默认项后仍可注入模型、工具和会话日志，使用内存任务运行时。
-default = ["jsonl", "sqlite", "file-tools", "llm", "host"]
+# 默认保留原装配。关闭默认项时只编译 L0–L2，可注入模型、工具和会话日志。
+default = ["task-runtime", "jsonl", "sqlite", "file-tools", "llm", "host"]
+task-runtime = []
 jsonl = ["dep:fs2"]
-sqlite = ["dep:rusqlite"]
+sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
-host = ["dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
+host = ["task-runtime", "dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
 llm = [
     "dep:httpdate", "dep:reqwest", "dep:bytes", "dep:google-cloud-auth",
     "dep:aws-config", "dep:aws-sigv4", "dep:aws-smithy-eventstream",
@@ -71,6 +72,10 @@ required-features = ["jsonl"]
 [[example]]
 name = "live_chat"
 required-features = ["llm", "file-tools", "jsonl"]
+
+[[test]]
+name = "task_backend"
+required-features = ["task-runtime"]
 
 [[test]]
 name = "host_bin"

@@ -4678,6 +4678,7 @@ async fn steer_returned_before_open_then_withdrawn_leaves_turn_to_run() {
 }
 
 /// 首次模型调用期间经运行中 steer 句柄投递插话，其余请求委托给脚本模型。
+#[cfg(any(feature = "jsonl", feature = "task-runtime"))]
 #[derive(Clone)]
 struct SteerOnFirstCall {
     handle: SteerHandle,
@@ -4691,6 +4692,7 @@ struct SteerOnFirstCall {
     fired: Cell<bool>,
 }
 
+#[cfg(any(feature = "jsonl", feature = "task-runtime"))]
 impl SteerOnFirstCall {
     fn new(
         handle: SteerHandle,
@@ -4715,6 +4717,7 @@ impl SteerOnFirstCall {
         self
     }
 
+    #[cfg(feature = "task-runtime")]
     fn into_follow_up(mut self) -> Self {
         self.follow_up = true;
         self
@@ -4725,6 +4728,7 @@ impl SteerOnFirstCall {
     }
 }
 
+#[cfg(any(feature = "jsonl", feature = "task-runtime"))]
 impl Model for SteerOnFirstCall {
     fn stream<'a>(
         &'a self,
@@ -5280,6 +5284,7 @@ async fn agent_drain_task_recovers_running_claim_and_persists_terminal_outcome()
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn agent_task_keeps_follow_up_arriving_during_run_for_the_next_task() {
     let handle = SteerHandle::default();
@@ -5349,6 +5354,7 @@ async fn agent_task_keeps_follow_up_arriving_during_run_for_the_next_task() {
     ));
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn agent_task_rejects_invalid_bind_before_calling_model() {
     let model = ScriptedModel::new(vec![]);
@@ -5502,6 +5508,7 @@ async fn agent_task_input_enqueue_survives_bind_checkpoint_retry() {
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn agent_task_input_rejects_request_id_collision() {
     let model = ScriptedModel::new(vec![Ok(final_reply("不应执行错误输入"))]);
@@ -6014,6 +6021,7 @@ async fn agent_task_conflict_exhaustion_requeues_and_reuses_bind_in_same_process
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
     let model = ScriptedModel::new(vec![Ok(final_reply("下一任务正常"))]);
@@ -6066,6 +6074,7 @@ async fn abort_marked_agent_task_skips_claim_and_does_not_cancel_next_task() {
 }
 
 /// 首次模型流启动后一直等待取消；第二次调用交给脚本模型，验证下一 task 的正常驱动。
+#[cfg(feature = "task-runtime")]
 struct CancelDuringFirstModelCall {
     started: Rc<Cell<bool>>,
     calls: Rc<Cell<usize>>,
@@ -6073,6 +6082,7 @@ struct CancelDuringFirstModelCall {
     reply: ScriptedModel,
 }
 
+#[cfg(feature = "task-runtime")]
 impl Model for CancelDuringFirstModelCall {
     fn stream<'a>(
         &'a self,
@@ -6100,6 +6110,7 @@ impl Model for CancelDuringFirstModelCall {
     }
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn agent_task_invocation_cancellation_stops_running_model_and_is_removed_afterwards() {
     let started = Rc::new(Cell::new(false));
@@ -6306,6 +6317,7 @@ async fn shared_runtime_abort_commits_before_signalling_running_invocation() {
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
 
+#[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn cross_thread_abort_handle_cancels_only_target_invocation() {
     let runtime = SharedTaskRuntime::open(fasthi_loop::store::MemoryStore::new()).unwrap();
