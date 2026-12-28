@@ -11,14 +11,13 @@ use std::sync::{Arc, Mutex};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::contracts::{Audience, InputSource, NewSubmission, QueueMode, SettleOutcome};
+use crate::contracts::{Audience, Event, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::contracts::{
     CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
     StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
 };
 use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
-use crate::ledger::{Event, Ledger};
 use crate::ports::{
     bound_tool_output, Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider,
     HookUpdate, InProcessRunner, LoopEvent, LoopRecorder, LoopSink, Model, NoCompaction, NoHook,
@@ -26,8 +25,9 @@ use crate::ports::{
     ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
-use crate::session::{recovery as session_recovery, SessionJournal};
-use crate::session_state::SessionState;
+use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
+
+mod session_adapter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -78,8 +78,8 @@ struct ProgressMsg {
     text: String,
 }
 
-pub struct Agent {
-    pub session: SessionState,
+pub struct Agent<B = LedgerSession> {
+    pub session: SessionState<B>,
     model: Box<dyn Model>,
     tools: Arc<Registry>,
     compactor: Box<dyn Compactor>,
@@ -318,11 +318,22 @@ impl SteerHandle {
 
 impl Agent {
     pub fn new(model: Box<dyn Model>) -> Self {
+        Self::from_session(model, SessionState::default())
+    }
+
+    /// 注入直接更新消息及收件箱的状态，无需绑定日志或运行时。
+    pub fn with_session<S: Session>(model: Box<dyn Model>, state: S) -> Agent<LiveSession<S>> {
+        Agent::from_session(model, SessionState::new(state))
+    }
+}
+
+impl<B: Backend> Agent<B> {
+    fn from_session(model: Box<dyn Model>, session: SessionState<B>) -> Self {
         let host_cancel = CancelToken::default();
         let cancel = host_cancel.child();
         let (run_state_tx, run_state_rx) = mpsc::unbounded_channel();
         Self {
-            session: SessionState::default(),
+            session,
             model,
             tools: Arc::new(Registry::new()),
             compactor: Box::new(NoCompaction),
@@ -355,11 +366,6 @@ impl Agent {
         Arc::get_mut(&mut self.tools)
             .expect("工具注册表只在运行前由构建器持有")
             .register(tool);
-        self
-    }
-
-    pub fn compactor(mut self, c: Box<dyn Compactor>) -> Self {
-        self.compactor = c;
         self
     }
 
@@ -499,33 +505,6 @@ impl Agent {
         Ok(())
     }
 
-    pub(crate) fn ensure_journal_unset(&self) -> std::io::Result<()> {
-        if self.session.ledger().has_journal() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Agent 已配置会话日志，不能重复指定后端",
-            ));
-        }
-        Ok(())
-    }
-
-    /// 绑定独立的事务日志和该日志在同一版本上的完整重放结果。
-    /// 重放记录从序号 0 开始连续编号。写者须在同一事务核对 next_seq，按原顺序返回
-    /// 已提交的原事件和时间戳。返回错误须保证已回滚，回执数量、序号或内容异常时必须重开。
-    pub fn session_journal(
-        self,
-        journal: impl SessionJournal<Error = std::io::Error> + Send + 'static,
-        records: Vec<crate::contracts::Record>,
-    ) -> std::io::Result<Self> {
-        self.ensure_journal_unset()?;
-        Ok(self.attach_session(Ledger::from_journal(journal, records)?))
-    }
-
-    pub(crate) fn attach_session(mut self, ledger: Ledger) -> Self {
-        self.session.attach_ledger(ledger);
-        self
-    }
-
     /// 放入一轮用户输入并把队列跑完；可直接传文本，或传 [`Turn`] 指定来源 / 定向 /
     /// 幂等键。失败 / 中止时停下，未处理的后续任务留在队列。
     pub async fn run(&mut self, turn: impl Into<Turn>) -> RunOutcome {
@@ -648,11 +627,6 @@ impl Agent {
         )
     }
 
-    /// 账本写盘 / flush / fsync 失败后的错误类别；宿主据此报告存储故障。
-    pub fn storage_error_kind(&self) -> Option<std::io::ErrorKind> {
-        self.session.ledger().poison_kind()
-    }
-
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
     /// 宿主收尾直接复用，不必再扫描全部控制事件重建同一状态。
     pub fn inbox_projection(&self) -> &InboxFlow {
@@ -752,7 +726,6 @@ impl Agent {
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             let turn = self.session.next_turn();
-            let turn_start = self.session.history().records().len();
             self.record(Event::TurnStarted { turn })?;
 
             outcome = self
@@ -766,7 +739,7 @@ impl Agent {
             })?;
             // 结算在 run_turn 的 StepExit::End 已完成，TurnEnded 也已持久化；
             // 立刻允许外层发布本轮结果 / 历史，不被后续 turn 的模型调用阻塞。
-            let history = self.session.history().turn_history_from(turn, turn_start);
+            let history = self.session.turn_history(turn);
             self.loop_sink
                 .on_turn_ended(self.session.inbox_projection(), &ids, &history);
 
@@ -820,7 +793,7 @@ impl Agent {
     /// 干净中止也要留下持久 RunState：若 TurnEnded 落盘前进程被杀，重开可按 abort 恢复。
     fn ensure_abort_run_state(&mut self, outcome: &RunOutcome) -> std::io::Result<()> {
         if let RunOutcome::Aborted { source, .. } = outcome {
-            if session_recovery::pending_request(self.session.history().records()).is_none() {
+            if self.session.pending_request().is_none() {
                 self.record(Event::RunState(RunStateEvent::Requested(
                     RunRecovery::Abort(*source),
                 )))?;
@@ -833,16 +806,12 @@ impl Agent {
         Event::StepCheckpoint(StepCheckpoint { turn, step, phase })
     }
 
-    /// 追加一条账本事实并把同一事件实时广播给 loop 出口，返回其账本序号。
-    fn record(&mut self, event: Event) -> std::io::Result<u64> {
-        Ok(self
-            .record_batch(vec![event])?
-            .pop()
-            .expect("单事件批次必返回其序号"))
+    fn record(&mut self, event: Event) -> std::io::Result<()> {
+        self.record_batch(vec![event])
     }
 
     /// 一批事件确认后才更新收件箱并发布。
-    fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+    fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<()> {
         LoopRecorder::for_agent(&mut self.session, self.loop_sink.as_mut()).record_batch(events)
     }
 
@@ -898,7 +867,7 @@ impl Agent {
             ensure_valid_new_request_id(rid)?;
         }
 
-        let id = self.session.history().next_seq();
+        let id = self.session.next_seq();
         let generated = request_id.is_none();
         let mut rid = request_id.unwrap_or_else(|| format!("local-{id}"));
         if generated {
@@ -1356,7 +1325,7 @@ impl Agent {
 
             // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
             // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
-            let mut messages = self.session.history().project_for_model();
+            let mut messages = self.session.messages();
             messages = self.hooks.transform_messages(messages, &self.cancel).await;
 
             let request = ModelRequest {
@@ -1391,10 +1360,7 @@ impl Agent {
                     // pi 只省略失败的 Assistant 上下文并压缩重试一次；这里同样尚未把它
                     // 写入正式 Assistant 事件。已经外发的易失增量无法撤回，见设计文档边界。
                     overflow_retried = true;
-                    let checkpoint = self
-                        .compactor
-                        .compact_on_overflow(self.session.ledger(), &self.cancel)
-                        .await;
+                    let checkpoint = self.compaction_checkpoint(None).await;
                     if self.cancel.is_cancelled() {
                         return Ok(StepExit::End(self.aborted(String::new())));
                     }
@@ -1415,10 +1381,7 @@ impl Agent {
                     if error.code == ErrorCode::ContextTooLong && !overflow_retried =>
                 {
                     overflow_retried = true;
-                    let checkpoint = self
-                        .compactor
-                        .compact_on_overflow(self.session.ledger(), &self.cancel)
-                        .await;
+                    let checkpoint = self.compaction_checkpoint(None).await;
                     if self.cancel.is_cancelled() {
                         return Ok(StepExit::End(self.aborted(String::new())));
                     }
@@ -1445,7 +1408,7 @@ impl Agent {
 
         // 模型这一次开口先完整落账（含中止半截）；投影层负责规整残片调用。
         // 非零 usage 与 Assistant 同批一次 fsync；旧账本没有该事件时退回逐消息估算。
-        let assistant_seq = self.session.history().next_seq();
+        let assistant_seq = self.session.next_seq();
         let mut assistant_events = vec![Event::Assistant {
             text: reply.text.clone(),
             calls: reply.calls.clone(),
@@ -1870,10 +1833,7 @@ impl Agent {
             self.system_prompt.as_deref(),
             &tool_specs,
         );
-        let checkpoint = self
-            .compactor
-            .maybe_compact(self.session.ledger(), fixed_context_tokens, &self.cancel)
-            .await;
+        let checkpoint = self.compaction_checkpoint(Some(fixed_context_tokens)).await;
         if let Some((up_to_seq, summary)) = checkpoint {
             self.record(Event::Compaction { up_to_seq, summary })?;
         }
@@ -1889,28 +1849,13 @@ impl Agent {
 
     /// 单独闭合工具与轮时不消费持久请求，也不提前退回或结算收件箱。
     fn apply_recovery(&mut self, resume: bool) -> std::io::Result<()> {
-        self.session.restore_projection()?;
-        let records = self.session.history().records();
         let recovery = if resume {
-            session_recovery::pending_request(records)
+            self.session.pending_request()
         } else {
             None
         };
-        let (max_turn, mut events) = session_recovery::close_open_calls(records, recovery);
         let cold_start = resume && !self.session.is_restored();
-        // 事务回滚只撤销失败批次，此前已提交的认领仍留在投影中。下一次驱动
-        // 按开步状态退回或结算；即使补偿再次回滚，也能从同一投影重试。
-        // 不重置冷启动标记，避免重复应用启动时的中止或重启提示。
-        if resume
-            && self
-                .session
-                .inbox_projection()
-                .submissions
-                .values()
-                .any(|s| matches!(s.status, crate::inbox_flow::FlowStatus::Claimed { .. }))
-        {
-            session_recovery::restore_inbox(self.session.inbox_projection(), recovery, &mut events);
-        }
+        let (max_turn, mut events) = self.session.recovery_events(resume, recovery)?;
         if let Some(request) = recovery {
             events.push(Event::RunState(RunStateEvent::Recovered(request)));
         }

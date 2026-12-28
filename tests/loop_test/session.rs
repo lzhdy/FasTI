@@ -4,6 +4,102 @@ use fasthi_loop::{session::SessionJournal, *};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+/// 只存当前消息和收件箱。批次确认后不保留任何事件记录。
+#[derive(Default)]
+struct MemorySession {
+    messages: Vec<Msg>,
+    inbox: inbox_flow::InboxFlow,
+}
+
+impl session_state::Session for MemorySession {
+    fn messages(&self) -> Vec<Msg> {
+        self.messages.clone()
+    }
+
+    fn inbox_projection(&self) -> &inbox_flow::InboxFlow {
+        &self.inbox
+    }
+
+    fn apply(&mut self, changes: &[Record]) -> io::Result<()> {
+        let mut inbox = self.inbox.clone();
+        let mut messages = Vec::new();
+        for change in changes {
+            match &change.event {
+                Event::Inbox(event) => inbox
+                    .apply_at(event, Some(change.ts_ms))
+                    .map_err(io::Error::other)?,
+                Event::User(text) => messages.push(Msg::User(text.clone())),
+                Event::Assistant {
+                    text,
+                    calls,
+                    reasoning,
+                    stop,
+                } if *stop != Stop::Aborted => {
+                    messages.push(Msg::Assistant {
+                        text: text.clone(),
+                        calls: calls.clone(),
+                        reasoning: reasoning.clone(),
+                    });
+                }
+                Event::ToolResult {
+                    call_id,
+                    is_error,
+                    content,
+                } => {
+                    messages.push(Msg::Tool {
+                        call_id: call_id.clone(),
+                        is_error: *is_error,
+                        content: content.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.inbox = inbox;
+        self.messages.extend(messages);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn direct_state_runs_two_turns_with_tool_feedback_without_a_journal() {
+    let model = ScriptedModel::new(vec![
+        Ok(final_reply("收到")),
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("三行")),
+    ]);
+    let mut state = MemorySession::default();
+    state
+        .inbox
+        .apply(&inbox_flow::InboxEvent::Submitted {
+            id: 40,
+            draft: contracts::NewSubmission::user_text_for_submission(40, "first", "记住文件"),
+        })
+        .unwrap();
+    let mut agent = Agent::with_session(Box::new(model.clone()), state).tool(Box::new(CountLines));
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    let next = agent.enqueue("统计行数").unwrap();
+    assert!(next > 40);
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    let seen = model.seen.borrow();
+    assert_eq!(seen.len(), 3);
+    assert!(matches!(seen[1].messages.as_slice(),
+        [Msg::User(first), Msg::Assistant{text:Some(reply),..}, Msg::User(second)]
+        if first=="记住文件" && reply=="收到" && second=="统计行数"
+    ));
+    assert!(matches!(seen[2].messages.as_slice(),
+        [_,_,_,Msg::Assistant{calls,..},Msg::Tool{call_id, content, is_error:false}]
+        if calls.len()==1 && calls[0].id=="c1" && call_id=="c1" && content=="3"
+    ));
+    let state = agent.session.state();
+    assert_eq!(state.messages.len(), 6);
+    assert!(
+        matches!(state.messages.last(),Some(Msg::Assistant{text:Some(text),..}) if text=="三行")
+    );
+    assert_eq!(state.inbox.submissions.len(), 2);
+    assert!(state.inbox.unsettled().is_empty());
+}
+
 #[derive(Clone, Default)]
 struct MemoryLog(Arc<Mutex<Vec<Record>>>);
 

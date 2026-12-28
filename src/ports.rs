@@ -11,7 +11,7 @@ pub use crate::contracts::{
 };
 use crate::inbox_flow::InboxFlow;
 use crate::ledger::{Ledger, TurnHistory};
-use crate::session_state::SessionState;
+use crate::session_state::{Backend, Confirmed, SessionState};
 
 /// 按完整行保留开头内容；截断提示不计入保留正文阈值。
 /// 在写入 ToolResult 前调用，被截掉的原文不会进入会话日志或模型历史。
@@ -155,32 +155,51 @@ pub trait LoopSink {
 
 /// 只在一次提交或一次模型请求期间借用。普通事件和重试计划共享同一个确认与发布顺序。
 pub(crate) struct LoopRecorder<'a> {
-    target: RecordTarget<'a>,
+    target: &'a mut dyn BatchWriter,
     pub sink: &'a mut dyn LoopSink,
 }
 
-enum RecordTarget<'a> {
-    Session(&'a mut SessionState),
-    // 独立的 complete_with_retry 仅写重试计划，不持有 Agent 的收件箱。
-    Standalone(&'a mut Ledger),
+trait BatchWriter {
+    fn write(&mut self, events: Vec<Event>, confirmed: &mut Confirmed<'_>) -> std::io::Result<()>;
+}
+
+impl<B: Backend> BatchWriter for SessionState<B> {
+    fn write(&mut self, events: Vec<Event>, confirmed: &mut Confirmed<'_>) -> std::io::Result<()> {
+        self.commit_batch(events, confirmed)
+    }
+}
+
+// 独立的 complete_with_retry 只写重试计划，保留只读与事务账本的直接写入限制。
+impl BatchWriter for Ledger {
+    fn write(&mut self, events: Vec<Event>, confirmed: &mut Confirmed<'_>) -> std::io::Result<()> {
+        let first = self.records().len();
+        self.try_append_batch(events)?;
+        for record in &self.records()[first..] {
+            confirmed(record, None);
+        }
+        Ok(())
+    }
 }
 
 impl<'a> LoopRecorder<'a> {
-    pub fn for_agent(session: &'a mut SessionState, sink: &'a mut dyn LoopSink) -> Self {
+    pub fn for_agent<B: Backend>(
+        session: &'a mut SessionState<B>,
+        sink: &'a mut dyn LoopSink,
+    ) -> Self {
         Self {
-            target: RecordTarget::Session(session),
+            target: session,
             sink,
         }
     }
 
     pub fn standalone(ledger: &'a mut Ledger, sink: &'a mut dyn LoopSink) -> Self {
         Self {
-            target: RecordTarget::Standalone(ledger),
+            target: ledger,
             sink,
         }
     }
 
-    pub fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<Vec<u64>> {
+    pub fn record_batch(&mut self, events: Vec<Event>) -> std::io::Result<()> {
         let mut publish = |record: &crate::contracts::Record,
                            change: Option<(&InboxFlow, &[u64])>| {
             if let Some((flow, ids)) = change {
@@ -192,17 +211,7 @@ impl<'a> LoopRecorder<'a> {
                 event: record.event.clone(),
             });
         };
-        match &mut self.target {
-            RecordTarget::Session(session) => session.commit_batch(events, publish),
-            RecordTarget::Standalone(ledger) => {
-                let first = ledger.records().len();
-                let seqs = ledger.try_append_batch(events)?;
-                for record in &ledger.records()[first..] {
-                    publish(record, None);
-                }
-                Ok(seqs)
-            }
-        }
+        self.target.write(events, &mut publish)
     }
 }
 
