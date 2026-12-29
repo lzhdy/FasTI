@@ -16,6 +16,7 @@ pub struct QuickJs;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Implementation {
+    /// 同步函数表达式。唯一的参数是完整的 JSON 工具参数对象，例如 `({n}) => n * 2`。
     source: String,
 }
 
@@ -71,9 +72,31 @@ impl Executable for Program {
             if result.is_promise() {
                 return Err("QuickJS 工具须同步返回 JSON 值".into());
             }
+            // JSON.stringify otherwise converts non-finite numbers to null, including nested values.
+            let check_numbers: Function = ctx
+                .eval(r#"(_key, value) => {
+                    if (typeof value === "number") {
+                        if (value !== value) throw "NaN";
+                        if (value === 1 / 0) throw "Infinity";
+                        if (value === -1 / 0) throw "-Infinity";
+                    }
+                    return value;
+                }"#)
+                .map_err(|e| format!("初始化 QuickJS 数值检查失败：{e}"))?;
             let text = ctx
-                .json_stringify(result)
-                .map_err(|e| format!("QuickJS 结果序列化失败：{e}"))?
+                .json_stringify_replacer(result, check_numbers)
+                .map_err(|e| {
+                    if e.is_exception() {
+                        let thrown = ctx.catch();
+                        let number = thrown.as_string().and_then(|s| s.to_string().ok());
+                        if let Some(number @ ("NaN" | "Infinity" | "-Infinity")) = number.as_deref() {
+                            return format!(
+                                "QuickJS 返回非有限数字 {number}。source 实际收到的是一个 JSON 对象（如 {{\"n\":7}}），可用 `({{n}}) => n * 2` 或 `(input) => input.n * 2` 读取字段。"
+                            );
+                        }
+                    }
+                    format!("QuickJS 结果序列化失败：{e}")
+                })?
                 .ok_or("QuickJS 工具须返回 JSON 值")?
                 .to_string()
                 .map_err(|e| format!("读取 QuickJS 结果失败：{e}"))?;
@@ -82,5 +105,42 @@ impl Executable for Program {
             }
             serde_json::from_str(&text).map_err(|e| format!("QuickJS 结果不是有效 JSON：{e}"))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn run(source: &str) -> Result<Value, String> {
+        QuickJs
+            .assemble(&json!({"source": source}))?
+            .run(&json!({"n": 7}))
+    }
+
+    #[test]
+    fn object_argument_multiplied_as_a_number_reports_nan() {
+        let error = run("(n) => n * 2").unwrap_err();
+        assert!(error.contains("NaN"), "{error}");
+        assert!(error.contains("JSON 对象"), "{error}");
+        assert_eq!(run("({n}) => n * 2").unwrap(), json!(14));
+    }
+
+    #[test]
+    fn rejects_non_finite_json_numbers_and_preserves_null() {
+        for (source, expected) in [
+            ("() => 1 / 0", "Infinity"),
+            ("() => ({values: [null, -1 / 0]})", "-Infinity"),
+            ("() => [0 / 0]", "NaN"),
+        ] {
+            let error = run(source).unwrap_err();
+            assert!(error.contains(&format!("非有限数字 {expected}")), "{error}");
+        }
+        assert_eq!(run("() => null").unwrap(), Value::Null);
+        assert_eq!(
+            run("() => ({values: [null, 1]})").unwrap(),
+            json!({"values": [null, 1]})
+        );
     }
 }
