@@ -43,6 +43,7 @@ struct Revision {
     name: String,
     description: String,
     schema: String,
+    required: Vec<String>,
     executable: Arc<dyn Executable>,
 }
 
@@ -65,8 +66,19 @@ impl Tool for Revision {
         }
         let input: Value =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具输入 JSON：{e}"))?;
-        if !input.is_object() {
-            return Err("工具输入必须是 JSON 对象".into());
+        let fields = input.as_object().ok_or("工具输入必须是 JSON 对象")?;
+        let missing: Vec<_> = self
+            .required
+            .iter()
+            .filter(|field| !fields.contains_key(*field))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "工具 {} 缺少必填参数：{}",
+                self.name,
+                missing.join(", ")
+            ));
         }
         let output = self.executable.run(&input)?;
         Ok(ToolOutput::ok(output.to_string()))
@@ -130,6 +142,13 @@ impl Tool for EditTool {
         if definition.description.trim().is_empty() || definition.input_schema["type"] != "object" {
             return Err("工具描述不能为空，input_schema 须声明 type=object".into());
         }
+        let required = definition
+            .input_schema
+            .get("required")
+            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+            .transpose()
+            .map_err(|_| "input_schema.required 必须是字符串数组")?
+            .unwrap_or_default();
         let exists = self.published.contains(name);
         if (self.name == CREATE) == exists {
             return Err(if exists {
@@ -161,6 +180,7 @@ impl Tool for EditTool {
                 name: definition.name,
                 description: definition.description,
                 schema: definition.input_schema.to_string(),
+                required,
                 executable: Arc::from(executable),
             },
         );

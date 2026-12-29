@@ -2,13 +2,14 @@ use std::cell::Cell;
 
 use fasthi_loop::{
     Agent, CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream, Msg,
-    RunOutcome, ToolCall,
+    RunOutcome, ToolCall, ToolExecutionMode,
 };
 use futures_util::stream;
 use serde_json::{json, Value};
 
 use super::growth::{Executable, Executor, Executors, Growth};
 use super::quickjs::QuickJs;
+use super::trace::{verify_live_growth, ExecutionTrace};
 
 struct Script {
     step: Cell<usize>,
@@ -16,7 +17,7 @@ struct Script {
     revisions: [Value; 2],
 }
 
-fn tool_result(request: &ModelRequest, id: &str) -> String {
+fn tool_result(request: &ModelRequest, id: &str, expected_error: bool) -> String {
     request
         .messages
         .iter()
@@ -27,7 +28,7 @@ fn tool_result(request: &ModelRequest, id: &str) -> String {
                 content,
                 is_error,
             } if call_id == id => {
-                assert!(!is_error, "工具 {id} 失败：{content}");
+                assert_eq!(*is_error, expected_error, "工具 {id}：{content}");
                 Some(content.clone())
             }
             _ => None,
@@ -79,34 +80,27 @@ impl Model for Script {
             }
             1 => {
                 assert_eq!(sample.unwrap().description, "乘以 2");
-                assert!(tool_result(request, "call-0").contains("已接受 sample_scale"));
+                assert!(tool_result(request, "call-0", false).contains("已接受 sample_scale"));
                 ("sample_scale", json!({"n": 7}))
             }
             2 => {
-                assert_eq!(tool_result(request, "call-1"), "14");
+                assert_eq!(tool_result(request, "call-1", false), "14");
+                assert_eq!(
+                    tool_result(request, "missing-n", true),
+                    "工具 sample_scale 缺少必填参数：n"
+                );
                 ("update_tool", definition(1))
             }
             3 => {
                 assert_eq!(sample.unwrap().description, "乘以 3");
-                assert_eq!(tool_result(request, "old-in-update-batch"), "14");
-                assert!(tool_result(request, "call-2").contains("已接受 sample_scale"));
+                assert_eq!(tool_result(request, "old-in-update-batch", false), "14");
+                assert!(tool_result(request, "call-2", false).contains("已接受 sample_scale"));
                 ("sample_scale", json!({"n": 7}))
             }
             4 => {
-                assert_eq!(tool_result(request, "call-3"), "21");
-                return Ok(Box::pin(stream::iter([
-                    ModelEvent::Start,
-                    ModelEvent::TextStart { index: 0 },
-                    ModelEvent::TextEnd {
-                        index: 0,
-                        content: "14 → 21".into(),
-                    },
-                    ModelEvent::Done {
-                        reason: DoneReason::Stop,
-                        usage: None,
-                        replay: vec![],
-                    },
-                ])));
+                assert_eq!(tool_result(request, "call-3", false), "21");
+                assert_eq!(tool_result(request, "returns-null", false), "null");
+                return Ok(model_text("示例执行结束。"));
             }
             _ => panic!("多余的模型请求 {step}"),
         };
@@ -118,15 +112,21 @@ impl Model for Script {
         };
         let mut events = vec![ModelEvent::Start];
         add_call(&mut events, 0, call);
-        if step == 2 {
+        let extra = match step {
+            1 => Some(("missing-n", json!({}))),
             // The update is staged before the old tool is invoked in this same batch.
+            2 => Some(("old-in-update-batch", json!({"n": 7}))),
+            3 => Some(("returns-null", json!({"n": 0}))),
+            _ => None,
+        };
+        if let Some((id, arguments)) = extra {
             add_call(
                 &mut events,
                 1,
                 ToolCall {
-                    id: "old-in-update-batch".into(),
+                    id: id.into(),
                     name: "sample_scale".into(),
-                    arguments: json!({"n": 7}).to_string(),
+                    arguments: arguments.to_string(),
                     thought_signature: None,
                 },
             );
@@ -138,6 +138,22 @@ impl Model for Script {
         });
         Ok(Box::pin(stream::iter(events)))
     }
+}
+
+fn model_text(text: &str) -> ModelStream<'static> {
+    Box::pin(stream::iter([
+        ModelEvent::Start,
+        ModelEvent::TextStart { index: 0 },
+        ModelEvent::TextEnd {
+            index: 0,
+            content: text.into(),
+        },
+        ModelEvent::Done {
+            reason: DoneReason::Stop,
+            usage: None,
+            replay: vec![],
+        },
+    ]))
 }
 
 fn add_call(events: &mut Vec<ModelEvent>, index: u32, call: ToolCall) {
@@ -157,22 +173,62 @@ async fn run_script(
     let mut executors = Executors::default();
     executors.register(executor, implementation);
     let growth = Growth::new(executors);
+    let trace = ExecutionTrace::default();
     let mut agent = Agent::new(Box::new(Script {
         step: Cell::new(0),
         executor,
         revisions,
     }))
     .tools(growth.registry())
-    .turn_hooks(Box::new(growth));
+    .turn_hooks(Box::new(growth))
+    .tool_execution(ToolExecutionMode::Sequential)
+    .tool_hook(Box::new(trace.clone()));
 
     assert_eq!(
         agent.run("用同一轮任务演示工具成长").await,
         RunOutcome::Completed
     );
-    assert!(matches!(
-        agent.session.messages().last(),
-        Some(Msg::Assistant { text: Some(text), .. }) if text == "14 → 21"
-    ));
+    let executions = trace.executions();
+    let observed: Vec<_> = executions
+        .iter()
+        .map(|(call, result)| (call.id.as_str(), call.name.as_str(), result.is_error))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("call-0", "create_tool", false),
+            ("call-1", "sample_scale", false),
+            ("missing-n", "sample_scale", true),
+            ("call-2", "update_tool", false),
+            ("old-in-update-batch", "sample_scale", false),
+            ("call-3", "sample_scale", false),
+            ("returns-null", "sample_scale", false),
+        ]
+    );
+    for (index, input, output) in [
+        (1, json!({"n": 7}), "14"),
+        (2, json!({}), "工具 sample_scale 缺少必填参数：n"),
+        (4, json!({"n": 7}), "14"),
+        (5, json!({"n": 7}), "21"),
+        (6, json!({"n": 0}), "null"),
+    ] {
+        let (call, result) = &executions[index];
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap(),
+            input
+        );
+        assert_eq!(result.content, output);
+    }
+    let mut live_executions: Vec<_> = executions
+        .into_iter()
+        .filter(|(call, _)| matches!(call.id.as_str(), "call-0" | "call-1" | "call-2" | "call-3"))
+        .collect();
+    verify_live_growth(&live_executions).unwrap();
+    live_executions[1].0.arguments = r#"{"n":8}"#.into();
+    assert!(verify_live_growth(&live_executions).is_err());
+    live_executions[1].0.arguments = r#"{"n":7}"#.into();
+    live_executions[1].1.content = "21".into();
+    assert!(verify_live_growth(&live_executions).is_err());
     assert!(!Growth::new(Executors::default())
         .registry()
         .has("sample_scale"));
@@ -184,8 +240,8 @@ async fn creates_calls_updates_and_calls_quickjs_in_one_turn() {
         "quickjs",
         QuickJs,
         [
-            json!({"source": "({n}) => n * 2"}),
-            json!({"source": "({n}) => n * 3"}),
+            json!({"source": "({n}) => n === 0 ? null : n * 2"}),
+            json!({"source": "({n}) => n === 0 ? null : n * 3"}),
         ],
     )
     .await;
@@ -205,6 +261,9 @@ impl Executor for TestExecutor {
 impl Executable for Multiply {
     fn run(&self, input: &Value) -> Result<Value, String> {
         let value = input["n"].as_i64().ok_or("缺少整数 n")?;
+        if value == 0 {
+            return Ok(Value::Null);
+        }
         Ok(json!(value.checked_mul(self.0).ok_or("乘积溢出")?))
     }
 }
@@ -217,6 +276,30 @@ async fn same_growth_logic_accepts_an_injected_executor() {
         [json!({"factor": 2}), json!({"factor": 3})],
     )
     .await;
+}
+
+#[tokio::test]
+async fn completed_model_text_without_tool_execution_fails_acceptance() {
+    struct TextOnly;
+
+    impl Model for TextOnly {
+        fn stream<'a>(
+            &'a self,
+            _request: &'a ModelRequest,
+            _cancel: &'a CancelToken,
+        ) -> Result<ModelStream<'a>, ModelError> {
+            Ok(model_text("我得到了 14 和 21。"))
+        }
+    }
+
+    let growth = Growth::new(Executors::default());
+    let trace = ExecutionTrace::default();
+    let mut agent = Agent::new(Box::new(TextOnly))
+        .tools(growth.registry())
+        .turn_hooks(Box::new(growth))
+        .tool_hook(Box::new(trace.clone()));
+    assert_eq!(agent.run("请执行成长示例").await, RunOutcome::Completed);
+    assert!(verify_live_growth(&trace.executions()).is_err());
 }
 
 #[test]

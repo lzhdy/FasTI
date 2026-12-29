@@ -6,6 +6,8 @@ mod growth;
 mod quickjs;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "llm"))]
+mod trace;
 
 #[cfg(not(feature = "llm"))]
 fn main() {
@@ -18,30 +20,23 @@ async fn main() -> Result<(), String> {
     use std::io::{self, Write};
 
     use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
-    use fasthi_loop::{Agent, Event, LoopEvent, LoopSink, RunOutcome};
+    use fasthi_loop::{Agent, LoopEvent, LoopSink, RunOutcome, ToolExecutionMode};
 
-    struct PrintEvents;
+    #[derive(Default)]
+    struct PrintModelText(Option<(u64, u64)>);
 
-    impl LoopSink for PrintEvents {
+    impl LoopSink for PrintModelText {
         fn on_loop_event(&mut self, event: &LoopEvent) {
-            match event {
-                LoopEvent::ModelTextDelta { delta, .. } => {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
+            if let LoopEvent::ModelTextDelta {
+                turn, step, delta, ..
+            } = event
+            {
+                if self.0 != Some((*turn, *step)) {
+                    print!("\n[模型文本] ");
+                    self.0 = Some((*turn, *step));
                 }
-                LoopEvent::Recorded {
-                    event:
-                        Event::ToolResult {
-                            call_id,
-                            content,
-                            is_error,
-                        },
-                    ..
-                } => {
-                    let status = if *is_error { "错误" } else { "结果" };
-                    eprintln!("\n[工具{status} {call_id}] {content}");
-                }
-                _ => {}
+                print!("{delta}");
+                let _ = io::stdout().flush();
             }
         }
     }
@@ -77,16 +72,23 @@ async fn main() -> Result<(), String> {
     let mut executors = growth::Executors::default();
     executors.register("quickjs", quickjs::QuickJs);
     let growth = growth::Growth::new(executors);
+    let trace = trace::ExecutionTrace::default();
     let mut agent = Agent::new(model)
         .tools(growth.registry())
         .turn_hooks(Box::new(growth))
-        .loop_sink(Box::new(PrintEvents))
+        .tool_execution(ToolExecutionMode::Sequential)
+        .tool_hook(Box::new(trace.clone()))
+        .loop_sink(Box::new(PrintModelText::default()))
         .system("本示例只操作合成数据。create_tool 和 update_tool 的 executor 使用 quickjs，implementation 形如 {\"source\":\"({n}) => n * 2\"}，接收一个 JSON 对象并同步返回可序列化的 JSON 值。更新须提交完整的新定义。每次变更后，调用刚发布的工具并核对结果。");
 
     let outcome = agent.run("请用合成输入演示工具成长。先创建名为 sample_scale 的工具，将 n 乘以 2，调用工具计算 n=7。接着更新同名工具，把 n 改为乘以 3，再次调用它计算 n=7。请逐步实际调用，最后报告两次工具返回的结果。").await;
     println!();
     match outcome {
-        RunOutcome::Completed => Ok(()),
+        RunOutcome::Completed => {
+            trace::verify_live_growth(&trace.executions())?;
+            println!("已验证工具执行顺序及返回值 14 → 21。");
+            Ok(())
+        }
         RunOutcome::Failed { code, .. } => Err(format!("示例失败（{code:?}）")),
         RunOutcome::MaxTokens => Err("示例输出达到长度上限".into()),
         RunOutcome::Aborted { source, .. } => Err(format!("示例已中止（{source:?}）")),

@@ -20,7 +20,7 @@
 }
 ```
 
-外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称、入参对象和变更条件。完整参数 schema 供模型生成调用，工具函数负责参数语义。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
+外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称、入参对象和变更条件，并在调用时检查顶层 `required` 字段是否存在。缺少字段会把字段名作为工具错误回灌。完整 schema 供模型生成调用，工具函数负责字段类型和值的语义。JSON `null` 可以作为成功的返回值。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
 
 QuickJS 每次调用使用新上下文，只接收合成 JSON 数据并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../examples/tool_growth_demo/quickjs.rs)
 
@@ -29,14 +29,14 @@ QuickJS 每次调用使用新上下文，只接收合成 JSON 数据并同步返
 在仓库根目录运行，使用独立可选特性。
 
 ```powershell
-cargo test --locked --no-default-features --features tool-growth-demo --example tool_growth_demo
+cargo test --locked --no-default-features --features tool-growth-demo --example tool_growth_demo -- --nocapture --test-threads=1
 ```
 
-离线脚本从只有管理工具开始，在同一轮创建 `sample_scale`，下一步调用得到 `14`，提交完整更新后，更新批次里的调用仍得到 `14`，下一步调用新版得到 `21`。测试还覆盖替换执行器、超时、内存和输出上限。[离线脚本](../examples/tool_growth_demo/tests.rs)
+离线脚本从只有管理工具开始，在同一轮创建 `sample_scale`，下一步调用得到 `14`，提交完整更新后，更新批次里的调用仍得到 `14`，下一步调用新版得到 `21`。日志用「实际工具执行」标记名称、调用 ID、原始参数和结果。测试按执行记录校验顺序和值，也核对缺少必填参数与合法 `null` 的回灌。其他用例覆盖替换执行器、超时、内存和输出上限。[离线脚本](../examples/tool_growth_demo/tests.rs)
 
 ## 真实模型运行
 
-在 PowerShell 中使用有权访问且支持流式工具调用的 OpenAI 兼容模型。脚本会发送一条任务，要求模型依次完成创建、调用、更新和再次调用。确认终端显示工具结果从 `14` 变为 `21`，并检查模型的最终回答。此真实模型路径待人工验证。
+在 PowerShell 中使用有权访问且支持流式工具调用的 OpenAI 兼容模型。脚本会发送一条任务，要求模型依次完成创建、调用、更新和再次调用。模型文本标为「模型文本」。入口按实际执行记录检查创建、调用、更新、再调用的顺序，并确认两次调用参数都是 `n=7`，返回 `14` 与 `21`。此真实模型路径待人工验证。
 
 ```powershell
 $env:FASTI_MODEL = 'gpt-4.1-mini'
