@@ -2,26 +2,23 @@
 
 #[path = "../support/live_chat.rs"]
 mod chat;
-#[path = "../tool_growth_demo/growth.rs"]
-mod growth;
-#[path = "../tool_growth_demo/quickjs.rs"]
-mod quickjs;
 #[cfg(test)]
 mod tests;
-mod tool_store;
+#[path = "../support/tool_prompt.rs"]
+mod tool_prompt;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use fasthi_loop::tool_management::{
+    Executors, Growth, JsonToolStore, QuickJs, ToolCatalog, ToolStore,
+};
 use fasthi_loop::{Agent, Model, Tool};
-use growth::{Executors, Growth, ToolCatalog};
-use quickjs::QuickJs;
-use tool_store::{JsonToolStore, ToolStore};
 
 fn interactive_agent(
     model: Box<dyn Model>,
-    store: Option<&dyn ToolStore>,
+    store: Option<Box<dyn ToolStore>>,
     host_tools: Vec<Arc<dyn Tool>>,
     codemode: bool,
 ) -> Result<(Agent, ToolCatalog), String> {
@@ -29,19 +26,19 @@ fn interactive_agent(
     executors.register("quickjs", QuickJs);
     let mut growth = Growth::new(executors).with_host_tools(host_tools)?;
     if codemode {
-        #[cfg(feature = "codemode-demo")]
-        growth.enable_codemode(growth::DataLimits::default())?;
-        #[cfg(not(feature = "codemode-demo"))]
-        return Err("启用 codemode 需要 codemode-demo 特性".into());
+        #[cfg(feature = "codemode")]
+        growth.enable_codemode(Default::default())?;
+        #[cfg(not(feature = "codemode"))]
+        return Err("启用 codemode 需要 codemode 特性".into());
     }
     if let Some(store) = store {
-        growth.restore(store.load()?)?;
+        growth.restore(store)?;
     }
     let catalog = growth.catalog();
     let agent = Agent::new(model)
         .tools(growth.registry())
         .turn_hooks(Box::new(growth))
-        .system(growth::SYSTEM_PROMPT);
+        .system(tool_prompt::SYSTEM_PROMPT);
     Ok((agent, catalog))
 }
 
@@ -94,7 +91,6 @@ fn host_tools(
 async fn run_interactive(
     agent: &mut Agent,
     catalog: &ToolCatalog,
-    store: Option<&dyn ToolStore>,
     input: impl BufRead,
     output: impl Write,
 ) -> io::Result<()> {
@@ -115,19 +111,18 @@ async fn run_interactive(
                 };
             }
 
-            let store = store.ok_or("请设置 FASTI_TOOL_STORE 启用工具固化")?;
+            if !catalog.has_store() {
+                return Err("请设置 FASTI_TOOL_STORE 启用工具固化".into());
+            }
             if command == "/unpin" {
-                return if store.remove(name)? {
+                return if catalog.unpin(name)? {
                     Ok(format!("已取消固化工具 {name}"))
                 } else {
                     Err(format!("找不到已固化的工具 {name}"))
                 };
             }
 
-            let definition = catalog
-                .definition(name)
-                .ok_or_else(|| format!("找不到已发布的工具 {name}"))?;
-            store.save(&definition)?;
+            catalog.pin(name)?;
             Ok(format!("已固化工具 {name}"))
         })())
     })
@@ -138,8 +133,7 @@ async fn run_interactive(
 async fn main() -> Result<(), String> {
     let store = std::env::var_os("FASTI_TOOL_STORE")
         .filter(|path| !path.is_empty())
-        .map(|path| JsonToolStore(path.into()));
-    let store = store.as_ref().map(|store| store as &dyn ToolStore);
+        .map(|path| Box::new(JsonToolStore(path.into())) as Box<dyn ToolStore>);
     if store.is_some() {
         eprintln!("工具固化命令：/pin <工具名>、/unpin <工具名>");
     }
@@ -172,13 +166,7 @@ async fn main() -> Result<(), String> {
     let mut agent = agent
         .event_sink(Box::new(chat::PrintModelEvents))
         .loop_sink(Box::new(chat::PrintToolResults));
-    run_interactive(
-        &mut agent,
-        &catalog,
-        store,
-        io::stdin().lock(),
-        io::stdout(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    run_interactive(&mut agent, &catalog, io::stdin().lock(), io::stdout())
+        .await
+        .map_err(|e| e.to_string())
 }

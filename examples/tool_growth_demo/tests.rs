@@ -7,9 +7,8 @@ use fasthi_loop::{
 use futures_util::stream;
 use serde_json::{json, Value};
 
-use super::growth::{Executable, Executor, Executors, Growth};
-use super::quickjs::QuickJs;
 use super::trace::{verify_live_growth, ExecutionTrace};
+use fasthi_loop::tool_management::{Executable, Executor, Executors, Growth, QuickJs};
 
 struct Script {
     step: Cell<usize>,

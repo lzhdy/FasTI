@@ -41,7 +41,7 @@ cargo build --locked --no-default-features --features llm --example live_chat
 cargo run --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
 ```
 
-每行输入一个任务。对话与动态工具保存在同一个 Agent 实例中。对话和未固化的工具随进程结束。QuickJS 工具接收合成 JSON 对象并同步返回 JSON 值。执行器沿用工具成长示例的时间、内存与输出限制，宿主文件、网络和命令能力均未开放。[执行器与边界](TOOL_GROWTH_DEMO.md)
+每行输入一个任务。对话与动态工具保存在同一个 Agent 实例中。对话和未固化的工具随进程结束。QuickJS 工具接收 JSON 对象并同步返回 JSON 值。执行器沿用工具成长示例的时间、内存与输出限制，宿主文件、网络和命令能力均未开放。[执行器与边界](TOOL_GROWTH_DEMO.md)
 
 可以依次输入以下任务，观察工具是否跨轮次保留。
 
@@ -138,7 +138,7 @@ return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
 
 脚本结果和按执行顺序排列的 `calls` 一起保存在外层工具结果中。`calls` 记录工具名及 `ok`、`error` 或 `denied` 状态，脚本报错时也保留已有记录。单次最多尝试 8 次调用，脚本和内层计算共用 200 ms 执行预算及取消信号。每个 QuickJS 运行时沿用 8 MiB 堆和 256 KiB 栈限制。计算工具在单独的 QuickJS 上下文运行。文件操作沿用现有读取工具的路径检查与协作取消。
 
-模型直接调用 CodeMode 或动态计算工具时，参数上限为 16 KiB，最终 JSON 结果上限为 4 KiB。脚本内部每份工具参数、读取文本和计算结果默认各限 128 KiB，每个脚本累计最多 512 KiB。文本按 UTF-8 原文字节计，参数和计算结果按序列化的 JSON 字节计。把读取结果传给计算工具时，读取文本和后续参数分别计入累计量。宿主在启用 CodeMode 时通过 [DataLimits](../examples/tool_growth_demo/codemode.rs) 配置这两项上限。
+模型直接调用 CodeMode 或动态计算工具时，参数上限为 16 KiB，最终 JSON 结果上限为 4 KiB。脚本内部每份工具参数、读取文本和计算结果默认各限 128 KiB，每个脚本累计最多 512 KiB。文本按 UTF-8 原文字节计，参数和计算结果按序列化的 JSON 字节计。把读取结果传给计算工具时，读取文本和后续参数分别计入累计量。宿主在启用 CodeMode 时通过 [DataLimits](../src/tool_management/codemode.rs) 配置这两项上限。
 
 ### 模型视角实操记录
 

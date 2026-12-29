@@ -4,7 +4,7 @@ use rquickjs::{context::EvalOptions, Context, Ctx, FromJs, Function, Runtime};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::growth::{Executable, Executor};
+use super::{Executable, Executor};
 
 const HEAP_LIMIT: usize = 8 * 1024 * 1024;
 const STACK_LIMIT: usize = 256 * 1024;
@@ -37,18 +37,18 @@ impl Executor for QuickJs {
 #[derive(Clone)]
 pub(super) struct Budget {
     deadline: Instant,
-    cancel: Option<fasthi_loop::ToolCtx>,
+    cancel: Option<crate::ToolCtx>,
 }
 
 impl Budget {
-    pub(super) fn new(cancel: Option<fasthi_loop::ToolCtx>) -> Self {
+    pub(super) fn new(cancel: Option<crate::ToolCtx>) -> Self {
         Self {
             deadline: Instant::now() + TIME_LIMIT,
             cancel,
         }
     }
 
-    #[cfg(feature = "codemode-demo")]
+    #[cfg(feature = "codemode")]
     pub(super) fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -191,12 +191,12 @@ impl Executable for Program {
         model_output(self.evaluate(input, &Budget::new(None))?)
     }
 
-    #[cfg(feature = "codemode-demo")]
+    #[cfg(feature = "codemode")]
     fn run_in_script(
         &self,
         input: &Value,
         deadline: Instant,
-        ctx: &fasthi_loop::ToolCtx,
+        ctx: &crate::ToolCtx,
     ) -> Result<String, String> {
         self.evaluate(
             input,

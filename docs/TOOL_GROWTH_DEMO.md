@@ -1,6 +1,47 @@
 # 会话内工具成长示例
 
-示例用 `create_tool` 和 `update_tool` 接收模型提交的完整工具定义。在同一轮中，成功的变更随工具结果回灌，随后由 `TurnHooks::after_step` 通过 `HookUpdate.tools` 发布给下一次模型请求。变更批次仍使用原注册表，已开始的调用持有原实现。每个 Agent 有独立的注册表，退出即丢弃新增工具。[成长逻辑](../examples/tool_growth_demo/growth.rs)
+示例用 `create_tool` 和 `update_tool` 接收模型提交的完整工具定义。在同一轮中，成功的变更随工具结果回灌，随后由 `TurnHooks::after_step` 通过 `HookUpdate.tools` 发布给下一次模型请求。变更批次仍使用原注册表，已开始的调用持有原实现。每个 Agent 有独立的注册表，退出即丢弃新增工具。[成长逻辑](../src/tool_management/growth.rs)
+
+## 可选工具管理模块
+
+[公开接口](../src/tool_management/mod.rs) 位于 `fasthi_loop::tool_management`。启用 `tool-management` 即可注入执行器，使用工具目录、成长钩子和固化接口。`quickjs` 增加可选执行器，`codemode` 进一步提供脚本组合。原有 `tool-growth-demo` 和 `codemode-demo` 命令仍可用。文件工具、Shell、模型适配器与 L3 均独立选择。
+
+下图箭头表示使用方指向它依赖的接口或实现。虚线表示可选装配。
+
+```mermaid
+flowchart TD
+    CLI[interactive_agent] --> G[Growth]
+    Demo[tool_growth_demo] --> G
+    CLI -.-> F[file-tools / shell-tool]
+    CLI -.-> J[JsonToolStore]
+    CLI --> Q[QuickJs]
+    Demo --> Q
+    G --> C[ToolCatalog]
+    G --> P[Registry / TurnHooks / HookUpdate]
+    G -.-> M[CodeMode]
+    C --> S[ToolStore]
+    J --> S
+    C --> E[ToolDefinition / Revision / Executor / Executable]
+    Q --> E
+    M --> E
+    M --> Q
+    M --> T[L0 Tool / ToolCtx / ToolOutput]
+    F --> T
+    E --> T
+    P --> T
+    CLI --> A[L2 Agent]
+    Demo --> A
+    A --> P
+    A --> L[L1 Session]
+```
+
+- 应用向 `Growth::new` 传入执行器表。通过 `with_host_tools` 注册并授权选定实例，或用 `catalog.register_host` 先注册，再用 `set_active` 授权。管理工具默认激活，CodeMode 需要应用显式启用。
+- [ToolCatalog](../src/tool_management/catalog.rs) 按名称管理工具。`entries()` 返回全部注册项，`get(name)` 返回来源、激活状态、当前动态版本与定义，以及独立的固化定义。未授权的宿主名称仍受保护。只有动态工具有会话内版本号，在注册期间每次发布递增，重启恢复从 1 开始。版本号不写入 JSON。
+- 应用在轮次之间调用 `create`、`update`、`pin`、`unpin`、`unload`。模型的创建与更新沿用相同校验和发布逻辑，只有成功的工具结果才触发发布。静态工具的激活权限归应用。
+- `Growth::restore` 绑定一个 [ToolStore](../src/tool_management/store.rs)，整批装配成功才恢复。更新后需再次固化才会改变重启定义。卸载会释放当前实现，仍固化的名称保留为未激活项。最后一份定义移除后，该名称退出目录。
+- 将 `growth.registry()` 和 `Box::new(growth)` 分别传给 `Agent::tools` 和 `Agent::turn_hooks`。Registry 只包含当前激活的工具。[CodeMode](../src/tool_management/codemode.rs) 从同一次目录快照取得已授权的宿主读取工具和已发布的 QuickJS 计算工具。下一次请求应用新快照，已开始的批次继续使用原实现。
+
+[交互示例](../examples/interactive_agent/main.rs) 负责读取环境变量和解释 CLI 命令。[成长示例](../examples/tool_growth_demo/main.rs) 只装配执行器和成长钩子，无需固化或文件访问。
 
 ## 工具定义与执行器
 
@@ -22,7 +63,7 @@
 
 外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称、入参对象和变更条件，并在调用时检查顶层 `required` 字段是否存在。缺少字段会把字段名作为工具错误回灌。完整 schema 供模型生成调用，工具函数负责字段类型和值的语义。JSON `null` 可以作为成功的返回值。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
 
-QuickJS 每次调用使用新上下文，只接收合成 JSON 数据并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../examples/tool_growth_demo/quickjs.rs)
+QuickJS 每次调用使用新上下文，接收 JSON 参数对象并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../src/tool_management/quickjs.rs)
 
 ## 可重复的离线验证
 

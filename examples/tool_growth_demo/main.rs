@@ -1,11 +1,10 @@
 //! 以 QuickJS 演示会话内工具成长。运行说明见 docs/TOOL_GROWTH_DEMO.md。
 
-#[cfg(any(test, feature = "llm"))]
-mod growth;
-#[cfg(any(test, feature = "llm"))]
-mod quickjs;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "llm")]
+#[path = "../support/tool_prompt.rs"]
+mod tool_prompt;
 #[cfg(any(test, feature = "llm"))]
 mod trace;
 
@@ -20,6 +19,7 @@ async fn main() -> Result<(), String> {
     use std::io::{self, Write};
 
     use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
+    use fasthi_loop::tool_management::{Executors, Growth, QuickJs};
     use fasthi_loop::{Agent, LoopEvent, LoopSink, RunOutcome, ToolExecutionMode};
 
     #[derive(Default)]
@@ -69,9 +69,9 @@ async fn main() -> Result<(), String> {
         transport,
     )
     .map_err(|e| format!("装配模型失败（{:?}）", e.code))?;
-    let mut executors = growth::Executors::default();
-    executors.register("quickjs", quickjs::QuickJs);
-    let growth = growth::Growth::new(executors);
+    let mut executors = Executors::default();
+    executors.register("quickjs", QuickJs);
+    let growth = Growth::new(executors);
     let trace = trace::ExecutionTrace::default();
     let mut agent = Agent::new(model)
         .tools(growth.registry())
@@ -79,7 +79,7 @@ async fn main() -> Result<(), String> {
         .tool_execution(ToolExecutionMode::Sequential)
         .tool_hook(Box::new(trace.clone()))
         .loop_sink(Box::new(PrintModelText::default()))
-        .system(growth::SYSTEM_PROMPT);
+        .system(tool_prompt::SYSTEM_PROMPT);
 
     let outcome = agent.run("请用合成输入演示工具成长。先创建名为 sample_scale 的工具，将 n 乘以 2，调用工具计算 n=7。接着更新同名工具，把 n 改为乘以 3，再次调用它计算 n=7。请逐步实际调用，最后报告两次工具返回的结果。").await;
     println!();

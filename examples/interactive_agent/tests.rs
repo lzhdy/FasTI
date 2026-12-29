@@ -12,12 +12,12 @@ use fasthi_loop::{
 use futures_util::stream;
 use serde_json::{json, Value};
 
-use super::tool_store::{JsonToolStore, ToolStore};
 use super::{interactive_agent, run_interactive};
+use fasthi_loop::tool_management::{JsonToolStore, ToolStore};
 
 #[cfg(all(feature = "file-tools", feature = "shell-tool", any(unix, windows)))]
 mod basic_tools;
-#[cfg(all(feature = "codemode-demo", feature = "file-tools"))]
+#[cfg(all(feature = "codemode", feature = "file-tools"))]
 mod codemode;
 
 const INPUTS: [&str; 4] = [
@@ -137,7 +137,7 @@ async fn repl_keeps_created_and_updated_tools_across_turns() {
     let input = format!("{}\n/exit\n不应提交\n", INPUTS.join("\n"));
     let mut output = Vec::new();
 
-    run_interactive(&mut agent, &catalog, None, input.as_bytes(), &mut output)
+    run_interactive(&mut agent, &catalog, input.as_bytes(), &mut output)
         .await
         .unwrap();
 
@@ -269,7 +269,7 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
                 restarted: false,
                 steps: steps.clone(),
             }),
-            Some(&store),
+            Some(Box::new(store)),
             Vec::new(),
             false,
         )
@@ -281,16 +281,21 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
 /exit
 ";
         let mut output = Vec::new();
-        run_interactive(
-            &mut agent,
-            &catalog,
-            Some(&store),
-            input.as_bytes(),
-            &mut output,
-        )
-        .await
-        .unwrap();
+        run_interactive(&mut agent, &catalog, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
         assert_eq!(steps.get(), 5);
+        let info = catalog.get("scale").unwrap();
+        assert!(info.active);
+        assert_eq!(info.version, Some(2));
+        assert_eq!(
+            serde_json::to_value(info.definition).unwrap(),
+            definition(3)
+        );
+        assert_eq!(
+            serde_json::to_value(info.pinned_definition).unwrap(),
+            definition(2)
+        );
         // The second /pin replaces the existing file. The later update doesn't save itself.
         assert_eq!(
             String::from_utf8(output)
@@ -310,16 +315,18 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
             restarted: true,
             steps: steps.clone(),
         }),
-        Some(&store),
+        Some(Box::new(store)),
         Vec::new(),
         false,
     )
     .unwrap();
     assert!(catalog.definition("scratch").is_none());
+    let info = catalog.get("scale").unwrap();
+    assert_eq!(info.version, Some(1));
+    assert_eq!(info.definition, info.pinned_definition);
     run_interactive(
         &mut agent,
         &catalog,
-        Some(&store),
         "直接用已有工具计算 n=7
 /exit
 "
@@ -372,7 +379,7 @@ async fn unpin_and_unload_are_independent_across_restart() {
     {
         let (mut agent, catalog) = interactive_agent(
             Box::new(ObserveTools(requests.clone())),
-            Some(&store),
+            Some(Box::new(store)),
             Vec::new(),
             false,
         )
@@ -381,7 +388,6 @@ async fn unpin_and_unload_are_independent_across_restart() {
         run_interactive(
             &mut agent,
             &catalog,
-            Some(&store),
             "检查初始工具\n/unpin scale\n检查取消固化后\n/unload scratch\n/unload create_tool\n检查卸载后\n/exit\n".as_bytes(),
             &mut output,
         )
@@ -393,13 +399,23 @@ async fn unpin_and_unload_are_independent_across_restart() {
         assert!(output.contains("[命令错误] 找不到可卸载的会话工具 create_tool"));
         assert!(catalog.definition("scale").is_some());
         assert!(catalog.definition("scratch").is_none());
+        assert!(catalog.get("scale").unwrap().pinned_definition.is_none());
+        let inactive = catalog.get("scratch").unwrap();
+        assert!(!inactive.active);
+        assert_eq!(inactive.version, None);
+        assert_eq!(
+            serde_json::to_value(inactive.pinned_definition).unwrap(),
+            scratch
+        );
+        assert!(catalog.unload("scale"));
+        assert!(catalog.get("scale").is_none());
     }
     let persisted: Value = serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
     assert_eq!(persisted, json!([keep, scratch]));
     let reopened = JsonToolStore(path.0.clone());
     let (mut agent, catalog) = interactive_agent(
         Box::new(ObserveTools(requests.clone())),
-        Some(&reopened),
+        Some(Box::new(reopened)),
         Vec::new(),
         false,
     )
@@ -407,7 +423,6 @@ async fn unpin_and_unload_are_independent_across_restart() {
     run_interactive(
         &mut agent,
         &catalog,
-        Some(&reopened),
         "检查重启后\n/exit\n".as_bytes(),
         Vec::new(),
     )

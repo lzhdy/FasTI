@@ -1,0 +1,200 @@
+//! Optional per-agent tool management. Applications choose executors and authorize host tools.
+//! Registry instances are snapshots, never the source of tool state.
+
+mod catalog;
+#[cfg(feature = "codemode")]
+mod codemode;
+mod growth;
+#[cfg(feature = "quickjs")]
+mod quickjs;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use catalog::{ToolCatalog, ToolInfo, ToolSource};
+#[cfg(feature = "codemode")]
+pub use codemode::DataLimits;
+pub use growth::Growth;
+#[cfg(feature = "quickjs")]
+pub use quickjs::QuickJs;
+pub use store::{JsonToolStore, ToolStore};
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::{Tool, ToolCtx, ToolOutput};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const CREATE: &str = "create_tool";
+const UPDATE: &str = "update_tool";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub executor: String,
+    pub implementation: Value,
+}
+
+/// The executor validates its own implementation payload and assembles an immutable revision.
+pub trait Executor: Send + Sync {
+    fn assemble(&self, implementation: &Value) -> Result<Box<dyn Executable>, String>;
+
+    fn implementation_help(&self) -> &str {
+        "implementation 的字段由该执行器定义。"
+    }
+}
+
+pub trait Executable: Send + Sync {
+    fn run(&self, input: &Value) -> Result<Value, String>;
+
+    #[cfg(feature = "codemode")]
+    /// Return serialized JSON so the caller can meter it before importing it into the script.
+    fn run_in_script(
+        &self,
+        _input: &Value,
+        _deadline: std::time::Instant,
+        _ctx: &ToolCtx,
+    ) -> Result<String, String> {
+        Err("该执行器未启用脚本内调用".into())
+    }
+}
+
+#[derive(Default)]
+pub struct Executors(BTreeMap<String, Box<dyn Executor>>);
+
+impl Executors {
+    pub fn register(&mut self, id: &str, executor: impl Executor + 'static) {
+        self.0.insert(id.to_owned(), Box::new(executor));
+    }
+
+    fn definition_schema(&self) -> String {
+        let implementations = self
+            .0
+            .iter()
+            .map(|(name, executor)| format!("{name}：{}", executor.implementation_help()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let executor = if self.0.is_empty() {
+            json!({"type": "string", "description": "宿主当前未注册执行器"})
+        } else {
+            json!({
+                "type": "string",
+                "description": "当前已注册的执行器标识",
+                "enum": self.0.keys().collect::<Vec<_>>(),
+            })
+        };
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": {"type": "string", "description":"工具名，使用 ASCII 字母、数字、下划线或连字符"},
+                "description": {"type": "string", "description":"向模型说明用途、输入与结果"},
+                "input_schema": {"type": "object", "description":"完整的工具参数 JSON Schema，type 须为 object"},
+                "executor": executor,
+                "implementation": {"type": "object", "description": implementations}
+            },
+            "required": ["name", "description", "input_schema", "executor", "implementation"]
+        }).to_string()
+    }
+}
+
+#[derive(Clone)]
+struct Revision {
+    definition: ToolDefinition,
+    schema: String,
+    required: Vec<String>,
+    executable: Arc<dyn Executable>,
+}
+
+impl Revision {
+    fn assemble(definition: ToolDefinition, executors: &Executors) -> Result<Self, String> {
+        let name = &definition.name;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || matches!(name.as_str(), CREATE | UPDATE)
+        {
+            return Err(
+                "工具名须为 1–64 个 ASCII 字母、数字、下划线或连字符，且不能使用管理工具名".into(),
+            );
+        }
+        if definition.description.trim().is_empty() || definition.input_schema["type"] != "object" {
+            return Err("工具描述不能为空，input_schema 须声明 type=object".into());
+        }
+        let required = definition
+            .input_schema
+            .get("required")
+            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+            .transpose()
+            .map_err(|_| "input_schema.required 必须是字符串数组")?
+            .unwrap_or_default();
+        let executor = executors
+            .0
+            .get(&definition.executor)
+            .ok_or_else(|| {
+                let available = executors.0.keys().map(String::as_str).collect::<Vec<_>>().join("、");
+                if available.is_empty() {
+                    format!("未注册执行器 {}。请由宿主先注册执行器。", definition.executor)
+                } else {
+                    format!("未注册执行器 {}。请选择已注册执行器 {available}，并按其 implementation 约定提交。", definition.executor)
+                }
+            })?;
+        let executable = executor
+            .assemble(&definition.implementation)
+            .map_err(|e| format!("装配 {name}（{}）失败：{e}", definition.executor))?;
+        Ok(Self {
+            schema: definition.input_schema.to_string(),
+            definition,
+            required,
+            executable: Arc::from(executable),
+        })
+    }
+
+    fn parse_arguments(&self, arguments: &str) -> Result<Value, String> {
+        let input: Value =
+            serde_json::from_str(arguments).map_err(|e| format!("无效的工具输入 JSON：{e}"))?;
+        let fields = input.as_object().ok_or("工具输入必须是 JSON 对象")?;
+        let missing: Vec<_> = self
+            .required
+            .iter()
+            .filter(|field| !fields.contains_key(*field))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "工具 {} 缺少必填参数：{}",
+                self.name(),
+                missing.join(", ")
+            ));
+        }
+        Ok(input)
+    }
+}
+
+impl Tool for Revision {
+    fn name(&self) -> &str {
+        &self.definition.name
+    }
+
+    fn description(&self) -> &str {
+        &self.definition.description
+    }
+
+    fn json_schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        if arguments.len() > 16 * 1024 {
+            return Err("工具输入超过 16 KiB".into());
+        }
+        let output = self.executable.run(&self.parse_arguments(arguments)?)?;
+        Ok(ToolOutput::ok(output.to_string()))
+    }
+}

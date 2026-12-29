@@ -15,8 +15,12 @@ jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
 shell-tool = ["dep:libc", "dep:windows-sys"]
-tool-growth-demo = ["dep:rquickjs"]
-codemode-demo = ["tool-growth-demo"]
+tool-management = []
+quickjs = ["tool-management", "dep:rquickjs"]
+codemode = ["quickjs"]
+# Retain the original example commands.
+tool-growth-demo = ["quickjs"]
+codemode-demo = ["codemode", "tool-growth-demo"]
 host = ["task-runtime", "dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
 llm = [
     "dep:httpdate", "dep:reqwest", "dep:bytes", "dep:google-cloud-auth",
@@ -85,11 +89,11 @@ required-features = ["llm"]
 
 [[example]]
 name = "interactive_agent"
-required-features = ["llm", "tool-growth-demo"]
+required-features = ["llm", "quickjs"]
 
 [[example]]
 name = "tool_growth_demo"
-required-features = ["tool-growth-demo"]
+required-features = ["quickjs"]
 
 [[test]]
 name = "task_backend"

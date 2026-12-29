@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::growth::ToolDefinition;
+use super::ToolDefinition;
 
 pub trait ToolStore {
     fn load(&self) -> Result<Vec<ToolDefinition>, String>;

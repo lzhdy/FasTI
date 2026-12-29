@@ -1,18 +1,16 @@
-//! Read-only composition in the interactive example.
+//! Read-only composition over a single authorized registry snapshot.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use fasthi_loop::{Tool, ToolCtx, ToolExecutionMode, ToolOutput};
+use crate::{Tool, ToolCtx, ToolExecutionMode, ToolOutput};
 use rquickjs::{function::MutFn, Ctx, Exception, Function, Value as JsValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::super::quickjs::{
-    eval_source, js_error, model_output, output_json, with_context, Budget,
-};
+use super::quickjs::{eval_source, js_error, model_output, output_json, with_context, Budget};
 use super::Revision;
 
 const MAX_CALLS: usize = 8;
@@ -81,9 +79,9 @@ struct Call {
 }
 
 impl Codemode {
-    pub(super) fn new(
+    pub(super) fn new<'a>(
         read: Option<Arc<dyn Tool>>,
-        published: &BTreeMap<String, Revision>,
+        published: impl IntoIterator<Item = (&'a String, &'a Revision)>,
         limits: DataLimits,
     ) -> Self {
         // Only the host's own read_file and published QuickJS revisions can enter this registry.
@@ -244,9 +242,9 @@ fn invoke_tool<'js>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::growth::Executors;
-    use crate::quickjs::QuickJs;
-    use fasthi_loop::CancelToken;
+    use crate::tool_management::Executors;
+    use crate::tool_management::QuickJs;
+    use crate::CancelToken;
     use serde_json::Value;
 
     fn run(tool: &Codemode, script: &str, cancel: CancelToken, expect_error: bool) -> Value {
@@ -266,7 +264,7 @@ mod tests {
     #[test]
     fn reads_real_shell_source_but_returns_only_statistics() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let read = Arc::new(fasthi_loop::tools::ReadFile::with_root(root).unwrap());
+        let read = Arc::new(crate::tools::ReadFile::with_root(root).unwrap());
         let source = std::fs::read_to_string(root.join("src/shell.rs")).unwrap();
         assert!(source.len() > 4096);
         let tool = Codemode::new(Some(read.clone()), &BTreeMap::new(), DataLimits::default());

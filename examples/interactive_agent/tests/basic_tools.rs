@@ -203,7 +203,7 @@ async fn basic_tools_work_in_a_temporary_directory_and_survive_growth() {
     .unwrap();
     let input = "运行基础和成长工具\n/unload read_file\n/unload scale\n检查卸载后的工具\n/exit\n";
     let mut output = Vec::new();
-    run_interactive(&mut agent, &catalog, None, input.as_bytes(), &mut output)
+    run_interactive(&mut agent, &catalog, input.as_bytes(), &mut output)
         .await
         .unwrap();
     assert_eq!(requests.get(), 12);
@@ -228,7 +228,7 @@ async fn basic_tools_work_in_a_temporary_directory_and_survive_growth() {
         .unwrap();
     let error = interactive_agent(
         Box::new(ScriptWithHostTools(requests)),
-        Some(&store),
+        Some(Box::new(store)),
         host_tools(Some(directory), None).unwrap(),
         false,
     )
