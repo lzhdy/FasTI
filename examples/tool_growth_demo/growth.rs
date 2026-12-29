@@ -4,7 +4,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use fasthi_loop::{
-    HookUpdate, Registry, StepDecision, StepInfo, Tool, ToolCtx, ToolOutput, TurnHooks,
+    HookUpdate, Registry, StepDecision, StepInfo, Tool, ToolCtx, ToolExecutionMode, ToolOutput,
+    ToolOutputLimits, TurnHooks,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -133,6 +134,7 @@ struct EditTool {
     published: Vec<String>,
     executors: Arc<Executors>,
     pending: Pending,
+    host_names: Vec<String>,
 }
 
 impl Tool for EditTool {
@@ -169,6 +171,9 @@ impl Tool for EditTool {
         let definition: ToolDefinition =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))?;
         let name = &definition.name;
+        if self.host_names.contains(name) {
+            return Err(format!("工具 {name} 由宿主提供，不能由会话修改"));
+        }
         let exists = self.published.contains(name);
         if (self.name == CREATE) == exists {
             return Err(if exists {
@@ -227,6 +232,7 @@ pub struct Growth {
     executors: Arc<Executors>,
     catalog: ToolCatalog,
     pending: Pending,
+    host_tools: BTreeMap<String, Arc<dyn Tool>>,
 }
 
 impl Growth {
@@ -235,7 +241,22 @@ impl Growth {
             executors: Arc::new(executors),
             catalog: ToolCatalog::default(),
             pending: Pending::default(),
+            host_tools: BTreeMap::new(),
         }
+    }
+
+    #[allow(dead_code)] // Used when assembling the interactive CLI.
+    pub fn with_host_tools(mut self, tools: Vec<Arc<dyn Tool>>) -> Result<Self, String> {
+        for tool in tools {
+            let name = tool.name().to_owned();
+            if matches!(name.as_str(), CREATE | UPDATE)
+                || self.catalog.definition(&name).is_some()
+                || self.host_tools.insert(name.clone(), tool).is_some()
+            {
+                return Err(format!("宿主工具名冲突：{name}"));
+            }
+        }
+        Ok(self)
     }
 
     #[allow(dead_code)] // Used when assembling the interactive CLI.
@@ -243,6 +264,9 @@ impl Growth {
         let mut restored = BTreeMap::new();
         for definition in definitions {
             let name = definition.name.clone();
+            if self.host_tools.contains_key(&name) {
+                return Err(format!("固化工具 {name} 与宿主工具同名"));
+            }
             let revision = Revision::assemble(definition, &self.executors)
                 .map_err(|error| format!("无法恢复工具 {name}：{error}"))?;
             if restored.insert(name.clone(), revision).is_some() {
@@ -262,18 +286,52 @@ impl Growth {
         let published = self.catalog.0.borrow();
         let published = &published.revisions;
         let mut registry = Registry::new();
+        for tool in self.host_tools.values() {
+            registry.register(Box::new(HostTool(tool.clone())));
+        }
         for name in [CREATE, UPDATE] {
             registry.register(Box::new(EditTool {
                 name,
                 published: published.keys().cloned().collect(),
                 executors: self.executors.clone(),
                 pending: self.pending.clone(),
+                host_names: self.host_tools.keys().cloned().collect(),
             }));
         }
         for revision in published.values() {
             registry.register(Box::new(revision.clone()));
         }
         registry
+    }
+}
+
+// A registry is replaced at request boundaries. Keep the same host instances
+// across replacements, including their execution preferences and output limits.
+struct HostTool(Arc<dyn Tool>);
+
+impl Tool for HostTool {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self) -> &str {
+        self.0.description()
+    }
+
+    fn json_schema(&self) -> &str {
+        self.0.json_schema()
+    }
+
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        self.0.run(arguments, ctx)
+    }
+
+    fn execution_mode(&self) -> Option<ToolExecutionMode> {
+        self.0.execution_mode()
+    }
+
+    fn output_limits(&self) -> ToolOutputLimits {
+        self.0.output_limits()
     }
 }
 

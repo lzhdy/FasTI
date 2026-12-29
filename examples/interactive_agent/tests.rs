@@ -14,6 +14,9 @@ use serde_json::{json, Value};
 use super::tool_store::{JsonToolStore, ToolStore};
 use super::{interactive_agent, run_interactive};
 
+#[cfg(all(feature = "file-tools", feature = "shell-tool", any(unix, windows)))]
+mod basic_tools;
+
 const INPUTS: [&str; 4] = [
     "创建倍增工具，试算 n=7",
     "用已有工具计算 n=8",
@@ -126,7 +129,8 @@ fn call(events: &mut Vec<ModelEvent>, name: &str, arguments: Value, step: usize)
 #[tokio::test]
 async fn repl_keeps_created_and_updated_tools_across_turns() {
     let requests = Rc::new(Cell::new(0));
-    let (mut agent, catalog) = interactive_agent(Box::new(Script(requests.clone())), None).unwrap();
+    let (mut agent, catalog) =
+        interactive_agent(Box::new(Script(requests.clone())), None, Vec::new()).unwrap();
     let input = format!("{}\n/exit\n不应提交\n", INPUTS.join("\n"));
     let mut output = Vec::new();
 
@@ -261,6 +265,7 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
                 steps: steps.clone(),
             }),
             Some(&store),
+            Vec::new(),
         )
         .unwrap();
         let input = "创建两个工具
@@ -300,6 +305,7 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
             steps: steps.clone(),
         }),
         Some(&store),
+        Vec::new(),
     )
     .unwrap();
     assert!(catalog.definition("scratch").is_none());
@@ -357,8 +363,12 @@ async fn unpin_and_unload_are_independent_across_restart() {
     }
     let requests = CatalogSnapshots::default();
     {
-        let (mut agent, catalog) =
-            interactive_agent(Box::new(ObserveTools(requests.clone())), Some(&store)).unwrap();
+        let (mut agent, catalog) = interactive_agent(
+            Box::new(ObserveTools(requests.clone())),
+            Some(&store),
+            Vec::new(),
+        )
+        .unwrap();
         let mut output = Vec::new();
         run_interactive(
             &mut agent,
@@ -379,8 +389,12 @@ async fn unpin_and_unload_are_independent_across_restart() {
     let persisted: Value = serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
     assert_eq!(persisted, json!([keep, scratch]));
     let reopened = JsonToolStore(path.0.clone());
-    let (mut agent, catalog) =
-        interactive_agent(Box::new(ObserveTools(requests.clone())), Some(&reopened)).unwrap();
+    let (mut agent, catalog) = interactive_agent(
+        Box::new(ObserveTools(requests.clone())),
+        Some(&reopened),
+        Vec::new(),
+    )
+    .unwrap();
     run_interactive(
         &mut agent,
         &catalog,

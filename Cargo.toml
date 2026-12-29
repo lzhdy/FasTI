@@ -14,6 +14,7 @@ task-runtime = []
 jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
+shell-tool = ["dep:libc", "dep:windows-sys"]
 tool-growth-demo = ["dep:rquickjs"]
 host = ["task-runtime", "dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
 llm = [
@@ -46,8 +47,14 @@ rquickjs = { version = "0.15", default-features = false, features = ["std"], opt
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.191", optional = true }
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [[bin]]
 name = "fasti-tool-crash-fixture"

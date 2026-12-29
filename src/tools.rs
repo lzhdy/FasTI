@@ -15,6 +15,9 @@ use serde_json::{Map, Value};
 use crate::ports::{Tool, ToolCtx};
 use crate::types::ToolOutput;
 
+mod write_edit;
+pub use write_edit::{EditFile, WriteFile};
+
 /// 单次读入的最大字节数，避免误读超大文件把上下文撑爆（1 MiB）。
 const MAX_READ_BYTES: u64 = 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 8 * 1024;

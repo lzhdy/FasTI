@@ -28,6 +28,8 @@ pub mod recovery;
 pub mod scheduler;
 pub mod session;
 pub mod session_state;
+#[cfg(all(feature = "shell-tool", any(unix, windows)))]
+pub mod shell;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_store;
 #[cfg(feature = "task-runtime")]

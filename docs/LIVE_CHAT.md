@@ -90,3 +90,27 @@ cargo run --locked --no-default-features --features llm,tool-growth-demo --examp
 
 - 复验 `453c230` 引入的固化流程。首次将二倍版 `scale` 固化，然后在会话中把它更新为三倍版。重启只恢复固化的二倍版，输入 `n=7` 得到 `14`。未固化的 `scratch` 和上一进程的对话都未恢复。
 - 复验反向操作。执行 `/unpin scale` 后，本进程仍能调用 `scale`。另一个工具 `other` 固化后执行 `/unload other`，下一次请求的工具列表已移除 `other`。重启后恢复了 `other`，用它计算 `n=7` 得到 `35`，`scale` 未恢复。
+
+### 可选基础工具
+
+沿用上面的模型环境变量。以下 PowerShell 示例将文件工具放在新建的临时目录，并显式授权 shell。只需要文件工具时，省略 `FASTI_ENABLE_SHELL` 和 `shell-tool`。
+
+```powershell
+$workspace = Join-Path ([IO.Path]::GetTempPath()) ("fasti-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $workspace
+$env:FASTI_FILE_ROOT = $workspace
+$env:FASTI_SHELL_CWD = $workspace
+$env:FASTI_ENABLE_SHELL = '1'
+cargo run --locked --no-default-features --features llm,tool-growth-demo,file-tools,shell-tool --example interactive_agent
+```
+
+| 工具 | 参数与行为 |
+| --- | --- |
+| `read_file` | `{"path":"note.txt"}`。读取 UTF-8 文本，可用 `offset` 和 `limit` 分页。 |
+| `write_file` | `{"path":"note.txt","content":"hello"}`。创建文件或完整替换内容，父目录须已存在。 |
+| `edit_file` | `{"path":"note.txt","old_text":"hello","new_text":"hi"}`。只替换唯一一处精确匹配。空查找串、零处或多处匹配均报错。 |
+| `shell` | `{"command":"echo hello"}`。返回 JSON 字段 `exit_code`、`stdout`、`stderr`、`truncated` 和 `error`。 |
+
+文件工具以 `FASTI_FILE_ROOT` 为基准，路径必须位于该目录内。路径检查与文件操作之间存在竞态。宿主基础工具与会话成长工具可以同时使用，后者无法创建同名工具、覆盖或卸载基础工具。
+
+shell 默认关闭。设置 `FASTI_ENABLE_SHELL=1` 后，当前会话可以用宿主账户的权限执行命令。Windows 使用 Windows PowerShell，Linux 和 macOS 使用 `/bin/sh`。未指定 `FASTI_SHELL_CWD` 时，从启动目录执行。**工作目录并非安全沙箱**，命令可以按宿主账户权限访问其他路径和网络。子进程环境按系统变量白名单传入，模型 API Key 不在白名单中。默认超时 30 秒，每路输出保留开头 4 KiB。取消或超时时会终止工具管理的子进程组。库调用者可通过 [ShellBackend](../src/shell.rs) 注入执行后端和限制。
