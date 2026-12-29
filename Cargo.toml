@@ -76,6 +76,10 @@ name = "live_chat"
 required-features = ["llm"]
 
 [[example]]
+name = "interactive_agent"
+required-features = ["llm", "tool-growth-demo"]
+
+[[example]]
 name = "tool_growth_demo"
 required-features = ["tool-growth-demo"]
 

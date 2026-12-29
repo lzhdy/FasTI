@@ -32,3 +32,26 @@ try {
 ```powershell
 cargo build --locked --no-default-features --features llm --example live_chat
 ```
+
+## 带工具成长的交互式 Agent
+
+沿用上面的 PowerShell 环境变量，把启动命令换成下面这一条。
+
+```powershell
+cargo run --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
+```
+
+每行输入一个任务。对话与动态工具保存在同一个 Agent 实例中，退出后随进程结束。QuickJS 工具接收合成 JSON 对象并同步返回 JSON 值。执行器沿用工具成长示例的时间、内存与输出限制，宿主文件、网络和命令能力均未开放。[执行器与边界](TOOL_GROWTH_DEMO.md)
+
+可以依次输入以下任务，观察工具是否跨轮次保留。
+
+1. 请创建工具 `scale`，将合成数字 `n` 乘以 2，并用它计算 `n=7`。预期工具返回 `14`。
+2. 用已有的 `scale` 计算 `n=8`。预期工具返回 `16`。
+3. 请将同一工具更新为乘以 3，并计算 `n=7`。预期工具返回 `21`。
+4. 用更新后的 `scale` 计算 `n=8`。预期工具返回 `24`。输入 `/exit` 退出。
+
+用离线脚本检查跨轮次工具保留与结果回灌时运行下列命令。
+
+```powershell
+cargo test --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
+```
