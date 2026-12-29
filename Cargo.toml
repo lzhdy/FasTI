@@ -71,7 +71,7 @@ required-features = ["jsonl"]
 
 [[example]]
 name = "live_chat"
-required-features = ["llm", "file-tools", "jsonl"]
+required-features = ["llm"]
 
 [[test]]
 name = "task_backend"
