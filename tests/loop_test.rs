@@ -1607,13 +1607,18 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
 struct StepHook<F>(F);
 
 #[async_trait::async_trait(?Send)]
-impl<F: FnMut(&StepInfo) -> StepDecision> TurnHooks for StepHook<F> {
-    async fn after_step(&mut self, info: &StepInfo) -> StepDecision {
+impl<F> TurnHooks for StepHook<F>
+where
+    F: FnMut(&StepInfo) -> (StepDecision, Option<HookUpdate>),
+{
+    async fn after_step(&mut self, info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
         (self.0)(info)
     }
 }
 
-fn step_hook(f: impl FnMut(&StepInfo) -> StepDecision + 'static) -> Box<dyn TurnHooks> {
+fn step_hook(
+    f: impl FnMut(&StepInfo) -> (StepDecision, Option<HookUpdate>) + 'static,
+) -> Box<dyn TurnHooks> {
     Box::new(StepHook(f))
 }
 
@@ -1625,7 +1630,7 @@ async fn after_step_bare_continue_is_honored_only_once_per_turn() {
         // 若发起第三次请求，脚本为空会直接 panic，测试失败。
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
-        .turn_hooks(step_hook(|_| StepDecision::ContinueOnce))
+        .turn_hooks(step_hook(|_| (StepDecision::ContinueOnce, None)))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("继续试试").await, RunOutcome::Completed);
@@ -1669,8 +1674,8 @@ async fn max_tokens_remains_sticky_after_forced_later_completed_step() {
     let model = ScriptedModel::new(vec![Ok(truncated), Ok(final_reply("后半步"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .turn_hooks(step_hook(|info| match info.reply.stop {
-            Stop::MaxTokens => StepDecision::ContinueOnce,
-            _ => StepDecision::End,
+            Stop::MaxTokens => (StepDecision::ContinueOnce, None),
+            _ => (StepDecision::End, None),
         }))
         .sleeper(Box::new(NoSleep));
 
@@ -1721,8 +1726,8 @@ async fn after_step_injected_message_enters_next_request() {
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .turn_hooks(step_hook(|info| match info.step {
-            1 => StepDecision::Inject(vec!["再确认一下文件编码".into()]),
-            _ => StepDecision::Default,
+            1 => (StepDecision::Inject(vec!["再确认一下文件编码".into()]), None),
+            _ => (StepDecision::Default, None),
         }))
         .sleeper(Box::new(NoSleep));
 
@@ -3345,7 +3350,7 @@ async fn loop_sink_emits_full_lifecycle_in_order() {
     }
 }
 
-// ---------- prepare_request / prepare_next_step 钩子 ----------
+// ---------- prepare_request / after_step 钩子 ----------
 
 /// 每次请求前把思考档统一改成 High。
 struct ForceHighThinking;
@@ -3377,7 +3382,7 @@ async fn prepare_request_can_override_thinking_level() {
     );
 }
 
-/// 被 prepare_next_step 换上的新工具。
+/// 被 after_step 换上的新工具。
 struct NewTool;
 
 impl Tool for NewTool {
@@ -3389,40 +3394,27 @@ impl Tool for NewTool {
     }
 }
 
-/// 第一个 step 结束后整体替换工具集，并注入一条说明。
-struct SwapToolsOnce {
-    swapped: Cell<bool>,
-}
-
-#[async_trait::async_trait(?Send)]
-impl TurnHooks for SwapToolsOnce {
-    async fn prepare_next_step(&mut self, _info: &StepInfo) -> Option<HookUpdate> {
-        if self.swapped.get() {
-            return None;
-        }
-        self.swapped.set(true);
-
-        let mut tools = Registry::new();
-        tools.register(Box::new(NewTool));
-
-        Some(HookUpdate {
-            tools: Some(tools),
-            notes: vec!["下一步启用新工具".to_string()],
-            ..Default::default()
-        })
-    }
-}
-
 #[tokio::test]
-async fn prepare_next_step_swaps_tools_and_declares_changes() {
+async fn after_step_swaps_tools_and_records_notes_between_steps() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "count_lines", "{}")),
         Ok(final_reply("换完工具后收尾")),
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(CountLines))
-        .turn_hooks(Box::new(SwapToolsOnce {
-            swapped: Cell::new(false),
+        .turn_hooks(step_hook(|info| {
+            if info.step != 1 {
+                return (StepDecision::Default, None);
+            }
+            let mut tools = Registry::new();
+            tools.register(Box::new(NewTool));
+            let update = HookUpdate {
+                system: Some("新提示".into()),
+                tools: Some(tools),
+                notes: vec!["下一步启用新工具".into()],
+                ..Default::default()
+            };
+            (StepDecision::Default, Some(update))
         }))
         .sleeper(Box::new(NoSleep));
 
@@ -3430,6 +3422,9 @@ async fn prepare_next_step_swaps_tools_and_declares_changes() {
 
     let seen = model.seen.borrow();
     assert_eq!(seen.len(), 2);
+
+    assert_eq!(seen[0].system, None);
+    assert_eq!(seen[1].system.as_deref(), Some("新提示"));
 
     // 第二次请求的可执行工具集已被整体替换。
     let names: Vec<String> = seen[1].tools.iter().map(|t| t.name.clone()).collect();
@@ -3461,7 +3456,15 @@ async fn prepare_next_step_swaps_tools_and_declares_changes() {
         "钩子 notes 应作为上下文入账：{contexts:?}"
     );
 
-    // prepare_next_step 在 StepEnded 后、下一 StepStarted 前写 notes；
+    assert!(events(&agent).windows(3).any(|window| matches!(
+        window,
+        [
+            Event::StepEnded { step: 1, .. },
+            Event::InjectedContext { text, .. },
+            Event::StepStarted { step: 2, .. }
+        ] if text == "下一步启用新工具"
+    )));
+
     // 同一份真实生产序列必须能通过冷恢复前的收件箱 fold。
     agent
         .session
@@ -3544,21 +3547,79 @@ async fn tool_declaring_sequential_forces_whole_batch_serial() {
     );
 }
 
-#[tokio::test]
-async fn after_step_can_end_before_next_model_request() {
-    // 只给一次带工具的回复；若钩子没刹住，第二次请求会因脚本耗尽而失败。
-    let model = ScriptedModel::new(vec![Ok(call_reply("c1", "count_lines", "{}"))]);
+fn pending_step_update() -> HookUpdate {
+    HookUpdate {
+        system: Some("不应生效".into()),
+        notes: vec!["不应写入".into()],
+        ..Default::default()
+    }
+}
 
+#[tokio::test]
+async fn after_step_end_discards_update_without_another_request() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("自然结束")),
+        Ok(final_reply("检查配置")),
+    ]);
     let mut agent = Agent::new(Box::new(model.clone()))
+        .system("原提示")
         .tool(Box::new(CountLines))
         .turn_hooks(step_hook(|info| {
-            assert_eq!(info.tool_results, [("c1".into(), false, "3".into())]);
-            StepDecision::End
-        }))
-        .sleeper(Box::new(NoSleep));
+            let decision = if info.reply.calls.is_empty() {
+                StepDecision::Default
+            } else {
+                assert_eq!(info.tool_results, [("c1".into(), false, "3".into())]);
+                StepDecision::End
+            };
+            (decision, Some(pending_step_update()))
+        }));
 
-    assert_eq!(agent.run("调完工具就停").await, RunOutcome::Completed);
-    assert_eq!(model.seen.borrow().len(), 1, "不应发起第二次模型请求");
+    for (index, input) in ["调完工具就停", "直接回答", "检查配置"].iter().enumerate() {
+        assert_eq!(agent.run(*input).await, RunOutcome::Completed);
+        assert_eq!(model.calls(), index + 1);
+        assert_eq!(model.seen.borrow()[index].system.as_deref(), Some("原提示"));
+    }
+    assert!(!events(&agent)
+        .iter()
+        .any(|e| matches!(e, Event::InjectedContext { .. })));
+}
+
+#[tokio::test]
+async fn after_step_cancellation_at_step_end_discards_pending_update() {
+    struct CancelOnClose(CancelToken);
+
+    impl LoopSink for CancelOnClose {
+        fn on_loop_event(&mut self, event: &LoopEvent) {
+            if matches!(
+                event,
+                LoopEvent::Recorded {
+                    event: Event::StepEnded { turn: 1, .. },
+                    ..
+                }
+            ) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let model = ScriptedModel::new(vec![Ok(final_reply("第一步")), Ok(final_reply("下一轮"))]);
+    let agent = Agent::new(Box::new(model.clone())).system("原提示");
+    let cancel = agent.cancellation();
+    let mut agent = agent
+        .loop_sink(Box::new(CancelOnClose(cancel)))
+        .turn_hooks(step_hook(|info| match info.turn {
+            1 => (StepDecision::ContinueOnce, Some(pending_step_update())),
+            _ => (StepDecision::Default, None),
+        }));
+
+    assert!(matches!(agent.run("取消").await, RunOutcome::Aborted { .. }));
+    assert_eq!(model.calls(), 1);
+    assert_eq!(agent.run("再来").await, RunOutcome::Completed);
+    assert_eq!(model.seen.borrow()[1].system.as_deref(), Some("原提示"));
+    assert!(!events(&agent)
+        .iter()
+        .any(|e| matches!(e, Event::InjectedContext { .. })));
 }
 
 #[tokio::test]
@@ -3572,9 +3633,9 @@ async fn after_step_injection_forces_another_step_even_when_terminated() {
         .tool(Box::new(TerminateTool))
         .turn_hooks(step_hook(|info| {
             if info.reply.calls.is_empty() {
-                StepDecision::Default
+                (StepDecision::Default, None)
             } else {
-                StepDecision::Inject(vec!["批次后补充".into()])
+                (StepDecision::Inject(vec!["批次后补充".into()]), None)
             }
         }))
         .sleeper(Box::new(NoSleep));
@@ -3602,7 +3663,7 @@ async fn after_step_tool_feedback_does_not_consume_bare_continue() {
         .tool(Box::new(CountLines))
         .turn_hooks(step_hook(move |info| {
             steps.borrow_mut().push((info.step, info.tool_results.len()));
-            StepDecision::ContinueOnce
+            (StepDecision::ContinueOnce, None)
         }));
 
     assert_eq!(agent.run("统计行数").await, RunOutcome::Completed);
@@ -3618,7 +3679,7 @@ async fn after_step_empty_injection_keeps_default_behavior() {
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(CountLines))
-        .turn_hooks(step_hook(|_| StepDecision::Inject(vec![" ".into()])));
+        .turn_hooks(step_hook(|_| (StepDecision::Inject(vec![" ".into()]), None)));
 
     assert_eq!(agent.run("统计行数").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2);
@@ -3638,7 +3699,7 @@ async fn after_step_end_preserves_truncation_and_closes_incomplete_tool_call() {
         .tool(Box::new(CountLines))
         .turn_hooks(step_hook(|info| {
             assert!(matches!(&info.tool_results[..], [(id, true, _)] if id == "c1"));
-            StepDecision::End
+            (StepDecision::End, None)
         }));
 
     assert_eq!(agent.run("统计行数").await, RunOutcome::MaxTokens);
@@ -3681,7 +3742,7 @@ async fn after_step_cancellation_takes_precedence_over_end() {
     let cancel = agent.cancellation();
     let mut agent = agent.turn_hooks(step_hook(move |_| {
         cancel.cancel_by(CancelSource::Hook);
-        StepDecision::End
+        (StepDecision::End, Some(pending_step_update()))
     }));
 
     assert_eq!(
@@ -3701,6 +3762,9 @@ async fn after_step_cancellation_takes_precedence_over_end() {
         }
     )));
     assert_eq!(model.calls(), 1);
+    assert!(!events(&agent)
+        .iter()
+        .any(|e| matches!(e, Event::InjectedContext { .. })));
 }
 
 // ---------- transform_messages 请求期投影 ----------

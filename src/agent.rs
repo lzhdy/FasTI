@@ -65,10 +65,13 @@ impl From<&RunOutcome> for TurnEnd {
     }
 }
 
-/// 一个 step 执行完后，loop 是结束本轮还是带着事实进入下一步。
+/// 步末已确认的去向。仅继续时携带待应用的更新。
 enum StepExit {
     End(RunOutcome),
-    Continue(StepInfo),
+    Continue {
+        truncated: bool,
+        update: Option<HookUpdate>,
+    },
 }
 
 /// 工作线程回报的工具进度（跨线程通道消息）。
@@ -422,7 +425,7 @@ impl<B: Backend> Agent<B> {
         self
     }
 
-    /// 注入每步裁决、步间和请求前的钩子。
+    /// 注入步末裁决和请求前的钩子。
     pub fn turn_hooks(mut self, hooks: Box<dyn TurnHooks>) -> Self {
         self.hooks = hooks;
         self
@@ -1216,12 +1219,11 @@ impl<B: Backend> Agent<B> {
                     self.record_batch(closed)?;
                     return Ok(outcome);
                 }
-                StepExit::Continue(info) => {
+                StepExit::Continue { truncated, update } => {
                     self.record_batch(vec![closed_checkpoint, Event::StepEnded { turn, step }])?;
-                    max_tokens_seen |= info.reply.stop == Stop::MaxTokens;
-                    // step 结束且还要继续：对应 pi prepareNextTurn，可注入上下文、
-                    // 换模型 / 思考档 / 工具集；返回的 notes 先入账，再应用覆盖。
-                    if let Some(update) = self.hooks.prepare_next_step(&info).await {
+                    max_tokens_seen |= truncated;
+                    // 记录事件时也可能收到取消。先记录说明，再替换下一步的配置。
+                    if let Some(update) = update {
                         let HookUpdate {
                             system,
                             options,
@@ -1230,9 +1232,14 @@ impl<B: Backend> Agent<B> {
                             notes,
                         } = update;
                         for text in notes {
+                            if self.cancel.is_cancelled() {
+                                break;
+                            }
                             self.record(Event::InjectedContext { turn, text })?;
                         }
-                        self.apply_update(system, options, model, tools);
+                        if !self.cancel.is_cancelled() {
+                            self.apply_update(system, options, model, tools);
+                        }
                     }
                 }
             }
@@ -1469,7 +1476,7 @@ impl<B: Backend> Agent<B> {
                 self.aborted(info.reply.text.unwrap_or_default()),
             ));
         }
-        let decision = self.hooks.after_step(&info).await;
+        let (decision, update) = self.hooks.after_step(&info).await;
         if self.cancel.is_cancelled() {
             return Ok(StepExit::End(
                 self.aborted(info.reply.text.unwrap_or_default()),
@@ -1492,9 +1499,10 @@ impl<B: Backend> Agent<B> {
             }
             StepDecision::Default | StepDecision::ContinueOnce => default_continue,
         };
+        let truncated = info.reply.stop == Stop::MaxTokens;
         Ok(if should_continue {
-            StepExit::Continue(info)
-        } else if info.reply.stop == Stop::MaxTokens {
+            StepExit::Continue { truncated, update }
+        } else if truncated {
             StepExit::End(RunOutcome::MaxTokens)
         } else {
             StepExit::End(RunOutcome::Completed)

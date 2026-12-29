@@ -308,7 +308,7 @@ pub enum StepDecision {
     ContinueOnce,
 }
 
-/// 刚结束的 step，供 [`TurnHooks::after_step`] 和 [`TurnHooks::prepare_next_step`] 使用。
+/// 刚结束的 step，供 [`TurnHooks::after_step`] 使用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepInfo {
     pub turn: u64,
@@ -337,7 +337,7 @@ pub struct HookUpdate {
     pub options: Option<CallOptions>,
     pub model: Option<Box<dyn Model>>,
     pub tools: Option<Registry>,
-    /// 仅 `prepare_next_step` 消费：在下一步前作为内核注入上下文入账（非用户原话）。
+    /// 由 `after_step` 返回且确认继续时，在下一步前作为上下文记录。
     /// `prepare_request` 返回时该字段被忽略。
     pub notes: Vec<String>,
 }
@@ -352,19 +352,12 @@ impl HookUpdate {
     }
 }
 
-/// step 裁决、步间和请求前的异步钩子。
+/// 步末裁决和请求前的异步钩子。
 ///
 /// 典型用途：压缩 / 上下文整理后替换系统提示或模型、按上一步结果切换思考档、
 /// 动态换工具集、注入下一步说明。默认全部不干预。
 #[async_trait::async_trait(?Send)]
 pub trait TurnHooks {
-    /// 一个 step 结束且 loop 决定继续时、下一次认领前调用。
-    /// 返回的 `notes` 先入账，运行时覆盖随后生效。
-    async fn prepare_next_step(&mut self, info: &StepInfo) -> Option<HookUpdate> {
-        let _ = info;
-        None
-    }
-
     /// 每次真正发起模型请求前调用（插队消息与工具变更声明均已入账）。
     /// 可替换本次及后续请求使用的系统提示 / 选项 / 模型 / 工具集。
     async fn prepare_request(&mut self, info: &RequestInfo) -> Option<HookUpdate> {
@@ -386,10 +379,11 @@ pub trait TurnHooks {
         messages
     }
 
-    /// 每步的回复和工具结果均已记录，尚未决定是否进入下一步。
-    /// 模型失败、中止或工具调用身份无效时跳过。只有继续时才调用 prepare_next_step。
-    async fn after_step(&mut self, _info: &StepInfo) -> StepDecision {
-        StepDecision::Default
+    /// 回复和工具结果记录后，一次返回步末裁决和可选的下一步更新。
+    /// 模型失败、中止或工具调用身份无效时跳过。更新本身不会触发续步。
+    /// 仅在确认继续且记录 StepEnded 后，先写入 notes，再应用运行时覆盖。
+    async fn after_step(&mut self, _info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
+        (StepDecision::Default, None)
     }
 }
 
