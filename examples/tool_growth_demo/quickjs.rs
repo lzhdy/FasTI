@@ -9,7 +9,7 @@ use super::growth::{Executable, Executor};
 const HEAP_LIMIT: usize = 8 * 1024 * 1024;
 const STACK_LIMIT: usize = 256 * 1024;
 const TIME_LIMIT: Duration = Duration::from_millis(200);
-pub(super) const OUTPUT_LIMIT: usize = 4 * 1024;
+const OUTPUT_LIMIT: usize = 4 * 1024;
 
 pub struct QuickJs;
 
@@ -173,7 +173,7 @@ impl Program {
         })
     }
 
-    fn evaluate(&self, input: &Value, budget: &Budget) -> Result<Value, String> {
+    fn evaluate(&self, input: &Value, budget: &Budget) -> Result<String, String> {
         self.with_function(budget, |ctx, function| {
             let args = ctx
                 .json_parse(input.to_string())
@@ -188,7 +188,7 @@ impl Program {
 
 impl Executable for Program {
     fn run(&self, input: &Value) -> Result<Value, String> {
-        self.evaluate(input, &Budget::new(None))
+        model_output(self.evaluate(input, &Budget::new(None))?)
     }
 
     #[cfg(feature = "codemode-demo")]
@@ -197,7 +197,7 @@ impl Executable for Program {
         input: &Value,
         deadline: Instant,
         ctx: &fasthi_loop::ToolCtx,
-    ) -> Result<Value, String> {
+    ) -> Result<String, String> {
         self.evaluate(
             input,
             &Budget {
@@ -211,7 +211,7 @@ impl Executable for Program {
 pub(super) fn output_json<'js>(
     ctx: &Ctx<'js>,
     result: rquickjs::Value<'js>,
-) -> Result<Value, String> {
+) -> Result<String, String> {
     if result.is_promise() {
         return Err("QuickJS 工具须同步返回 JSON 值".into());
     }
@@ -232,12 +232,14 @@ pub(super) fn output_json<'js>(
         }"#,
         )
         .map_err(|e| format!("初始化 QuickJS 数值检查失败：{}", js_error(ctx, e)))?;
-    let text = ctx
-        .json_stringify_replacer(result, check_numbers)
+    ctx.json_stringify_replacer(result, check_numbers)
         .map_err(|e| format!("QuickJS 结果序列化失败：{}", js_error(ctx, e)))?
         .ok_or("QuickJS 工具须返回 JSON 值")?
         .to_string()
-        .map_err(|e| format!("读取 QuickJS 结果失败：{e}"))?;
+        .map_err(|e| format!("读取 QuickJS 结果失败：{e}"))
+}
+
+pub(super) fn model_output(text: String) -> Result<Value, String> {
     if text.len() > OUTPUT_LIMIT {
         return Err("QuickJS JSON 输出超过 4 KiB".into());
     }

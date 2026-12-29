@@ -113,7 +113,11 @@ cargo run --locked --no-default-features --features llm,tool-growth-demo,file-to
 
 文件工具以 `FASTI_FILE_ROOT` 为基准，路径必须位于该目录内。路径检查与文件操作之间存在竞态。宿主基础工具与会话成长工具可以同时使用，后者无法创建同名工具、覆盖或卸载基础工具。
 
-shell 默认关闭。设置 `FASTI_ENABLE_SHELL=1` 后，当前会话可以用宿主账户的权限执行命令。Windows 使用 Windows PowerShell，Linux 和 macOS 使用 `/bin/sh`。未指定 `FASTI_SHELL_CWD` 时，从启动目录执行。**工作目录并非安全沙箱**，命令可以按宿主账户权限访问其他路径和网络。子进程环境按系统变量白名单传入，模型 API Key 不在白名单中。默认超时 30 秒，每路输出保留开头 4 KiB。取消或超时时会终止工具管理的子进程组。库调用者可通过 [ShellBackend](../src/shell.rs) 注入执行后端和限制。
+shell 默认关闭。设置 `FASTI_ENABLE_SHELL=1` 后，当前会话可以用宿主账户的权限执行命令。Windows 使用 Windows PowerShell，Linux 和 macOS 使用 `/bin/sh`。未指定 `FASTI_SHELL_CWD` 时，从启动目录执行。**工作目录并非安全沙箱**，命令可以按宿主账户权限访问其他路径和网络。子进程环境按系统变量白名单传入，模型 API Key 不在白名单中。
+
+默认超时 30 秒。可传入正整数 `timeout_seconds`，例如 `{"command":"git status","timeout_seconds":60}`。交互示例将上限设为 120 秒，超限会在执行前报错。取消或超时时会终止工具管理的子进程组。库调用者通过 [ShellLimits.timeout](../src/shell.rs) 设置上限（库默认 30 秒），未指定时限时取 30 秒和上限中的较小值。可通过 `ShellBackend` 注入执行后端。
+
+标准输出和标准错误各保留最多 4 KiB 原文。任一路超限时，`truncated` 为 `true`，该路保留首尾两段，中间标注省略的原始字节数。标注本身不计入原文额度。
 
 ### 实验性 codemode
 
@@ -132,7 +136,9 @@ const doubled = values.map(n => callTool("scale", { n }));
 return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
 ```
 
-脚本结果和按执行顺序排列的 `calls` 一起保存在外层工具结果中。`calls` 记录工具名及 `ok`、`error` 或 `denied` 状态，脚本报错时也保留已有记录。单次最多尝试 8 次调用，脚本和内层计算共用 200 ms 执行预算及取消信号。每个 QuickJS 运行时沿用 8 MiB 堆和 256 KiB 栈限制，脚本结果和单次读取结果上限均为 4 KiB。计算工具在单独的 QuickJS 上下文运行。文件操作沿用现有读取工具的路径检查与协作取消。
+脚本结果和按执行顺序排列的 `calls` 一起保存在外层工具结果中。`calls` 记录工具名及 `ok`、`error` 或 `denied` 状态，脚本报错时也保留已有记录。单次最多尝试 8 次调用，脚本和内层计算共用 200 ms 执行预算及取消信号。每个 QuickJS 运行时沿用 8 MiB 堆和 256 KiB 栈限制。计算工具在单独的 QuickJS 上下文运行。文件操作沿用现有读取工具的路径检查与协作取消。
+
+模型直接调用 CodeMode 或动态计算工具时，参数上限为 16 KiB，最终 JSON 结果上限为 4 KiB。脚本内部每份工具参数、读取文本和计算结果默认各限 128 KiB，每个脚本累计最多 512 KiB。文本按 UTF-8 原文字节计，参数和计算结果按序列化的 JSON 字节计。把读取结果传给计算工具时，读取文本和后续参数分别计入累计量。宿主在启用 CodeMode 时通过 [DataLimits](../examples/tool_growth_demo/codemode.rs) 配置这两项上限。
 
 ### 模型视角实操记录
 
@@ -143,5 +149,7 @@ return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
 | 普通调用 | 5,229 | 最终超时 |
 | 自由 CodeMode 调用 | 12,163 | 两次脚本错误，退回普通调用后超时 |
 | 用精确示例引导 CodeMode | 3,400 | 一次 CodeMode 实际执行 5 次内部调用，21.3 秒完整正确 |
+
+在 `f382989` 的实测中，TeleChat3-438B-A24B 自主调用一次 CodeMode，内部 4 次 `read_file` 和 1 次 `git_stats` 均成功。共 2 次模型请求，耗时 38.8 秒，使用 5,352 token。最终统计为新增 2,098 行、删除 214 行，与独立统计一致。本次记录未提供具体脚本。
 
 这些是实操观察。各次的引导方式、完成状态和 token 记录条件有差别，无法据此得出严格同条件的性能结论。

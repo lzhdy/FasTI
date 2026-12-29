@@ -30,7 +30,7 @@ fn interactive_agent(
     let mut growth = Growth::new(executors).with_host_tools(host_tools)?;
     if codemode {
         #[cfg(feature = "codemode-demo")]
-        growth.enable_codemode()?;
+        growth.enable_codemode(growth::DataLimits::default())?;
         #[cfg(not(feature = "codemode-demo"))]
         return Err("启用 codemode 需要 codemode-demo 特性".into());
     }
@@ -74,7 +74,11 @@ fn host_tools(
         #[cfg(all(feature = "shell-tool", any(unix, windows)))]
         {
             use fasthi_loop::shell::{Shell, ShellLimits, SystemShell};
-            let shell = Shell::new(cwd, SystemShell, ShellLimits::default())
+            let limits = ShellLimits {
+                timeout: std::time::Duration::from_secs(120),
+                ..ShellLimits::default()
+            };
+            let shell = Shell::new(cwd, SystemShell, limits)
                 .map_err(|e| format!("shell 工作目录无效：{e}"))?;
             tools.push(Arc::new(shell));
         }

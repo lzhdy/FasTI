@@ -1,5 +1,6 @@
 //! Optional host-authorized command tool. The working directory is not a sandbox.
 
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,17 +14,20 @@ use crate::types::ToolOutput;
 
 mod platform;
 
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy)]
 pub struct ShellLimits {
+    /// Host ceiling at registration, effective deadline duration when passed to the backend.
     pub timeout: Duration,
-    /// Maximum captured bytes per output stream.
+    /// Maximum captured bytes per output stream, excluding the omission marker.
     pub output_bytes: usize,
 }
 
 impl Default for ShellLimits {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
             output_bytes: 4 * 1024,
         }
     }
@@ -77,10 +81,11 @@ impl<B: ShellBackend> Shell<B> {
             ));
         }
         let description = format!(
-            "通过 {} 执行宿主授权的命令。工作目录为 {}，工作目录不是沙箱。超时为 {:?}（默认 30 秒），每路输出保留开头最多 {} 字节。返回 exit_code、stdout、stderr、truncated 和 error。",
+            "通过 {} 执行宿主授权的命令。工作目录为 {}，工作目录不是沙箱。默认超时 {} 秒，可用 timeout_seconds 指定正整数秒，宿主上限 {} 秒。每路输出最多保留 {} 字节，截断时保留首尾并标明中间省略的字节数。返回 exit_code、stdout、stderr、truncated 和 error。",
             backend.command_language(),
             cwd.display(),
-            limits.timeout,
+            limits.timeout.min(DEFAULT_TIMEOUT).as_secs_f64(),
+            limits.timeout.as_secs_f64(),
             limits.output_bytes,
         );
         Ok(Self {
@@ -96,6 +101,7 @@ impl<B: ShellBackend> Shell<B> {
 #[serde(deny_unknown_fields)]
 struct Args {
     command: String,
+    timeout_seconds: Option<u64>,
 }
 
 impl<B: ShellBackend> Tool for Shell<B> {
@@ -108,7 +114,7 @@ impl<B: ShellBackend> Tool for Shell<B> {
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"按工具描述所列实际后端的语法编写命令，默认从工具描述中的工作目录执行"}},"required":["command"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"按工具描述所列实际后端的语法编写命令，默认从工具描述中的工作目录执行"},"timeout_seconds":{"type":"integer","minimum":1,"description":"执行时限（秒），不得超过工具描述中的宿主上限"}},"required":["command"],"additionalProperties":false}"#
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -132,11 +138,25 @@ impl<B: ShellBackend> Tool for Shell<B> {
         if args.command.trim().is_empty() {
             return Err("command 不能为空".into());
         }
+        let mut limits = self.limits;
+        if let Some(seconds) = args.timeout_seconds {
+            if seconds == 0 {
+                return Err("timeout_seconds 必须为正整数".into());
+            }
+            if Duration::from_secs(seconds) > limits.timeout {
+                return Err(format!(
+                    "timeout_seconds 超过宿主上限 {} 秒",
+                    limits.timeout.as_secs_f64()
+                ));
+            }
+            limits.timeout = Duration::from_secs(seconds);
+        } else {
+            limits.timeout = limits.timeout.min(DEFAULT_TIMEOUT);
+        }
         let result = if ctx.is_cancelled() {
             Err(io::Error::new(io::ErrorKind::Interrupted, "命令已取消"))
         } else {
-            self.backend
-                .execute(&args.command, &self.cwd, self.limits, ctx)
+            self.backend.execute(&args.command, &self.cwd, limits, ctx)
         };
         let result = result.unwrap_or_else(|error| ShellResult {
             exit_code: None,
@@ -203,9 +223,9 @@ impl ShellBackend for SystemShell {
         err.drain(&mut stderr, limits.output_bytes)?;
         Ok(ShellResult {
             exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&out.bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&err.bytes).into_owned(),
-            truncated: out.truncated || err.truncated,
+            truncated: out.omitted != 0 || err.omitted != 0,
+            stdout: out.text(),
+            stderr: err.text(),
             error,
         })
     }
@@ -213,8 +233,9 @@ impl ShellBackend for SystemShell {
 
 #[derive(Default)]
 struct Capture {
-    bytes: Vec<u8>,
-    truncated: bool,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: u64,
 }
 
 #[cfg(test)]
@@ -229,10 +250,40 @@ impl Capture {
             if count == 0 {
                 break;
             }
-            let retained = count.min(limit.saturating_sub(self.bytes.len()));
-            self.bytes.extend_from_slice(&buffer[..retained]);
-            self.truncated |= retained < count;
+            self.append(&buffer[..count], limit);
         }
         Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8], limit: usize) {
+        let take = bytes.len().min(limit / 2 - self.head.len());
+        self.head.extend_from_slice(&bytes[..take]);
+        let bytes = &bytes[take..];
+        let tail_limit = limit - limit / 2;
+        let drop_count = (self.tail.len() + bytes.len()).saturating_sub(tail_limit);
+        self.omitted += drop_count as u64;
+        self.tail.drain(..drop_count.min(self.tail.len()));
+        self.tail
+            .extend(&bytes[bytes.len().saturating_sub(tail_limit)..]);
+    }
+
+    fn text(mut self) -> String {
+        if self.omitted != 0 {
+            // Count partial UTF-8 characters at the cut as omitted original bytes.
+            if let Err(error) = std::str::from_utf8(&self.head) {
+                if error.error_len().is_none() {
+                    self.omitted += (self.head.len() - error.valid_up_to()) as u64;
+                    self.head.truncate(error.valid_up_to());
+                }
+            }
+            while matches!(self.tail.front(), Some(0x80..=0xbf)) {
+                self.tail.pop_front();
+                self.omitted += 1;
+            }
+            self.head
+                .extend_from_slice(format!("\n[已省略 {} 字节]\n", self.omitted).as_bytes());
+        }
+        self.head.extend(self.tail);
+        String::from_utf8_lossy(&self.head).into_owned()
     }
 }

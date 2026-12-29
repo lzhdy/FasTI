@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 #[cfg(feature = "codemode-demo")]
 #[path = "codemode.rs"]
 mod codemode;
+#[cfg(feature = "codemode-demo")]
+pub use codemode::DataLimits;
 
 const CREATE: &str = "create_tool";
 const UPDATE: &str = "update_tool";
@@ -44,12 +46,13 @@ pub trait Executable: Send + Sync {
     fn run(&self, input: &Value) -> Result<Value, String>;
 
     #[cfg(feature = "codemode-demo")]
+    /// Return serialized JSON so the caller can meter it before importing it into the script.
     fn run_in_script(
         &self,
         _input: &Value,
         _deadline: std::time::Instant,
         _ctx: &ToolCtx,
-    ) -> Result<Value, String> {
+    ) -> Result<String, String> {
         Err("该执行器未启用脚本内调用".into())
     }
 }
@@ -148,9 +151,6 @@ impl Revision {
     }
 
     fn parse_arguments(&self, arguments: &str) -> Result<Value, String> {
-        if arguments.len() > 16 * 1024 {
-            return Err("工具输入超过 16 KiB".into());
-        }
         let input: Value =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具输入 JSON：{e}"))?;
         let fields = input.as_object().ok_or("工具输入必须是 JSON 对象")?;
@@ -185,6 +185,9 @@ impl Tool for Revision {
     }
 
     fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        if arguments.len() > 16 * 1024 {
+            return Err("工具输入超过 16 KiB".into());
+        }
         let output = self.executable.run(&self.parse_arguments(arguments)?)?;
         Ok(ToolOutput::ok(output.to_string()))
     }
@@ -290,7 +293,7 @@ pub struct Growth {
     pending: Pending,
     host_tools: BTreeMap<String, Arc<dyn Tool>>,
     #[cfg(feature = "codemode-demo")]
-    codemode: bool,
+    codemode: Option<DataLimits>,
 }
 
 impl Growth {
@@ -301,25 +304,25 @@ impl Growth {
             pending: Pending::default(),
             host_tools: BTreeMap::new(),
             #[cfg(feature = "codemode-demo")]
-            codemode: false,
+            codemode: None,
         }
     }
 
     #[cfg(feature = "codemode-demo")]
     #[allow(dead_code)] // Only the interactive CLI enables codemode.
-    pub fn enable_codemode(&mut self) -> Result<(), String> {
+    pub fn enable_codemode(&mut self, limits: DataLimits) -> Result<(), String> {
         if self.host_tools.contains_key("codemode") || self.catalog.definition("codemode").is_some()
         {
             return Err("工具名 codemode 已被占用".into());
         }
-        self.codemode = true;
+        self.codemode = Some(limits);
         Ok(())
     }
 
     fn host_names(&self) -> Vec<String> {
         let names = self.host_tools.keys().cloned();
         #[cfg(feature = "codemode-demo")]
-        let names = names.chain(self.codemode.then(|| "codemode".into()));
+        let names = names.chain(self.codemode.map(|_| "codemode".into()));
         names.collect()
     }
 
@@ -369,10 +372,11 @@ impl Growth {
             registry.register(Box::new(HostTool(tool.clone())));
         }
         #[cfg(feature = "codemode-demo")]
-        if self.codemode {
+        if let Some(limits) = self.codemode {
             registry.register(Box::new(codemode::Codemode::new(
                 self.host_tools.get("read_file").cloned(),
                 published,
+                limits,
             )));
         }
         let host_names = self.host_names();

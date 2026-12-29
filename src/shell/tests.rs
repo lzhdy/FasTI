@@ -40,9 +40,9 @@ fn captures_exit_code_stderr_and_limited_stdout_without_api_key() {
         return;
     }
     #[cfg(windows)]
-    let script = "if (Test-Path Env:FASTI_API_KEY) { exit 91 }; [Console]::Out.Write('x' * 100000); [Console]::Error.Write('problem'); exit 7";
+    let script = "if (Test-Path Env:FASTI_API_KEY) { exit 91 }; [Console]::Out.Write('BEGIN' + ('0' * 100000) + 'RESULT'); [Console]::Error.Write('problem'); exit 7";
     #[cfg(unix)]
-    let script = r#"if [ -n "${FASTI_API_KEY+x}" ]; then exit 91; fi; printf '%0100000d' 0; printf problem >&2; exit 7"#;
+    let script = r#"if [ -n "${FASTI_API_KEY+x}" ]; then exit 91; fi; printf 'BEGIN%0100000dRESULT' 0; printf problem >&2; exit 7"#;
     let (result, value) = execute(
         script,
         &std::env::temp_dir(),
@@ -55,9 +55,82 @@ fn captures_exit_code_stderr_and_limited_stdout_without_api_key() {
     assert!(result.is_error);
     assert_eq!(value["exit_code"], 7, "{value}");
     assert_eq!(value["stderr"], "problem");
-    assert_eq!(value["stdout"].as_str().unwrap().len(), 32);
+    assert_eq!(
+        value["stdout"],
+        "BEGIN00000000000\n[已省略 99979 字节]\n0000000000RESULT"
+    );
     assert_eq!(value["truncated"], true);
     assert!(value["error"].is_null());
+}
+
+#[test]
+fn capture_preserves_short_output_and_counts_partial_utf8_at_both_cuts() {
+    for (limit, expected, omitted) in [
+        (9, "a中x文z", 0),
+        (6, "a\n[已省略 7 字节]\nz", 3),
+        (0, "\n[已省略 9 字节]\n", 9),
+    ] {
+        let mut capture = Capture::default();
+        for chunk in "a中x文z".as_bytes().chunks(2) {
+            capture.append(chunk, limit);
+        }
+        assert_eq!(capture.omitted, omitted);
+        assert_eq!(capture.text(), expected);
+    }
+}
+
+#[test]
+fn optional_timeout_reaches_backend_only_within_host_ceiling() {
+    struct Inspect;
+    impl ShellBackend for Inspect {
+        fn execute(
+            &self,
+            _: &str,
+            _: &Path,
+            limits: ShellLimits,
+            _: &ToolCtx,
+        ) -> io::Result<ShellResult> {
+            Ok(ShellResult {
+                exit_code: Some(0),
+                stdout: limits.timeout.as_secs().to_string(),
+                stderr: String::new(),
+                truncated: false,
+                error: None,
+            })
+        }
+    }
+    let limits = ShellLimits {
+        timeout: Duration::from_secs(90),
+        ..ShellLimits::default()
+    };
+    let shell = Shell::new(std::env::temp_dir(), Inspect, limits).unwrap();
+    let ctx = ToolCtx::new(
+        "timeout".into(),
+        CancelToken::default(),
+        std::sync::Arc::new(|_| {}),
+    );
+    assert!(shell.description().contains("上限 90 秒"));
+    let schema: Value = serde_json::from_str(shell.json_schema()).unwrap();
+    assert_eq!(schema["properties"]["timeout_seconds"]["minimum"], 1);
+    for (args, seconds) in [
+        (json!({"command":"test"}), "30"),
+        (json!({"command":"test","timeout_seconds":90}), "90"),
+        (json!({"command":"test","timeout_seconds":2}), "2"),
+    ] {
+        let result = shell.run(&args.to_string(), &ctx).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.content).unwrap(),
+            json!({"stdout":seconds, "stderr":"", "exit_code":0, "truncated":false, "error":null})
+        );
+    }
+    for (seconds, message) in [(91, "宿主上限 90 秒"), (0, "正整数")] {
+        let args = json!({"command":"test","timeout_seconds":seconds});
+        assert!(shell
+            .run(&args.to_string(), &ctx)
+            .err()
+            .unwrap()
+            .contains(message));
+    }
 }
 
 #[test]

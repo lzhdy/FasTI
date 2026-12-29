@@ -8,18 +8,59 @@ use std::sync::Arc;
 use fasthi_loop::{Tool, ToolCtx, ToolExecutionMode, ToolOutput};
 use rquickjs::{function::MutFn, Ctx, Exception, Function, Value as JsValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::super::quickjs::{
-    eval_source, js_error, output_json, with_context, Budget, OUTPUT_LIMIT,
+    eval_source, js_error, model_output, output_json, with_context, Budget,
 };
 use super::Revision;
 
 const MAX_CALLS: usize = 8;
 const MAX_INPUT: usize = 16 * 1024;
 
+#[derive(Clone, Copy)]
+pub struct DataLimits {
+    pub per_value_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Default for DataLimits {
+    fn default() -> Self {
+        Self {
+            per_value_bytes: 128 * 1024,
+            total_bytes: 512 * 1024,
+        }
+    }
+}
+
+struct DataBudget {
+    limits: DataLimits,
+    used: usize,
+}
+
+impl DataBudget {
+    fn charge(&mut self, kind: &str, bytes: usize) -> Result<(), String> {
+        if bytes > self.limits.per_value_bytes {
+            return Err(format!(
+                "CodeMode 内部{kind}为 {bytes} 字节，超过单项预算 {} 字节",
+                self.limits.per_value_bytes
+            ));
+        }
+        if bytes > self.limits.total_bytes - self.used {
+            return Err(format!(
+                "CodeMode 内部{kind}超过累计预算 {} 字节（已用 {} 字节，本次 {bytes} 字节）",
+                self.limits.total_bytes, self.used
+            ));
+        }
+        self.used += bytes;
+        Ok(())
+    }
+}
+
 pub(super) struct Codemode {
     tools: Arc<BTreeMap<String, Target>>,
+    limits: DataLimits,
+    description: String,
 }
 
 enum Target {
@@ -40,7 +81,11 @@ struct Call {
 }
 
 impl Codemode {
-    pub(super) fn new(read: Option<Arc<dyn Tool>>, published: &BTreeMap<String, Revision>) -> Self {
+    pub(super) fn new(
+        read: Option<Arc<dyn Tool>>,
+        published: &BTreeMap<String, Revision>,
+        limits: DataLimits,
+    ) -> Self {
         // Only the host's own read_file and published QuickJS revisions can enter this registry.
         let mut tools = BTreeMap::new();
         if let Some(read) = read {
@@ -58,6 +103,8 @@ impl Codemode {
         }
         Self {
             tools: Arc::new(tools),
+            limits,
+            description: format!("script 是同步 QuickJS 函数体，使用 return 返回 JSON 值。运行环境不是 Python 或 Node.js，不支持 require/import。callTool(真实工具名, 参数对象) 只允许调用宿主已授权的 read_file（返回文本）和当前已发布的 QuickJS 计算工具（返回 JSON 值）。示例：const data = JSON.parse(callTool('read_file', {{path:'data.json'}})); return data; 每个脚本最多调用 8 次工具，共用 200 ms 执行预算和取消信号。每个运行时限制为 8 MiB 堆和 256 KiB 栈。外部参数上限 16 KiB，脚本最终结果上限 4 KiB。内部工具参数、读取文本和计算结果每项最多 {} 字节，每个脚本累计最多 {} 字节。result 是脚本返回值，calls 是按顺序记录的内部工具名及状态。执行失败时返回 error 和已有 calls。", limits.per_value_bytes, limits.total_bytes),
         }
     }
 }
@@ -68,7 +115,7 @@ impl Tool for Codemode {
     }
 
     fn description(&self) -> &str {
-        "script 是同步 QuickJS 函数体，使用 return 返回 JSON 值。运行环境不是 Python 或 Node.js，不支持 require/import。callTool(真实工具名, 参数对象) 只允许调用宿主已授权的 read_file（返回文本）和当前已发布的 QuickJS 计算工具（返回 JSON 值）。示例：const data = JSON.parse(callTool('read_file', {path:'data.json'})); return data; 每个脚本最多调用 8 次工具，共用 200 ms 执行预算和取消信号。每个运行时限制为 8 MiB 堆和 256 KiB 栈，参数上限 16 KiB，脚本结果和单次读取结果上限均为 4 KiB。result 是脚本返回值，calls 是按顺序记录的内部工具名及状态。执行失败时返回 error 和已有 calls。"
+        &self.description
     }
 
     fn json_schema(&self) -> &str {
@@ -98,12 +145,13 @@ impl Tool for Codemode {
                 calls.clone(),
                 budget.clone(),
                 ctx.clone(),
+                self.limits,
             )
             .map_err(|e| format!("初始化 callTool 失败：{}", js_error(&js, e)))?;
             let program = format!("(function () {{{}\n}})()", args.script);
             let output = eval_source::<JsValue>(&js, "codemode.js", &program)
                 .map_err(|e| format!("脚本执行失败：{}", js_error(&js, e)))?;
-            output_json(&js, output)
+            model_output(output_json(&js, output)?)
         });
         // The outer ToolResult carries the ordered trace on both success and failure.
         let calls = calls.borrow();
@@ -120,7 +168,9 @@ fn bind_tools<'js>(
     calls: Rc<RefCell<Vec<Call>>>,
     budget: Budget,
     outer: ToolCtx,
+    limits: DataLimits,
 ) -> rquickjs::Result<()> {
+    let mut data = DataBudget { limits, used: 0 };
     // A mutable callback rejects re-entry, including from an argument's toJSON method.
     let invoke = MutFn::new(move |js: Ctx<'js>, name: String, args: JsValue<'js>| {
         budget
@@ -131,7 +181,7 @@ fn bind_tools<'js>(
         }
         let target = tools.get(&name);
         let result = match target {
-            Some(target) => invoke_tool(target, &js, args, &budget, &outer),
+            Some(target) => invoke_tool(target, &js, args, &budget, &outer, &mut data),
             None => Err("此工具不在脚本可调用范围内".into()),
         };
         calls.borrow_mut().push(Call {
@@ -143,7 +193,7 @@ fn bind_tools<'js>(
             },
         });
         let value = result.map_err(|e| Exception::throw_message(&js, &e))?;
-        js.json_parse(value.to_string())
+        js.json_parse(value)
     });
     js.globals()
         .set("callTool", Function::new(js.clone(), invoke)?)
@@ -155,16 +205,18 @@ fn invoke_tool<'js>(
     args: JsValue<'js>,
     budget: &Budget,
     outer: &ToolCtx,
-) -> Result<Value, String> {
+    data: &mut DataBudget,
+) -> Result<String, String> {
     let args = js
         .json_stringify(args)
         .map_err(|e| format!("工具参数序列化失败：{}", js_error(js, e)))?
         .ok_or("工具参数须为 JSON 对象")?
         .to_string()
         .map_err(|_| "工具参数须为 JSON 对象")?;
-    if args.len() > MAX_INPUT || !args.starts_with('{') {
-        return Err("工具参数须为最多 16 KiB 的 JSON 对象".into());
+    if !args.starts_with('{') {
+        return Err("工具参数须为 JSON 对象".into());
     }
+    data.charge("工具参数", args.len())?;
     budget.check()?;
     let result = match target {
         Target::ReadFile(read) => {
@@ -172,16 +224,17 @@ fn invoke_tool<'js>(
             if output.is_error {
                 return Err(output.content);
             }
-            if output.content.len() > OUTPUT_LIMIT {
-                return Err("单次脚本内读取结果超过 4 KiB，请分页读取".into());
-            }
-            Value::String(output.content)
+            data.charge("读取结果", output.content.len())
+                .map_err(|e| format!("{e}，请分页读取"))?;
+            serde_json::to_string(&output.content).map_err(|e| e.to_string())?
         }
         Target::Compute(revision) => {
             let input = revision.parse_arguments(&args)?;
-            revision
+            let output = revision
                 .executable
-                .run_in_script(&input, budget.deadline(), outer)?
+                .run_in_script(&input, budget.deadline(), outer)?;
+            data.charge("计算结果", output.len())?;
+            output
         }
     };
     budget.check()?;
@@ -194,14 +247,158 @@ mod tests {
     use crate::growth::Executors;
     use crate::quickjs::QuickJs;
     use fasthi_loop::CancelToken;
+    use serde_json::Value;
 
-    fn error(tool: &Codemode, script: &str, cancel: CancelToken) -> Value {
+    fn run(tool: &Codemode, script: &str, cancel: CancelToken, expect_error: bool) -> Value {
         let ctx = ToolCtx::new("test".into(), cancel, Arc::new(|_| {}));
         let output = tool
             .run(&json!({"script": script}).to_string(), &ctx)
             .unwrap();
-        assert!(output.is_error, "{}", output.content);
+        assert_eq!(output.is_error, expect_error, "{}", output.content);
         serde_json::from_str(&output.content).unwrap()
+    }
+
+    fn error(tool: &Codemode, script: &str, cancel: CancelToken) -> Value {
+        run(tool, script, cancel, true)
+    }
+
+    #[cfg(feature = "file-tools")]
+    #[test]
+    fn reads_real_shell_source_but_returns_only_statistics() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = Arc::new(fasthi_loop::tools::ReadFile::with_root(root).unwrap());
+        let source = std::fs::read_to_string(root.join("src/shell.rs")).unwrap();
+        assert!(source.len() > 4096);
+        let tool = Codemode::new(Some(read.clone()), &BTreeMap::new(), DataLimits::default());
+        let reply = run(
+            &tool,
+            r#"
+            const text = callTool("read_file", {path:"src/shell.rs"});
+            return {bytes: encodeURIComponent(text).replace(/%../g, "x").length,
+                    lines: text.split("\n").length};
+        "#,
+            CancelToken::default(),
+            false,
+        );
+        assert_eq!(
+            reply["result"],
+            json!({"bytes": source.len(), "lines": source.split('\n').count()})
+        );
+        assert_eq!(reply["calls"], json!([{"tool":"read_file","status":"ok"}]));
+        let oversized = error(
+            &tool,
+            "return callTool('read_file', {path:'src/shell.rs'});",
+            CancelToken::default(),
+        );
+        assert!(oversized["error"].as_str().unwrap().contains("4 KiB"));
+        assert_eq!(oversized["calls"], reply["calls"]);
+
+        let limited = Codemode::new(
+            Some(read),
+            &BTreeMap::new(),
+            DataLimits {
+                per_value_bytes: 4096,
+                ..DataLimits::default()
+            },
+        );
+        let denied = error(
+            &limited,
+            "return callTool('read_file', {path:'src/shell.rs'}).length;",
+            CancelToken::default(),
+        );
+        let message = denied["error"].as_str().unwrap();
+        assert!(
+            message.contains("读取结果") && message.contains("单项预算 4096"),
+            "{message}"
+        );
+        assert_eq!(denied["calls"][0]["status"], "error");
+    }
+
+    fn echo() -> Revision {
+        let mut executors = Executors::default();
+        executors.register("quickjs", QuickJs);
+        let definition = serde_json::from_value(json!({
+            "name": "echo",
+            "description": "测试内部数据传递",
+            "input_schema": {"type":"object", "required":["text"]},
+            "executor": "quickjs",
+            "implementation": {"source": "({text, repeat = 1}) => text.repeat(repeat)"}
+        }))
+        .unwrap();
+        Revision::assemble(definition, &executors).unwrap()
+    }
+
+    #[test]
+    fn larger_arguments_and_results_are_only_allowed_inside_the_script() {
+        let revision = echo();
+        let ctx = ToolCtx::new("test".into(), CancelToken::default(), Arc::new(|_| {}));
+        let external = revision.run(&json!({"text":"x".repeat(20000)}).to_string(), &ctx);
+        assert!(external.err().unwrap().contains("16 KiB"));
+        let external = revision.run(r#"{"text":"x","repeat":20000}"#, &ctx);
+        assert!(external.err().unwrap().contains("4 KiB"));
+        let tool = Codemode::new(
+            None,
+            &BTreeMap::from([("echo".into(), revision)]),
+            DataLimits::default(),
+        );
+        let reply = run(
+            &tool,
+            r#"
+            const text = callTool("echo", {text:"x".repeat(20000)});
+            return callTool("echo", {text}).length;
+        "#,
+            CancelToken::default(),
+            false,
+        );
+        assert_eq!(reply["result"], 20000);
+        assert_eq!(reply["calls"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn meters_each_transfer_and_their_sum_per_script() {
+        let tool = Codemode::new(
+            None,
+            &BTreeMap::from([("echo".into(), echo())]),
+            DataLimits {
+                per_value_bytes: 64,
+                total_bytes: 100,
+            },
+        );
+        for (script, detail) in [
+            (
+                "return callTool('echo', {text:'x'.repeat(64)});",
+                "工具参数",
+            ),
+            (
+                "return callTool('echo', {text:'x', repeat:64});",
+                "计算结果",
+            ),
+        ] {
+            let reply = error(&tool, script, CancelToken::default());
+            let message = reply["error"].as_str().unwrap();
+            assert!(
+                message.contains(detail) && message.contains("单项预算 64"),
+                "{message}"
+            );
+        }
+        // Each invocation transfers 31 bytes of JSON arguments and 22 bytes of JSON result.
+        let script = "callTool('echo', {text:'x'.repeat(20)});";
+        let reply = error(&tool, &script.repeat(2), CancelToken::default());
+        assert!(
+            reply["error"].as_str().unwrap().contains("累计预算 100"),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["calls"],
+            json!([{"tool":"echo","status":"ok"},{"tool":"echo","status":"error"}])
+        );
+        let fresh = run(
+            &tool,
+            &format!("{script} return 1;"),
+            CancelToken::default(),
+            false,
+        );
+        assert_eq!(fresh["result"], 1);
     }
 
     #[test]
@@ -217,7 +414,11 @@ mod tests {
         }))
         .unwrap();
         let revision = Revision::assemble(definition, &executors).unwrap();
-        let tool = Codemode::new(None, &BTreeMap::from([("slow".into(), revision)]));
+        let tool = Codemode::new(
+            None,
+            &BTreeMap::from([("slow".into(), revision)]),
+            DataLimits::default(),
+        );
         let reply = error(
             &tool,
             "return callTool('slow', {});",
@@ -232,7 +433,7 @@ mod tests {
 
     #[test]
     fn cancellation_and_limits_apply_without_a_model() {
-        let tool = Codemode::new(None, &BTreeMap::new());
+        let tool = Codemode::new(None, &BTreeMap::new(), DataLimits::default());
         let cancelled = CancelToken::default();
         cancelled.cancel();
         let stopped = error(&tool, "return callTool('read_file', {});", cancelled);
@@ -258,7 +459,7 @@ mod tests {
 
     #[test]
     fn node_environment_mistake_reports_reference_error_with_guidance() {
-        let tool = Codemode::new(None, &BTreeMap::new());
+        let tool = Codemode::new(None, &BTreeMap::new(), DataLimits::default());
         let reply = error(
             &tool,
             "const ready = true;\nreturn require('fs');",
