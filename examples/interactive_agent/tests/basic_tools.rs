@@ -41,8 +41,46 @@ impl Model for ScriptWithHostTools {
         } else {
             assert_eq!(names, BUILT_INS);
         }
+        if step == 0 {
+            let system = request.system.as_deref().unwrap();
+            assert!(system.contains("宿主已授权") && system.contains("错误诊断"));
+            assert!(!system.contains("合成 JSON"));
+            assert!(BUILT_INS.iter().all(|name| !system.contains(name)));
+            let spec = |name| request.tools.iter().find(|tool| tool.name == name).unwrap();
+            let read = &spec("read_file").description;
+            for detail in ["UTF-8", "1 MiB", "从 1 开始", "提示不属于文件内容"] {
+                assert!(read.contains(detail), "{read}");
+            }
+            let shell = &spec("shell").description;
+            let backend = if cfg!(windows) {
+                "PowerShell"
+            } else {
+                "/bin/sh"
+            };
+            for detail in [backend, "30", ".workspace", "工作目录不是沙箱"] {
+                assert!(shell.contains(detail), "{shell}");
+            }
+            let schema: Value = serde_json::from_str(&spec("create_tool").json_schema).unwrap();
+            assert_eq!(schema["properties"]["executor"]["enum"], json!(["quickjs"]));
+            let help = schema["properties"]["implementation"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(help.contains("({n}) => n * 2") && help.contains("JSON 参数对象"));
+            assert!(spec("update_tool").description.contains("完整定义"));
+        }
 
         let last = request.messages.last();
+        let result_json = || {
+            let Some(Msg::Tool {
+                is_error: false,
+                content,
+                ..
+            }) = last
+            else {
+                panic!("预期工具成功返回 JSON，实际为 {last:?}");
+            };
+            serde_json::from_str::<Value>(content).unwrap()
+        };
         let mut events = vec![ModelEvent::Start];
         let reason = match step {
             0 => call(
@@ -51,12 +89,15 @@ impl Model for ScriptWithHostTools {
                 json!({"path":"data.txt","content":"alpha\r\nrepeat repeat\r\n"}),
                 step,
             ),
-            1 => call(
-                &mut events,
-                "edit_file",
-                json!({"path":"data.txt","old_text":"repeat","new_text":"x"}),
-                step,
-            ),
+            1 => {
+                assert_eq!(result_json(), json!({"path":"data.txt","status":"written"}));
+                call(
+                    &mut events,
+                    "edit_file",
+                    json!({"path":"data.txt","old_text":"repeat","new_text":"x"}),
+                    step,
+                )
+            }
             2 => {
                 assert!(
                     matches!(last, Some(Msg::Tool { is_error:true,content,.. }) if content.contains("匹配多处"))
@@ -68,7 +109,10 @@ impl Model for ScriptWithHostTools {
                     step,
                 )
             }
-            3 => call(&mut events, "read_file", json!({"path":"data.txt"}), step),
+            3 => {
+                assert_eq!(result_json(), json!({"path":"data.txt","replacements":1}));
+                call(&mut events, "read_file", json!({"path":"data.txt"}), step)
+            }
             4 => {
                 assert!(
                     matches!(last, Some(Msg::Tool {is_error:false,content,..}) if content == "beta\r\nrepeat repeat\r\n")
@@ -80,15 +124,7 @@ impl Model for ScriptWithHostTools {
                 call(&mut events, "shell", json!({"command":command}), step)
             }
             5 => {
-                let Some(Msg::Tool {
-                    is_error: false,
-                    content,
-                    ..
-                }) = last
-                else {
-                    panic!("{last:?}")
-                };
-                let result: Value = serde_json::from_str(content).unwrap();
+                let result = result_json();
                 assert_eq!(result["exit_code"], 0);
                 assert_eq!(result["stdout"], "ready");
                 let mut collision = definition(2);

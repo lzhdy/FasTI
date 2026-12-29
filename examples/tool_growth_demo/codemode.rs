@@ -10,7 +10,9 @@ use rquickjs::{function::MutFn, Ctx, Exception, Function, Value as JsValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::super::quickjs::{output_json, with_context, Budget, OUTPUT_LIMIT};
+use super::super::quickjs::{
+    eval_source, js_error, output_json, with_context, Budget, OUTPUT_LIMIT,
+};
 use super::Revision;
 
 const MAX_CALLS: usize = 8;
@@ -66,11 +68,11 @@ impl Tool for Codemode {
     }
 
     fn description(&self) -> &str {
-        "运行同步 JavaScript，使用 return 返回 JSON 值。callTool(工具名, 参数对象) 只调用当前已授权的 read_file 和已发布的 QuickJS 计算工具。read_file 返回文本，计算工具返回 JSON 值。"
+        "script 是同步 QuickJS 函数体，使用 return 返回 JSON 值。运行环境不是 Python 或 Node.js，不支持 require/import。callTool(真实工具名, 参数对象) 只允许调用宿主已授权的 read_file（返回文本）和当前已发布的 QuickJS 计算工具（返回 JSON 值）。示例：const data = JSON.parse(callTool('read_file', {path:'data.json'})); return data; 每个脚本最多调用 8 次工具，共用 200 ms 执行预算和取消信号。每个运行时限制为 8 MiB 堆和 256 KiB 栈，参数上限 16 KiB，脚本结果和单次读取结果上限均为 4 KiB。result 是脚本返回值，calls 是按顺序记录的内部工具名及状态。执行失败时返回 error 和已有 calls。"
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"script":{"type":"string","minLength":1}},"required":["script"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"script":{"type":"string","minLength":1,"description":"同步 QuickJS 函数体，用 return 返回 JSON 值。用 callTool(真实工具名, 参数对象) 调用工具，无需加载模块。"}},"required":["script"],"additionalProperties":false}"#
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -97,11 +99,10 @@ impl Tool for Codemode {
                 budget.clone(),
                 ctx.clone(),
             )
-            .map_err(|e| format!("初始化 callTool 失败：{e}"))?;
-            let program = format!("(function () {{\n{}\n}})()", args.script);
-            let output = js
-                .eval::<JsValue, _>(program.as_bytes())
-                .map_err(|error| script_error(&js, error))?;
+            .map_err(|e| format!("初始化 callTool 失败：{}", js_error(&js, e)))?;
+            let program = format!("(function () {{{}\n}})()", args.script);
+            let output = eval_source::<JsValue>(&js, "codemode.js", &program)
+                .map_err(|e| format!("脚本执行失败：{}", js_error(&js, e)))?;
             output_json(&js, output)
         });
         // The outer ToolResult carries the ordered trace on both success and failure.
@@ -157,7 +158,7 @@ fn invoke_tool<'js>(
 ) -> Result<Value, String> {
     let args = js
         .json_stringify(args)
-        .map_err(|_| "工具参数须为 JSON 对象")?
+        .map_err(|e| format!("工具参数序列化失败：{}", js_error(js, e)))?
         .ok_or("工具参数须为 JSON 对象")?
         .to_string()
         .map_err(|_| "工具参数须为 JSON 对象")?;
@@ -185,21 +186,6 @@ fn invoke_tool<'js>(
     };
     budget.check()?;
     Ok(result)
-}
-
-fn script_error(js: &Ctx<'_>, error: rquickjs::Error) -> String {
-    if error.is_exception() {
-        let thrown = js.catch();
-        if let Some(exception) = thrown.as_exception() {
-            if let Some(message) = exception.message() {
-                return format!(
-                    "脚本执行失败：{}",
-                    message.chars().take(256).collect::<String>()
-                );
-            }
-        }
-    }
-    format!("脚本执行失败：{error}")
 }
 
 #[cfg(test)]
@@ -268,5 +254,25 @@ mod tests {
         );
         assert!(limited["error"].as_str().unwrap().contains("最多调用 8"));
         assert_eq!(limited["calls"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn node_environment_mistake_reports_reference_error_with_guidance() {
+        let tool = Codemode::new(None, &BTreeMap::new());
+        let reply = error(
+            &tool,
+            "const ready = true;\nreturn require('fs');",
+            CancelToken::default(),
+        );
+        let message = reply["error"].as_str().unwrap();
+        for detail in [
+            "ReferenceError",
+            "is not defined",
+            "codemode.js:2",
+            "Node.js",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+        assert_eq!(reply["calls"], json!([]));
     }
 }

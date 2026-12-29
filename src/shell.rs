@@ -41,6 +41,11 @@ pub struct ShellResult {
 /// The host may supply its own executor. It must honor cancellation and limits
 /// and decide explicitly which environment and permissions the command receives.
 pub trait ShellBackend: Send + Sync {
+    /// Label shown to the model so that it can choose the correct command syntax.
+    fn command_language(&self) -> &str {
+        "宿主配置的自定义后端"
+    }
+
     fn execute(
         &self,
         command: &str,
@@ -57,6 +62,7 @@ pub struct Shell<B = SystemShell> {
     cwd: PathBuf,
     backend: B,
     limits: ShellLimits,
+    description: String,
 }
 
 impl<B: ShellBackend> Shell<B> {
@@ -70,10 +76,18 @@ impl<B: ShellBackend> Shell<B> {
                 "shell 工作目录不是目录",
             ));
         }
+        let description = format!(
+            "通过 {} 执行宿主授权的命令。工作目录为 {}，工作目录不是沙箱。超时为 {:?}（默认 30 秒），每路输出保留开头最多 {} 字节。返回 exit_code、stdout、stderr、truncated 和 error。",
+            backend.command_language(),
+            cwd.display(),
+            limits.timeout,
+            limits.output_bytes,
+        );
         Ok(Self {
             cwd,
             backend,
             limits,
+            description,
         })
     }
 }
@@ -90,11 +104,11 @@ impl<B: ShellBackend> Tool for Shell<B> {
     }
 
     fn description(&self) -> &str {
-        "通过宿主授权的系统 shell 执行命令，返回退出码、标准输出、标准错误及执行错误。"
+        &self.description
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"command":{"type":"string","minLength":1}},"required":["command"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"description":"按工具描述所列实际后端的语法编写命令，默认从工具描述中的工作目录执行"}},"required":["command"],"additionalProperties":false}"#
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -142,6 +156,14 @@ impl<B: ShellBackend> Tool for Shell<B> {
 }
 
 impl ShellBackend for SystemShell {
+    fn command_language(&self) -> &str {
+        if cfg!(windows) {
+            "Windows PowerShell"
+        } else {
+            "/bin/sh"
+        }
+    }
+
     fn execute(
         &self,
         command: &str,

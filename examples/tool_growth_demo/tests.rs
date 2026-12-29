@@ -321,7 +321,14 @@ fn quickjs_has_no_host_bindings_and_enforces_budgets() {
     );
     for (source, expected) in [
         ("() => { while (true) {} }", "200 ms"),
-        ("() => new ArrayBuffer(64 * 1024 * 1024)", "8 MiB"),
+        (
+            "() => new ArrayBuffer(64 * 1024 * 1024)",
+            "InternalError: out of memory",
+        ),
+        (
+            "function recurse() { return 1 + recurse(); }",
+            "RangeError: Maximum call stack size exceeded",
+        ),
         ("() => 'x'.repeat(5000)", "4 KiB"),
         ("async () => 42", "同步"),
         ("42", "函数表达式"),

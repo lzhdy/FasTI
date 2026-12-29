@@ -59,11 +59,11 @@ impl Tool for WriteFile {
     }
 
     fn description(&self) -> &str {
-        "创建 UTF-8 文本文件或完整替换文件内容。父目录必须已存在。"
+        "在宿主授权的文件工作目录内创建 UTF-8 文件或完整覆盖现有文件。相对路径从该目录解析，父目录须已存在。成功时返回目标路径和写入状态。"
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"宿主授权目录内的文件路径，父目录须已存在"},"content":{"type":"string","description":"文件的完整 UTF-8 内容"}},"required":["path","content"],"additionalProperties":false}"#
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -74,7 +74,9 @@ impl Tool for WriteFile {
         let args: WriteArgs = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
         let path = target(&self.0, &args.path, true)?;
         replace(&path, args.content.as_bytes(), ctx)?;
-        Ok(ToolOutput::ok("文件已写入"))
+        Ok(ToolOutput::ok(
+            serde_json::json!({"path": args.path, "status": "written"}).to_string(),
+        ))
     }
 }
 
@@ -84,11 +86,11 @@ impl Tool for EditFile {
     }
 
     fn description(&self) -> &str {
-        "将现有 UTF-8 文件中唯一一处 old_text 精确替换为 new_text。匹配区分大小写与换行。"
+        "在宿主授权的文件工作目录内，对现有 UTF-8 文件做唯一一处精确替换。匹配区分大小写和换行，零处或多处匹配时报错并保留原文件。成功时返回目标路径与替换数量。"
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"工作目录内的现有 UTF-8 文件，相对路径从该目录解析"},"old_text":{"type":"string","minLength":1,"description":"文件中唯一的原文片段，须精确保留大小写及换行"},"new_text":{"type":"string","description":"替换文本，空字符串表示删除这处匹配"}},"required":["path","old_text","new_text"],"additionalProperties":false}"#
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -114,7 +116,9 @@ impl Tool for EditFile {
         }
         text.replace_range(start..start + args.old_text.len(), &args.new_text);
         replace(&path, text.as_bytes(), ctx)?;
-        Ok(ToolOutput::ok("已替换一处文本"))
+        Ok(ToolOutput::ok(
+            serde_json::json!({"path": args.path, "replacements": 1}).to_string(),
+        ))
     }
 }
 

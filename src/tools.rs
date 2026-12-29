@@ -31,17 +31,19 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 /// 工具消息回灌给模型自行修正，而不是炸掉循环。
 pub struct ReadFile;
 
+const READ_FORMAT: &str = "全文与每次分页的文件内容上限均为 1 MiB。offset 是从 1 开始的行号，默认为 1。limit 是本次最多返回的行数。返回 UTF-8 原文。分页末尾如有 offset=N 续读提示，提示不属于文件内容，下次传 offset=N 继续。";
+
 impl Tool for ReadFile {
     fn name(&self) -> &str {
         "read_file"
     }
 
     fn description(&self) -> &str {
-        "读取本地 UTF-8 文本文件。参数 path 为文件路径；offset 为从 1 开始的行号，limit 为最多读取行数，大文件可据此分页。"
+        "读取本地 UTF-8 文本文件。相对路径以宿主进程工作目录为基准。全文和每页的文件内容上限为 1 MiB。offset 从 1 开始，默认为 1。limit 为本次最多返回的行数。分页末尾如有 offset=N 续读提示，提示不属于文件原文，下次传 offset=N 继续。"
     }
 
     fn json_schema(&self) -> &str {
-        r#"{"type":"object","properties":{"path":{"type":"string","description":"要读取的文件路径"},"offset":{"type":"integer","minimum":1,"description":"起始行号，从 1 开始"},"limit":{"type":"integer","minimum":1,"description":"最多读取的行数"}},"required":["path"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"UTF-8 文件路径，相对路径按工具描述中的目录解析"},"offset":{"type":"integer","minimum":1,"description":"从 1 开始的起始行，省略时从第 1 行读；续读时使用上次提示的 offset"},"limit":{"type":"integer","minimum":1,"description":"本页最多返回的行数，仍受 1 MiB 字节限制"}},"required":["path"],"additionalProperties":false}"#
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
@@ -65,6 +67,7 @@ impl Tool for ReadFile {
 /// 抵御能够并发替换目录项的本机攻击者，也不等同于容器 / WASM 沙箱。
 pub struct RootedReadFile {
     root: PathBuf,
+    description: String,
 }
 
 impl ReadFile {
@@ -76,7 +79,11 @@ impl ReadFile {
                 "read_file 根目录不是目录",
             ));
         }
-        Ok(RootedReadFile { root })
+        let description = format!(
+            "读取 UTF-8 文本文件。工作目录为 {}，相对路径从此处解析，绝对路径也须在该目录内。{READ_FORMAT}",
+            root.display()
+        );
+        Ok(RootedReadFile { root, description })
     }
 }
 
@@ -86,7 +93,7 @@ impl Tool for RootedReadFile {
     }
 
     fn description(&self) -> &str {
-        Tool::description(&ReadFile)
+        &self.description
     }
 
     fn json_schema(&self) -> &str {

@@ -11,7 +11,26 @@ impl Model for Compose {
     ) -> Result<ModelStream<'a>, ModelError> {
         let step = self.0.get();
         self.0.set(step + 1);
-        assert!(request.tools.iter().any(|spec| spec.name == "codemode"));
+        let codemode = request
+            .tools
+            .iter()
+            .find(|spec| spec.name == "codemode")
+            .unwrap();
+        if step == 0 {
+            for detail in [
+                "JSON.parse(callTool('read_file', {path:'data.json'}))",
+                "return data",
+                "require/import",
+                "200 ms",
+                "calls",
+            ] {
+                assert!(
+                    codemode.description.contains(detail),
+                    "{}",
+                    codemode.description
+                );
+            }
+        }
         let mut events = vec![ModelEvent::Start];
         let last_tool = || match request.messages.last() {
             Some(Msg::Tool {

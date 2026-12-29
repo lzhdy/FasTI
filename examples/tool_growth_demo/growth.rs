@@ -8,7 +8,7 @@ use fasthi_loop::{
     ToolOutputLimits, TurnHooks,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[cfg(feature = "codemode-demo")]
 #[path = "codemode.rs"]
@@ -16,6 +16,10 @@ mod codemode;
 
 const CREATE: &str = "create_tool";
 const UPDATE: &str = "update_tool";
+
+#[cfg(feature = "llm")]
+pub const SYSTEM_PROMPT: &str =
+    "使用宿主已授权的工具完成用户任务，并根据实际结果回答。发现可复用的能力缺口时可以创建工具，已有工具有缺陷时可以更新。根据错误诊断修正调用，避免重复相同的失败。";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +34,10 @@ pub struct ToolDefinition {
 /// The executor validates its own implementation payload and assembles an immutable revision.
 pub trait Executor: Send + Sync {
     fn assemble(&self, implementation: &Value) -> Result<Box<dyn Executable>, String>;
+
+    fn implementation_help(&self) -> &str {
+        "implementation 的字段由该执行器定义。"
+    }
 }
 
 pub trait Executable: Send + Sync {
@@ -52,6 +60,36 @@ pub struct Executors(BTreeMap<String, Box<dyn Executor>>);
 impl Executors {
     pub fn register(&mut self, id: &str, executor: impl Executor + 'static) {
         self.0.insert(id.to_owned(), Box::new(executor));
+    }
+
+    fn definition_schema(&self) -> String {
+        let implementations = self
+            .0
+            .iter()
+            .map(|(name, executor)| format!("{name}：{}", executor.implementation_help()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let executor = if self.0.is_empty() {
+            json!({"type": "string", "description": "宿主当前未注册执行器"})
+        } else {
+            json!({
+                "type": "string",
+                "description": "当前已注册的执行器标识",
+                "enum": self.0.keys().collect::<Vec<_>>(),
+            })
+        };
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": {"type": "string", "description":"工具名，使用 ASCII 字母、数字、下划线或连字符"},
+                "description": {"type": "string", "description":"向模型说明用途、输入与结果"},
+                "input_schema": {"type": "object", "description":"完整的工具参数 JSON Schema，type 须为 object"},
+                "executor": executor,
+                "implementation": {"type": "object", "description": implementations}
+            },
+            "required": ["name", "description", "input_schema", "executor", "implementation"]
+        }).to_string()
     }
 }
 
@@ -90,7 +128,14 @@ impl Revision {
         let executor = executors
             .0
             .get(&definition.executor)
-            .ok_or_else(|| format!("未注册执行器 {}", definition.executor))?;
+            .ok_or_else(|| {
+                let available = executors.0.keys().map(String::as_str).collect::<Vec<_>>().join("、");
+                if available.is_empty() {
+                    format!("未注册执行器 {}。请由宿主先注册执行器。", definition.executor)
+                } else {
+                    format!("未注册执行器 {}。请选择已注册执行器 {available}，并按其 implementation 约定提交。", definition.executor)
+                }
+            })?;
         let executable = executor
             .assemble(&definition.implementation)
             .map_err(|e| format!("装配 {name}（{}）失败：{e}", definition.executor))?;
@@ -153,6 +198,7 @@ struct EditTool {
     executors: Arc<Executors>,
     pending: Pending,
     host_names: Vec<String>,
+    schema: String,
 }
 
 impl Tool for EditTool {
@@ -162,24 +208,14 @@ impl Tool for EditTool {
 
     fn description(&self) -> &str {
         if self.name == CREATE {
-            "为当前会话创建一个工具，下一步可用"
+            "为当前会话创建可复用工具。提交完整定义，根据参数 Schema 选择已注册的执行器并填写对应 implementation。成功后可在下一次模型请求中按工具名调用。"
         } else {
-            "替换当前会话已有工具的完整定义，下一步生效"
+            "用完整定义替换当前会话中已有的动态工具，下一次模型请求生效。提交全部字段，局部补丁无效。工具不存在时使用 create_tool。宿主工具不可覆盖。"
         }
     }
 
     fn json_schema(&self) -> &str {
-        r#"{
-            "type":"object","additionalProperties":false,
-            "properties":{
-                "name":{"type":"string"},
-                "description":{"type":"string"},
-                "input_schema":{"type":"object","description":"工具参数的 JSON Schema"},
-                "executor":{"type":"string","description":"已注册执行器标识"},
-                "implementation":{"type":"object","description":"由执行器定义的实现内容"}
-            },
-            "required":["name","description","input_schema","executor","implementation"]
-        }"#
+        &self.schema
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
@@ -190,12 +226,14 @@ impl Tool for EditTool {
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))?;
         let name = &definition.name;
         if self.host_names.contains(name) {
-            return Err(format!("工具 {name} 由宿主提供，不能由会话修改"));
+            return Err(format!(
+                "工具 {name} 由宿主提供，不能由会话修改。请另选工具名创建动态工具。"
+            ));
         }
         let exists = self.published.contains(name);
         if (self.name == CREATE) == exists {
             return Err(if exists {
-                format!("工具 {name} 已存在，请使用 update_tool")
+                format!("工具 {name} 已存在。请用 update_tool 提交完整定义，或换一个名称创建工具。")
             } else {
                 format!("工具 {name} 不存在，请先使用 create_tool")
             });
@@ -338,6 +376,7 @@ impl Growth {
             )));
         }
         let host_names = self.host_names();
+        let schema = self.executors.definition_schema();
         for name in [CREATE, UPDATE] {
             registry.register(Box::new(EditTool {
                 name,
@@ -345,6 +384,7 @@ impl Growth {
                 executors: self.executors.clone(),
                 pending: self.pending.clone(),
                 host_names: host_names.clone(),
+                schema: schema.clone(),
             }));
         }
         for revision in published.values() {

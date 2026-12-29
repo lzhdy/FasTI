@@ -106,9 +106,9 @@ cargo run --locked --no-default-features --features llm,tool-growth-demo,file-to
 
 | 工具 | 参数与行为 |
 | --- | --- |
-| `read_file` | `{"path":"note.txt"}`。读取 UTF-8 文本，可用 `offset` 和 `limit` 分页。 |
-| `write_file` | `{"path":"note.txt","content":"hello"}`。创建文件或完整替换内容，父目录须已存在。 |
-| `edit_file` | `{"path":"note.txt","old_text":"hello","new_text":"hi"}`。只替换唯一一处精确匹配。空查找串、零处或多处匹配均报错。 |
+| `read_file` | `{"path":"note.txt"}`。读取 UTF-8 原文，单次上限 1 MiB。`offset` 从 1 开始，`limit` 是最多读取的行数。分页末尾的 `offset=N` 提示不属于原文。 |
+| `write_file` | `{"path":"note.txt","content":"hello"}`。创建文件或完整替换内容，父目录须已存在。成功返回请求路径 `path` 和 `status: "written"`。 |
+| `edit_file` | `{"path":"note.txt","old_text":"hello","new_text":"hi"}`。只替换唯一一处精确匹配，区分大小写与换行。成功返回请求路径 `path` 和 `replacements: 1`。 |
 | `shell` | `{"command":"echo hello"}`。返回 JSON 字段 `exit_code`、`stdout`、`stderr`、`truncated` 和 `error`。 |
 
 文件工具以 `FASTI_FILE_ROOT` 为基准，路径必须位于该目录内。路径检查与文件操作之间存在竞态。宿主基础工具与会话成长工具可以同时使用，后者无法创建同名工具、覆盖或卸载基础工具。
@@ -133,3 +133,15 @@ return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
 ```
 
 脚本结果和按执行顺序排列的 `calls` 一起保存在外层工具结果中。`calls` 记录工具名及 `ok`、`error` 或 `denied` 状态，脚本报错时也保留已有记录。单次最多尝试 8 次调用，脚本和内层计算共用 200 ms 执行预算及取消信号。每个 QuickJS 运行时沿用 8 MiB 堆和 256 KiB 栈限制，脚本结果和单次读取结果上限均为 4 KiB。计算工具在单独的 QuickJS 上下文运行。文件操作沿用现有读取工具的路径检查与协作取消。
+
+### 模型视角实操记录
+
+据本轮提供的实操记录，一次流程共发生 24 次外部调用，含刻意触发的失败。流程完成了四阶段 Git 记录统计、动态工具创建与更新、CodeMode 组合、报告写入与编辑，以及 shell 核对。核对的实际变更量为新增 2,098 行、删除 214 行。
+
+| 29B 试跑方式 | 已记录 token | 结果 |
+| --- | ---: | --- |
+| 普通调用 | 5,229 | 最终超时 |
+| 自由 CodeMode 调用 | 12,163 | 两次脚本错误，退回普通调用后超时 |
+| 用精确示例引导 CodeMode | 3,400 | 一次 CodeMode 实际执行 5 次内部调用，21.3 秒完整正确 |
+
+这些是实操观察。各次的引导方式、完成状态和 token 记录条件有差别，无法据此得出严格同条件的性能结论。

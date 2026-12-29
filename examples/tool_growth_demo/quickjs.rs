@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use rquickjs::{Context, Ctx, Function, Runtime};
+use rquickjs::{context::EvalOptions, Context, Ctx, FromJs, Function, Runtime};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,6 +21,10 @@ struct Implementation {
 }
 
 impl Executor for QuickJs {
+    fn implementation_help(&self) -> &str {
+        r#"implementation 示例 {"source":"({n}) => n * 2"}。source 是完整的同步 JavaScript 函数表达式，接收一个 JSON 参数对象（例如 {"n":7}），同步返回 JSON 值（例如 14）。使用 QuickJS 内置功能，不能使用 Node.js 的 require 或模块导入。"#
+    }
+
     fn assemble(&self, implementation: &Value) -> Result<Box<dyn Executable>, String> {
         let implementation: Implementation = serde_json::from_value(implementation.clone())
             .map_err(|e| format!("QuickJS 实现须提供 source 字符串：{e}"))?;
@@ -74,11 +78,84 @@ pub(super) fn with_context<T>(
     let context = Context::full(&runtime).map_err(|e| format!("创建 QuickJS 上下文失败：{e}"))?;
     let result = context.with(|ctx| {
         ctx.eval::<(), _>("delete globalThis.Date; delete Math.random;")
-            .map_err(|e| format!("初始化 QuickJS 上下文失败：{e}"))?;
+            .map_err(|e| format!("初始化 QuickJS 上下文失败：{}", js_error(&ctx, e)))?;
         run(ctx)
     });
     budget.check()?;
     result
+}
+
+pub(super) fn eval_source<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    filename: &str,
+    source: &str,
+) -> rquickjs::Result<T> {
+    let mut options = EvalOptions::default();
+    options.filename = Some(filename.into());
+    ctx.eval_with_options(source.as_bytes(), options)
+}
+
+pub(super) fn js_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
+    if error.is_exception() {
+        describe_exception(ctx.catch())
+    } else if matches!(error, rquickjs::Error::Allocation) {
+        "QuickJS 内存分配失败".into()
+    } else {
+        error.to_string()
+    }
+}
+
+fn describe_exception(thrown: rquickjs::Value<'_>) -> String {
+    if let Some(exception) = thrown.as_exception() {
+        let name = exception
+            .as_object()
+            .get::<_, String>("name")
+            .unwrap_or_else(|_| "JavaScript 异常".into());
+        let message = exception.message().unwrap_or_default();
+        let mut summary = format!(
+            "{}: {}",
+            name.chars().take(80).collect::<String>(),
+            message.chars().take(400).collect::<String>(),
+        );
+        if let Some(stack) = exception.stack() {
+            for frame in stack
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(3)
+            {
+                summary.push('\n');
+                summary.extend(frame.chars().take(180));
+            }
+        }
+        if name == "ReferenceError"
+            && matches!(
+                message.as_str(),
+                "'require' is not defined"
+                    | "require is not defined"
+                    | "\"require\" is not defined"
+            )
+        {
+            summary.push_str("\nQuickJS 未提供 Node.js 的 require。请使用 JavaScript 内置方法。");
+        }
+        return summary;
+    }
+    if let Some(message) = thrown.as_string().and_then(|s| s.to_string().ok()) {
+        return format!(
+            "JavaScript 抛出的字符串：{}",
+            message.chars().take(400).collect::<String>()
+        );
+    }
+    if let Some(value) = thrown.as_number() {
+        return format!("JavaScript 抛出的数字：{value}");
+    }
+    if let Some(value) = thrown.as_bool() {
+        return format!("JavaScript 抛出的布尔值：{value}");
+    }
+    format!(
+        "JavaScript 抛出了 {:?} 值，未提供错误消息",
+        thrown.type_of()
+    )
 }
 
 struct Program(String);
@@ -90,9 +167,8 @@ impl Program {
         use_function: impl for<'js> FnOnce(&Ctx<'js>, Function<'js>) -> Result<T, String>,
     ) -> Result<T, String> {
         with_context(budget, |ctx| {
-            let function = ctx
-                .eval::<Function, _>(self.0.as_bytes())
-                .map_err(|e| format!("source 须为有效的 JS 函数表达式：{e}"))?;
+            let function = eval_source::<Function>(&ctx, "source.js", &self.0)
+                .map_err(|e| format!("source 须为有效的 JS 函数表达式：{}", js_error(&ctx, e)))?;
             use_function(&ctx, function)
         })
     }
@@ -101,10 +177,10 @@ impl Program {
         self.with_function(budget, |ctx, function| {
             let args = ctx
                 .json_parse(input.to_string())
-                .map_err(|e| format!("QuickJS 参数解析失败：{e}"))?;
-            let result: rquickjs::Value = function.call((args,)).map_err(|e| {
-                format!("QuickJS 调用失败（请检查异常、8 MiB 堆或 256 KiB 栈上限）：{e}")
-            })?;
+                .map_err(|e| format!("QuickJS 参数解析失败：{}", js_error(ctx, e)))?;
+            let result: rquickjs::Value = function
+                .call((args,))
+                .map_err(|e| format!("QuickJS 调用失败：{}", js_error(ctx, e)))?;
             output_json(ctx, result)
         })
     }
@@ -144,28 +220,21 @@ pub(super) fn output_json<'js>(
         .eval(
             r#"(_key, value) => {
             if (typeof value === "number") {
-                if (value !== value) throw "NaN";
-                if (value === 1 / 0) throw "Infinity";
-                if (value === -1 / 0) throw "-Infinity";
+                const nonFinite = value !== value ? "NaN"
+                    : value === 1 / 0 ? "Infinity"
+                    : value === -1 / 0 ? "-Infinity" : "";
+                if (nonFinite) {
+                    throw "QuickJS 返回非有限数字 " + nonFinite
+                        + "。请检查计算输入与返回值。动态工具的 source 接收一个 JSON 对象，可用 ({n}) => n * 2 读取字段。";
+                }
             }
             return value;
         }"#,
         )
-        .map_err(|e| format!("初始化 QuickJS 数值检查失败：{e}"))?;
+        .map_err(|e| format!("初始化 QuickJS 数值检查失败：{}", js_error(ctx, e)))?;
     let text = ctx
         .json_stringify_replacer(result, check_numbers)
-        .map_err(|e| {
-            if e.is_exception() {
-                let thrown = ctx.catch();
-                let number = thrown.as_string().and_then(|s| s.to_string().ok());
-                if let Some(number @ ("NaN" | "Infinity" | "-Infinity")) = number.as_deref() {
-                    return format!(
-                        "QuickJS 返回非有限数字 {number}。source 实际收到的是一个 JSON 对象（如 {{\"n\":7}}），可用 `({{n}}) => n * 2` 或 `(input) => input.n * 2` 读取字段。"
-                    );
-                }
-            }
-            format!("QuickJS 结果序列化失败：{e}")
-        })?
+        .map_err(|e| format!("QuickJS 结果序列化失败：{}", js_error(ctx, e)))?
         .ok_or("QuickJS 工具须返回 JSON 值")?
         .to_string()
         .map_err(|e| format!("读取 QuickJS 结果失败：{e}"))?;
@@ -184,6 +253,30 @@ mod tests {
         QuickJs
             .assemble(&json!({"source": source}))?
             .run(&json!({"n": 7}))
+    }
+
+    #[test]
+    fn wrong_argument_type_reports_actual_exception_and_location() {
+        let error = QuickJs
+            .assemble(&json!({"source": "({stages}) => stages.map(stage => stage.name)"}))
+            .unwrap()
+            .run(&json!({"stages": 7}))
+            .unwrap_err();
+        assert!(error.contains("TypeError"), "{error}");
+        assert!(error.contains("source.js:1"), "{error}");
+        assert!(error.contains("not a function"), "{error}");
+        assert!(!error.contains("堆"), "{error}");
+    }
+
+    #[test]
+    fn malformed_source_reports_syntax_error_and_location() {
+        let error = QuickJs
+            .assemble(&json!({"source": "({n}) => {\n  return n + ;\n}"}))
+            .err()
+            .expect("非法 source 应在装配时被拒绝");
+        assert!(error.contains("SyntaxError"), "{error}");
+        assert!(error.contains("source.js:2"), "{error}");
+        assert!(error.contains("unexpected token"), "{error}");
     }
 
     #[test]

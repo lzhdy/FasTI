@@ -79,7 +79,7 @@ async fn main() -> Result<(), String> {
         .tool_execution(ToolExecutionMode::Sequential)
         .tool_hook(Box::new(trace.clone()))
         .loop_sink(Box::new(PrintModelText::default()))
-        .system("本示例只操作合成数据。create_tool 和 update_tool 的 executor 使用 quickjs，implementation 形如 {\"source\":\"({n}) => n * 2\"}，接收一个 JSON 对象并同步返回可序列化的 JSON 值。更新须提交完整的新定义。每次变更后，调用刚发布的工具并核对结果。");
+        .system(growth::SYSTEM_PROMPT);
 
     let outcome = agent.run("请用合成输入演示工具成长。先创建名为 sample_scale 的工具，将 n 乘以 2，调用工具计算 n=7。接着更新同名工具，把 n 改为乘以 3，再次调用它计算 n=7。请逐步实际调用，最后报告两次工具返回的结果。").await;
     println!();
