@@ -378,8 +378,8 @@ mod tests {
         store
             .commit(|tx| {
                 let mut draft = NewSubmission::user_text("voice-1", "你好");
-                draft.source = InputSource::Voice;
-                draft.audience = Audience::Persona("pet-1".into());
+                draft.source = Some("device".into());
+                draft.audience = Some("room-1".into());
                 let id = tx.submit(draft)?;
                 tx.append_entry(
                     Event::Assistant {
@@ -401,8 +401,8 @@ mod tests {
         let json = serde_json::to_string(&store.replay()).unwrap();
         let back: Snapshot = serde_json::from_str(&json).unwrap();
         let s = &back.submissions[0];
-        assert_eq!(s.source, InputSource::Voice);
-        assert_eq!(s.audience, Audience::Persona("pet-1".into()));
+        assert_eq!(s.source.as_deref(), Some("device"));
+        assert_eq!(s.audience, Some("room-1".into()));
         assert_eq!(back.entries[0].actor.as_ref().unwrap().model, "chat");
     }
 }

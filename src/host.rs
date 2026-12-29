@@ -81,6 +81,9 @@ use tokio::sync::{broadcast, watch, Notify, Semaphore};
 use tokio::time::{timeout, timeout_at, MissedTickBehavior};
 
 use crate::agent::{Agent, RunStateHandle, SteerHandle, Turn, WithdrawHandle};
+use crate::agent_task::input_metadata::{
+    audience_json, parse_audience_flag, parse_source, persona, source_name,
+};
 use crate::agent_task::{
     parse_agent_drain_input, AgentLifecycle, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
 };
@@ -92,7 +95,7 @@ use crate::scheduler::{TaskStatus, WaitMode};
 use crate::sqlite_store::SqliteStore as DefaultHostStore;
 #[cfg(not(feature = "sqlite"))]
 use crate::store::MemoryStore as DefaultHostStore;
-use crate::store::{Audience, InputSource, QueueMode, SettleOutcome};
+use crate::store::{Audience, QueueMode, SettleOutcome};
 use crate::task_runtime::{
     CreateTaskOutcome, CreateTaskRequest, OwnerRejection, SharedTaskRuntime, TaskAbortHandle,
     TaskCreateHandle, TaskQueryHandle, TaskReadHandle,
@@ -3957,10 +3960,6 @@ struct WithdrawBody {
 #[serde(deny_unknown_fields)]
 struct CancelBody {}
 
-fn map_source(value: &str) -> Result<InputSource, String> {
-    InputSource::parse_wire(value)
-}
-
 fn map_mode(value: &str) -> Result<QueueMode, String> {
     Ok(match value {
         "follow_up" => QueueMode::FollowUp,
@@ -3971,8 +3970,8 @@ fn map_mode(value: &str) -> Result<QueueMode, String> {
 
 fn map_audience(value: AudienceWire) -> Result<Audience, String> {
     match value {
-        AudienceWire::Flag(flag) => Audience::parse_wire_flag(&flag),
-        AudienceWire::Persona { persona } => Audience::persona(&persona),
+        AudienceWire::Flag(flag) => parse_audience_flag(&flag),
+        AudienceWire::Persona { persona: id } => persona(&id),
     }
 }
 
@@ -5781,7 +5780,7 @@ async fn handle_connection(
 
     let mut turn = Turn::new(parsed.text).images(images);
     if let Some(source) = parsed.source {
-        match map_source(&source) {
+        match parse_source(&source) {
             Ok(source) => turn = turn.source(source),
             Err(msg) => {
                 return respond_json(
@@ -6229,13 +6228,16 @@ fn annotate_global_user_events(
         object.insert("request_id".to_string(), serde_json::json!(sub.request_id));
         object.insert(
             "source".to_string(),
-            serde_json::json!(source_name(sub.draft.source)),
+            serde_json::json!(source_name(sub.draft.source.as_deref())),
         );
         object.insert(
             "mode".to_string(),
             serde_json::json!(mode_name(sub.draft.mode)),
         );
-        object.insert("audience".to_string(), audience_json(&sub.draft.audience));
+        object.insert(
+            "audience".to_string(),
+            audience_json(sub.draft.audience.as_ref()),
+        );
     }
 }
 
@@ -7002,9 +7004,9 @@ fn replay_page_json(
         "request_id": request_id,
         "turn": turn,
         "entry_seq": sub.and_then(|sub| sub.entry_seq),
-        "source": sub.map(|sub| source_name(sub.draft.source)),
+        "source": sub.map(|sub| source_name(sub.draft.source.as_deref())),
         "mode": sub.map(|sub| mode_name(sub.draft.mode)),
-        "audience": sub.map(|sub| audience_json(&sub.draft.audience)),
+        "audience": sub.map(|sub| audience_json(sub.draft.audience.as_ref())),
         "events": events,
         "after_seq": query.after_seq.unwrap_or(0),
         "next_after_seq": next_after_seq,
@@ -7069,9 +7071,9 @@ fn submission_json_with_turn(
         "turn": turn,
         "created_ts_ms": sub.created_ts_ms,
         "result": result,
-        "source": source_name(draft.source),
+        "source": source_name(draft.source.as_deref()),
         "mode": mode_name(draft.mode),
-        "audience": audience_json(&draft.audience),
+        "audience": audience_json(draft.audience.as_ref()),
         "text_preview": text_preview,
         "text_truncated": text_truncated,
         "image_count": draft.input.images.len(),
@@ -7079,28 +7081,10 @@ fn submission_json_with_turn(
     .to_string()
 }
 
-fn source_name(source: InputSource) -> &'static str {
-    match source {
-        InputSource::UserText => "user_text",
-        InputSource::Voice => "voice",
-        InputSource::Scheduled => "scheduled",
-        InputSource::Proactive => "proactive",
-        InputSource::System => "system",
-    }
-}
-
 fn mode_name(mode: QueueMode) -> &'static str {
     match mode {
         QueueMode::FollowUp => "follow_up",
         QueueMode::Steer => "steer",
-    }
-}
-
-fn audience_json(audience: &Audience) -> serde_json::Value {
-    match audience {
-        Audience::Default => serde_json::json!("default"),
-        Audience::All => serde_json::json!("all"),
-        Audience::Persona(id) => serde_json::json!({ "persona": id }),
     }
 }
 

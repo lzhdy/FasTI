@@ -67,65 +67,26 @@ pub enum QueueMode {
     FollowUp,
 }
 
-/// 输入来源（问题 007）。语音 / 定时 / 主动搭话等外层触发在提交时标明，
-/// 与用户手输区分；当前内核只存取，不改变循环顺序。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InputSource {
-    /// 界面文本 / 键盘输入。
-    UserText,
-    /// 语音转写后提交。
-    Voice,
-    /// 定时提醒 / 例行程序触发。
-    Scheduled,
-    /// 主动搭话产生。
-    Proactive,
-    /// 系统注入（运行时上下文、钩子说明等非用户原话）。
-    System,
-}
+/// 由调用方定义的来源标签。内核只透传，不据此选择队列或改变执行顺序。
+pub type InputSource = String;
 
-impl InputSource {
-    /// HTTP / 任务输入共用的线格式；持久化枚举本身仍由 Serde 表示。
-    pub fn parse_wire(value: &str) -> Result<Self, String> {
-        Ok(match value {
-            "user_text" => Self::UserText,
-            "voice" => Self::Voice,
-            "scheduled" => Self::Scheduled,
-            "proactive" => Self::Proactive,
-            "system" => Self::System,
-            other => return Err(format!("未知 source：{other}")),
-        })
-    }
-}
-
-/// 输入的目标角色（问题 007）：默认当前角色、指定某角色，或全体广播。
+/// 调用方定义的目标标签或定向字段。字段名和路由规则由外层解释。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum Audience {
-    /// 未指定定向，交给当前 / 默认会话。
-    Default,
-    /// 定向到某个角色 id（名字定向）。
-    Persona(String),
-    /// 全体广播。
-    All,
+    Label(String),
+    Attributes(std::collections::BTreeMap<String, String>),
 }
 
-impl Audience {
-    /// 字符串形式只接受 default / all；角色定向由 [`Self::persona`] 构造。
-    pub fn parse_wire_flag(value: &str) -> Result<Self, String> {
-        Ok(match value {
-            "default" => Self::Default,
-            "all" => Self::All,
-            other => return Err(format!("未知 audience：{other}")),
-        })
+impl From<String> for Audience {
+    fn from(label: String) -> Self {
+        Self::Label(label)
     }
+}
 
-    pub fn persona(value: &str) -> Result<Self, String> {
-        if value.trim().is_empty() {
-            return Err("audience.persona 不能为空".to_string());
-        }
-        if value.contains('\0') {
-            return Err("audience.persona 不能包含 NUL".to_string());
-        }
-        Ok(Self::Persona(value.to_string()))
+impl From<&str> for Audience {
+    fn from(label: &str) -> Self {
+        Self::Label(label.into())
     }
 }
 
@@ -146,19 +107,21 @@ pub struct NewSubmission {
     pub request_id: String,
     pub input: UserInput,
     pub mode: QueueMode,
-    pub source: InputSource,
-    pub audience: Audience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<InputSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
 }
 
 impl NewSubmission {
-    /// 一条默认用户文本：follow-up 队列、文本来源、默认定向。
+    /// 普通文本默认进入 follow-up 队列，省略来源与定向。
     pub fn user_text(request_id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
             input: UserInput::text(text),
             mode: QueueMode::FollowUp,
-            source: InputSource::UserText,
-            audience: Audience::Default,
+            source: None,
+            audience: None,
         }
     }
 

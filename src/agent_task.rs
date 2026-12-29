@@ -1,5 +1,6 @@
 //! Agent 队列排空与持久任务调度器的最小适配器。
 
+pub(crate) mod input_metadata;
 mod lifecycle;
 pub use lifecycle::AgentLifecycle;
 
@@ -78,14 +79,15 @@ pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'
     if text.trim().is_empty() && images.is_empty() {
         return Err("agent-drain input.text 与 images 不能同时为空".to_string());
     }
+    // 任务省略元数据时保留旧任务的显式默认值，重启后仍能匹配首次提交。
     let source = match object.get("source") {
-        None => InputSource::UserText,
-        Some(Value::String(value)) => InputSource::parse_wire(value)?,
+        None => "UserText".into(),
+        Some(Value::String(value)) => input_metadata::parse_source(value)?,
         Some(_) => return Err("agent-drain input.source 必须是字符串".to_string()),
     };
     let audience = match object.get("audience") {
-        None => Audience::Default,
-        Some(Value::String(flag)) => Audience::parse_wire_flag(flag)?,
+        None => "Default".into(),
+        Some(Value::String(flag)) => input_metadata::parse_audience_flag(flag)?,
         Some(Value::Object(audience)) => {
             if audience.len() != 1 || !audience.contains_key("persona") {
                 return Err("agent-drain input.audience 对象只允许 persona 字段".to_string());
@@ -94,7 +96,7 @@ pub fn parse_agent_drain_input(input: &Value) -> Result<Option<AgentDrainInput<'
                 .get("persona")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "audience.persona 必须是字符串".to_string())?;
-            Audience::persona(persona)?
+            input_metadata::persona(persona)?
         }
         Some(_) => {
             return Err(
@@ -303,7 +305,7 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                     Turn::new(text.to_string())
                         .images(input.images.clone())
                         .request_id(request_id.clone())
-                        .source(input.source)
+                        .source(input.source.clone())
                         .audience(input.audience.clone()),
                 );
                 match enqueued {
@@ -314,8 +316,8 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
                                 |submission| {
                                     let mut expected = NewSubmission::user_text(&request_id, text);
                                     expected.input.images = input.images.clone();
-                                    expected.source = input.source;
-                                    expected.audience = input.audience;
+                                    expected.source = Some(input.source);
+                                    expected.audience = Some(input.audience);
                                     expected.input.flow_id = Some(id);
                                     submission.draft == expected
                                 },

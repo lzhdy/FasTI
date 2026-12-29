@@ -25,8 +25,10 @@ pub struct Submission {
     pub request_id: String,
     pub input: UserInput,
     pub mode: QueueMode,
-    pub source: InputSource,
-    pub audience: Audience,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<InputSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
     pub status: SubmissionStatus,
     /// 认领后入账的用户 Entry 序号；入账前为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]

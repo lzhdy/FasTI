@@ -122,18 +122,15 @@ pub struct Agent<B = LedgerSession> {
     announced_tools: Option<BTreeSet<String>>,
 }
 
-/// 一轮外部输入的内容与提交元数据（问题 007 来源 / 定向、004 幂等键）。
-///
-/// 纯文本可直接 `agent.run("...")`（默认文本来源、未定向、无外部幂等键）；
-/// 需要元数据时用 builder，例如
-/// `Turn::new("hi").source(InputSource::Voice).request_id("r-1")`。
+/// 一轮外部输入。纯文本可直接 `agent.run("...")`，来源和定向均可省略。
+/// 外层需要标记时可用 `Turn::new("hi").source("cli").audience("room-1")`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
     pub text: String,
     /// 随同一用户提交落账的内联图片；内核不做 base64 解码、压缩或内容识别。
     pub images: Vec<ImagePart>,
-    pub source: InputSource,
-    pub audience: Audience,
+    pub source: Option<InputSource>,
+    pub audience: Option<Audience>,
     /// 调用方提供的幂等键；同一键重试复用首次提交、不重复执行。`None` 时用内部序号键。
     pub request_id: Option<String>,
     /// 入队模式：默认 [`QueueMode::FollowUp`]（本轮停后再处理）；
@@ -146,8 +143,8 @@ impl Turn {
         Self {
             text: text.into(),
             images: Vec::new(),
-            source: InputSource::UserText,
-            audience: Audience::Default,
+            source: None,
+            audience: None,
             request_id: None,
             mode: QueueMode::FollowUp,
         }
@@ -159,8 +156,8 @@ impl Turn {
         self
     }
 
-    pub fn source(mut self, source: InputSource) -> Self {
-        self.source = source;
+    pub fn source(mut self, source: impl Into<InputSource>) -> Self {
+        self.source = Some(source.into());
         self
     }
 
@@ -170,8 +167,8 @@ impl Turn {
         self
     }
 
-    pub fn audience(mut self, audience: Audience) -> Self {
-        self.audience = audience;
+    pub fn audience(mut self, audience: impl Into<Audience>) -> Self {
+        self.audience = Some(audience.into());
         self
     }
 
@@ -848,8 +845,8 @@ impl<B: Backend> Agent<B> {
         &mut self,
         text: impl Into<String>,
         images: Vec<ImagePart>,
-        source: InputSource,
-        audience: Audience,
+        source: Option<InputSource>,
+        audience: Option<Audience>,
         request_id: Option<String>,
         mode: QueueMode,
     ) -> std::io::Result<u64> {

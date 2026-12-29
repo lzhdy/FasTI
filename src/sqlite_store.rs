@@ -546,9 +546,9 @@ impl SqliteStore {
             if row.get::<_, String>(1)? != item.request_id
                 || from_json::<UserInput>(&row.get::<_, String>(2)?)? != item.draft.input
                 || from_json::<QueueMode>(&row.get::<_, String>(3)?)? != item.draft.mode
-                || from_json::<crate::contracts::InputSource>(&row.get::<_, String>(4)?)?
+                || from_json::<Option<crate::contracts::InputSource>>(&row.get::<_, String>(4)?)?
                     != item.draft.source
-                || from_json::<crate::contracts::Audience>(&row.get::<_, String>(5)?)?
+                || from_json::<Option<crate::contracts::Audience>>(&row.get::<_, String>(5)?)?
                     != item.draft.audience
                 || from_json::<SubmissionStatus>(&row.get::<_, String>(6)?)? != status
                 || row.get::<_, Option<i64>>(7)? != item.entry_seq.map(|s| s as i64)
@@ -1137,7 +1137,7 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::scheduler::{AbortReason, TaskOutcome, TaskOutcomeError, TaskStatus, WaitMode};
-    use crate::store::{Audience, InputSource, NewSubmission, Phase, SettleOutcome};
+    use crate::store::{NewSubmission, Phase, SettleOutcome};
     use crate::types::{CancelSource, ErrorCode, TurnEnd};
 
     fn temp_db() -> std::path::PathBuf {
@@ -1168,8 +1168,8 @@ mod tests {
                     tx.submit(t1)?;
                     let mut s1 = NewSubmission::user_text("s1", "插队");
                     s1.mode = QueueMode::Steer;
-                    s1.source = InputSource::Voice;
-                    s1.audience = Audience::All;
+                    s1.source = Some("Voice".into());
+                    s1.audience = Some("All".into());
                     tx.submit(s1)?;
 
                     let claimed = tx.claim(ClaimTarget::NextStep).expect("先取插队");
@@ -1221,8 +1221,8 @@ mod tests {
             .iter()
             .find(|s| s.request_id == "s1")
             .unwrap();
-        assert_eq!(voice.source, InputSource::Voice);
-        assert_eq!(voice.audience, Audience::All);
+        assert_eq!(voice.source.as_deref(), Some("Voice"));
+        assert_eq!(voice.audience, Some("All".into()));
         assert!(matches!(
             voice.status,
             SubmissionStatus::Settled(SettleOutcome::Answered)

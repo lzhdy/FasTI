@@ -272,8 +272,6 @@ async fn user_entry_and_submission_link_share_one_consecutive_batch() {
 #[cfg(feature = "jsonl")]
 #[tokio::test]
 async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
-    use fasthi_loop::store::{Audience, InputSource};
-
     let path = temp_journal("source-audience");
     let model = ScriptedModel::new(vec![Ok(final_reply("在的"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
@@ -283,11 +281,7 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
 
     assert_eq!(
         agent
-            .run(
-                Turn::new("语音叫桌宠")
-                    .source(InputSource::Voice)
-                    .audience(Audience::Persona("pet-1".into()))
-            )
+            .run(Turn::new("查状态").source("cli").audience("room-1"))
             .await,
         RunOutcome::Completed
     );
@@ -297,18 +291,18 @@ async fn run_with_persists_source_and_audience_and_replays_after_reopen() {
     let sub = flow
         .submissions
         .values()
-        .find(|s| s.draft.input.text == "语音叫桌宠")
+        .find(|s| s.draft.input.text == "查状态")
         .expect("应有该提交");
-    assert_eq!(sub.draft.source, InputSource::Voice);
-    assert_eq!(sub.draft.audience, Audience::Persona("pet-1".into()));
+    assert_eq!(sub.draft.source.as_deref(), Some("cli"));
+    assert_eq!(sub.draft.audience, Some("room-1".into()));
     drop(agent);
 
     // 重开 JSONL：来源 / 定向随 Submitted 事件重放保留。
     let reopened_ledger = Ledger::open(&path, "src-2").unwrap();
     let reopened = reopened_ledger.inbox_flow().expect("重放收件箱");
     let again = reopened.submissions.values().next().expect("一条提交");
-    assert_eq!(again.draft.source, InputSource::Voice);
-    assert_eq!(again.draft.audience, Audience::Persona("pet-1".into()));
+    assert_eq!(again.draft.source.as_deref(), Some("cli"));
+    assert_eq!(again.draft.audience, Some("room-1".into()));
 
     let _ = std::fs::remove_file(&path);
 }
