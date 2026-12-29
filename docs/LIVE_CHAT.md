@@ -114,3 +114,22 @@ cargo run --locked --no-default-features --features llm,tool-growth-demo,file-to
 文件工具以 `FASTI_FILE_ROOT` 为基准，路径必须位于该目录内。路径检查与文件操作之间存在竞态。宿主基础工具与会话成长工具可以同时使用，后者无法创建同名工具、覆盖或卸载基础工具。
 
 shell 默认关闭。设置 `FASTI_ENABLE_SHELL=1` 后，当前会话可以用宿主账户的权限执行命令。Windows 使用 Windows PowerShell，Linux 和 macOS 使用 `/bin/sh`。未指定 `FASTI_SHELL_CWD` 时，从启动目录执行。**工作目录并非安全沙箱**，命令可以按宿主账户权限访问其他路径和网络。子进程环境按系统变量白名单传入，模型 API Key 不在白名单中。默认超时 30 秒，每路输出保留开头 4 KiB。取消或超时时会终止工具管理的子进程组。库调用者可通过 [ShellBackend](../src/shell.rs) 注入执行后端和限制。
+
+### 实验性 codemode
+
+使用 `codemode-demo` 特性启动示例，并设置 `FASTI_ENABLE_CODEMODE=1`。需要在脚本内读取文件时，沿用上节的 `FASTI_FILE_ROOT` 和 `file-tools`。保留同一启动配置，把 `FASTI_ENABLE_CODEMODE` 改为 `0` 即可对比普通逐次工具调用。
+
+```powershell
+$env:FASTI_ENABLE_CODEMODE = '1'
+cargo run --locked --no-default-features --features llm,codemode-demo,file-tools --example interactive_agent
+```
+
+`codemode` 接收 `{"script":"…"}`。脚本写成同步函数体，用 `return` 返回 JSON 值。`callTool(name, args)` 只允许宿主已授权的 `read_file` 和当前已发布的 QuickJS 计算工具，失败时抛出异常。例如，先用普通 `create_tool` 创建倍增工具 `scale`，再用脚本处理工作目录下的 `numbers.json`。
+
+```javascript
+const values = JSON.parse(callTool("read_file", { path: "numbers.json" }));
+const doubled = values.map(n => callTool("scale", { n }));
+return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
+```
+
+脚本结果和按执行顺序排列的 `calls` 一起保存在外层工具结果中。`calls` 记录工具名及 `ok`、`error` 或 `denied` 状态，脚本报错时也保留已有记录。单次最多尝试 8 次调用，脚本和内层计算共用 200 ms 执行预算及取消信号。每个 QuickJS 运行时沿用 8 MiB 堆和 256 KiB 栈限制，脚本结果和单次读取结果上限均为 4 KiB。计算工具在单独的 QuickJS 上下文运行。文件操作沿用现有读取工具的路径检查与协作取消。

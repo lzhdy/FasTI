@@ -10,6 +10,10 @@ use fasthi_loop::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "codemode-demo")]
+#[path = "codemode.rs"]
+mod codemode;
+
 const CREATE: &str = "create_tool";
 const UPDATE: &str = "update_tool";
 
@@ -30,6 +34,16 @@ pub trait Executor: Send + Sync {
 
 pub trait Executable: Send + Sync {
     fn run(&self, input: &Value) -> Result<Value, String>;
+
+    #[cfg(feature = "codemode-demo")]
+    fn run_in_script(
+        &self,
+        _input: &Value,
+        _deadline: std::time::Instant,
+        _ctx: &ToolCtx,
+    ) -> Result<Value, String> {
+        Err("该执行器未启用脚本内调用".into())
+    }
 }
 
 #[derive(Default)]
@@ -87,22 +101,8 @@ impl Revision {
             executable: Arc::from(executable),
         })
     }
-}
 
-impl Tool for Revision {
-    fn name(&self) -> &str {
-        &self.definition.name
-    }
-
-    fn description(&self) -> &str {
-        &self.definition.description
-    }
-
-    fn json_schema(&self) -> &str {
-        &self.schema
-    }
-
-    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+    fn parse_arguments(&self, arguments: &str) -> Result<Value, String> {
         if arguments.len() > 16 * 1024 {
             return Err("工具输入超过 16 KiB".into());
         }
@@ -122,7 +122,25 @@ impl Tool for Revision {
                 missing.join(", ")
             ));
         }
-        let output = self.executable.run(&input)?;
+        Ok(input)
+    }
+}
+
+impl Tool for Revision {
+    fn name(&self) -> &str {
+        &self.definition.name
+    }
+
+    fn description(&self) -> &str {
+        &self.definition.description
+    }
+
+    fn json_schema(&self) -> &str {
+        &self.schema
+    }
+
+    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        let output = self.executable.run(&self.parse_arguments(arguments)?)?;
         Ok(ToolOutput::ok(output.to_string()))
     }
 }
@@ -233,6 +251,8 @@ pub struct Growth {
     catalog: ToolCatalog,
     pending: Pending,
     host_tools: BTreeMap<String, Arc<dyn Tool>>,
+    #[cfg(feature = "codemode-demo")]
+    codemode: bool,
 }
 
 impl Growth {
@@ -242,7 +262,27 @@ impl Growth {
             catalog: ToolCatalog::default(),
             pending: Pending::default(),
             host_tools: BTreeMap::new(),
+            #[cfg(feature = "codemode-demo")]
+            codemode: false,
         }
+    }
+
+    #[cfg(feature = "codemode-demo")]
+    #[allow(dead_code)] // Only the interactive CLI enables codemode.
+    pub fn enable_codemode(&mut self) -> Result<(), String> {
+        if self.host_tools.contains_key("codemode") || self.catalog.definition("codemode").is_some()
+        {
+            return Err("工具名 codemode 已被占用".into());
+        }
+        self.codemode = true;
+        Ok(())
+    }
+
+    fn host_names(&self) -> Vec<String> {
+        let names = self.host_tools.keys().cloned();
+        #[cfg(feature = "codemode-demo")]
+        let names = names.chain(self.codemode.then(|| "codemode".into()));
+        names.collect()
     }
 
     #[allow(dead_code)] // Used when assembling the interactive CLI.
@@ -262,9 +302,10 @@ impl Growth {
     #[allow(dead_code)] // Used when assembling the interactive CLI.
     pub fn restore(&mut self, definitions: Vec<ToolDefinition>) -> Result<(), String> {
         let mut restored = BTreeMap::new();
+        let host_names = self.host_names();
         for definition in definitions {
             let name = definition.name.clone();
-            if self.host_tools.contains_key(&name) {
+            if host_names.contains(&name) {
                 return Err(format!("固化工具 {name} 与宿主工具同名"));
             }
             let revision = Revision::assemble(definition, &self.executors)
@@ -289,13 +330,21 @@ impl Growth {
         for tool in self.host_tools.values() {
             registry.register(Box::new(HostTool(tool.clone())));
         }
+        #[cfg(feature = "codemode-demo")]
+        if self.codemode {
+            registry.register(Box::new(codemode::Codemode::new(
+                self.host_tools.get("read_file").cloned(),
+                published,
+            )));
+        }
+        let host_names = self.host_names();
         for name in [CREATE, UPDATE] {
             registry.register(Box::new(EditTool {
                 name,
                 published: published.keys().cloned().collect(),
                 executors: self.executors.clone(),
                 pending: self.pending.clone(),
-                host_names: self.host_tools.keys().cloned().collect(),
+                host_names: host_names.clone(),
             }));
         }
         for revision in published.values() {

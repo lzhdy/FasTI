@@ -23,10 +23,17 @@ fn interactive_agent(
     model: Box<dyn Model>,
     store: Option<&dyn ToolStore>,
     host_tools: Vec<Arc<dyn Tool>>,
+    codemode: bool,
 ) -> Result<(Agent, ToolCatalog), String> {
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
     let mut growth = Growth::new(executors).with_host_tools(host_tools)?;
+    if codemode {
+        #[cfg(feature = "codemode-demo")]
+        growth.enable_codemode()?;
+        #[cfg(not(feature = "codemode-demo"))]
+        return Err("启用 codemode 需要 codemode-demo 特性".into());
+    }
     if let Some(store) = store {
         growth.restore(store.load()?)?;
     }
@@ -149,10 +156,16 @@ async fn main() -> Result<(), String> {
         _ => return Err("FASTI_ENABLE_SHELL 只接受 0 或 1".into()),
     };
     let tools = host_tools(file_root.as_deref(), shell_cwd.as_deref())?;
+    let codemode = match std::env::var("FASTI_ENABLE_CODEMODE").as_deref() {
+        Ok("1") => true,
+        Ok("0" | "") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("FASTI_ENABLE_CODEMODE 只接受 0 或 1".into()),
+    };
     let (agent, catalog) = interactive_agent(
         chat::openai_model("interactive_agent example")?,
         store,
         tools,
+        codemode,
     )?;
     let mut agent = agent
         .event_sink(Box::new(chat::PrintModelEvents))

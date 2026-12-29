@@ -16,6 +16,7 @@ sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
 shell-tool = ["dep:libc", "dep:windows-sys"]
 tool-growth-demo = ["dep:rquickjs"]
+codemode-demo = ["tool-growth-demo"]
 host = ["task-runtime", "dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
 llm = [
     "dep:httpdate", "dep:reqwest", "dep:bytes", "dep:google-cloud-auth",

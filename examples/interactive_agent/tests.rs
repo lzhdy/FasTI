@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::{
@@ -16,6 +17,8 @@ use super::{interactive_agent, run_interactive};
 
 #[cfg(all(feature = "file-tools", feature = "shell-tool", any(unix, windows)))]
 mod basic_tools;
+#[cfg(all(feature = "codemode-demo", feature = "file-tools"))]
+mod codemode;
 
 const INPUTS: [&str; 4] = [
     "创建倍增工具，试算 n=7",
@@ -130,7 +133,7 @@ fn call(events: &mut Vec<ModelEvent>, name: &str, arguments: Value, step: usize)
 async fn repl_keeps_created_and_updated_tools_across_turns() {
     let requests = Rc::new(Cell::new(0));
     let (mut agent, catalog) =
-        interactive_agent(Box::new(Script(requests.clone())), None, Vec::new()).unwrap();
+        interactive_agent(Box::new(Script(requests.clone())), None, Vec::new(), false).unwrap();
     let input = format!("{}\n/exit\n不应提交\n", INPUTS.join("\n"));
     let mut output = Vec::new();
 
@@ -236,12 +239,14 @@ struct ScratchFile(PathBuf);
 
 impl ScratchFile {
     fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         Self(std::env::temp_dir().join(format!(
-            "fasti-tools-test-{}-{timestamp}.json",
+            "fasti-tools-test-{}-{timestamp}-{sequence}.json",
             std::process::id()
         )))
     }
@@ -266,6 +271,7 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
             }),
             Some(&store),
             Vec::new(),
+            false,
         )
         .unwrap();
         let input = "创建两个工具
@@ -306,6 +312,7 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
         }),
         Some(&store),
         Vec::new(),
+        false,
     )
     .unwrap();
     assert!(catalog.definition("scratch").is_none());
@@ -367,6 +374,7 @@ async fn unpin_and_unload_are_independent_across_restart() {
             Box::new(ObserveTools(requests.clone())),
             Some(&store),
             Vec::new(),
+            false,
         )
         .unwrap();
         let mut output = Vec::new();
@@ -393,6 +401,7 @@ async fn unpin_and_unload_are_independent_across_restart() {
         Box::new(ObserveTools(requests.clone())),
         Some(&reopened),
         Vec::new(),
+        false,
     )
     .unwrap();
     run_interactive(

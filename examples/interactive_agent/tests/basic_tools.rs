@@ -162,6 +162,7 @@ async fn basic_tools_work_in_a_temporary_directory_and_survive_growth() {
         Box::new(ScriptWithHostTools(requests.clone())),
         None,
         host_tools(Some(directory), Some(directory)).unwrap(),
+        false,
     )
     .unwrap();
     let input = "运行基础和成长工具\n/unload read_file\n/unload scale\n检查卸载后的工具\n/exit\n";
@@ -193,6 +194,7 @@ async fn basic_tools_work_in_a_temporary_directory_and_survive_growth() {
         Box::new(ScriptWithHostTools(requests)),
         Some(&store),
         host_tools(Some(directory), None).unwrap(),
+        false,
     )
     .err()
     .expect("固化工具不能覆盖宿主工具");
