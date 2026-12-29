@@ -193,17 +193,32 @@ impl Tool for EditTool {
     }
 }
 
-/// Read-only view of the published definitions for the interactive CLI.
+/// Access to published definitions between turns for the interactive CLI.
 #[derive(Clone, Default)]
-pub struct ToolCatalog(Rc<RefCell<BTreeMap<String, Revision>>>);
+pub struct ToolCatalog(Rc<RefCell<PublishedTools>>);
+
+#[derive(Default)]
+struct PublishedTools {
+    revisions: BTreeMap<String, Revision>,
+    needs_refresh: bool,
+}
 
 impl ToolCatalog {
     #[allow(dead_code)] // The standalone growth demo has no persistence commands.
     pub fn definition(&self, name: &str) -> Option<ToolDefinition> {
         self.0
             .borrow()
+            .revisions
             .get(name)
             .map(|revision| revision.definition.clone())
+    }
+
+    #[allow(dead_code)] // The standalone growth demo has no unload command.
+    pub fn unload(&self, name: &str) -> bool {
+        let mut published = self.0.borrow_mut();
+        let removed = published.revisions.remove(name).is_some();
+        published.needs_refresh |= removed;
+        removed
     }
 }
 
@@ -234,7 +249,7 @@ impl Growth {
                 return Err(format!("重复的工具定义：{name}"));
             }
         }
-        *self.catalog.0.borrow_mut() = restored;
+        self.catalog.0.borrow_mut().revisions = restored;
         Ok(())
     }
 
@@ -245,6 +260,7 @@ impl Growth {
 
     pub fn registry(&self) -> Registry {
         let published = self.catalog.0.borrow();
+        let published = &published.revisions;
         let mut registry = Registry::new();
         for name in [CREATE, UPDATE] {
             registry.register(Box::new(EditTool {
@@ -266,7 +282,11 @@ impl TurnHooks for Growth {
     async fn prepare_request(&mut self, _info: &fasthi_loop::RequestInfo) -> Option<HookUpdate> {
         // Discard an interrupted batch that never made it to after_step.
         self.pending.lock().expect("growth pending").clear();
-        None
+        let needs_refresh = std::mem::take(&mut self.catalog.0.borrow_mut().needs_refresh);
+        needs_refresh.then(|| HookUpdate {
+            tools: Some(self.registry()),
+            ..HookUpdate::default()
+        })
     }
 
     async fn after_step(&mut self, info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
@@ -278,6 +298,7 @@ impl TurnHooks for Growth {
                     self.catalog
                         .0
                         .borrow_mut()
+                        .revisions
                         .insert(revision.name().to_owned(), revision);
                     changed = true;
                 }

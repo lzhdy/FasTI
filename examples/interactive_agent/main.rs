@@ -46,14 +46,30 @@ async fn run_interactive(
 ) -> io::Result<()> {
     chat::run_chat(agent, input, output, |line| {
         let mut args = line.split_whitespace();
-        if args.next() != Some("/pin") {
+        let command @ ("/pin" | "/unpin" | "/unload") = args.next()? else {
             return None;
-        }
+        };
         let Some(name) = args.next().filter(|_| args.next().is_none()) else {
-            return Some(Err("用法：/pin <工具名>".into()));
+            return Some(Err(format!("用法：{command} <工具名>")));
         };
         Some((|| {
+            if command == "/unload" {
+                return if catalog.unload(name) {
+                    Ok(format!("已从当前会话卸载工具 {name}"))
+                } else {
+                    Err(format!("找不到可卸载的会话工具 {name}"))
+                };
+            }
+
             let store = store.ok_or("请设置 FASTI_TOOL_STORE 启用工具固化")?;
+            if command == "/unpin" {
+                return if store.remove(name)? {
+                    Ok(format!("已取消固化工具 {name}"))
+                } else {
+                    Err(format!("找不到已固化的工具 {name}"))
+                };
+            }
+
             let definition = catalog
                 .definition(name)
                 .ok_or_else(|| format!("找不到已发布的工具 {name}"))?;
@@ -71,8 +87,9 @@ async fn main() -> Result<(), String> {
         .map(|path| JsonToolStore(path.into()));
     let store = store.as_ref().map(|store| store as &dyn ToolStore);
     if store.is_some() {
-        eprintln!("工具固化命令：/pin <工具名>");
+        eprintln!("工具固化命令：/pin <工具名>、/unpin <工具名>");
     }
+    eprintln!("会话工具命令：/unload <工具名>");
     let (agent, catalog) =
         interactive_agent(chat::openai_model("interactive_agent example")?, store)?;
     let mut agent = agent

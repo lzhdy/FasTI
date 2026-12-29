@@ -1,5 +1,8 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::{
     CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream, Msg,
@@ -8,6 +11,7 @@ use fasthi_loop::{
 use futures_util::stream;
 use serde_json::{json, Value};
 
+use super::tool_store::{JsonToolStore, ToolStore};
 use super::{interactive_agent, run_interactive};
 
 const INPUTS: [&str; 4] = [
@@ -224,30 +228,30 @@ impl Model for PersistenceScript {
     }
 }
 
+struct ScratchFile(PathBuf);
+
+impl ScratchFile {
+    fn new() -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Self(std::env::temp_dir().join(format!(
+            "fasti-tools-test-{}-{timestamp}.json",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn only_explicitly_pinned_definitions_restore_on_restart() {
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use super::tool_store::JsonToolStore;
-
-    struct ScratchFile(PathBuf);
-    impl Drop for ScratchFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = ScratchFile(std::env::temp_dir().join(format!(
-        "fasti-tools-test-{}-{timestamp}.json",
-        std::process::id()
-    )));
-
+    let path = ScratchFile::new();
     {
         let store = JsonToolStore(path.0.clone());
         let steps = Rc::new(Cell::new(0));
@@ -312,4 +316,87 @@ async fn only_explicitly_pinned_definitions_restore_on_restart() {
     .await
     .unwrap();
     assert_eq!(steps.get(), 2);
+}
+
+type CatalogSnapshots = Rc<RefCell<Vec<Vec<String>>>>;
+
+struct ObserveTools(CatalogSnapshots);
+
+impl Model for ObserveTools {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.0
+            .borrow_mut()
+            .push(request.tools.iter().map(|tool| tool.name.clone()).collect());
+        Ok(Box::pin(stream::iter([
+            ModelEvent::Start,
+            ModelEvent::Done {
+                reason: DoneReason::Stop,
+                usage: None,
+                replay: vec![],
+            },
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn unpin_and_unload_are_independent_across_restart() {
+    let path = ScratchFile::new();
+    let store = JsonToolStore(path.0.clone());
+    let mut keep = definition(5);
+    keep["name"] = json!("keep");
+    let mut scratch = definition(4);
+    scratch["name"] = json!("scratch");
+    for definition in [&definition(2), &keep, &scratch] {
+        store
+            .save(&serde_json::from_value(definition.clone()).unwrap())
+            .unwrap();
+    }
+    let requests = CatalogSnapshots::default();
+    {
+        let (mut agent, catalog) =
+            interactive_agent(Box::new(ObserveTools(requests.clone())), Some(&store)).unwrap();
+        let mut output = Vec::new();
+        run_interactive(
+            &mut agent,
+            &catalog,
+            Some(&store),
+            "检查初始工具\n/unpin scale\n检查取消固化后\n/unload scratch\n/unload create_tool\n检查卸载后\n/exit\n".as_bytes(),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("已取消固化工具 scale"));
+        assert!(output.contains("已从当前会话卸载工具 scratch"));
+        assert!(output.contains("[命令错误] 找不到可卸载的会话工具 create_tool"));
+        assert!(catalog.definition("scale").is_some());
+        assert!(catalog.definition("scratch").is_none());
+    }
+    let persisted: Value = serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
+    assert_eq!(persisted, json!([keep, scratch]));
+    let reopened = JsonToolStore(path.0.clone());
+    let (mut agent, catalog) =
+        interactive_agent(Box::new(ObserveTools(requests.clone())), Some(&reopened)).unwrap();
+    run_interactive(
+        &mut agent,
+        &catalog,
+        Some(&reopened),
+        "检查重启后\n/exit\n".as_bytes(),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        requests.borrow().as_slice(),
+        &[
+            vec!["create_tool", "keep", "scale", "scratch", "update_tool"],
+            vec!["create_tool", "keep", "scale", "scratch", "update_tool"],
+            vec!["create_tool", "keep", "scale", "update_tool"],
+            vec!["create_tool", "keep", "scratch", "update_tool"],
+        ]
+    );
 }

@@ -8,6 +8,7 @@ use super::growth::ToolDefinition;
 pub trait ToolStore {
     fn load(&self) -> Result<Vec<ToolDefinition>, String>;
     fn save(&self, definition: &ToolDefinition) -> Result<(), String>;
+    fn remove(&self, name: &str) -> Result<bool, String>;
 }
 
 pub struct JsonToolStore(pub PathBuf);
@@ -33,15 +34,30 @@ impl ToolStore for JsonToolStore {
         } else {
             definitions.push(definition.clone());
         }
-        let mut bytes = serde_json::to_vec_pretty(&definitions)
+        self.write_definitions(&definitions)
+    }
+
+    fn remove(&self, name: &str) -> Result<bool, String> {
+        let mut definitions = self.load()?;
+        let original_len = definitions.len();
+        definitions.retain(|definition| definition.name != name);
+        if definitions.len() == original_len {
+            return Ok(false);
+        }
+        self.write_definitions(&definitions)?;
+        Ok(true)
+    }
+}
+
+impl JsonToolStore {
+    fn write_definitions(&self, definitions: &[ToolDefinition]) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec_pretty(definitions)
             .map_err(|error| format!("序列化工具定义失败：{error}"))?;
         bytes.push(b'\n');
         self.replace_file(&bytes)
             .map_err(|error| format!("保存工具文件 {} 失败：{error}", self.0.display()))
     }
-}
 
-impl JsonToolStore {
     fn replace_file(&self, bytes: &[u8]) -> io::Result<()> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
