@@ -4,62 +4,9 @@ use fasthi_loop::{session::SessionJournal, *};
 use std::io;
 use std::sync::{Arc, Mutex};
 
-/// 只存当前消息和收件箱。批次确认后不保留任何事件记录。
-#[derive(Default)]
-struct MemorySession {
-    messages: Vec<Msg>,
-    inbox: inbox_flow::InboxFlow,
-}
-
-impl session_state::Session for MemorySession {
-    fn messages(&self) -> Vec<Msg> {
-        self.messages.clone()
-    }
-
-    fn inbox_projection(&self) -> &inbox_flow::InboxFlow {
-        &self.inbox
-    }
-
-    fn apply(&mut self, changes: &[Record]) -> io::Result<()> {
-        let mut inbox = self.inbox.clone();
-        let mut messages = Vec::new();
-        for change in changes {
-            match &change.event {
-                Event::Inbox(event) => inbox
-                    .apply_at(event, Some(change.ts_ms))
-                    .map_err(io::Error::other)?,
-                Event::User(text) => messages.push(Msg::User(text.clone())),
-                Event::Assistant {
-                    text,
-                    calls,
-                    reasoning,
-                    stop,
-                } if *stop != Stop::Aborted => {
-                    messages.push(Msg::Assistant {
-                        text: text.clone(),
-                        calls: calls.clone(),
-                        reasoning: reasoning.clone(),
-                    });
-                }
-                Event::ToolResult {
-                    call_id,
-                    is_error,
-                    content,
-                } => {
-                    messages.push(Msg::Tool {
-                        call_id: call_id.clone(),
-                        is_error: *is_error,
-                        content: content.clone(),
-                    });
-                }
-                _ => {}
-            }
-        }
-        self.inbox = inbox;
-        self.messages.extend(messages);
-        Ok(())
-    }
-}
+#[path = "../support/memory_session.rs"]
+mod memory_session;
+use memory_session::MemorySession;
 
 #[tokio::test]
 async fn direct_state_runs_two_turns_with_tool_feedback_without_a_journal() {
