@@ -1604,42 +1604,28 @@ async fn aborted_turn_with_partial_text_reopens_without_interrupted_recovery() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// 按顺序返回裁决；用完后默认停止，避免测试桩无限注入。
-struct ScriptedDecider {
-    decisions: RefCell<Vec<Decision>>,
-}
+struct StepHook<F>(F);
 
-impl ScriptedDecider {
-    fn new(decisions: Vec<Decision>) -> Self {
-        Self {
-            decisions: RefCell::new(decisions),
-        }
+#[async_trait::async_trait(?Send)]
+impl<F: FnMut(&StepInfo) -> StepDecision> TurnHooks for StepHook<F> {
+    async fn after_step(&mut self, info: &StepInfo) -> StepDecision {
+        (self.0)(info)
     }
 }
 
-impl Decider for ScriptedDecider {
-    fn decide(&self, _last: &AssistantReply) -> Decision {
-        let mut decisions = self.decisions.borrow_mut();
-        if decisions.is_empty() {
-            Decision::stop()
-        } else {
-            decisions.remove(0)
-        }
-    }
+fn step_hook(f: impl FnMut(&StepInfo) -> StepDecision + 'static) -> Box<dyn TurnHooks> {
+    Box::new(StepHook(f))
 }
 
 #[tokio::test]
-async fn bare_continue_is_honored_only_once_even_if_decider_keeps_asking() {
+async fn after_step_bare_continue_is_honored_only_once_per_turn() {
     let model = ScriptedModel::new(vec![
         Ok(final_reply("第一次说完")),
         Ok(final_reply("第二次说完")),
         // 若发起第三次请求，脚本为空会直接 panic，测试失败。
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
-        .decider(Box::new(ScriptedDecider::new(vec![
-            Decision::continue_once(),
-            Decision::continue_once(),
-        ])))
+        .turn_hooks(step_hook(|_| StepDecision::ContinueOnce))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("继续试试").await, RunOutcome::Completed);
@@ -1682,9 +1668,10 @@ async fn max_tokens_remains_sticky_after_forced_later_completed_step() {
     };
     let model = ScriptedModel::new(vec![Ok(truncated), Ok(final_reply("后半步"))]);
     let mut agent = Agent::new(Box::new(model.clone()))
-        .decider(Box::new(ScriptedDecider::new(vec![
-            Decision::continue_once(),
-        ])))
+        .turn_hooks(step_hook(|info| match info.reply.stop {
+            Stop::MaxTokens => StepDecision::ContinueOnce,
+            _ => StepDecision::End,
+        }))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("继续说完").await, RunOutcome::MaxTokens);
@@ -1727,15 +1714,16 @@ async fn max_tokens_turn_does_not_block_next_queued_submission() {
 }
 
 #[tokio::test]
-async fn decider_injected_message_enters_next_request() {
+async fn after_step_injected_message_enters_next_request() {
     let model = ScriptedModel::new(vec![
         Ok(final_reply("初步回答")),
         Ok(final_reply("补充后回答")),
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
-        .decider(Box::new(ScriptedDecider::new(vec![Decision::inject(
-            vec!["再确认一下文件编码".to_string()],
-        )])))
+        .turn_hooks(step_hook(|info| match info.step {
+            1 => StepDecision::Inject(vec!["再确认一下文件编码".into()]),
+            _ => StepDecision::Default,
+        }))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("看下文件").await, RunOutcome::Completed);
@@ -1746,7 +1734,7 @@ async fn decider_injected_message_enters_next_request() {
         .messages
         .iter()
         .any(|m| matches!(m, Msg::User(text) if text.contains("文件编码")));
-    assert!(injected, "判官注入的内容应作为下一步用户消息进入请求");
+    assert!(injected, "钩子注入的内容应作为下一步用户消息进入请求");
 }
 
 #[tokio::test]
@@ -3556,42 +3544,25 @@ async fn tool_declaring_sequential_forces_whole_batch_serial() {
     );
 }
 
-/// 工具批次后宿主直接收尾：结果落账，但不再请求模型。
-struct EndAfterBatch;
-
-#[async_trait::async_trait(?Send)]
-impl TurnHooks for EndAfterBatch {
-    async fn after_tool_batch(&mut self, _info: &StepInfo) -> Option<BatchDecision> {
-        Some(BatchDecision::end())
-    }
-}
-
 #[tokio::test]
-async fn after_tool_batch_can_end_before_next_model_request() {
+async fn after_step_can_end_before_next_model_request() {
     // 只给一次带工具的回复；若钩子没刹住，第二次请求会因脚本耗尽而失败。
     let model = ScriptedModel::new(vec![Ok(call_reply("c1", "count_lines", "{}"))]);
 
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(CountLines))
-        .turn_hooks(Box::new(EndAfterBatch))
+        .turn_hooks(step_hook(|info| {
+            assert_eq!(info.tool_results, [("c1".into(), false, "3".into())]);
+            StepDecision::End
+        }))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("调完工具就停").await, RunOutcome::Completed);
     assert_eq!(model.seen.borrow().len(), 1, "不应发起第二次模型请求");
 }
 
-/// 自报 terminate 的工具（复用前文 `finish`），在批次后被钩子注入时仍要再走一步。
-struct InjectAfterBatch;
-
-#[async_trait::async_trait(?Send)]
-impl TurnHooks for InjectAfterBatch {
-    async fn after_tool_batch(&mut self, _info: &StepInfo) -> Option<BatchDecision> {
-        Some(BatchDecision::inject(vec!["批次后补充".to_string()]))
-    }
-}
-
 #[tokio::test]
-async fn after_tool_batch_injection_forces_another_step_even_when_terminated() {
+async fn after_step_injection_forces_another_step_even_when_terminated() {
     let model = ScriptedModel::new(vec![
         Ok(call_reply("c1", "finish", "{}")),
         Ok(final_reply("看到补充后收尾")),
@@ -3599,7 +3570,13 @@ async fn after_tool_batch_injection_forces_another_step_even_when_terminated() {
 
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(TerminateTool))
-        .turn_hooks(Box::new(InjectAfterBatch))
+        .turn_hooks(step_hook(|info| {
+            if info.reply.calls.is_empty() {
+                StepDecision::Default
+            } else {
+                StepDecision::Inject(vec!["批次后补充".into()])
+            }
+        }))
         .sleeper(Box::new(NoSleep));
 
     assert_eq!(agent.run("终止工具").await, RunOutcome::Completed);
@@ -3610,6 +3587,120 @@ async fn after_tool_batch_injection_forces_another_step_even_when_terminated() {
         .iter()
         .any(|m| matches!(m, Msg::User(text) if text == "批次后补充"));
     assert!(has_injected, "注入消息应作为下一步用户输入进入第二次请求");
+}
+
+#[tokio::test]
+async fn after_step_tool_feedback_does_not_consume_bare_continue() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("第一次回答")),
+        Ok(final_reply("第二次回答")),
+    ]);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let steps = observed.clone();
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(step_hook(move |info| {
+            steps.borrow_mut().push((info.step, info.tool_results.len()));
+            StepDecision::ContinueOnce
+        }));
+
+    assert_eq!(agent.run("统计行数").await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 3);
+    assert_eq!(*observed.borrow(), [(1, 1), (2, 0), (3, 0)]);
+}
+
+#[tokio::test]
+async fn after_step_empty_injection_keeps_default_behavior() {
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("c1", "count_lines", "{}")),
+        Ok(final_reply("完成")),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(step_hook(|_| StepDecision::Inject(vec![" ".into()])));
+
+    assert_eq!(agent.run("统计行数").await, RunOutcome::Completed);
+    assert_eq!(model.calls(), 2);
+    assert!(!model.seen.borrow()[1]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Msg::User(text) if text.trim().is_empty())));
+}
+
+#[tokio::test]
+async fn after_step_end_preserves_truncation_and_closes_incomplete_tool_call() {
+    let model = ScriptedModel::new(vec![Ok(AssistantReply {
+        stop: Stop::MaxTokens,
+        ..call_reply("c1", "count_lines", "{")
+    })]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .tool(Box::new(CountLines))
+        .turn_hooks(step_hook(|info| {
+            assert!(matches!(&info.tool_results[..], [(id, true, _)] if id == "c1"));
+            StepDecision::End
+        }));
+
+    assert_eq!(agent.run("统计行数").await, RunOutcome::MaxTokens);
+    assert_eq!(model.calls(), 1);
+    assert!(!events(&agent)
+        .iter()
+        .any(|e| matches!(e, Event::ToolStarted { .. })));
+}
+
+#[tokio::test]
+async fn after_step_is_skipped_on_abort_failure_and_missing_calls() {
+    let model = ScriptedModel::new(vec![
+        Ok(AssistantReply {
+            stop: Stop::Aborted,
+            ..final_reply("半截")
+        }),
+        Err(ModelError::new(ErrorCode::Auth, "拒绝访问")),
+        Ok(AssistantReply {
+            stop: Stop::ToolCalls,
+            ..final_reply("缺少调用")
+        }),
+    ]);
+    let mut agent = Agent::new(Box::new(model.clone()))
+        .turn_hooks(step_hook(|_| panic!("异常不能进入正常裁决")));
+
+    assert!(matches!(agent.run("中止").await, RunOutcome::Aborted { .. }));
+    for code in [ErrorCode::Auth, ErrorCode::Server] {
+        assert!(matches!(
+            agent.run("失败").await,
+            RunOutcome::Failed { code: actual, .. } if actual == code
+        ));
+    }
+    assert_eq!(model.calls(), 3);
+}
+
+#[tokio::test]
+async fn after_step_cancellation_takes_precedence_over_end() {
+    let model = ScriptedModel::new(vec![Ok(final_reply("已生成"))]);
+    let agent = Agent::new(Box::new(model.clone()));
+    let cancel = agent.cancellation();
+    let mut agent = agent.turn_hooks(step_hook(move |_| {
+        cancel.cancel_by(CancelSource::Hook);
+        StepDecision::End
+    }));
+
+    assert_eq!(
+        agent.run("停止").await,
+        RunOutcome::Aborted {
+            source: CancelSource::Hook,
+            partial: "已生成".into(),
+        }
+    );
+    assert!(events(&agent).iter().any(|e| matches!(
+        e,
+        Event::TurnEnded {
+            reason: TurnEnd::Aborted {
+                source: CancelSource::Hook
+            },
+            ..
+        }
+    )));
+    assert_eq!(model.calls(), 1);
 }
 
 // ---------- transform_messages 请求期投影 ----------

@@ -1,7 +1,7 @@
 //! 核心 agent loop：账本 + 两队列 + turn/step 双层循环。
 //!
 //! 一个任务轮（turn）处理一条认领的输入；轮内模型每开口一次是一个步（step），
-//! 流式收块、调工具、收结果、再开口，直到没有工具调用、没有插队、判官也不要求继续。
+//! 记录模型回复和工具结果后，由 after_step 统一裁决是否继续。
 //! 本模块只做循环编排；持久事务、调度、工具隔离与具体网络传输分别在外层
 //! （002/004/005/006）。
 
@@ -19,10 +19,10 @@ use crate::contracts::{
 use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ports::{
-    bound_tool_output, Admission, AllowAll, CancelToken, Compactor, Decider, DefaultDecider,
-    HookUpdate, InProcessRunner, LoopEvent, LoopRecorder, LoopSink, Model, NoCompaction, NoHook,
-    NoHooks, NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepInfo, StreamSink,
-    ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
+    bound_tool_output, Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner,
+    LoopEvent, LoopRecorder, LoopSink, Model, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink,
+    Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, ToolCtx,
+    ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
 use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
@@ -84,7 +84,6 @@ pub struct Agent<B = LedgerSession> {
     tools: Arc<Registry>,
     compactor: Box<dyn Compactor>,
     sleeper: Box<dyn Sleeper>,
-    decider: Box<dyn Decider>,
     recovery: Box<dyn RecoveryPolicy>,
     hook: Box<dyn ToolHook>,
     admission: Box<dyn Admission>,
@@ -338,7 +337,6 @@ impl<B: Backend> Agent<B> {
             tools: Arc::new(Registry::new()),
             compactor: Box::new(NoCompaction),
             sleeper: Box::new(StdSleeper),
-            decider: Box::new(DefaultDecider),
             recovery: Box::new(BoundedRetry::default()),
             hook: Box::new(NoHook),
             admission: Box::new(AllowAll),
@@ -389,11 +387,6 @@ impl<B: Backend> Agent<B> {
         self
     }
 
-    pub fn decider(mut self, d: Box<dyn Decider>) -> Self {
-        self.decider = d;
-        self
-    }
-
     pub fn tool_hook(mut self, hook: Box<dyn ToolHook>) -> Self {
         self.hook = hook;
         self
@@ -429,7 +422,7 @@ impl<B: Backend> Agent<B> {
         self
     }
 
-    /// 注入 step 间 / 请求前准备钩子（对应 pi prepareNextTurn / prepareRequest）。
+    /// 注入每步裁决、步间和请求前的钩子。
     pub fn turn_hooks(mut self, hooks: Box<dyn TurnHooks>) -> Self {
         self.hooks = hooks;
         self
@@ -1141,7 +1134,7 @@ impl<B: Backend> Agent<B> {
         let mut first_user = Some(first_user);
         // drain 同批认领的外部 steer 只在第一步入账；后续工具步改由步边界句柄认领。
         let mut external_steps = Some(external_steps);
-        // 无消息裸续步每个 turn 最多兑现一次，防止判官每步都要求继续而空转。
+        // 无消息裸续步每个 turn 最多兑现一次，防止钩子每步都要求继续而空转。
         let mut bare_continue_used = false;
         // DSH 口径：任一已执行步骤撞上限后，后续正常完成不得把轮原因降级为 Completed。
         let mut max_tokens_seen = false;
@@ -1430,6 +1423,13 @@ impl<B: Backend> Agent<B> {
             ));
         }
 
+        if reply.stop == Stop::ToolCalls && reply.calls.is_empty() {
+            return Ok(StepExit::End(RunOutcome::Failed {
+                code: ErrorCode::Server,
+                message: "模型要求调用工具却未返回任何调用".to_string(),
+            }));
+        }
+
         // 同一 Assistant 批次的 call_id 是 ToolStarted / ToolResult 与恢复状态的唯一配对键。
         // 空或纯空白 id 无法形成有意义的调用身份；重复时无法判断结果属于哪一次调用。两种情况都
         // 整批不执行，保留 Assistant 作为故障证据，但不挑选调用盲目运行或伪造结果。
@@ -1450,43 +1450,64 @@ impl<B: Backend> Agent<B> {
             }
         }
 
-        // 模型没有调工具：默认停；判官可注入下一步内容，或要求一次性裸续步。
-        if reply.calls.is_empty() {
-            let decision = self.decider.decide(&reply);
+        let mut info = StepInfo {
+            turn,
+            step,
+            reply,
+            tool_results: Vec::new(),
+        };
+        let default_continue = if info.reply.calls.is_empty() {
+            false
+        } else {
+            let all_terminate = self.run_tool_batch(&mut info).await?;
+            !all_terminate
+        };
 
-            if !decision.inject_steps.is_empty() {
-                for text in decision.inject_steps {
-                    self.session.push_internal_step(text);
-                }
-                return Ok(StepExit::Continue(StepInfo {
-                    turn,
-                    step,
-                    reply,
-                    tool_results: Vec::new(),
-                }));
-            }
-
-            if decision.continue_once && !*bare_continue_used {
-                *bare_continue_used = true;
-                return Ok(StepExit::Continue(StepInfo {
-                    turn,
-                    step,
-                    reply,
-                    tool_results: Vec::new(),
-                }));
-            }
-
-            if reply.stop == Stop::MaxTokens {
-                return Ok(StepExit::End(RunOutcome::MaxTokens));
-            }
-            return Ok(StepExit::End(RunOutcome::Completed));
+        // 批次中途取消时先闭合所有调用。异步裁决期间的取消也优先于策略。
+        if self.cancel.is_cancelled() {
+            return Ok(StepExit::End(
+                self.aborted(info.reply.text.unwrap_or_default()),
+            ));
+        }
+        let decision = self.hooks.after_step(&info).await;
+        if self.cancel.is_cancelled() {
+            return Ok(StepExit::End(
+                self.aborted(info.reply.text.unwrap_or_default()),
+            ));
         }
 
-        // 有工具调用：按执行模式闭合批次，并聚合终止标记、附加上下文与 step 事实。
+        let should_continue = match decision {
+            StepDecision::End => false,
+            StepDecision::Inject(mut inputs) => {
+                inputs.retain(|text| !text.trim().is_empty());
+                let injected = !inputs.is_empty();
+                for text in inputs {
+                    self.session.push_internal_step(text);
+                }
+                injected || default_continue
+            }
+            StepDecision::ContinueOnce if !default_continue && !*bare_continue_used => {
+                *bare_continue_used = true;
+                true
+            }
+            StepDecision::Default | StepDecision::ContinueOnce => default_continue,
+        };
+        Ok(if should_continue {
+            StepExit::Continue(info)
+        } else if info.reply.stop == Stop::MaxTokens {
+            StepExit::End(RunOutcome::MaxTokens)
+        } else {
+            StepExit::End(RunOutcome::Completed)
+        })
+    }
+
+    /// 按调用顺序记录结果，返回是否全部工具都要求终止。
+    async fn run_tool_batch(&mut self, info: &mut StepInfo) -> std::io::Result<bool> {
+        let (turn, step) = (info.turn, info.step);
+        let reply = &info.reply;
         let truncated = reply.stop == Stop::MaxTokens;
         let mut all_terminate = true;
         let mut contexts = Vec::new();
-        let mut tool_results: Vec<(String, bool, String)> = Vec::new();
 
         // 对齐 pi：全局串行，或本批任一工具自身声明串行，则整批串行。
         let forced_sequential = reply.calls.iter().any(|call| {
@@ -1522,7 +1543,7 @@ impl<B: Backend> Agent<B> {
                         &output,
                         &mut all_terminate,
                         &mut contexts,
-                        &mut tool_results,
+                        &mut info.tool_results,
                     )?;
                 }
             }
@@ -1569,7 +1590,7 @@ impl<B: Backend> Agent<B> {
                         &output,
                         &mut all_terminate,
                         &mut contexts,
-                        &mut tool_results,
+                        &mut info.tool_results,
                     )?;
                 }
             }
@@ -1580,50 +1601,7 @@ impl<B: Backend> Agent<B> {
             self.session.push_internal_step(context);
         }
 
-        // 批次执行期间收到取消：剩余调用已补闭合结果，不再发起下一次模型请求。
-        if self.cancel.is_cancelled() {
-            return Ok(StepExit::End(
-                self.aborted(reply.text.clone().unwrap_or_default()),
-            ));
-        }
-
-        let info = StepInfo {
-            turn,
-            step,
-            reply,
-            tool_results,
-        };
-
-        // 宿主在工具批次后的统一裁决（对应 pi finishTurn 的 end / 注入）。
-        if let Some(decision) = self.hooks.after_tool_batch(&info).await {
-            // 显式结束优先：工具结果已落账，但不再回灌模型。
-            if decision.end_turn {
-                let outcome = if info.reply.stop == Stop::MaxTokens {
-                    RunOutcome::MaxTokens
-                } else {
-                    RunOutcome::Completed
-                };
-                return Ok(StepExit::End(outcome));
-            }
-            if !decision.inject_steps.is_empty() {
-                for text in decision.inject_steps {
-                    self.session.push_internal_step(text);
-                }
-                return Ok(StepExit::Continue(info));
-            }
-        }
-
-        // 对齐 pi：一批调用全部要求 terminate 才结束本轮；否则结果回灌，进入下一步。
-        if all_terminate {
-            let outcome = if info.reply.stop == Stop::MaxTokens {
-                RunOutcome::MaxTokens
-            } else {
-                RunOutcome::Completed
-            };
-            return Ok(StepExit::End(outcome));
-        }
-
-        Ok(StepExit::Continue(info))
+        Ok(all_terminate)
     }
 
     /// 单个调用执行前的统一闸门：截断残参、已取消、未知工具、before 钩子。

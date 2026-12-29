@@ -294,56 +294,21 @@ impl Sleeper for NoSleep {
     }
 }
 
-/// 轮末裁决（仅在模型这一次没有调用工具时询问）。
-///
-/// 继续的真实来源是“有东西要给模型”：注入下一步消息，或一次性的裸续步。
-/// 工具结果、队列插队会自然驱动下一步，不经过这里。
+/// 每步记录回复及工具结果后，由 [`TurnHooks::after_step`] 返回的裁决。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Decision {
-    /// 作为下一步插队消息注入的上下文（对应 DSH additionalContexts / steering）。
-    pub inject_steps: Vec<String>,
-    /// 不新增用户消息、仅凭已有上下文再走一步；内核保证每个 turn 最多兑现一次，
-    /// 避免无状态判官每步都要求继续而无限空转。
-    pub continue_once: bool,
+pub enum StepDecision {
+    /// 无工具调用或全部工具要求终止时结束，否则回灌工具结果。
+    #[default]
+    Default,
+    /// 结束本轮，保留已有的输出截断状态。
+    End,
+    /// 追加下一步输入并继续。没有非空白输入时沿用默认行为。
+    Inject(Vec<String>),
+    /// 默认会结束时，允许仅凭已有上下文再请求一次。每轮最多一次。
+    ContinueOnce,
 }
 
-impl Decision {
-    /// 停止本轮（默认）。
-    pub fn stop() -> Self {
-        Self::default()
-    }
-
-    /// 注入若干下一步消息并继续。
-    pub fn inject(steps: Vec<String>) -> Self {
-        Self {
-            inject_steps: steps,
-            continue_once: false,
-        }
-    }
-
-    /// 仅凭已有上下文再续一步（每轮一次）。
-    pub fn continue_once() -> Self {
-        Self {
-            inject_steps: Vec::new(),
-            continue_once: true,
-        }
-    }
-}
-
-pub trait Decider {
-    /// 模型没有调用工具时的轮末裁决：默认停止；可注入下一步上下文或要求一次性续步。
-    fn decide(&self, last: &AssistantReply) -> Decision;
-}
-
-pub struct DefaultDecider;
-
-impl Decider for DefaultDecider {
-    fn decide(&self, _last: &AssistantReply) -> Decision {
-        Decision::default()
-    }
-}
-
-/// 一个刚结束的 step 的可观察信息（传给 [`TurnHooks::prepare_next_step`]）。
+/// 刚结束的 step，供 [`TurnHooks::after_step`] 和 [`TurnHooks::prepare_next_step`] 使用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepInfo {
     pub turn: u64,
@@ -387,39 +352,7 @@ impl HookUpdate {
     }
 }
 
-/// 工具批次结束后的宿主裁决（对应 pi 每个 step 后 `finishTurn` 在工具步的 `end`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BatchDecision {
-    /// 立即正常结束本轮：工具结果已落账，但不再回灌模型发起下一次请求。
-    pub end_turn: bool,
-    /// 插入下一步队列的消息；非空时即使工具自报全部 `terminate` 也强制再走一步。
-    pub inject_steps: Vec<String>,
-}
-
-impl BatchDecision {
-    /// 不干预，沿用内核默认（全部 terminate 才收尾，否则结果回灌继续）。
-    pub fn proceed() -> Self {
-        Self::default()
-    }
-
-    /// 宿主在工具批次后主动正常收尾。
-    pub fn end() -> Self {
-        Self {
-            end_turn: true,
-            inject_steps: Vec::new(),
-        }
-    }
-
-    /// 注入若干下一步消息并继续。
-    pub fn inject(steps: Vec<String>) -> Self {
-        Self {
-            end_turn: false,
-            inject_steps: steps,
-        }
-    }
-}
-
-/// step 之间与请求之前的异步准备口（对齐 pi `prepareNextTurn` / `prepareRequest`）。
+/// step 裁决、步间和请求前的异步钩子。
 ///
 /// 典型用途：压缩 / 上下文整理后替换系统提示或模型、按上一步结果切换思考档、
 /// 动态换工具集、注入下一步说明。默认全部不干预。
@@ -453,16 +386,14 @@ pub trait TurnHooks {
         messages
     }
 
-    /// 一批工具执行并落账后、内核按 `terminate` 聚合决定收尾还是回灌之前调用。
-    /// 返回 `None` 表示不干预；[`BatchDecision::end`] 可在工具未要求终止时由宿主
-    /// 正常刹车，[`BatchDecision::inject`] 可补入下一步消息。
-    async fn after_tool_batch(&mut self, info: &StepInfo) -> Option<BatchDecision> {
-        let _ = info;
-        None
+    /// 每步的回复和工具结果均已记录，尚未决定是否进入下一步。
+    /// 模型失败、中止或工具调用身份无效时跳过。只有继续时才调用 prepare_next_step。
+    async fn after_step(&mut self, _info: &StepInfo) -> StepDecision {
+        StepDecision::Default
     }
 }
 
-/// 空准备钩子：运行时状态全程不变。
+/// 保留默认循环行为，不修改运行时状态。
 pub struct NoHooks;
 
 #[async_trait::async_trait(?Send)]
