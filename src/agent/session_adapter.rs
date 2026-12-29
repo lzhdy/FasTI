@@ -1,7 +1,8 @@
 //! 默认会话的装配和基于账本的压缩器适配。
 use super::Agent;
+use crate::contracts::Event;
 use crate::ledger::Ledger;
-use crate::ports::Compactor;
+use crate::ports::{Compactor, MessagePhase};
 use crate::session::SessionJournal;
 use crate::session_state::Backend;
 
@@ -38,29 +39,41 @@ impl Agent {
         self.session.ledger().poison_kind()
     }
 
+    /// 为默认 Ledger 会话启用持久压缩。临时变换仍由 TurnHooks::transform_messages 处理。
     pub fn compactor(mut self, c: Box<dyn Compactor>) -> Self {
-        self.compactor = c;
+        self.compactor = Some(c);
         self
     }
 }
 
 impl<B: Backend> Agent<B> {
-    pub(super) async fn compaction_checkpoint(
-        &self,
-        fixed_tokens: Option<u64>,
-    ) -> Option<(u64, String)> {
-        let source = self.session.compaction_source()?;
-        match fixed_tokens {
-            Some(tokens) => {
-                self.compactor
-                    .maybe_compact(source, tokens, &self.cancel)
+    /// 只有配置了账本压缩器才计算预算。返回 true 表示已提交检查点，须重新投影。
+    pub(super) async fn compact_ledger(&mut self, phase: MessagePhase) -> std::io::Result<bool> {
+        let Some(compactor) = &self.compactor else {
+            return Ok(false);
+        };
+        let Some(source) = self.session.compaction_source() else {
+            return Ok(false);
+        };
+        let checkpoint = match phase {
+            MessagePhase::BeforeRequest => {
+                let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
+                    self.system_prompt.as_deref(),
+                    &self.tools.specs(),
+                );
+                compactor
+                    .maybe_compact(source, fixed_tokens, &self.cancel)
                     .await
             }
-            None => {
-                self.compactor
-                    .compact_on_overflow(source, &self.cancel)
-                    .await
-            }
+            MessagePhase::Overflow => compactor.compact_on_overflow(source, &self.cancel).await,
+        };
+        if self.cancel.is_cancelled() {
+            return Ok(false);
         }
+        if let Some((up_to_seq, summary)) = checkpoint {
+            self.record(Event::Compaction { up_to_seq, summary })?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

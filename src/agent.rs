@@ -20,7 +20,7 @@ use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ports::{
     bound_tool_output, Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner,
-    LoopEvent, LoopRecorder, LoopSink, Model, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink,
+    LoopEvent, LoopRecorder, LoopSink, MessagePhase, Model, NoHook, NoHooks, NoLoopSink, NoSink,
     Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, ToolCtx,
     ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
@@ -85,7 +85,7 @@ pub struct Agent<B = LedgerSession> {
     pub session: SessionState<B>,
     model: Box<dyn Model>,
     tools: Arc<Registry>,
-    compactor: Box<dyn Compactor>,
+    compactor: Option<Box<dyn Compactor>>,
     sleeper: Box<dyn Sleeper>,
     recovery: Box<dyn RecoveryPolicy>,
     hook: Box<dyn ToolHook>,
@@ -338,7 +338,7 @@ impl<B: Backend> Agent<B> {
             session,
             model,
             tools: Arc::new(Registry::new()),
-            compactor: Box::new(NoCompaction),
+            compactor: None,
             sleeper: Box::new(StdSleeper),
             recovery: Box::new(BoundedRetry::default()),
             hook: Box::new(NoHook),
@@ -1275,8 +1275,8 @@ impl<B: Backend> Agent<B> {
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。
         let mut overflow_retried = false;
         let (reply, usage) = loop {
-            // 请求前最后时机：先按最新账本落主动压缩检查点。
-            self.maybe_compact().await?;
+            // 可选的持久压缩先于插话认领，随后从当前会话重新投影。
+            self.compact_ledger(MessagePhase::BeforeRequest).await?;
 
             // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
             if self.cancel.is_cancelled() {
@@ -1323,77 +1323,61 @@ impl<B: Backend> Agent<B> {
             // 工具集相对上次请求有增删时，先落变更声明，再投影，保证本次上下文可见。
             self.announce_tool_changes(turn, step)?;
 
-            // 账本投影后、出站前的最后一道请求期变换（裁剪 / 过滤 / 临时注入）；
-            // 产物只进本次请求，不回写账本（对齐 pi transformContext）。
-            let mut messages = self.session.messages();
-            messages = self.hooks.transform_messages(messages, &self.cancel).await;
-
-            let request = ModelRequest {
+            let messages = self.session.messages();
+            let messages = self
+                .hooks
+                .transform_messages(MessagePhase::BeforeRequest, &messages, &self.cancel)
+                .await
+                .unwrap_or(messages);
+            if self.cancel.is_cancelled() {
+                return Ok(StepExit::End(self.aborted(String::new())));
+            }
+            let mut request = ModelRequest {
                 system: self.system_prompt.clone(),
                 messages,
                 tools: self.tools.specs(),
                 options: self.call_options.clone(),
             };
 
-            match recovery::complete_with_recorder(
-                self.model.as_ref(),
-                &request,
-                self.context_window,
-                turn,
-                step,
-                self.recovery.as_mut(),
-                LoopRecorder::for_agent(&mut self.session, self.loop_sink.as_mut()),
-                self.sleeper.as_ref(),
-                self.sink.as_mut(),
-                &self.cancel,
-            )
-            .await
-            {
-                Ok(completion)
-                    if !overflow_retried
-                        && recovery::is_recoverable_length(
-                            &completion.reply,
-                            completion.usage.as_ref(),
-                            self.desired_max_output,
-                        ) =>
-                {
-                    // pi 只省略失败的 Assistant 上下文并压缩重试一次；这里同样尚未把它
-                    // 写入正式 Assistant 事件。已经外发的易失增量无法撤回，见设计文档边界。
+            let mut result = self.complete_request(&request, turn, step).await;
+            let overflow = match &result {
+                Ok(completion) => recovery::is_recoverable_length(
+                    &completion.reply,
+                    completion.usage.as_ref(),
+                    self.desired_max_output,
+                ),
+                Err(CompletionError::Model(error)) => error.code == ErrorCode::ContextTooLong,
+                Err(CompletionError::Storage(_)) => false,
+            };
+            if overflow && !overflow_retried {
+                // 两条路径共用一次恢复机会。只有写入检查点才重新认领插话并准备请求。
+                if self.compact_ledger(MessagePhase::Overflow).await? {
                     overflow_retried = true;
-                    let checkpoint = self.compaction_checkpoint(None).await;
-                    if self.cancel.is_cancelled() {
-                        return Ok(StepExit::End(self.aborted(String::new())));
-                    }
-                    if let Some((up_to_seq, summary)) = checkpoint {
-                        self.record(Event::Compaction { up_to_seq, summary })?;
-                        continue;
-                    }
-                    // 没有可用检查点时保留原 length 回复，不把它升级成上下文溢出失败。
-                    break (completion.reply, completion.usage);
+                    continue;
                 }
-                Ok(completion) => break (completion.reply, completion.usage),
-                Err(CompletionError::Storage(error)) => return Err(error),
-                // 取消不是模型故障：记中止并退出，不写 TurnFailed。
-                Err(CompletionError::Model(error)) if error.code == ErrorCode::Aborted => {
+                if self.cancel.is_cancelled() {
                     return Ok(StepExit::End(self.aborted(String::new())));
                 }
-                Err(CompletionError::Model(error))
-                    if error.code == ErrorCode::ContextTooLong && !overflow_retried =>
-                {
-                    overflow_retried = true;
-                    let checkpoint = self.compaction_checkpoint(None).await;
-                    if self.cancel.is_cancelled() {
-                        return Ok(StepExit::End(self.aborted(String::new())));
-                    }
-                    if let Some((up_to_seq, summary)) = checkpoint {
-                        self.record(Event::Compaction { up_to_seq, summary })?;
-                        continue;
-                    }
-                    // 压缩器不支持 / 无法再压：按普通失败结束，不无限重试。
-                    return Ok(StepExit::End(RunOutcome::Failed {
-                        code: error.code,
-                        message: error.message,
-                    }));
+
+                // 临时恢复只替换同一请求的消息，不能把临时内容写入会话。
+                let replacement = self
+                    .hooks
+                    .transform_messages(MessagePhase::Overflow, &request.messages, &self.cancel)
+                    .await;
+                if self.cancel.is_cancelled() {
+                    return Ok(StepExit::End(self.aborted(String::new())));
+                }
+                if let Some(messages) = replacement.filter(|m| *m != request.messages) {
+                    request.messages = messages;
+                    result = self.complete_request(&request, turn, step).await;
+                }
+            }
+
+            match result {
+                Ok(completion) => break (completion.reply, completion.usage),
+                Err(CompletionError::Storage(error)) => return Err(error),
+                Err(CompletionError::Model(error)) if error.code == ErrorCode::Aborted => {
+                    return Ok(StepExit::End(self.aborted(String::new())));
                 }
                 Err(CompletionError::Model(error)) => {
                     // 请求错不伪装成工具结果：到顶 / 不可重试即结束本轮；
@@ -1507,6 +1491,27 @@ impl<B: Backend> Agent<B> {
         } else {
             StepExit::End(RunOutcome::Completed)
         })
+    }
+
+    async fn complete_request(
+        &mut self,
+        request: &ModelRequest,
+        turn: u64,
+        step: u64,
+    ) -> Result<recovery::ModelCompletion, CompletionError> {
+        recovery::complete_with_recorder(
+            self.model.as_ref(),
+            request,
+            self.context_window,
+            turn,
+            step,
+            self.recovery.as_mut(),
+            LoopRecorder::for_agent(&mut self.session, self.loop_sink.as_mut()),
+            self.sleeper.as_ref(),
+            self.sink.as_mut(),
+            &self.cancel,
+        )
+        .await
     }
 
     /// 按调用顺序记录结果，返回是否全部工具都要求终止。
@@ -1809,20 +1814,6 @@ impl<B: Backend> Agent<B> {
             })?;
         }
         self.announced_tools = Some(current);
-        Ok(())
-    }
-
-    /// 按压缩策略落一个检查点；策略自身需保证已压缩过的区间不重复落。
-    async fn maybe_compact(&mut self) -> std::io::Result<()> {
-        let tool_specs = self.tools.specs();
-        let fixed_context_tokens = crate::compaction::estimate_fixed_context_tokens(
-            self.system_prompt.as_deref(),
-            &tool_specs,
-        );
-        let checkpoint = self.compaction_checkpoint(Some(fixed_context_tokens)).await;
-        if let Some((up_to_seq, summary)) = checkpoint {
-            self.record(Event::Compaction { up_to_seq, summary })?;
-        }
         Ok(())
     }
 

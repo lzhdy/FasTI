@@ -100,6 +100,142 @@ async fn direct_state_runs_two_turns_with_tool_feedback_without_a_journal() {
     assert!(state.inbox.unsettled().is_empty());
 }
 
+/// 只依据当前投影压缩，旧消息仍由 MemorySession 持有。
+struct Shorten(MessagePhase);
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for Shorten {
+    async fn transform_messages(
+        &mut self,
+        phase: MessagePhase,
+        messages: &[Msg],
+        _cancel: &CancelToken,
+    ) -> Option<Vec<Msg>> {
+        if phase != self.0 {
+            return None;
+        }
+        let (latest, history) = messages.split_last()?;
+        if history.is_empty() {
+            return Some(messages.to_vec());
+        }
+        Some(vec![Msg::Summary("摘要".into()), latest.clone()])
+    }
+}
+
+fn with_history() -> MemorySession {
+    MemorySession {
+        messages: vec![Msg::Context("旧上下文".into()), Msg::User("旧问题".into())],
+        ..Default::default()
+    }
+}
+
+fn overflow() -> ModelError {
+    ModelError::new(ErrorCode::ContextTooLong, "context length")
+}
+
+#[tokio::test]
+async fn session_compaction_only_changes_the_selected_request() {
+    for phase in [MessagePhase::BeforeRequest, MessagePhase::Overflow] {
+        let mut replies = vec![Ok(final_reply("完成"))];
+        if phase == MessagePhase::Overflow {
+            replies.insert(0, Err(overflow()));
+        }
+        let model = ScriptedModel::new(replies);
+        let mut agent = Agent::with_session(Box::new(model.clone()), with_history())
+            .turn_hooks(Box::new(Shorten(phase)));
+        assert_eq!(agent.run("新问题").await, RunOutcome::Completed);
+
+        let seen = model.seen.borrow();
+        if phase == MessagePhase::Overflow {
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].messages, agent.session.state().messages[..3]);
+        } else {
+            assert_eq!(seen.len(), 1);
+        }
+        assert_eq!(
+            seen.last().unwrap().messages,
+            [Msg::Summary("摘要".into()), Msg::User("新问题".into())]
+        );
+        let state = agent.session.state();
+        assert_eq!(&state.messages[..2], with_history().messages);
+        assert_eq!(state.messages.len(), 4);
+        assert_eq!(state.messages[2], Msg::User("新问题".into()));
+        assert!(matches!(state.messages[3], Msg::Assistant { .. }));
+    }
+}
+
+#[tokio::test]
+async fn session_compaction_without_policy_or_changed_messages_does_not_retry() {
+    for unchanged in [false, true] {
+        let model = ScriptedModel::new(vec![Err(overflow())]);
+        let mut agent = Agent::with_session(Box::new(model.clone()), MemorySession::default());
+        if unchanged {
+            agent = agent.turn_hooks(Box::new(Shorten(MessagePhase::Overflow)));
+        }
+        assert!(matches!(
+            agent.run("问题").await,
+            RunOutcome::Failed {
+                code: ErrorCode::ContextTooLong,
+                ..
+            }
+        ));
+        assert_eq!(model.calls(), 1);
+        assert_eq!(model.seen.borrow()[0].messages, [Msg::User("问题".into())]);
+    }
+}
+
+#[tokio::test]
+async fn session_compaction_retries_overflow_only_once() {
+    let model = ScriptedModel::new(vec![Err(overflow()), Err(overflow())]);
+    let mut agent = Agent::with_session(Box::new(model.clone()), with_history())
+        .turn_hooks(Box::new(Shorten(MessagePhase::Overflow)));
+    assert!(matches!(
+        agent.run("问题").await,
+        RunOutcome::Failed {
+            code: ErrorCode::ContextTooLong,
+            ..
+        }
+    ));
+    assert_eq!(model.calls(), 2);
+    assert_eq!(agent.session.state().messages.len(), 3);
+}
+
+#[tokio::test]
+async fn session_compaction_cancellation_stops_before_dispatch_or_retry() {
+    struct CancelAt(MessagePhase);
+
+    #[async_trait::async_trait(?Send)]
+    impl TurnHooks for CancelAt {
+        async fn transform_messages(
+            &mut self,
+            phase: MessagePhase,
+            _messages: &[Msg],
+            cancel: &CancelToken,
+        ) -> Option<Vec<Msg>> {
+            if phase != self.0 {
+                return None;
+            }
+            cancel.cancel_by(CancelSource::Hook);
+            Some(vec![Msg::Summary("不应发送".into())])
+        }
+    }
+
+    for (phase, calls) in [(MessagePhase::BeforeRequest, 0), (MessagePhase::Overflow, 1)] {
+        let model = ScriptedModel::new(vec![Err(overflow())]);
+        let mut agent = Agent::with_session(Box::new(model.clone()), with_history())
+            .turn_hooks(Box::new(CancelAt(phase)));
+        assert!(matches!(
+            agent.run("问题").await,
+            RunOutcome::Aborted {
+                source: CancelSource::Hook,
+                ..
+            }
+        ));
+        assert_eq!(model.calls(), calls);
+        assert_eq!(agent.session.state().messages.len(), 3);
+    }
+}
+
 #[derive(Clone, Default)]
 struct MemoryLog(Arc<Mutex<Vec<Record>>>);
 

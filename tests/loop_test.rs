@@ -3778,14 +3778,16 @@ struct EphemeralTransform {
 impl TurnHooks for EphemeralTransform {
     async fn transform_messages(
         &mut self,
-        mut messages: Vec<Msg>,
+        phase: MessagePhase,
+        messages: &[Msg],
         _cancel: &CancelToken,
-    ) -> Vec<Msg> {
-        if self.first.get() {
-            self.first.set(false);
-            messages.push(Msg::Context("EPHEMERAL_ONLY".to_string()));
+    ) -> Option<Vec<Msg>> {
+        if phase != MessagePhase::BeforeRequest || !self.first.replace(false) {
+            return None;
         }
-        messages
+        let mut messages = messages.to_vec();
+        messages.push(Msg::Context("EPHEMERAL_ONLY".to_string()));
+        Some(messages)
     }
 }
 

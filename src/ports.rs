@@ -220,7 +220,7 @@ pub struct NoLoopSink;
 
 impl LoopSink for NoLoopSink {}
 
-/// 压缩策略：正常在步前决定是否落压缩检查点；上下文超长时可被强制触发一次反应式压缩。
+/// Ledger 会话可选的持久压缩策略。仅裁剪本次请求时使用 [`TurnHooks::transform_messages`]。
 ///
 /// 异步端口：真正的摘要通常是一次慢模型请求，内核在 `await` 期间让出执行权，
 /// 取消经 `cancel` 透传（对齐 pi 把压缩放在可等待的准备阶段、整轮携带 abort signal）。
@@ -319,6 +319,15 @@ pub struct StepInfo {
     pub tool_results: Vec<(String, bool, String)>,
 }
 
+/// 请求消息的变换时机。两种变换都只影响本次请求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessagePhase {
+    /// 输入是当前会话的消息投影，可主动压缩、过滤或临时补充上下文。
+    BeforeRequest,
+    /// 输入是刚刚超长的实际出站消息，可能已经过主动压缩。
+    Overflow,
+}
+
 /// 每次模型请求前的可观察信息（传给 [`TurnHooks::prepare_request`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestInfo {
@@ -365,18 +374,17 @@ pub trait TurnHooks {
         None
     }
 
-    /// 请求前的消息投影变换（对齐 pi `transformContext`）。
-    ///
-    /// 输入是账本投影出的完整消息，返回值**只用于这一次模型请求，不回写账本、
-    /// 不改变持久 transcript**。典型用途：按当前状态即时裁剪旧消息、过滤 / 折叠
-    /// 系统声明、注入仅本次生效的外部检索上下文。需要跨轮保留、成为对话事实的内容，
-    /// 仍应通过 [`HookUpdate::notes`]、工具附加上下文或插队消息落账，而不是只在这里改。
-    ///
-    /// 契约（同 pi）：本变换不返回错误——外部 IO 失败时由实现内部兜底并返回原消息；
-    /// 取消经 `cancel` 透传。实现需自行保持 assistant 工具调用与对应 tool 结果成对，
-    /// 否则提供商会拒绝请求；内核不重写变换结果。
-    async fn transform_messages(&mut self, messages: Vec<Msg>, _cancel: &CancelToken) -> Vec<Msg> {
-        messages
+    /// 返回仅用于本次请求的替代消息，不改变会话状态。实现需保留工具调用与结果的配对。
+    /// 请求前返回 None 则使用原投影。超长时返回 None 或原消息则保留原错误或截断回复，
+    /// 返回不同的消息则用原请求配置重试一次。若 Ledger 已写入恢复检查点，则从新投影
+    /// 重新准备请求，不再调用 Overflow。需跨请求保留的摘要由会话或 Ledger 压缩器处理。
+    async fn transform_messages(
+        &mut self,
+        _phase: MessagePhase,
+        _messages: &[Msg],
+        _cancel: &CancelToken,
+    ) -> Option<Vec<Msg>> {
+        None
     }
 
     /// 回复和工具结果记录后，一次返回步末裁决和可选的下一步更新。

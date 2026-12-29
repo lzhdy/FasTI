@@ -65,8 +65,8 @@ pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
 pub use ports::{
     Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner, LoopEvent, LoopSink,
-    Model, ModelStream, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink, NoSleep, Registry,
-    RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, Tool, ToolCtx,
+    MessagePhase, Model, ModelStream, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink, NoSleep,
+    Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, Tool, ToolCtx,
     ToolExecutionMode, ToolHook, ToolOutputLimits, ToolRunner, TurnHooks,
 };
 pub use recovery::{
