@@ -55,3 +55,7 @@ cargo run --locked --no-default-features --features llm,tool-growth-demo --examp
 ```powershell
 cargo test --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
 ```
+
+### 真实模型实测
+
+在提交 `05016ff` 上，Xing4.0-29B-A4B 完成了上述四轮交互。实际工具返回顺序为 `14` → `16` → `16` → `21` → `24`，其中第二轮额外重复调用了一次，同样返回 `16`。第四轮结束后，程序正常退出。[实测版本](https://github.com/lzhdy/FasTI/commit/05016ffff3fc794f23049a83b13c2bb6c8136a01)
