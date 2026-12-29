@@ -36,7 +36,7 @@ cargo test --locked --no-default-features --features tool-growth-demo --example 
 
 ## 真实模型运行
 
-在 PowerShell 中使用有权访问且支持流式工具调用的 OpenAI 兼容模型。脚本会发送一条任务，要求模型依次完成创建、调用、更新和再次调用。模型文本标为「模型文本」。入口按实际执行记录检查创建、调用、更新、再调用的顺序，并确认两次调用参数都是 `n=7`，返回 `14` 与 `21`。此真实模型路径待人工验证。
+在 PowerShell 中使用有权访问且支持流式工具调用的 OpenAI 兼容模型。脚本会发送一条任务，要求模型依次完成创建、调用、更新和再次调用。模型文本标为「模型文本」。入口按实际执行记录检查创建、调用、更新、再调用的顺序，并确认两次调用参数都是 `n=7`，返回 `14` 与 `21`。
 
 ```powershell
 $env:FASTI_MODEL = 'gpt-4.1-mini'
@@ -50,3 +50,9 @@ try {
     Remove-Item Env:FASTI_API_KEY -ErrorAction SilentlyContinue
 }
 ```
+
+## 独立实测结果
+
+在提交 `8037219` 上，Xing4.0-29B-A4B 在同一轮完成了四次实际工具执行。顺序为 `create_tool` → `sample_scale(n=7)` 返回 `14` → `update_tool` → `sample_scale(n=7)` 返回 `21`。严格验收通过，依据是实际执行记录中的调用顺序、参数和返回值。[实测代码版本](https://github.com/lzhdy/FasTI/commit/8037219ffd69a6f057469e3b097121a7bc73fc84)
+
+主动修复与跨会话持久化尚未验证。
