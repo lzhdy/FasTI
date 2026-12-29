@@ -35,7 +35,7 @@ async fn main() -> Result<(), String> {
         .loop_sink(Box::new(chat::PrintToolResults))
         .system("你是 FasTI 命令行助手。用户询问演示码时，调用 demo_code 并根据结果回答。");
 
-    chat::run_chat(&mut agent, io::stdin().lock(), io::stdout())
+    chat::run_chat(&mut agent, io::stdin().lock(), io::stdout(), |_| None)
         .await
         .map_err(|e| e.to_string())
 }

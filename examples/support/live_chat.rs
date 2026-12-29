@@ -77,6 +77,7 @@ pub async fn run_chat(
     agent: &mut Agent,
     mut input: impl BufRead,
     mut output: impl Write,
+    mut command: impl FnMut(&str) -> Option<Result<String, String>>,
 ) -> io::Result<()> {
     eprintln!("FasTI 对话，输入 /exit 或结束标准输入即可退出。");
     let mut line = String::new();
@@ -93,6 +94,13 @@ pub async fn run_chat(
             continue;
         }
 
+        if let Some(result) = command(input) {
+            match result {
+                Ok(message) => writeln!(output, "{message}")?,
+                Err(error) => writeln!(output, "[命令错误] {error}")?,
+            }
+            continue;
+        }
         write!(output, "助手> ")?;
         output.flush()?;
         let outcome = agent.run(input).await;

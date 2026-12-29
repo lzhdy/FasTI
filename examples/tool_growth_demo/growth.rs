@@ -1,19 +1,21 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use fasthi_loop::{
     HookUpdate, Registry, StepDecision, StepInfo, Tool, ToolCtx, ToolOutput, TurnHooks,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const CREATE: &str = "create_tool";
 const UPDATE: &str = "update_tool";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ToolDefinition {
-    name: String,
+pub struct ToolDefinition {
+    pub name: String,
     description: String,
     input_schema: Value,
     executor: String,
@@ -40,20 +42,59 @@ impl Executors {
 
 #[derive(Clone)]
 struct Revision {
-    name: String,
-    description: String,
+    definition: ToolDefinition,
     schema: String,
     required: Vec<String>,
     executable: Arc<dyn Executable>,
 }
 
+impl Revision {
+    fn assemble(definition: ToolDefinition, executors: &Executors) -> Result<Self, String> {
+        let name = &definition.name;
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || matches!(name.as_str(), CREATE | UPDATE)
+        {
+            return Err(
+                "工具名须为 1–64 个 ASCII 字母、数字、下划线或连字符，且不能使用管理工具名".into(),
+            );
+        }
+        if definition.description.trim().is_empty() || definition.input_schema["type"] != "object" {
+            return Err("工具描述不能为空，input_schema 须声明 type=object".into());
+        }
+        let required = definition
+            .input_schema
+            .get("required")
+            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+            .transpose()
+            .map_err(|_| "input_schema.required 必须是字符串数组")?
+            .unwrap_or_default();
+        let executor = executors
+            .0
+            .get(&definition.executor)
+            .ok_or_else(|| format!("未注册执行器 {}", definition.executor))?;
+        let executable = executor
+            .assemble(&definition.implementation)
+            .map_err(|e| format!("装配 {name}（{}）失败：{e}", definition.executor))?;
+        Ok(Self {
+            schema: definition.input_schema.to_string(),
+            definition,
+            required,
+            executable: Arc::from(executable),
+        })
+    }
+}
+
 impl Tool for Revision {
     fn name(&self) -> &str {
-        &self.name
+        &self.definition.name
     }
 
     fn description(&self) -> &str {
-        &self.description
+        &self.definition.description
     }
 
     fn json_schema(&self) -> &str {
@@ -76,7 +117,7 @@ impl Tool for Revision {
         if !missing.is_empty() {
             return Err(format!(
                 "工具 {} 缺少必填参数：{}",
-                self.name,
+                self.name(),
                 missing.join(", ")
             ));
         }
@@ -128,27 +169,6 @@ impl Tool for EditTool {
         let definition: ToolDefinition =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))?;
         let name = &definition.name;
-        if name.is_empty()
-            || name.len() > 64
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || matches!(name.as_str(), CREATE | UPDATE)
-        {
-            return Err(
-                "工具名须为 1–64 个 ASCII 字母、数字、下划线或连字符，且不能使用管理工具名".into(),
-            );
-        }
-        if definition.description.trim().is_empty() || definition.input_schema["type"] != "object" {
-            return Err("工具描述不能为空，input_schema 须声明 type=object".into());
-        }
-        let required = definition
-            .input_schema
-            .get("required")
-            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-            .transpose()
-            .map_err(|_| "input_schema.required 必须是字符串数组")?
-            .unwrap_or_default();
         let exists = self.published.contains(name);
         if (self.name == CREATE) == exists {
             return Err(if exists {
@@ -157,41 +177,40 @@ impl Tool for EditTool {
                 format!("工具 {name} 不存在，请先使用 create_tool")
             });
         }
-        let executor = self
-            .executors
-            .0
-            .get(&definition.executor)
-            .ok_or_else(|| format!("未注册执行器 {}", definition.executor))?;
-        let executable = executor
-            .assemble(&definition.implementation)
-            .map_err(|e| format!("装配 {name}（{}）失败：{e}", definition.executor))?;
+        let revision = Revision::assemble(definition, &self.executors)?;
+        let name = revision.name();
         if ctx.is_cancelled() {
             return Err("工具变更已取消".into());
         }
 
         let mut pending = self.pending.lock().map_err(|_| "工具变更队列无法访问")?;
-        if pending.values().any(|tool| tool.name == *name) {
+        if pending.values().any(|tool| tool.name() == name) {
             return Err(format!("工具 {name} 本步已有待生效的变更"));
         }
         let result = format!("{} 已接受 {name}，下一个模型请求可用", self.name);
-        pending.insert(
-            ctx.call_id().to_owned(),
-            Revision {
-                name: definition.name,
-                description: definition.description,
-                schema: definition.input_schema.to_string(),
-                required,
-                executable: Arc::from(executable),
-            },
-        );
+        pending.insert(ctx.call_id().to_owned(), revision);
         Ok(ToolOutput::ok(result))
+    }
+}
+
+/// Read-only view of the published definitions for the interactive CLI.
+#[derive(Clone, Default)]
+pub struct ToolCatalog(Rc<RefCell<BTreeMap<String, Revision>>>);
+
+impl ToolCatalog {
+    #[allow(dead_code)] // The standalone growth demo has no persistence commands.
+    pub fn definition(&self, name: &str) -> Option<ToolDefinition> {
+        self.0
+            .borrow()
+            .get(name)
+            .map(|revision| revision.definition.clone())
     }
 }
 
 /// Create one instance per Agent. Each advertised registry keeps its own revisions alive.
 pub struct Growth {
     executors: Arc<Executors>,
-    published: BTreeMap<String, Revision>,
+    catalog: ToolCatalog,
     pending: Pending,
 }
 
@@ -199,22 +218,43 @@ impl Growth {
     pub fn new(executors: Executors) -> Self {
         Self {
             executors: Arc::new(executors),
-            published: BTreeMap::new(),
+            catalog: ToolCatalog::default(),
             pending: Pending::default(),
         }
     }
 
+    #[allow(dead_code)] // Used when assembling the interactive CLI.
+    pub fn restore(&mut self, definitions: Vec<ToolDefinition>) -> Result<(), String> {
+        let mut restored = BTreeMap::new();
+        for definition in definitions {
+            let name = definition.name.clone();
+            let revision = Revision::assemble(definition, &self.executors)
+                .map_err(|error| format!("无法恢复工具 {name}：{error}"))?;
+            if restored.insert(name.clone(), revision).is_some() {
+                return Err(format!("重复的工具定义：{name}"));
+            }
+        }
+        *self.catalog.0.borrow_mut() = restored;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Used when assembling the interactive CLI.
+    pub fn catalog(&self) -> ToolCatalog {
+        self.catalog.clone()
+    }
+
     pub fn registry(&self) -> Registry {
+        let published = self.catalog.0.borrow();
         let mut registry = Registry::new();
         for name in [CREATE, UPDATE] {
             registry.register(Box::new(EditTool {
                 name,
-                published: self.published.keys().cloned().collect(),
+                published: published.keys().cloned().collect(),
                 executors: self.executors.clone(),
                 pending: self.pending.clone(),
             }));
         }
-        for revision in self.published.values() {
+        for revision in published.values() {
             registry.register(Box::new(revision.clone()));
         }
         registry
@@ -235,7 +275,10 @@ impl TurnHooks for Growth {
         for (id, is_error, _) in &info.tool_results {
             if !is_error {
                 if let Some(revision) = pending.remove(id) {
-                    self.published.insert(revision.name.clone(), revision);
+                    self.catalog
+                        .0
+                        .borrow_mut()
+                        .insert(revision.name().to_owned(), revision);
                     changed = true;
                 }
             }

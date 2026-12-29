@@ -41,7 +41,7 @@ cargo build --locked --no-default-features --features llm --example live_chat
 cargo run --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
 ```
 
-每行输入一个任务。对话与动态工具保存在同一个 Agent 实例中，退出后随进程结束。QuickJS 工具接收合成 JSON 对象并同步返回 JSON 值。执行器沿用工具成长示例的时间、内存与输出限制，宿主文件、网络和命令能力均未开放。[执行器与边界](TOOL_GROWTH_DEMO.md)
+每行输入一个任务。对话与动态工具保存在同一个 Agent 实例中。对话和未固化的工具随进程结束。QuickJS 工具接收合成 JSON 对象并同步返回 JSON 值。执行器沿用工具成长示例的时间、内存与输出限制，宿主文件、网络和命令能力均未开放。[执行器与边界](TOOL_GROWTH_DEMO.md)
 
 可以依次输入以下任务，观察工具是否跨轮次保留。
 
@@ -59,3 +59,16 @@ cargo test --locked --no-default-features --features llm,tool-growth-demo --exam
 ### 真实模型实测
 
 在提交 `05016ff` 上，Xing4.0-29B-A4B 完成了上述四轮交互。实际工具返回顺序为 `14` → `16` → `16` → `21` → `24`，其中第二轮额外重复调用了一次，同样返回 `16`。第四轮结束后，程序正常退出。[实测版本](https://github.com/lzhdy/FasTI/commit/05016ffff3fc794f23049a83b13c2bb6c8136a01)
+
+### 可选的本地工具固化
+
+在启动交互式 Agent 前设置 `FASTI_TOOL_STORE`，指向你管理的本地 JSON 文件。首次固化时会创建文件，父目录需已存在。该文件供一个运行实例写入。
+
+```powershell
+$env:FASTI_TOOL_STORE = Join-Path $PWD 'fasti-tools.json'
+cargo run --locked --no-default-features --features llm,tool-growth-demo --example interactive_agent
+```
+
+工具成功创建或更新后，在 `你>` 提示符输入 `/pin scale`，即可固化名为 `scale` 的当前定义。保存的 JSON 包含名称、描述、输入 schema、执行器标识和实现内容。更新后再次执行 `/pin scale` 才会覆盖上一次保存的定义。
+
+输入 `/exit` 后用同一文件重新启动。已固化工具会通过现有执行器重新装配，可以直接调用。请使用你信任的工具定义文件。删除环境变量可关闭本地工具固化。

@@ -8,7 +8,7 @@ use fasthi_loop::{
 use futures_util::stream;
 use serde_json::{json, Value};
 
-use super::{chat, interactive_agent};
+use super::{interactive_agent, run_interactive};
 
 const INPUTS: [&str; 4] = [
     "创建倍增工具，试算 n=7",
@@ -122,11 +122,11 @@ fn call(events: &mut Vec<ModelEvent>, name: &str, arguments: Value, step: usize)
 #[tokio::test]
 async fn repl_keeps_created_and_updated_tools_across_turns() {
     let requests = Rc::new(Cell::new(0));
-    let mut agent = interactive_agent(Box::new(Script(requests.clone())));
+    let (mut agent, catalog) = interactive_agent(Box::new(Script(requests.clone())), None).unwrap();
     let input = format!("{}\n/exit\n不应提交\n", INPUTS.join("\n"));
     let mut output = Vec::new();
 
-    chat::run_chat(&mut agent, input.as_bytes(), &mut output)
+    run_interactive(&mut agent, &catalog, None, input.as_bytes(), &mut output)
         .await
         .unwrap();
 
@@ -135,4 +135,181 @@ async fn repl_keeps_created_and_updated_tools_across_turns() {
         String::from_utf8(output).unwrap().matches("助手> ").count(),
         4
     );
+}
+
+struct PersistenceScript {
+    restarted: bool,
+    steps: Rc<Cell<usize>>,
+}
+
+impl Model for PersistenceScript {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _cancel: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let step = self.steps.get();
+        self.steps.set(step + 1);
+        let tools: Vec<_> = request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        let users: Vec<_> = request
+            .messages
+            .iter()
+            .filter_map(|msg| match msg {
+                Msg::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut events = vec![ModelEvent::Start];
+        let reason = if self.restarted {
+            assert_eq!(users, ["直接用已有工具计算 n=7"]);
+            assert_eq!(tools, ["create_tool", "scale", "update_tool"]);
+            match step {
+                0 => call(&mut events, "scale", json!({"n": 7}), step),
+                1 => {
+                    assert!(request.messages.iter().any(|msg| matches!(
+                        msg,
+                        Msg::Tool { call_id, content, is_error: false }
+                            if call_id == "call-0" && content == "14"
+                    )));
+                    DoneReason::Stop
+                }
+                _ => panic!("重启后多发了模型请求 {step}"),
+            }
+        } else {
+            match step {
+                0 => {
+                    assert_eq!(tools, ["create_tool", "update_tool"]);
+                    call(&mut events, "create_tool", definition(2), step)
+                }
+                1 => {
+                    assert!(tools.contains(&"scale"));
+                    let mut scratch = definition(4);
+                    scratch["name"] = json!("scratch");
+                    call(&mut events, "create_tool", scratch, step)
+                }
+                2 => {
+                    assert!(tools.contains(&"scratch"));
+                    DoneReason::Stop
+                }
+                3 => call(&mut events, "update_tool", definition(3), step),
+                4 => {
+                    let scale = request
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name == "scale")
+                        .unwrap();
+                    assert_eq!(scale.description, "乘以 3");
+                    DoneReason::Stop
+                }
+                _ => panic!("首次会话多发了模型请求 {step}"),
+            }
+        };
+        if !self.restarted {
+            if step <= 2 {
+                assert_eq!(users, ["创建两个工具"]);
+            } else {
+                assert_eq!(users, ["创建两个工具", "仅在当前会话更新 scale"]);
+            }
+        }
+        events.push(ModelEvent::Done {
+            reason,
+            usage: None,
+            replay: vec![],
+        });
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn only_explicitly_pinned_definitions_restore_on_restart() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::tool_store::JsonToolStore;
+
+    struct ScratchFile(PathBuf);
+    impl Drop for ScratchFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = ScratchFile(std::env::temp_dir().join(format!(
+        "fasti-tools-test-{}-{timestamp}.json",
+        std::process::id()
+    )));
+
+    {
+        let store = JsonToolStore(path.0.clone());
+        let steps = Rc::new(Cell::new(0));
+        let (mut agent, catalog) = interactive_agent(
+            Box::new(PersistenceScript {
+                restarted: false,
+                steps: steps.clone(),
+            }),
+            Some(&store),
+        )
+        .unwrap();
+        let input = "创建两个工具
+/pin scale
+/pin scale
+仅在当前会话更新 scale
+/exit
+";
+        let mut output = Vec::new();
+        run_interactive(
+            &mut agent,
+            &catalog,
+            Some(&store),
+            input.as_bytes(),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(steps.get(), 5);
+        // The second /pin replaces the existing file. The later update doesn't save itself.
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .matches("已固化工具 scale")
+                .count(),
+            2
+        );
+        let persisted: Value = serde_json::from_slice(&fs::read(&path.0).unwrap()).unwrap();
+        assert_eq!(persisted, json!([definition(2)]));
+    }
+
+    let store = JsonToolStore(path.0.clone());
+    let steps = Rc::new(Cell::new(0));
+    let (mut agent, catalog) = interactive_agent(
+        Box::new(PersistenceScript {
+            restarted: true,
+            steps: steps.clone(),
+        }),
+        Some(&store),
+    )
+    .unwrap();
+    assert!(catalog.definition("scratch").is_none());
+    run_interactive(
+        &mut agent,
+        &catalog,
+        Some(&store),
+        "直接用已有工具计算 n=7
+/exit
+"
+        .as_bytes(),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(steps.get(), 2);
 }
