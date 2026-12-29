@@ -1,6 +1,6 @@
 # FasTI 当前架构交接
 
-本文对应 `refactor/core-layering` 的代码基线 `6eba644`。目标是开放、简洁、可组合的单 Agent 内核。协作范围见[根目录约定](../AGENTS.md)。
+`master` 是后续开发主线，已纳入 `refactor/core-layering` 的验收提交 `de406b6`。目标是开放、简洁、可组合的单 Agent 内核。协作范围见[根目录约定](../AGENTS.md)。
 
 ## 最小内核与依赖方向
 
