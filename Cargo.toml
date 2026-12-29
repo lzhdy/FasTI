@@ -14,6 +14,7 @@ task-runtime = []
 jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
+tool-growth-demo = ["dep:rquickjs"]
 host = ["task-runtime", "dep:httpdate", "dep:base64", "tokio/net", "tokio/io-util", "tokio/signal"]
 llm = [
     "dep:httpdate", "dep:reqwest", "dep:bytes", "dep:google-cloud-auth",
@@ -40,6 +41,7 @@ aws-smithy-types = { version = "1.10.0", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
 rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 fs2 = { version = "0.4.3", optional = true }
+rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -72,6 +74,10 @@ required-features = ["jsonl"]
 [[example]]
 name = "live_chat"
 required-features = ["llm"]
+
+[[example]]
+name = "tool_growth_demo"
+required-features = ["tool-growth-demo"]
 
 [[test]]
 name = "task_backend"
