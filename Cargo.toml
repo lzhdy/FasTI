@@ -148,6 +148,10 @@ name = "decision_authority"
 required-features = ["decision-authority", "execution-authority", "quickjs", "observability"]
 
 [[test]]
+name = "execution_instance"
+required-features = ["decision-authority", "execution-authority"]
+
+[[test]]
 name = "decision_ipc"
 required-features = ["decision-ipc", "execution-authority", "quickjs", "observability"]
 

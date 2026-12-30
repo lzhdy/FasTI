@@ -4,6 +4,7 @@ use ring::{
     aead, hkdf,
     rand::{SecureRandom, SystemRandom},
 };
+use crate::authority_contracts::ExecutionInstance;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     io::{Read, Write},
@@ -47,7 +48,12 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    pub fn open(mut stream: TcpStream, secret: &[u8; 32], server: bool) -> Result<Self, String> {
+    pub fn open(
+        mut stream: TcpStream,
+        secret: &[u8; 32],
+        server: bool,
+        instance: Option<&ExecutionInstance>,
+    ) -> Result<Self, String> {
         let timeout = Some(Duration::from_secs(15));
         stream.set_read_timeout(timeout).map_err(|_| IO)?;
         stream.set_write_timeout(timeout).map_err(|_| IO)?;
@@ -67,9 +73,14 @@ impl Channel {
         let down = Direction::new(&prk, b"executor")?;
         let (tx, rx) = if server { (down, up) } else { (up, down) };
         let mut channel = Self { stream, tx, rx };
-        // Authenticate both endpoints before sending any request material.
-        channel.send(&())?;
-        channel.recv::<()>()?;
+        // Authenticate both endpoints and confirm matching execution instances
+        // before sending any request material.
+        let own = instance.cloned();
+        channel.send(&own)?;
+        let peer: Option<ExecutionInstance> = channel.recv()?;
+        if peer.as_ref() != own.as_ref() {
+            return Err("执行实例不匹配".into());
+        }
         Ok(channel)
     }
 

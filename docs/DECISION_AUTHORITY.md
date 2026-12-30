@@ -13,6 +13,13 @@
 - `DecisionPort::report` 使用回执关联执行结果。决策端记录 `Succeeded` 或 `Failed`，重复报告无法改写终态。`Execution.result` 与 `record_error` 分开返回。终态写入故障会暂停后续成长，已消费授权不会重放。
 - `DecisionStore` 可替换。SQLite 后端独立持久化，支持 `Authority::get` 与 `recent` 查询。安装观察出口时，`decision.proposed`、`decision.decided`、`decision.execution` 和记录异常 `decision.recording` 共用决策 ID。观察信息只用于关联。
 
+## 有效执行实例契约
+
+- `Authority` 通过 `DecisionService::execution_instance` 读取持久化的当前执行实例 `ExecutionInstance { identity, version, generation }`。SQLite 存储使用单行 `execution_instance` 表保存该记录，重启不会重置单调递增的 `generation`。
+- 执行实例切换必须提交受治理的 `ExecutionActivation { identity, version, expected_generation }` 变更决策（目标 `execution_domain` / `executor`，操作 `activate_instance`，目标版本等于 `expected_generation`）。经策略批准后，调用 `DecisionService::activate_execution_instance`（进程内为 `Authority::activate_execution_instance`）原子地标记决策 `Succeeded` 并按 `expected_generation` 比较更新实例记录，新代次严格加一。代次不匹配、授权重复或并发冲突时拒绝且不覆盖当前实例；多个并发切换只有一个成功。
+- 批准的授权与决策记录绑定签发时的有效实例。`consume` 核对授权绑定与当前持久实例：实例失效或绑定不符时返回明确错误，不消费授权、不调用能力也不自动重放；即使回滚到相同的身份和版本，新代次也拒绝旧代次签发的凭据。切换决策只能通过激活入口实施，不能走普通变更消费。
+- 没有执行实例记录的存储或旧决策记录保持原有未绑定行为，现有独立执行和普通 Agent 流程兼容。本轮不实现进程启动、更替编排或自动恢复。
+
 ## 本地进程间适配器
 
 `decision-ipc` 特性在 [decision_authority::ipc](../src/decision_authority/ipc.rs) 提供一个可替换的本地适配器，用于把决策权放到独立进程：
@@ -50,6 +57,7 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 默认装配沿用进程内执行。启用 `execution-ipc` 后，应用可以在首次发布目录前调用 `catalog.set_execution_client(Arc::new(ExecutionClient::new(address, key)))`。一经选择，断线时不会切回本地执行。装配示例见[联合测试](../tests/support/execution_process.rs)。
 
 - **执行进程**。单独构建 `fasti-executor`，通过私有标准输入管道交付 32 字节随机密钥，读取标准输出首行的回环监听地址。每次部署使用新密钥，勿通过命令行、日志或模型消息传递。双方以随机挑战和 HKDF-SHA256 派生双向密钥，用 ChaCha20-Poly1305 认证和加密每帧。每个连接只处理一次请求，单帧上限 1 MiB，读写超时 15 秒。
+- **实例绑定**。未配置执行实例的客户端与执行进程保持原有未绑定模式。绑定模式下，客户端通过 `ExecutionClient::with_instance` 指定期望实例，执行进程通过 `FASTI_EXECUTION_INSTANCE`（JSON 编码的 `ExecutionInstance`）或 `ipc::serve_with_instance` 配置自身身份、版本与代次；认证通道建立后双方在发送作业前核对实例一致。授权绑定的实例必须同时匹配客户端和执行进程，执行进程在消费和实施前拒绝不符的授权；消费后实施前运行端再次确认该实例仍有效。
 - **能力与决策**。运行进程通过 `CapabilityRegistry` 注册借用的 `Capability`，只公布当前请求的匹配名称。执行进程选择唯一能力、核验现场并驱动消费、实施和回报。运行端只允许本次请求的顺序回调，复核目标、版本、范围、内容和验收条件。工具目录、QuickJS 和会话始终留在运行端。运行端转接已有 `DecisionService`，执行进程没有提案接口或决策数据库。
 - **观察**。构建执行进程时加上 `observability`，将 `FASTI_EXECUTION_OBSERVER` 设为独立 `fasti-observer` 的本机监听地址。执行进程主动发送 `execution.*` 事实，使用决策 ID 关联，来源会话为 `executor-<PID>`。观察故障不决定变更结果。运行端可通过 `ExecutionClient::with_observer` 或 `ToolCatalog::set_execution_observer` 安装同一观察出口；后者会把出口传给已装配或随后装配的 IPC 客户端。仅在 IPC 中断时，运行端补充 `execution.delivery` / `execution.unknown`：未确认消费时为 `status=not_executed`，已消费或实施结果无法确认时为 `status=unknown`，已有真实结果时保留原结果并记 `status=interrupted`，若 apply 回复未送出则补一条真实的 `execution.apply`。正常执行路径不重复记录 apply，所有新增诊断均为固定文本，不包含授权、回执、凭据或原始传输错误。
 - **恢复**。每个独立暂停的成长域使用一个客户端。传输或认证故障、结果不明时客户端暂停。对话和已有工具仍可用。应用显式调用 `reconnect` 查询中断决策并认证新地址。若状态为 `Ready`，仍有效的授权可由持有者显式重新提交，目录不会自动重放排队的编辑。若状态为 `Consumed` 且没有终态，客户端拒绝恢复，需核对实际效果。已有终态的授权不可复用。若运行端已实施但回报丢失，保留实际结果并独立返回记录异常。
@@ -59,6 +67,7 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
+cargo test --locked --no-default-features --features decision-authority,execution-authority --test execution_instance
 cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
 cargo test --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration
 cargo test --locked --no-default-features --features decision-authority,quickjs --lib tool_management::tests

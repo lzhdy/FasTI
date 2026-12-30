@@ -1,5 +1,5 @@
-use super::{DecisionRecord, DecisionStore, Status};
-use rusqlite::{params, Connection, OptionalExtension};
+use super::{DecisionRecord, DecisionStore, ExecutionInstance, Status};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -24,6 +24,11 @@ impl SqliteDecisionStore {
              CREATE TABLE IF NOT EXISTS decisions (
                id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL,
                status TEXT NOT NULL, execution_error TEXT
+             );
+             CREATE TABLE IF NOT EXISTS execution_instance (
+               slot INTEGER PRIMARY KEY CHECK (slot = 1),
+               identity TEXT NOT NULL, version TEXT NOT NULL,
+               generation INTEGER NOT NULL CHECK (generation >= 1)
              );",
             )
             .map_err(|e| e.to_string())?;
@@ -102,5 +107,92 @@ impl DecisionStore for SqliteDecisionStore {
             )
             .map(|count| count == 1)
             .map_err(|e| e.to_string())
+    }
+
+    fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        let row: Option<(String, String, i64)> = self
+            .connection()?
+            .query_row(
+                "SELECT identity, version, generation FROM execution_instance WHERE slot = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        row.map(|(identity, version, generation)| {
+            let generation =
+                u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
+            Ok(ExecutionInstance {
+                identity,
+                version,
+                generation,
+            })
+        })
+        .transpose()
+    }
+
+    fn activate_execution_instance(
+        &self,
+        decision_id: &str,
+        expected_current: Option<&ExecutionInstance>,
+        next: &ExecutionInstance,
+    ) -> Result<bool, String> {
+        let next_generation = i64::try_from(next.generation).map_err(|_| "执行实例代次超限".to_string())?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ready = serde_json::to_string(&Status::Ready).map_err(|e| e.to_string())?;
+        let succeeded =
+            serde_json::to_string(&Status::Succeeded).map_err(|e| e.to_string())?;
+        let updated = transaction
+            .execute(
+                "UPDATE decisions SET status=?1 WHERE id=?2 AND status=?3",
+                params![succeeded, decision_id, ready],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated != 1 {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        let current: Option<(String, String, i64)> = transaction
+            .query_row(
+                "SELECT identity, version, generation FROM execution_instance WHERE slot = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let matches = match (expected_current, current) {
+            (None, None) => next.generation == 1,
+            (Some(expected), Some((identity, version, generation))) => {
+                let generation =
+                    u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
+                expected.identity == identity
+                    && expected.version == version
+                    && expected.generation == generation
+                    && generation
+                        .checked_add(1)
+                        .is_some_and(|following| following == next.generation)
+            }
+            _ => false,
+        };
+        if !matches {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO execution_instance (slot, identity, version, generation)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(slot) DO UPDATE SET
+                   identity=excluded.identity,
+                   version=excluded.version,
+                   generation=excluded.generation",
+                params![next.identity, next.version, next_generation],
+            )
+            .map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 }

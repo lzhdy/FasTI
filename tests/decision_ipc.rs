@@ -653,10 +653,10 @@ fn client_rejects_unauthenticated_server_before_sending_requests() {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let hello = read_test_frame(&mut stream);
-        assert_eq!(hello["protocol"], 1);
+        assert_eq!(hello["protocol"], 2);
         assert_eq!(hello["client_id"], CLIENT_ID);
         let nonce = vec![1u8; 32];
-        write_test_frame(&mut stream, &json!({"protocol": 1, "nonce": nonce}));
+        write_test_frame(&mut stream, &json!({"protocol": 2, "nonce": nonce}));
         let auth = read_test_frame(&mut stream);
         assert!(auth.get("proof").is_some());
         let wrong = vec![0u8; 32];
