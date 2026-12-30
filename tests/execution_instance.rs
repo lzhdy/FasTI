@@ -843,6 +843,131 @@ fn direct_pause_cannot_activate_and_bound_resume_is_required() {
 }
 
 #[test]
+fn bound_admission_entries_verify_grant_credentials() {
+    let temp = Scratch::new("bound-credentials");
+    let path = temp.0.join("decisions.sqlite");
+    let service = open(&path, Duration::from_secs(20));
+    let initial = service
+        .decide(activation_proposal("worker-a", "v1", 0))
+        .unwrap()
+        .authorization
+        .unwrap();
+    service.activate_execution_instance(&initial).unwrap();
+    let switch = service
+        .decide(activation_proposal("worker-b", "v2", 1))
+        .unwrap()
+        .authorization
+        .unwrap();
+    let mut forged = switch.clone();
+    forged.token[0] ^= 1;
+
+    let error = service
+        .pause_execution_admission_for(&forged)
+        .unwrap_err();
+    assert!(error.contains("凭据"), "{error}");
+    assert!(!service.execution_admission_paused().unwrap());
+    assert_eq!(
+        service.get(switch.decision_id()).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    service
+        .pause_execution_admission_for(&switch)
+        .unwrap();
+    let error = service
+        .resume_execution_admission_for(&forged)
+        .unwrap_err();
+    assert!(error.contains("凭据"), "{error}");
+    assert!(service.execution_admission_paused().unwrap());
+
+    assert_eq!(
+        service.activate_execution_instance(&switch).unwrap(),
+        instance("worker-b", "v2", 2)
+    );
+    let error = service
+        .resume_execution_admission_for(&forged)
+        .unwrap_err();
+    assert!(error.contains("凭据"), "{error}");
+    assert!(service.execution_admission_paused().unwrap());
+
+    service
+        .resume_execution_admission_for(&switch)
+        .unwrap();
+    assert!(!service.execution_admission_paused().unwrap());
+    assert_eq!(
+        service.execution_instance().unwrap(),
+        Some(instance("worker-b", "v2", 2))
+    );
+}
+
+#[test]
+fn bound_admission_entries_reject_expired_grants() {
+    let pause_temp = Scratch::new("bound-expired-pause");
+    let pause_path = pause_temp.0.join("decisions.sqlite");
+    let setup = open(&pause_path, Duration::from_secs(20));
+    let initial = setup
+        .decide(activation_proposal("worker-a", "v1", 0))
+        .unwrap()
+        .authorization
+        .unwrap();
+    setup.activate_execution_instance(&initial).unwrap();
+    drop(setup);
+    let expired = open(&pause_path, Duration::ZERO);
+    let pause_grant = expired
+        .decide(activation_proposal("worker-b", "v2", 1))
+        .unwrap()
+        .authorization
+        .unwrap();
+    let error = expired
+        .pause_execution_admission_for(&pause_grant)
+        .unwrap_err();
+    assert!(error.contains("过期"), "{error}");
+    assert!(!expired.execution_admission_paused().unwrap());
+    assert_eq!(
+        expired
+            .get(pause_grant.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Ready
+    );
+
+    let resume_temp = Scratch::new("bound-expired-resume");
+    let resume_path = resume_temp.0.join("decisions.sqlite");
+    let setup = open(&resume_path, Duration::from_secs(20));
+    let initial = setup
+        .decide(activation_proposal("worker-a", "v1", 0))
+        .unwrap()
+        .authorization
+        .unwrap();
+    setup.activate_execution_instance(&initial).unwrap();
+    drop(setup);
+    let service = open(&resume_path, Duration::from_millis(500));
+    let switch = service
+        .decide(activation_proposal("worker-b", "v2", 1))
+        .unwrap()
+        .authorization
+        .unwrap();
+    service
+        .pause_execution_admission_for(&switch)
+        .unwrap();
+    assert_eq!(
+        service.activate_execution_instance(&switch).unwrap(),
+        instance("worker-b", "v2", 2)
+    );
+    thread::sleep(Duration::from_millis(650));
+    let error = service
+        .resume_execution_admission_for(&switch)
+        .unwrap_err();
+    assert!(error.contains("过期"), "{error}");
+    assert!(service.execution_admission_paused().unwrap());
+    assert_eq!(
+        service.execution_instance().unwrap(),
+        Some(instance("worker-b", "v2", 2))
+    );
+}
+
+#[test]
 fn stale_generation_cannot_resume_admission_or_consume() {
     let temp = Scratch::new("stale-admission");
     let path = temp.0.join("decision.sqlite");

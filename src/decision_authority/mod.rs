@@ -317,6 +317,20 @@ impl Authority {
         if grant.execution_instance.as_ref() != Some(&expected) {
             return Err("授权执行实例绑定不匹配".into());
         }
+        let (token, deadline) = self
+            .tickets
+            .lock()
+            .map_err(|_| "授权服务不可用")?
+            .ready
+            .get(id)
+            .copied()
+            .ok_or("授权无效或已过期")?;
+        if grant.token != token {
+            return Err("授权凭据不匹配".into());
+        }
+        if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
+            return Err("授权已过期".into());
+        }
         let activation = ExecutionActivation::parse(&record.proposal.change)?;
         if activation.expected_generation != expected.generation {
             return Err("执行实例代次不匹配".into());
@@ -560,10 +574,8 @@ impl Authority {
             self.emit(id, &record.proposal, "execution", "rejected");
             error
         })?;
-        {
-            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
-            tickets.ready.remove(id);
-        }
+        // Keep the pending credential until expiry so the same approved grant can authorize
+        // releasing its bound admission pause after activation succeeded.
         self.emit(id, &record.proposal, "execution", "ok");
         Ok(next)
     }

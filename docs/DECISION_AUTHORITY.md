@@ -18,7 +18,7 @@
 - `Authority` 通过 `DecisionService::execution_instance` 读取持久化的当前执行实例 `ExecutionInstance { identity, version, generation }`。SQLite 存储使用单行 `execution_instance` 表保存该记录，重启不会重置单调递增的 `generation`。
 - 执行实例切换必须提交受治理的 `ExecutionActivation { identity, version, expected_generation }` 变更决策（目标 `execution_domain` / `executor`，操作 `activate_instance`，目标版本等于 `expected_generation`）。经策略批准后，调用 `DecisionService::activate_execution_instance`（进程内为 `Authority::activate_execution_instance`）原子地标记决策 `Succeeded` 并按 `expected_generation` 比较更新实例记录，新代次严格加一。存在当前实例时，必须通过 `pause_execution_admission_for` 将准入暂停绑定到同一次获批交接决策及当前代次，激活事务内再次核对绑定、无未到终态的 `Consumed` 变更及决策状态；普通无参 `pause_execution_admission` 只产生未绑定暂停，不能用于激活。不满足时拒绝且不覆盖当前实例。代次不匹配、授权重复或并发冲突时拒绝；多个并发切换只有一个成功。
 - 批准的授权与决策记录绑定签发时的有效实例。绑定授权只能通过独立执行会话的 `DecisionPort::consume_for_instance` 消费；决策存储在同一原子事务内核对决策 `Ready` 状态、有效实例与准入暂停状态后再转为 `Consumed`，暂停或实例切换与消费检查交错时旧代次不会被消费。普通 `consume` 拒绝绑定授权，避免进程内执行或旧入口绕过。独立消费要求授权已绑定实例。实例失效或绑定不符时返回明确错误，不消费授权、不调用能力也不自动重放；即使回滚到相同的身份和版本，新代次也拒绝旧代次签发的凭据。切换决策只能通过激活入口实施，不能走普通变更消费。
-- 交接恢复准入使用 `resume_execution_admission_for` 并只能释放同一获批交接的绑定暂停：决策仍为 `Ready` 且当前实例等于暂停时的期望代次（激活未生效回退），或决策已 `Succeeded` 且当前实例等于该交接的目标代次时才允许；普通 `resume_execution_admission` 遇到绑定暂停会被拒绝。旧代次授权、旧交接或普通暂停均不能绕过当前代次释放准入。接管失败遗留的旧绑定仅在绑定期望代次已不等于当前实例时允许被新的获批回滚交接重绑。
+- 交接恢复准入使用 `resume_execution_admission_for` 并只能释放同一获批交接的绑定暂停：决策仍为 `Ready` 且当前实例等于暂停时的期望代次（激活未生效回退），或决策已 `Succeeded` 且当前实例等于该交接的目标代次时才允许；普通 `resume_execution_admission` 遇到绑定暂停会被拒绝。绑定暂停与恢复入口同样核验授权凭据和有效期，伪造或过期授权被拒绝且不改变准入。旧代次授权、旧交接或普通暂停均不能绕过当前代次释放准入。接管失败遗留的旧绑定仅在绑定期望代次已不等于当前实例时允许被新的获批回滚交接重绑；获批激活成功后，该交接凭据在有效期内仍可用于释放绑定暂停。
 - 没有执行实例记录的存储或旧决策记录保持原有未绑定行为，现有独立执行和普通 Agent 流程兼容。绑定模式下受管理工具目录若未装配独立执行进程，直接拒绝进程内执行。进程启动、更替编排、接管核对与获批回滚由 `execution_authority::handover` 提供，见下文。
 
 ## 本地进程间适配器
