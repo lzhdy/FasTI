@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use fasthi_loop::decision_authority::ipc::{DecisionServer, ServerCredential};
 use fasthi_loop::decision_authority::{
-    Authority, DecisionRecord, DecisionStore, Evaluation, Policy, Principal, Proposal,
+    AdmissionBinding, Authority, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord,
+    DecisionStore, Evaluation, Policy, Principal, Proposal, ResumeAdmissionOutcome,
     SqliteDecisionStore, Status,
 };
 
@@ -98,6 +99,47 @@ impl DecisionStore for CrashAfterConsume {
         instance: &fasthi_loop::authority_contracts::ExecutionInstance,
     ) -> Result<bool, String> {
         self.0.has_consumed_execution(instance)
+    }
+
+    fn consume_ready(
+        &self,
+        decision_id: &str,
+        expected_instance: Option<&fasthi_loop::authority_contracts::ExecutionInstance>,
+        independent: bool,
+    ) -> Result<ConsumeOutcome, String> {
+        let outcome = self
+            .0
+            .consume_ready(decision_id, expected_instance, independent)?;
+        if outcome == ConsumeOutcome::Consumed {
+            std::process::exit(23);
+        }
+        Ok(outcome)
+    }
+
+    fn bind_handover_admission(
+        &self,
+        decision_id: &str,
+        expected: &fasthi_loop::authority_contracts::ExecutionInstance,
+    ) -> Result<BindAdmissionOutcome, String> {
+        self.0.bind_handover_admission(decision_id, expected)
+    }
+
+    fn resume_handover_admission(
+        &self,
+        decision_id: &str,
+        expected: &fasthi_loop::authority_contracts::ExecutionInstance,
+        target: &fasthi_loop::authority_contracts::ExecutionInstance,
+    ) -> Result<ResumeAdmissionOutcome, String> {
+        self.0
+            .resume_handover_admission(decision_id, expected, target)
+    }
+
+    fn execution_admission_binding(&self) -> Result<Option<AdmissionBinding>, String> {
+        self.0.execution_admission_binding()
+    }
+
+    fn clear_generic_execution_admission(&self) -> Result<bool, String> {
+        self.0.clear_generic_execution_admission()
     }
 
     fn transition(

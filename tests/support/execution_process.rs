@@ -451,6 +451,14 @@ impl DecisionService for LoseConsumeAck<'_> {
         self.decisions.resume_execution_admission()
     }
 
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.decisions.pause_execution_admission_for(grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.decisions.resume_execution_admission_for(grant)
+    }
+
     fn execution_admission_paused(&self) -> Result<bool, String> {
         self.decisions.execution_admission_paused()
     }
@@ -653,9 +661,6 @@ impl Policy for InstancePolicy {
 }
 
 fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected_generation: u64) {
-    if expected_generation > 0 {
-        decisions.pause_execution_admission().unwrap();
-    }
     let proposal = Proposal {
         proposer: Principal::new("operator", "instance-test"),
         change: ExecutionActivation {
@@ -671,12 +676,19 @@ fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected
         .unwrap()
         .authorization
         .expect("switch should be approved");
+    if expected_generation > 0 {
+        decisions
+            .pause_execution_admission_for(&grant)
+            .unwrap();
+    }
     assert_eq!(
         decisions.activate_execution_instance(&grant).unwrap(),
         *instance
     );
     if expected_generation > 0 {
-        decisions.resume_execution_admission().unwrap();
+        decisions
+            .resume_execution_admission_for(&grant)
+            .unwrap();
     }
 }
 

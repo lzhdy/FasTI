@@ -645,6 +645,14 @@ impl DecisionService for LostActivationAck {
         DecisionService::resume_execution_admission(self.inner.as_ref())
     }
 
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::pause_execution_admission_for(self.inner.as_ref(), grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::resume_execution_admission_for(self.inner.as_ref(), grant)
+    }
+
     fn execution_admission_paused(&self) -> Result<bool, String> {
         DecisionService::execution_admission_paused(self.inner.as_ref())
     }
@@ -713,6 +721,14 @@ impl DecisionService for RejectActivation {
 
     fn resume_execution_admission(&self) -> Result<(), String> {
         DecisionService::resume_execution_admission(self.inner.as_ref())
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::pause_execution_admission_for(self.inner.as_ref(), grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::resume_execution_admission_for(self.inner.as_ref(), grant)
     }
 
     fn execution_admission_paused(&self) -> Result<bool, String> {
@@ -788,6 +804,14 @@ impl DecisionService for LoseConsumeAck {
 
     fn resume_execution_admission(&self) -> Result<(), String> {
         DecisionService::resume_execution_admission(self.decisions.as_ref())
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::pause_execution_admission_for(self.decisions.as_ref(), grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        DecisionService::resume_execution_admission_for(self.decisions.as_ref(), grant)
     }
 
     fn execution_admission_paused(&self) -> Result<bool, String> {
@@ -2477,6 +2501,21 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
         Status::Ready
     );
 
+    decisions.pause_execution_admission().unwrap();
+    let error = decisions
+        .activate_execution_instance(&handover_grant)
+        .unwrap_err();
+    assert!(error.contains("绑定"), "{error}");
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    decisions.resume_execution_admission().unwrap();
+
     let (raw_id, raw_grant) = decide_grant(
         decisions.as_ref(),
         tool_proposal(1, 7, "handover-session"),
@@ -2529,7 +2568,7 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
         decisions.get(&change_id).unwrap().unwrap().status,
         Status::Consumed
     );
-    decisions.pause_execution_admission().unwrap();
+    decisions.pause_execution_admission_for(&handover_grant).unwrap();
     let error = decisions
         .activate_execution_instance(&handover_grant)
         .unwrap_err();

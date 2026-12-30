@@ -226,6 +226,16 @@ pub trait DecisionService: DecisionPort + Send + Sync {
         Err("决策服务不支持执行准入恢复".into())
     }
 
+    /// Pause admission bound to one approved handover grant and its current generation.
+    fn pause_execution_admission_for(&self, _grant: &Authorization) -> Result<(), String> {
+        Err("决策服务不支持绑定执行准入暂停".into())
+    }
+
+    /// Resume only the admission pause bound to this approved handover grant.
+    fn resume_execution_admission_for(&self, _grant: &Authorization) -> Result<(), String> {
+        Err("决策服务不支持绑定执行准入恢复".into())
+    }
+
     fn execution_admission_paused(&self) -> Result<bool, String> {
         Ok(false)
     }

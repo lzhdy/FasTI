@@ -1322,7 +1322,13 @@ impl<'a> ControlSession<'a> {
     }
 
     fn restore_paused(&mut self, decisions: &dyn DecisionService) {
-        let restored = self.paused_before || decisions.resume_execution_admission().is_ok();
+        let restored = if self.paused_before {
+            true
+        } else {
+            decisions
+                .resume_execution_admission_for(&self.grant)
+                .is_ok()
+        };
         {
             let mut mutable = self
                 .shared
@@ -1468,7 +1474,7 @@ impl<'a> ControlSession<'a> {
     }
 
     fn pause(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
-        decisions.pause_execution_admission()?;
+        decisions.pause_execution_admission_for(&self.grant)?;
         {
             let mut mutable = self
                 .shared
@@ -1693,7 +1699,7 @@ impl<'a> ControlSession<'a> {
     }
 
     fn restore_admission(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
-        decisions.resume_execution_admission()?;
+        decisions.resume_execution_admission_for(&self.grant)?;
         let state = self
             .state
             .clone()

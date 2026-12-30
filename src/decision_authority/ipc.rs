@@ -74,6 +74,8 @@ enum Request {
     Activate { grant: Authorization },
     PauseAdmission,
     ResumeAdmission,
+    PauseAdmissionFor { grant: Authorization },
+    ResumeAdmissionFor { grant: Authorization },
     AdmissionPaused,
     InFlight,
 }
@@ -319,6 +321,28 @@ impl DecisionService for DecisionClient {
 
     fn resume_execution_admission(&self) -> Result<(), String> {
         match self.call(Request::ResumeAdmission) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        match self.call(Request::PauseAdmissionFor {
+            grant: grant.clone(),
+        }) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        match self.call(Request::ResumeAdmissionFor {
+            grant: grant.clone(),
+        }) {
             Ok(Response::Done) => Ok(()),
             Ok(Response::Error { message }) => Err(message),
             Ok(_) => self.protocol_error(),
@@ -606,6 +630,18 @@ fn handle_connection(
             Ok(()) => Response::Done,
             Err(message) => Response::Error { message },
         },
+        Request::PauseAdmissionFor { grant } => {
+            match authority.pause_execution_admission_for(&grant) {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ResumeAdmissionFor { grant } => {
+            match authority.resume_execution_admission_for(&grant) {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::AdmissionPaused => match authority.execution_admission_paused() {
             Ok(paused) => Response::Admission { paused },
             Err(message) => Response::Error { message },
