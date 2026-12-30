@@ -7,7 +7,10 @@
 //! effective instance generation, and the execution entry never falls back to
 //! in-process execution.
 
-use super::ipc::{CapabilityRegistry, ExecutionClient, ExecutionEntry};
+use super::ipc::{
+    drive_control, CapabilityRegistry, ControlCall, ControlReply, ExecutionClient,
+    ExecutionEntry, ExecutionGate,
+};
 use super::{Capability, ExecutionObserver};
 use crate::authority_contracts::{
     Authorization, Change, DecisionService, Execution, ExecutionActivation, ExecutionInstance,
@@ -608,6 +611,14 @@ impl Shared {
             && mutable.active_handle.pid == authoritative.active_pid
     }
 
+    fn active_alive(&self) -> bool {
+        self.mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active
+            .alive()
+    }
+
     fn begin_execution(
         &self,
         requested: Option<&ExecutionHandle>,
@@ -711,6 +722,111 @@ impl Drop for InFlightGuard {
     }
 }
 
+impl ExecutionGate for Shared {
+    fn enter(
+        &self,
+        pid: u32,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+    ) -> Result<(), String> {
+        let mut mutable = self
+            .mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mutable.paused {
+            return Err("执行实例交接中，已暂停新增变更".into());
+        }
+        let active = mutable.active_handle.clone();
+        let state = mutable.state.clone();
+        let active_instance = active.instance();
+        let mut stale: Option<(
+            ExecutionInstance,
+            HandoverState,
+            Option<ExecutionInstance>,
+            &'static str,
+        )> = None;
+        if active.identity != state.identity
+            || active.version != state.version
+            || active.generation != state.generation
+            || active.pid != state.active_pid
+            || active.pid != pid
+        {
+            stale = Some((active_instance.clone(), state.clone(), None, "active"));
+        }
+        if stale.is_none() && grant.execution_instance.as_ref() != Some(&active_instance) {
+            stale = Some((active_instance.clone(), state.clone(), None, "grant"));
+        }
+        if stale.is_none() {
+            match self.store.load() {
+                Ok(authoritative) if authoritative == state => {}
+                Ok(authoritative) => {
+                    stale = Some((active_instance.clone(), authoritative, None, "store"));
+                }
+                Err(error) => return Err(format!("交接记录不可用，变更已暂停：{error}")),
+            }
+        }
+        if stale.is_none() && active.client.is_interrupted() {
+            stale = Some((active_instance.clone(), state.clone(), None, "delivery"));
+        }
+        if stale.is_none() {
+            match decisions.execution_admission_paused() {
+                Ok(true) => {
+                    drop(mutable);
+                    return Err("执行实例交接中，已暂停新增变更".into());
+                }
+                Ok(false) => {}
+                Err(error) => return Err(format!("决策服务不可用，变更已暂停：{error}")),
+            }
+        }
+        if stale.is_none() {
+            match decisions.execution_instance() {
+                Ok(Some(effective)) if effective == active_instance => {}
+                Ok(effective) => {
+                    stale = Some((active_instance.clone(), state.clone(), effective, "effective"));
+                }
+                Err(error) => return Err(format!("决策服务不可用，变更已暂停：{error}")),
+            }
+        }
+        if let Some((instance, authoritative, effective, stage)) = stale {
+            drop(mutable);
+            let mut data = vec![
+                ("instance_identity", json!(instance.identity)),
+                ("instance_version", json!(instance.version)),
+                ("instance_generation", json!(instance.generation)),
+                ("instance_pid", json!(state.active_pid)),
+                ("active_identity", json!(authoritative.identity)),
+                ("active_version", json!(authoritative.version)),
+                ("active_generation", json!(authoritative.generation)),
+                ("active_pid", json!(authoritative.active_pid)),
+                ("stage", json!(stage)),
+            ];
+            if let Some(effective) = effective {
+                data.push(("effective_identity", json!(effective.identity)));
+                data.push(("effective_version", json!(effective.version)));
+                data.push(("effective_generation", json!(effective.generation)));
+            }
+            self.emit(
+                "handover.stale_rejected",
+                "error",
+                Some(grant.decision_id()),
+                data,
+            );
+            return Err("执行实例已失效".into());
+        }
+        mutable.in_flight += 1;
+        Ok(())
+    }
+
+    fn leave(&self, _pid: u32) {
+        let mut mutable = self
+            .mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mutable.in_flight = mutable.in_flight.saturating_sub(1);
+        self.drained.notify_all();
+    }
+}
+
 struct EffectiveCapability<'a> {
     inner: &'a dyn Capability,
     shared: &'a Arc<Shared>,
@@ -766,7 +882,7 @@ impl ExecutionEntry for HandoverEntry {
             shared: self.shared.clone(),
         };
         let result = handle.client.execute(grant, decisions, registry);
-        if handle.client.is_paused() {
+        if handle.client.is_interrupted() {
             let mut mutable = self
                 .shared
                 .mutable
@@ -883,6 +999,16 @@ impl HandoverController {
             drained: Condvar::new(),
             control: Mutex::new(()),
         });
+        {
+            let gate: Arc<dyn ExecutionGate> = shared.clone();
+            shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .active_handle
+                .client
+                .set_gate(gate);
+        }
         Ok(Self { shared })
     }
 
@@ -900,12 +1026,7 @@ impl HandoverController {
     }
 
     pub fn active_alive(&self) -> bool {
-        self.shared
-            .mutable
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .active
-            .alive()
+        self.shared.active_alive()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -974,7 +1095,7 @@ impl HandoverController {
         let mut registry = CapabilityRegistry::default();
         registry.register("change", &guarded)?;
         let result = active.client.execute(grant, decisions, &registry);
-        if active.client.is_paused() {
+        if active.client.is_interrupted() {
             let mut mutable = self
                 .shared
                 .mutable
@@ -986,9 +1107,10 @@ impl HandoverController {
         result
     }
 
-    /// Drive an approved handover or rollback from the currently effective V1
-    /// or V2 instance. The atomic decision activation is authoritative; the
-    /// result is always reconciled against the persisted instance record.
+    /// Drive a normal handover or rollback through the currently effective
+    /// execution process. That process owns the sequence and requests each
+    /// primitive; the runtime only performs process operations, routing and
+    /// durable state reporting on its behalf.
     pub fn execute_control(
         &self,
         grant: &Authorization,
@@ -999,14 +1121,256 @@ impl HandoverController {
             .control
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let paused_before = self
+        let plan = Plan::parse(&grant.change)?;
+        let active_handle = self
+            .shared
+            .mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_handle
+            .clone();
+        if active_handle.client.is_interrupted() {
+            let interruption = self
+                .shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .last_interruption
+                .clone();
+            let resolved = interruption.as_ref().is_some_and(|(instance, id)| {
+                *instance == active_handle.instance()
+                    && matches!(
+                        decisions.get(id),
+                        Ok(Some(record))
+                            if matches!(
+                                record.status,
+                                Status::Ready | Status::Succeeded | Status::Failed
+                            )
+                    )
+            });
+            if !resolved {
+                let _ = decisions.pause_execution_admission();
+                self.shared
+                    .mutable
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .paused = true;
+                let action = plan.action();
+                self.shared.emit(
+                    &action.kind("blocked"),
+                    "error",
+                    Some(grant.decision_id()),
+                    vec![
+                        ("stage", json!("drain")),
+                        ("active_version", json!(active_handle.version)),
+                        ("active_generation", json!(active_handle.generation)),
+                        ("error", json!("当前执行实例结果未知，禁止切换")),
+                    ],
+                );
+                self.shared.emit(
+                    &action.kind("failed"),
+                    "error",
+                    Some(grant.decision_id()),
+                    vec![
+                        ("stage", json!("drain")),
+                        ("error", json!("当前执行实例结果未知，禁止切换")),
+                    ],
+                );
+                return Err("当前执行实例结果未知，禁止切换".into());
+            }
+        }
+        if !self.shared.active_alive() {
+            return Err("执行实例已失效，禁止交接".into());
+        }
+        let mut link = active_handle
+            .client
+            .connect_control(grant.clone())
+            .map_err(|_| "执行实例已失效，禁止交接".to_string())?;
+        let driver = ControlDriver::Worker(active_handle.pid);
+        let mut session = ControlSession::new(&self.shared, grant.clone(), plan, driver);
+        loop {
+            let call = link
+                .next()
+                .map_err(|_| "执行实例控制通道中断".to_string())?;
+            match call {
+                ControlCall::Finish(result) => {
+                    result?;
+                    session.finish_success();
+                    return Ok(Execution {
+                        result: Ok(()),
+                        record_error: None,
+                    });
+                }
+                call => {
+                    let reply = session.handle(call, decisions);
+                    link.reply(&reply)
+                        .map_err(|_| "执行实例控制通道中断".to_string())?;
+                }
+            }
+        }
+    }
+
+    /// Explicit recovery entry for an approved rollback when the active
+    /// execution process is no longer available to drive it. The approved
+    /// rollback record and handover store still bound what may be recovered;
+    /// no dead instance is impersonated as the driver.
+    pub fn execute_recovery(
+        &self,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+    ) -> Result<Execution, String> {
+        let _control = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plan = Plan::parse(&grant.change)?;
+        if !matches!(plan, Plan::Rollback(_)) {
+            return Err("恢复入口只接受获批回滚".into());
+        }
+        if self.shared.active_alive() {
+            return Err("当前执行实例仍可用，禁止使用恢复入口".into());
+        }
+        let mut session =
+            ControlSession::new(&self.shared, grant.clone(), plan, ControlDriver::Recovery);
+        drive_control(|call| Ok(session.handle(call, decisions)))?;
+        session.finish_success();
+        Ok(Execution {
+            result: Ok(()),
+            record_error: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ControlDriver {
+    Worker(u32),
+    Recovery,
+}
+
+struct ControlSession<'a> {
+    shared: &'a Arc<Shared>,
+    grant: Authorization,
+    plan: Plan,
+    action: Action,
+    driver: ControlDriver,
+    paused_before: bool,
+    state: Option<HandoverState>,
+    effective: Option<ExecutionInstance>,
+    target: Option<ExecutionInstance>,
+    next: Option<HandoverState>,
+    new_handle: Option<ExecutionHandle>,
+    new_process: Option<WorkerProcess>,
+    retired_to_kill: Vec<WorkerProcess>,
+    activation_failed: bool,
+    observed: Option<Result<Option<ExecutionInstance>, String>>,
+}
+
+impl<'a> ControlSession<'a> {
+    fn new(
+        shared: &'a Arc<Shared>,
+        grant: Authorization,
+        plan: Plan,
+        driver: ControlDriver,
+    ) -> Self {
+        let action = plan.action();
+        Self {
+            shared,
+            grant,
+            plan,
+            action,
+            driver,
+            paused_before: false,
+            state: None,
+            effective: None,
+            target: None,
+            next: None,
+            new_handle: None,
+            new_process: None,
+            retired_to_kill: Vec::new(),
+            activation_failed: false,
+            observed: None,
+        }
+    }
+
+    fn finish_success(&mut self) {
+        for process in self.retired_to_kill.drain(..) {
+            let _ = process.kill();
+        }
+    }
+
+    fn emit(&self, kind: &str, status: &str, mut data: Vec<(&str, Value)>) {
+        match self.driver {
+            ControlDriver::Worker(pid) => data.push(("driver_pid", json!(pid))),
+            ControlDriver::Recovery => data.push(("driver", json!("recovery"))),
+        }
+        self.shared
+            .emit(kind, status, Some(self.grant.decision_id()), data);
+    }
+
+    fn fail(&self, stage: &'static str, error: &str) {
+        self.emit(
+            &self.action.kind("failed"),
+            "error",
+            vec![("stage", json!(stage)), ("error", json!(error))],
+        );
+    }
+
+    fn drop_target(&mut self) {
+        self.new_process.take();
+        self.new_handle = None;
+    }
+
+    fn restore_paused(&mut self, decisions: &dyn DecisionService) {
+        let restored = self.paused_before || decisions.resume_execution_admission().is_ok();
+        {
+            let mut mutable = self
+                .shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mutable.paused = if restored { self.paused_before } else { true };
+        }
+        self.shared.drained.notify_all();
+    }
+
+    fn handle(&mut self, call: ControlCall, decisions: &dyn DecisionService) -> ControlReply {
+        let reply = match call {
+            ControlCall::Begin => self.begin(decisions).map(|()| ControlReply::Ack),
+            ControlCall::SpawnTarget => self.spawn_target().map(|()| ControlReply::Ack),
+            ControlCall::Pause => self.pause(decisions).map(|()| ControlReply::Ack),
+            ControlCall::Drain => self.drain(decisions).map(|()| ControlReply::Ack),
+            ControlCall::PersistState => self.persist_state(decisions).map(|()| ControlReply::Ack),
+            ControlCall::Activate => self.activate(decisions).map(|()| ControlReply::Ack),
+            ControlCall::ConfirmActivation => Ok(self.confirm_activation(decisions)),
+            ControlCall::Revert => self.revert(decisions).map(|()| ControlReply::Ack),
+            ControlCall::RestoreAdmission => self
+                .restore_admission(decisions)
+                .map(|()| ControlReply::Ack),
+            ControlCall::ReconcileMismatch => {
+                self.reconcile_mismatch();
+                Ok(ControlReply::Ack)
+            }
+            ControlCall::ReconcileUnknown => {
+                self.reconcile_unknown();
+                Ok(ControlReply::Ack)
+            }
+            ControlCall::Switch => self.switch(decisions).map(|()| ControlReply::Ack),
+            ControlCall::Finish(_) => Err("执行实例控制流程尚未完成".into()),
+        };
+        match reply {
+            Ok(reply) => reply,
+            Err(message) => ControlReply::Error { message },
+        }
+    }
+
+    fn begin(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        self.paused_before = self
             .shared
             .mutable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .paused;
-        let plan = Plan::parse(&grant.change)?;
-        let action = plan.action();
         let state = self.shared.authoritative()?;
         if !self.shared.owns_active(&state) {
             return Err("执行实例已失效，禁止交接".into());
@@ -1014,22 +1378,26 @@ impl HandoverController {
         let effective = decisions
             .execution_instance()?
             .ok_or_else(|| "决策端尚未记录有效执行实例".to_string())?;
-        plan.matches(&state, &effective)?;
-        validate_control_grant(decisions, grant, &state, &effective)?;
+        self.plan.matches(&state, &effective)?;
+        validate_control_grant(decisions, &self.grant, &state, &effective)?;
         let from_version = state.version.clone();
         let from_generation = state.generation;
-        let to_version = plan.version().to_string();
-        let to_identity = plan.identity().to_string();
+        let to_version = self.plan.version().to_string();
+        let to_identity = self.plan.identity().to_string();
         let to_generation = from_generation
             .checked_add(1)
             .ok_or_else(|| "交接代次已耗尽".to_string())?;
-        let rollback_scope = plan.rollback_scope();
-        self.shared.emit(
-            &action.kind("started"),
+        let rollback_scope = self.plan.rollback_scope();
+        let target = ExecutionInstance {
+            identity: to_identity,
+            version: to_version.clone(),
+            generation: to_generation,
+        };
+        self.emit(
+            &self.action.kind("started"),
             "started",
-            Some(grant.decision_id()),
             vec![
-                ("action", json!(action.name())),
+                ("action", json!(self.action.name())),
                 ("from_version", json!(from_version)),
                 ("to_version", json!(to_version)),
                 ("from_generation", json!(from_generation)),
@@ -1037,25 +1405,27 @@ impl HandoverController {
                 ("rollback_scope", json!(rollback_scope)),
             ],
         );
+        self.state = Some(state);
+        self.effective = Some(effective);
+        self.target = Some(target);
+        Ok(())
+    }
+
+    fn spawn_target(&mut self) -> Result<(), String> {
+        let target = self
+            .target
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let to_version = target.version.clone();
+        let to_identity = target.identity.clone();
         let Some(program) = self.shared.programs.get(&to_version).cloned() else {
-            let error = format!("执行进程 {to_version} 启动失败：未配置");
-            self.fail(&action, grant.decision_id(), "start", "执行进程未配置");
-            return Err(error);
+            self.fail("start", "执行进程未配置");
+            return Err(format!("执行进程 {to_version} 启动失败：未配置"));
         };
         if program.identity != to_identity {
-            self.fail(
-                &action,
-                grant.decision_id(),
-                "start",
-                "执行进程身份与计划不匹配",
-            );
+            self.fail("start", "执行进程身份与计划不匹配");
             return Err("执行进程身份与计划不匹配".into());
         }
-        let target = ExecutionInstance {
-            identity: to_identity.clone(),
-            version: to_version.clone(),
-            generation: to_generation,
-        };
         let execution_observer = self
             .shared
             .execution_observer
@@ -1071,29 +1441,20 @@ impl HandoverController {
         ) {
             Ok(started) => started,
             Err(error) => {
-                self.fail(
-                    &action,
-                    grant.decision_id(),
-                    "start",
-                    "执行进程启动失败",
-                );
+                self.fail("start", "执行进程启动失败");
                 return Err(format!("执行进程 {to_version} 启动失败：{error}"));
             }
         };
+        let gate: Arc<dyn ExecutionGate> = self.shared.clone();
+        new_handle.client.set_gate(gate);
         if let Err(error) = new_handle.client.authenticate() {
             drop(new_process);
-            self.fail(
-                &action,
-                grant.decision_id(),
-                "auth",
-                "执行进程认证失败",
-            );
+            self.fail("auth", "执行进程认证失败");
             return Err(format!("执行进程 {to_version} 认证失败：{error}"));
         }
-        self.shared.emit(
-            &action.kind("worker_ready"),
+        self.emit(
+            &self.action.kind("worker_ready"),
             "ok",
-            Some(grant.decision_id()),
             vec![
                 ("identity", json!(target.identity)),
                 ("version", json!(target.version)),
@@ -1101,6 +1462,13 @@ impl HandoverController {
                 ("pid", json!(new_handle.pid)),
             ],
         );
+        self.new_handle = Some(new_handle);
+        self.new_process = Some(new_process);
+        Ok(())
+    }
+
+    fn pause(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        decisions.pause_execution_admission()?;
         {
             let mut mutable = self
                 .shared
@@ -1109,15 +1477,26 @@ impl HandoverController {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             mutable.paused = true;
         }
-        self.shared.emit(
-            &action.kind("paused"),
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        self.emit(
+            &self.action.kind("paused"),
             "ok",
-            Some(grant.decision_id()),
             vec![
-                ("from_version", json!(from_version)),
-                ("from_generation", json!(from_generation)),
+                ("from_version", json!(state.version)),
+                ("from_generation", json!(state.generation)),
             ],
         );
+        Ok(())
+    }
+
+    fn drain(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
         let deadline = Instant::now() + self.shared.drain_timeout;
         let mut mutable = self
             .shared
@@ -1131,17 +1510,16 @@ impl HandoverController {
             let now = Instant::now();
             if now >= deadline {
                 drop(mutable);
-                drop(new_process);
-                self.shared.emit(
-                    &action.kind("blocked"),
+                self.drop_target();
+                self.emit(
+                    &self.action.kind("blocked"),
                     "error",
-                    Some(grant.decision_id()),
                     vec![
                         ("stage", json!("drain")),
                         ("error", json!("排空执行实例超时")),
                     ],
                 );
-                self.fail(&action, grant.decision_id(), "drain", "排空执行实例超时");
+                self.fail("drain", "排空执行实例超时");
                 return Err("排空执行实例超时".into());
             }
             let (guard, _) = self
@@ -1154,8 +1532,9 @@ impl HandoverController {
         let active_handle = mutable.active_handle.clone();
         let interruption = mutable.last_interruption.clone();
         drop(mutable);
-        if active_handle.client.is_paused() {
-            let resolved = interruption.as_ref().is_some_and(|(instance, id)| {
+        let decision_in_flight = decisions.execution_in_flight().unwrap_or(true);
+        let unresolved = active_handle.client.is_interrupted()
+            && !interruption.as_ref().is_some_and(|(instance, id)| {
                 *instance == active_handle.instance()
                     && matches!(
                         decisions.get(id),
@@ -1166,45 +1545,53 @@ impl HandoverController {
                             )
                     )
             });
-            if !resolved {
-                drop(new_process);
-                self.shared.emit(
-                    &action.kind("blocked"),
-                    "error",
-                    Some(grant.decision_id()),
-                    vec![
-                        ("stage", json!("drain")),
-                        ("active_version", json!(active_handle.version)),
-                        ("active_generation", json!(active_handle.generation)),
-                        ("error", json!("当前执行实例结果未知，禁止切换")),
-                    ],
-                );
-                self.fail(
-                    &action,
-                    grant.decision_id(),
-                    "drain",
-                    "当前执行实例结果未知，禁止切换",
-                );
-                return Err("当前执行实例结果未知，禁止切换".into());
-            }
+        if decision_in_flight || unresolved {
+            self.drop_target();
+            self.emit(
+                &self.action.kind("blocked"),
+                "error",
+                vec![
+                    ("stage", json!("drain")),
+                    ("active_version", json!(active_handle.version)),
+                    ("active_generation", json!(active_handle.generation)),
+                    ("error", json!("当前执行实例结果未知，禁止切换")),
+                ],
+            );
+            self.fail("drain", "当前执行实例结果未知，禁止切换");
+            return Err("当前执行实例结果未知，禁止切换".into());
         }
-        self.shared.emit(
-            &action.kind("drained"),
+        self.emit(
+            &self.action.kind("drained"),
             "ok",
-            Some(grant.decision_id()),
             vec![
-                ("from_version", json!(from_version)),
-                ("from_generation", json!(from_generation)),
+                ("from_version", json!(state.version)),
+                ("from_generation", json!(state.generation)),
             ],
         );
+        Ok(())
+    }
+
+    fn persist_state(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let target = self
+            .target
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let handle = self
+            .new_handle
+            .as_ref()
+            .ok_or_else(|| "目标执行进程尚未启动".to_string())?;
         let next = HandoverState {
-            generation: to_generation,
+            generation: target.generation,
             identity: target.identity.clone(),
             version: target.version.clone(),
-            active_pid: new_handle.pid,
-            previous_version: Some(from_version.clone()),
-            handover_decision_id: Some(grant.decision_id().to_string()),
-            rollback_scope: rollback_scope.clone(),
+            active_pid: handle.pid,
+            previous_version: Some(state.version.clone()),
+            handover_decision_id: Some(self.grant.decision_id().to_string()),
+            rollback_scope: self.plan.rollback_scope(),
         };
         let saved = self
             .shared
@@ -1216,33 +1603,45 @@ impl HandoverController {
                 Err(error) => Err(error),
             });
         if saved.is_err() {
-            drop(new_process);
-            let mut mutable = self
-                .shared
-                .mutable
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            mutable.paused = paused_before;
-            drop(mutable);
-            self.shared.drained.notify_all();
-            self.fail(
-                &action,
-                grant.decision_id(),
-                "persist",
-                "交接记录写入失败",
-            );
+            self.drop_target();
+            self.restore_paused(decisions);
+            self.fail("persist", "交接记录写入失败");
             return Err("交接记录写入失败".into());
         }
-        let activation = decisions.activate_execution_instance(grant);
+        self.next = Some(next.clone());
+        self.emit(
+            &self.action.kind("persisted"),
+            "ok",
+            vec![
+                ("identity", json!(next.identity)),
+                ("version", json!(next.version)),
+                ("generation", json!(next.generation)),
+                ("pid", json!(next.active_pid)),
+            ],
+        );
+        Ok(())
+    }
+
+    fn activate(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        self.activation_failed = decisions.activate_execution_instance(&self.grant).is_err();
+        Ok(())
+    }
+
+    fn confirm_activation(&mut self, decisions: &dyn DecisionService) -> ControlReply {
+        let Some(target) = self.target.clone() else {
+            return ControlReply::Error {
+                message: "交接尚未开始".into(),
+            };
+        };
         let observed = decisions.execution_instance();
+        self.observed = Some(observed.clone());
         match observed {
             Ok(Some(actual)) if actual == target => {
-                let reconciled = activation.is_err();
+                let reconciled = self.activation_failed;
                 if reconciled {
-                    self.shared.emit(
-                        &action.kind("activation_reconciled"),
+                    self.emit(
+                        &self.action.kind("activation_reconciled"),
                         "ok",
-                        Some(grant.decision_id()),
                         vec![
                             ("identity", json!(actual.identity)),
                             ("version", json!(actual.version)),
@@ -1250,10 +1649,9 @@ impl HandoverController {
                         ],
                     );
                 }
-                self.shared.emit(
-                    &action.kind("activated"),
+                self.emit(
+                    &self.action.kind("activated"),
                     "ok",
-                    Some(grant.decision_id()),
                     vec![
                         ("identity", json!(actual.identity)),
                         ("version", json!(actual.version)),
@@ -1261,200 +1659,191 @@ impl HandoverController {
                         ("reconciled", json!(reconciled)),
                     ],
                 );
-                let old_process = {
-                    let mut mutable = self
-                        .shared
-                        .mutable
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let old = std::mem::replace(&mut mutable.active, new_process);
-                    mutable.active_handle = new_handle.clone();
-                    mutable.state = next.clone();
-                    mutable.last_interruption = None;
-                    old
-                };
-                self.shared.emit(
-                    &action.kind("persisted"),
-                    "ok",
-                    Some(grant.decision_id()),
-                    vec![
-                        ("identity", json!(next.identity)),
-                        ("version", json!(next.version)),
-                        ("generation", json!(next.generation)),
-                        ("pid", json!(next.active_pid)),
-                    ],
-                );
-                self.shared.emit(
-                    &action.kind("switched"),
-                    "ok",
-                    Some(grant.decision_id()),
-                    vec![
-                        ("from_version", json!(from_version)),
-                        ("to_version", json!(to_version)),
-                        ("identity", json!(next.identity)),
-                        ("generation", json!(next.generation)),
-                        ("pid", json!(new_handle.pid)),
-                    ],
-                );
-                let usable = new_handle.client.authenticate().is_ok() && self.active_alive();
-                if usable {
-                    let _ = old_process.kill();
-                    drop(old_process);
-                    let retired = {
-                        let mut mutable = self
-                            .shared
-                            .mutable
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        mutable.paused = false;
-                        mutable.last_interruption = None;
-                        std::mem::take(&mut mutable.retired)
-                    };
-                    for process in retired {
-                        let _ = process.kill();
-                    }
-                    self.shared.drained.notify_all();
-                    self.shared.emit(
-                        &action.kind("completed"),
-                        "ok",
-                        Some(grant.decision_id()),
-                        vec![
-                            ("from_version", json!(from_version)),
-                            ("to_version", json!(to_version)),
-                            ("identity", json!(next.identity)),
-                            ("generation", json!(next.generation)),
-                            ("pid", json!(new_handle.pid)),
-                            ("rollback_scope", json!(next.rollback_scope)),
-                        ],
-                    );
-                    Ok(Execution {
-                        result: Ok(()),
-                        record_error: None,
-                    })
-                } else {
-                    {
-                        let mut mutable = self
-                            .shared
-                            .mutable
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        mutable.retired.push(old_process);
-                    }
-                    self.shared.emit(
-                        &action.kind("blocked"),
-                        "error",
-                        Some(grant.decision_id()),
-                        vec![
-                            ("stage", json!("takeover")),
-                            ("identity", json!(next.identity)),
-                            ("version", json!(next.version)),
-                            ("generation", json!(next.generation)),
-                            ("error", json!("执行进程接管失败")),
-                        ],
-                    );
-                    self.fail(
-                        &action,
-                        grant.decision_id(),
-                        "takeover",
-                        "执行进程接管失败",
-                    );
-                    Err("执行进程接管失败".into())
-                }
+                ControlReply::Activated { reconciled }
             }
-            Ok(Some(actual)) if actual == effective => {
-                let reverted = self
-                    .shared
-                    .store
-                    .save_if_unchanged(&next, &state)
-                    .and_then(|()| match self.shared.store.load() {
-                        Ok(loaded) if loaded == state => Ok(()),
-                        Ok(_) => Err("交接记录恢复失败".into()),
-                        Err(error) => Err(error),
-                    });
-                drop(new_process);
-                if reverted.is_ok() {
-                    {
-                        let mut mutable = self
-                            .shared
-                            .mutable
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        mutable.paused = paused_before;
-                    }
-                    self.shared.drained.notify_all();
-                    self.fail(
-                        &action,
-                        grant.decision_id(),
-                        "activate",
-                        "执行实例激活失败",
-                    );
-                    Err("执行实例激活失败".into())
-                } else {
-                    self.fail(
-                        &action,
-                        grant.decision_id(),
-                        "reconcile",
-                        "交接记录恢复失败",
-                    );
-                    Err("交接记录恢复失败".into())
-                }
-            }
-            Ok(other) => {
-                drop(new_process);
-                let actual_generation = other.as_ref().map(|instance| instance.generation);
-                self.shared.emit(
-                    &action.kind("blocked"),
-                    "error",
-                    Some(grant.decision_id()),
-                    vec![
-                        ("stage", json!("reconcile")),
-                        ("actual_generation", json!(actual_generation)),
-                        ("error", json!("执行实例状态与交接计划不一致")),
-                    ],
-                );
-                self.fail(
-                    &action,
-                    grant.decision_id(),
-                    "reconcile",
-                    "执行实例状态与交接计划不一致",
-                );
-                Err("执行实例状态与交接计划不一致".into())
-            }
-            Err(error) => {
+            Ok(current) if current == self.effective => ControlReply::ActivationNotApplied,
+            Ok(_) => ControlReply::Mismatch,
+            Err(error) => ControlReply::Unknown { message: error },
+        }
+    }
+
+    fn revert(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        let (state, next) = match (self.state.clone(), self.next.clone()) {
+            (Some(state), Some(next)) => (state, next),
+            _ => return Err("交接记录恢复失败".into()),
+        };
+        let reverted = self
+            .shared
+            .store
+            .save_if_unchanged(&next, &state)
+            .and_then(|()| match self.shared.store.load() {
+                Ok(loaded) if loaded == state => Ok(()),
+                Ok(_) => Err("交接记录恢复失败".into()),
+                Err(error) => Err(error),
+            });
+        self.drop_target();
+        if reverted.is_ok() {
+            self.restore_paused(decisions);
+            self.fail("activate", "执行实例激活失败");
+            Ok(())
+        } else {
+            self.fail("reconcile", "交接记录恢复失败");
+            Err("交接记录恢复失败".into())
+        }
+    }
+
+    fn restore_admission(&mut self, decisions: &dyn DecisionService) -> Result<(), String> {
+        decisions.resume_execution_admission()?;
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let next = self
+            .next
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let handle = self
+            .new_handle
+            .clone()
+            .ok_or_else(|| "目标执行进程尚未启动".to_string())?;
+        let retired = {
+            let mut mutable = self
+                .shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mutable.paused = false;
+            mutable.last_interruption = None;
+            std::mem::take(&mut mutable.retired)
+        };
+        self.retired_to_kill.extend(retired);
+        self.shared.drained.notify_all();
+        self.emit(
+            &self.action.kind("completed"),
+            "ok",
+            vec![
+                ("from_version", json!(state.version)),
+                ("to_version", json!(next.version)),
+                ("identity", json!(next.identity)),
+                ("generation", json!(next.generation)),
+                ("pid", json!(handle.pid)),
+                ("rollback_scope", json!(next.rollback_scope)),
+            ],
+        );
+        Ok(())
+    }
+
+    fn reconcile_mismatch(&mut self) {
+        self.drop_target();
+        let actual_generation = match &self.observed {
+            Some(Ok(other)) => other.as_ref().map(|instance| instance.generation),
+            _ => None,
+        };
+        self.emit(
+            &self.action.kind("blocked"),
+            "error",
+            vec![
+                ("stage", json!("reconcile")),
+                ("actual_generation", json!(actual_generation)),
+                ("error", json!("执行实例状态与交接计划不一致")),
+            ],
+        );
+        self.fail("reconcile", "执行实例状态与交接计划不一致");
+    }
+
+    fn reconcile_unknown(&mut self) {
+        if let Some(process) = self.new_process.take() {
+            let mut mutable = self
+                .shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mutable.retired.push(process);
+        }
+        self.new_handle = None;
+        self.emit(
+            &self.action.kind("blocked"),
+            "error",
+            vec![
+                ("stage", json!("reconcile")),
+                ("error", json!("无法确认执行实例实际代次")),
+            ],
+        );
+        self.fail("reconcile", "无法确认执行实例实际代次");
+    }
+
+    fn switch(&mut self, _decisions: &dyn DecisionService) -> Result<(), String> {
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let next = self
+            .next
+            .clone()
+            .ok_or_else(|| "交接尚未开始".to_string())?;
+        let new_handle = self
+            .new_handle
+            .clone()
+            .ok_or_else(|| "目标执行进程尚未启动".to_string())?;
+        let Some(new_process) = self.new_process.take() else {
+            return Err("目标执行进程尚未启动".into());
+        };
+        let old_process = {
+            let mut mutable = self
+                .shared
+                .mutable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let old = std::mem::replace(&mut mutable.active, new_process);
+            mutable.active_handle = new_handle.clone();
+            mutable.state = next.clone();
+            mutable.last_interruption = None;
+            old
+        };
+        self.emit(
+            &self.action.kind("switched"),
+            "ok",
+            vec![
+                ("from_version", json!(state.version)),
+                ("to_version", json!(next.version)),
+                ("identity", json!(next.identity)),
+                ("generation", json!(next.generation)),
+                ("pid", json!(new_handle.pid)),
+            ],
+        );
+        let usable = new_handle.client.authenticate().is_ok() && self.shared.active_alive();
+        if usable {
+            self.retired_to_kill.push(old_process);
+            Ok(())
+        } else {
+            {
                 let mut mutable = self
                     .shared
                     .mutable
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                mutable.retired.push(new_process);
-                drop(mutable);
-                self.shared.emit(
-                    &action.kind("blocked"),
-                    "error",
-                    Some(grant.decision_id()),
-                    vec![
-                        ("stage", json!("reconcile")),
-                        ("error", json!("无法确认执行实例实际代次")),
-                    ],
-                );
-                self.fail(
-                    &action,
-                    grant.decision_id(),
-                    "reconcile",
-                    "无法确认执行实例实际代次",
-                );
-                Err(format!("无法确认执行实例实际代次：{error}"))
+                mutable.retired.push(old_process);
             }
+            self.emit(
+                &self.action.kind("blocked"),
+                "error",
+                vec![
+                    ("stage", json!("takeover")),
+                    ("identity", json!(next.identity)),
+                    ("version", json!(next.version)),
+                    ("generation", json!(next.generation)),
+                    ("error", json!("执行进程接管失败")),
+                ],
+            );
+            self.fail("takeover", "执行进程接管失败");
+            Err("执行进程接管失败".into())
         }
     }
+}
 
-    fn fail(&self, action: &Action, decision_id: &str, stage: &'static str, error: &str) {
-        self.shared.emit(
-            &action.kind("failed"),
-            "error",
-            Some(decision_id),
-            vec![("stage", json!(stage)), ("error", json!(error))],
-        );
+impl Drop for ControlSession<'_> {
+    fn drop(&mut self) {
+        self.new_process.take();
     }
 }
 
@@ -1580,7 +1969,9 @@ fn spawn_worker(
         terminate(&mut child);
         return Err("执行进程在就绪前退出".into());
     }
-    let mut client = ExecutionClient::new(address, key).with_instance(instance.clone());
+    let mut client = ExecutionClient::new(address, key)
+        .with_instance(instance.clone())
+        .with_pid(pid);
     if let Some(observer) = execution_observer {
         client = client.with_observer(observer);
     }

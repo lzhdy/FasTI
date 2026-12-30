@@ -588,6 +588,14 @@ impl DecisionPort for LostActivationAck {
         DecisionPort::consume(self.inner.as_ref(), grant, actual)
     }
 
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        DecisionPort::consume_for_instance(self.inner.as_ref(), grant, actual)
+    }
+
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
         DecisionPort::report(self.inner.as_ref(), report)
     }
@@ -628,6 +636,22 @@ impl DecisionService for LostActivationAck {
             result
         }
     }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        DecisionService::pause_execution_admission(self.inner.as_ref())
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        DecisionService::resume_execution_admission(self.inner.as_ref())
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        DecisionService::execution_admission_paused(self.inner.as_ref())
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        DecisionService::execution_in_flight(self.inner.as_ref())
+    }
 }
 
 struct RejectActivation {
@@ -637,6 +661,14 @@ struct RejectActivation {
 impl DecisionPort for RejectActivation {
     fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
         DecisionPort::consume(self.inner.as_ref(), grant, actual)
+    }
+
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        DecisionPort::consume_for_instance(self.inner.as_ref(), grant, actual)
     }
 
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
@@ -674,6 +706,22 @@ impl DecisionService for RejectActivation {
     ) -> Result<ExecutionInstance, String> {
         Err("模拟激活请求失败".into())
     }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        DecisionService::pause_execution_admission(self.inner.as_ref())
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        DecisionService::resume_execution_admission(self.inner.as_ref())
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        DecisionService::execution_admission_paused(self.inner.as_ref())
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        DecisionService::execution_in_flight(self.inner.as_ref())
+    }
 }
 
 struct LoseConsumeAck {
@@ -684,6 +732,16 @@ struct LoseConsumeAck {
 impl DecisionPort for LoseConsumeAck {
     fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
         let _ = DecisionPort::consume(self.decisions.as_ref(), grant, actual)?;
+        let _ = self.controller.kill_active_worker();
+        Err("模拟消费确认丢失".into())
+    }
+
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        let _ = DecisionPort::consume_for_instance(self.decisions.as_ref(), grant, actual)?;
         let _ = self.controller.kill_active_worker();
         Err("模拟消费确认丢失".into())
     }
@@ -722,6 +780,22 @@ impl DecisionService for LoseConsumeAck {
         grant: &Authorization,
     ) -> Result<ExecutionInstance, String> {
         DecisionService::activate_execution_instance(self.decisions.as_ref(), grant)
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        DecisionService::pause_execution_admission(self.decisions.as_ref())
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        DecisionService::resume_execution_admission(self.decisions.as_ref())
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        DecisionService::execution_admission_paused(self.decisions.as_ref())
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        DecisionService::execution_in_flight(self.decisions.as_ref())
     }
 }
 
@@ -1950,16 +2024,14 @@ async fn unknown_change_blocks_handover_and_replay_while_tools_keep_running() {
     assert!(!controller.active_alive());
 
     observation.flush().unwrap();
-    let ready = wait_fact(&observer.addr, "handover", |fact| {
-        fact.operation_id == handover_id && fact.kind == "handover.worker_ready"
-    });
-    let v2_pid = ready.data["pid"].as_u64().unwrap() as u32;
-    wait_pid_gone(v2_pid);
     let blocked = wait_fact(&observer.addr, "handover", |fact| {
         fact.operation_id == handover_id && fact.kind == "handover.blocked"
     });
     assert_eq!(blocked.data["stage"], json!("drain"));
     assert_eq!(blocked.data["error"], json!("当前执行实例结果未知，禁止切换"));
+    assert!(!remote_facts(&observer.addr, "handover").iter().any(|fact| {
+        fact.operation_id == handover_id && fact.kind == "handover.worker_ready"
+    }));
     let unknown_fact = wait_fact(&observer.addr, "execution", |fact| {
         fact.operation_id == unknown_id && fact.kind == "execution.unknown"
     });
@@ -2109,7 +2181,7 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     ));
     let (wrong_id, wrong_grant) = decide_grant(decisions.as_ref(), wrong_owner);
     let error = controller
-        .execute_control(&wrong_grant, decisions.as_ref())
+        .execute_recovery(&wrong_grant, decisions.as_ref())
         .unwrap_err();
     assert!(error.contains("回滚范围未获预授权"), "{error}");
     assert_eq!(
@@ -2130,7 +2202,7 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
         inner: decisions.clone(),
     };
     let rejected = controller
-        .execute_control(&rollback_grant, &rejecting)
+        .execute_recovery(&rollback_grant, &rejecting)
         .unwrap_err();
     assert!(rejected.contains("执行实例激活失败"), "{rejected}");
     assert_eq!(controller.state(), failed_state);
@@ -2147,7 +2219,7 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
         "接管失败的实例未恢复可用前必须保持暂停"
     );
     let outcome = controller
-        .execute_control(&rollback_grant, decisions.as_ref())
+        .execute_recovery(&rollback_grant, decisions.as_ref())
         .unwrap();
     outcome.result.unwrap();
     let state = controller.state();
@@ -2244,5 +2316,288 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     });
     assert_eq!(completed.data["generation"], json!(3));
     assert_eq!(completed.data["to_version"], json!("v1"));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn active_instance_drives_handover_and_recovery_entry_is_explicit() {
+    let scratch = Scratch::new("driver");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let controller = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let v1_handle = controller.active();
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        controller.handover_proposal(handover_plan()),
+    );
+    let outcome = controller
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let v2_handle = controller.active();
+    assert_eq!(v2_handle.version, "v2");
+    assert_eq!(v2_handle.generation, 2);
+    assert_ne!(v2_handle.pid, v1_handle.pid);
+    wait_pid_gone(v1_handle.pid);
+
+    observation.flush().unwrap();
+    for kind in [
+        "handover.started",
+        "handover.worker_ready",
+        "handover.paused",
+        "handover.drained",
+        "handover.persisted",
+        "handover.activated",
+        "handover.switched",
+        "handover.completed",
+    ] {
+        let fact = wait_fact(&observer.addr, "handover", |fact| {
+            fact.operation_id == handover_id && fact.kind == kind
+        });
+        assert_eq!(fact.data["driver_pid"], json!(v1_handle.pid), "{kind}");
+        assert!(fact.data.get("driver").is_none(), "{kind}");
+    }
+
+    let (rollback_id, rollback_grant) = decide_grant(
+        decisions.as_ref(),
+        controller.rollback_proposal(rollback_plan("v2", "v1", 2, &handover_id)),
+    );
+    let error = controller
+        .execute_recovery(&rollback_grant, decisions.as_ref())
+        .unwrap_err();
+    assert!(error.contains("仍可用"), "{error}");
+    assert_eq!(controller.state().generation, 2);
+
+    controller.kill_active_worker().unwrap();
+    wait_pid_gone(v2_handle.pid);
+    assert!(!controller.active_alive());
+    let error = controller
+        .execute_control(&rollback_grant, decisions.as_ref())
+        .unwrap_err();
+    assert!(error.contains("失效") && error.contains("禁止交接"), "{error}");
+    assert!(!remote_facts(&observer.addr, "handover")
+        .iter()
+        .any(|fact| fact.operation_id == rollback_id));
+    assert_eq!(
+        decisions.get(&rollback_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    let outcome = controller
+        .execute_recovery(&rollback_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let state = controller.state();
+    assert_eq!(state.generation, 3);
+    assert_eq!(state.identity, "executor-v1");
+    assert_eq!(state.version, "v1");
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 3))
+    );
+    assert_eq!(
+        decisions.get(&rollback_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    let new_v1 = controller.active();
+    assert_eq!(new_v1.pid, state.active_pid);
+    assert!(controller.active_alive());
+
+    observation.flush().unwrap();
+    for kind in [
+        "handover.rollback.started",
+        "handover.rollback.worker_ready",
+        "handover.rollback.paused",
+        "handover.rollback.drained",
+        "handover.rollback.persisted",
+        "handover.rollback.activated",
+        "handover.rollback.switched",
+        "handover.rollback.completed",
+    ] {
+        let fact = wait_fact(&observer.addr, "handover", |fact| {
+            fact.operation_id == rollback_id && fact.kind == kind
+        });
+        assert_eq!(fact.data["driver"], json!("recovery"), "{kind}");
+        assert!(fact.data.get("driver_pid").is_none(), "{kind}");
+    }
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn bypass_paths_and_overlapping_consumption_are_rejected() {
+    let scratch = Scratch::new("bypass");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let controller = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let v1_handle = controller.active();
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        controller.handover_proposal(handover_plan()),
+    );
+    let error = decisions
+        .activate_execution_instance(&handover_grant)
+        .unwrap_err();
+    assert!(error.contains("准入尚未暂停"), "{error}");
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    let (raw_id, raw_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 7, "handover-session"),
+    );
+    let raw_applies = Arc::new(AtomicUsize::new(0));
+    let raw_capability = CountingCapability {
+        actual: raw_grant.change.clone(),
+        applies: raw_applies.clone(),
+        gate: None,
+    };
+    let mut raw_registry = CapabilityRegistry::default();
+    raw_registry.register("change", &raw_capability).unwrap();
+    decisions.pause_execution_admission().unwrap();
+    let error = v1_handle
+        .client()
+        .execute(&raw_grant, decisions.as_ref(), &raw_registry)
+        .unwrap_err();
+    assert!(error.contains("已暂停新增变更"), "{error}");
+    assert_eq!(raw_applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&raw_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    decisions.resume_execution_admission().unwrap();
+
+    let (change_id, change_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 3, "handover-session"),
+    );
+    let gate = BlockGate::new();
+    let applies = Arc::new(AtomicUsize::new(0));
+    let capability = CountingCapability {
+        actual: change_grant.change.clone(),
+        applies: applies.clone(),
+        gate: Some(gate.clone()),
+    };
+    let change_controller = controller.clone();
+    let change_decisions = decisions.clone();
+    let change_handle = v1_handle.clone();
+    let change_thread = std::thread::spawn(move || {
+        change_controller.execute_change(
+            &change_handle,
+            &change_grant,
+            change_decisions.as_ref(),
+            &capability,
+        )
+    });
+    assert!(gate.wait_entered(), "旧执行未进入 apply");
+    assert_eq!(
+        decisions.get(&change_id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+    decisions.pause_execution_admission().unwrap();
+    let error = decisions
+        .activate_execution_instance(&handover_grant)
+        .unwrap_err();
+    assert!(error.contains("未完成的变更"), "{error}");
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+
+    let handover_controller = controller.clone();
+    let handover_decisions = decisions.clone();
+    let handover_thread = std::thread::spawn(move || {
+        handover_controller
+            .execute_control(&handover_grant, handover_decisions.as_ref())
+            .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !controller.is_paused() {
+        assert!(Instant::now() < deadline, "等待交接暂停超时");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!handover_thread.is_finished(), "旧执行未完成前不得切换");
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert_eq!(controller.active().pid, v1_handle.pid);
+    assert_eq!(applies.load(Ordering::Relaxed), 0);
+
+    gate.release();
+    let change_outcome = change_thread.join().unwrap().unwrap();
+    change_outcome.result.unwrap();
+    let handover_outcome = handover_thread.join().unwrap();
+    handover_outcome.result.unwrap();
+    assert_eq!(applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        decisions.get(&change_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v2", "v2", 2))
+    );
+    let v2_handle = controller.active();
+    assert_eq!(v2_handle.version, "v2");
+    assert_eq!(v2_handle.generation, 2);
+    wait_pid_gone(v1_handle.pid);
+
+    let decisions_dyn: Arc<dyn DecisionService> = decisions.clone();
+    let growth = prepare_growth(&scratch.0, decisions_dyn);
+    let catalog = growth.catalog();
+    let error = catalog
+        .request_change(
+            ToolChange::Update(definition(3)),
+            Principal::new("model", "agent-model"),
+        )
+        .unwrap_err();
+    assert!(error.contains("绑定"), "{error}");
+    assert!(error.contains("独立执行进程"), "{error}");
+    assert_eq!(catalog.definition("scale").unwrap().description, "乘以 2");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
+    observation.flush().unwrap();
     assert_no_credentials(&observer.addr);
 }

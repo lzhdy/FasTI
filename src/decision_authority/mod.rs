@@ -64,6 +64,21 @@ pub trait DecisionStore: Send + Sync {
     ) -> Result<bool, String> {
         Err("决策存储不支持执行实例激活".into())
     }
+
+    /// Durable admission gate for new independent execution consumption.
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn set_execution_admission_paused(&self, _paused: bool) -> Result<(), String> {
+        Err("决策存储不支持执行准入暂停".into())
+    }
+
+    /// Whether an independent execution consumed a bound grant for this instance without a
+    /// terminal result yet.
+    fn has_consumed_execution(&self, _instance: &ExecutionInstance) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Observation contains identifiers and status only. It has no grant or store access.
@@ -166,6 +181,29 @@ impl Authority {
 
     pub fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
         self.durable(self.store.execution_instance())
+    }
+
+    pub fn pause_execution_admission(&self) -> Result<(), String> {
+        self.check_available()?;
+        self.durable(self.store.set_execution_admission_paused(true))
+    }
+
+    pub fn resume_execution_admission(&self) -> Result<(), String> {
+        self.check_available()?;
+        self.durable(self.store.set_execution_admission_paused(false))
+    }
+
+    pub fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.check_available()?;
+        self.durable(self.store.execution_admission_paused())
+    }
+
+    pub fn execution_in_flight(&self) -> Result<bool, String> {
+        self.check_available()?;
+        match self.durable(self.store.execution_instance())? {
+            Some(instance) => self.durable(self.store.has_consumed_execution(&instance)),
+            None => Ok(false),
+        }
     }
 
     pub fn decide(&self, proposal: Proposal) -> Result<Decision, String> {
@@ -314,6 +352,14 @@ impl Authority {
             if activation.expected_generation != current_generation {
                 return Err("执行实例代次不匹配".into());
             }
+            if let Some(current) = &current {
+                if !self.durable(self.store.execution_admission_paused())? {
+                    return Err("执行准入尚未暂停，禁止激活执行实例".into());
+                }
+                if self.durable(self.store.has_consumed_execution(current))? {
+                    return Err("执行实例仍有未完成的变更，禁止激活执行实例".into());
+                }
+            }
             let generation = activation
                 .expected_generation
                 .checked_add(1)
@@ -346,8 +392,13 @@ impl Authority {
     }
 }
 
-impl DecisionPort for Authority {
-    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+impl Authority {
+    fn consume_inner(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+        independent: bool,
+    ) -> Result<Receipt, String> {
         self.check_available()?;
         let id = grant.decision_id();
         let record = self.get(id)?.ok_or("找不到授权的决策记录")?;
@@ -393,6 +444,17 @@ impl DecisionPort for Authority {
             if effective != record.execution_instance {
                 return Err("执行实例已失效".into());
             }
+            if independent {
+                if record.execution_instance.is_none() {
+                    return Err("执行实例未绑定，禁止独立执行消费".into());
+                }
+                if self.durable(self.store.execution_admission_paused())? {
+                    return Err("执行实例交接中，已暂停新增变更".into());
+                }
+            } else if grant.execution_instance.is_some() || record.execution_instance.is_some()
+            {
+                return Err("绑定执行实例的授权只能通过独立执行实例消费".into());
+            }
             if !self.durable(
                 self.store
                     .transition(id, Status::Ready, Status::Consumed, None),
@@ -428,6 +490,20 @@ impl DecisionPort for Authority {
             return Err(error);
         }
         Ok(receipt)
+    }
+}
+
+impl DecisionPort for Authority {
+    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+        self.consume_inner(grant, actual, false)
+    }
+
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        self.consume_inner(grant, actual, true)
     }
 
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
@@ -501,6 +577,22 @@ impl DecisionService for Authority {
         grant: &Authorization,
     ) -> Result<ExecutionInstance, String> {
         self.activate_execution_instance(grant)
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        self.pause_execution_admission()
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        self.resume_execution_admission()
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.execution_admission_paused()
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        self.execution_in_flight()
     }
 }
 

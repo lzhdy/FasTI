@@ -177,6 +177,16 @@ pub trait DecisionPort {
     fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String>;
     fn report(&self, report: ExecutionReport) -> Result<(), String>;
 
+    /// Consume from an authenticated independent execution session. Bound grants
+    /// are only admitted through this entry and only while admission is open.
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        self.consume(grant, actual)
+    }
+
     /// Reconfirm the instance bound to a grant is still effective before applying it.
     /// Ports without instance records keep the legacy unbound behavior.
     fn confirm_execution_instance(
@@ -205,6 +215,24 @@ pub trait DecisionService: DecisionPort + Send + Sync {
         _grant: &Authorization,
     ) -> Result<ExecutionInstance, String> {
         Err("决策服务不支持执行实例激活".into())
+    }
+
+    /// Durably pause or resume new consumption by independent execution sessions.
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        Err("决策服务不支持执行准入暂停".into())
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        Err("决策服务不支持执行准入恢复".into())
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Whether a consumed change bound to the effective instance has not reached a terminal result.
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        Ok(false)
     }
 }
 

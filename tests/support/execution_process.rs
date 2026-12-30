@@ -391,6 +391,23 @@ impl DecisionPort for LoseConsumeAck<'_> {
         Err("simulated lost consume acknowledgment".into())
     }
 
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        self.decisions.consume_for_instance(grant, actual)?;
+        self.worker.stop();
+        Err("simulated lost consume acknowledgment".into())
+    }
+
+    fn confirm_execution_instance(
+        &self,
+        expected: Option<&ExecutionInstance>,
+    ) -> Result<(), String> {
+        self.decisions.confirm_execution_instance(expected)
+    }
+
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
         self.decisions.report(report)
     }
@@ -424,6 +441,22 @@ impl DecisionService for LoseConsumeAck<'_> {
         grant: &Authorization,
     ) -> Result<ExecutionInstance, String> {
         self.decisions.activate_execution_instance(grant)
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        self.decisions.pause_execution_admission()
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        self.decisions.resume_execution_admission()
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.decisions.execution_admission_paused()
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        self.decisions.execution_in_flight()
     }
 }
 
@@ -620,6 +653,9 @@ impl Policy for InstancePolicy {
 }
 
 fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected_generation: u64) {
+    if expected_generation > 0 {
+        decisions.pause_execution_admission().unwrap();
+    }
     let proposal = Proposal {
         proposer: Principal::new("operator", "instance-test"),
         change: ExecutionActivation {
@@ -639,6 +675,9 @@ fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected
         decisions.activate_execution_instance(&grant).unwrap(),
         *instance
     );
+    if expected_generation > 0 {
+        decisions.resume_execution_admission().unwrap();
+    }
 }
 
 #[test]

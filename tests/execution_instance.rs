@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::authority_contracts::{
-    Authorization, DecisionPort, ExecutionActivation, ExecutionInstance,
+    Authorization, DecisionPort, ExecutionActivation, ExecutionInstance, ExecutionReport,
 };
 use fasthi_loop::decision_authority::{
     Authority, Change, Evaluation, Policy, Principal, Proposal, References, SqliteDecisionStore,
@@ -178,10 +178,16 @@ fn generation_persists_across_restart_and_stale_expected_cannot_reset() {
         second_grant.execution_instance,
         Some(instance("worker-a", "v1", 1))
     );
+    assert!(service
+        .activate_execution_instance(&second_grant)
+        .unwrap_err()
+        .contains("准入尚未暂停"));
+    service.pause_execution_admission().unwrap();
     assert_eq!(
         service.activate_execution_instance(&second_grant).unwrap(),
         instance("worker-b", "v2", 2)
     );
+    service.resume_execution_admission().unwrap();
     assert_eq!(
         service.execution_instance().unwrap(),
         Some(instance("worker-b", "v2", 2))
@@ -235,10 +241,12 @@ fn generation_persists_across_restart_and_stale_expected_cannot_reset() {
         .unwrap()
         .authorization
         .unwrap();
+    reopened.pause_execution_admission().unwrap();
     assert_eq!(
         reopened.activate_execution_instance(&third_grant).unwrap(),
         instance("worker-c", "v3", 3)
     );
+    reopened.resume_execution_admission().unwrap();
     assert_eq!(
         reopened.execution_instance().unwrap(),
         Some(instance("worker-c", "v3", 3))
@@ -270,6 +278,7 @@ fn concurrent_switches_only_one_succeeds() {
         .authorization
         .unwrap();
     initial.activate_execution_instance(&initial_grant).unwrap();
+    initial.pause_execution_admission().unwrap();
 
     let service_a = Arc::new(open(&path, Duration::from_secs(20)));
     let service_b = Arc::new(open(&path, Duration::from_secs(20)));
@@ -335,6 +344,7 @@ fn concurrent_switches_only_one_succeeds() {
         service_a.execution_instance().unwrap(),
         Some(effective.clone())
     );
+    service_a.resume_execution_admission().unwrap();
     drop(service_a);
     drop(service_b);
     drop(initial);
@@ -367,10 +377,12 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         .unwrap()
         .authorization
         .unwrap();
+    service.pause_execution_admission().unwrap();
     assert_eq!(
         service.activate_execution_instance(&switch_grant).unwrap(),
         instance("worker-b", "v2", 2)
     );
+    service.resume_execution_admission().unwrap();
 
     let execution = ExecutionAuthority::new(&service);
     let capability = TestCapability {
@@ -393,10 +405,12 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         .unwrap()
         .authorization
         .unwrap();
+    service.pause_execution_admission().unwrap();
     assert_eq!(
         service.activate_execution_instance(&rollback_grant).unwrap(),
         instance("worker-a", "v1", 3)
     );
+    service.resume_execution_admission().unwrap();
     assert_eq!(
         service.execution_instance().unwrap(),
         Some(instance("worker-a", "v1", 3))
@@ -425,10 +439,22 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         fresh.execution_instance,
         Some(instance("worker-a", "v1", 3))
     );
-    let outcome = execution.execute(&fresh, &[&capability]).unwrap();
-    assert!(outcome.result.is_ok());
-    assert!(outcome.record_error.is_none());
-    assert_eq!(capability.calls.get(), 1);
+    let error = execution.execute(&fresh, &[&capability]).unwrap_err();
+    assert!(error.contains("只能通过独立执行实例消费"), "{error}");
+    assert_eq!(capability.calls.get(), 0);
+    assert_eq!(
+        service.get(fresh.decision_id()).unwrap().unwrap().status,
+        Status::Ready
+    );
+    let receipt = service
+        .consume_for_instance(&fresh, &fresh.change)
+        .unwrap();
+    service
+        .report(ExecutionReport {
+            receipt,
+            result: Ok(()),
+        })
+        .unwrap();
     assert_eq!(
         service.get(fresh.decision_id()).unwrap().unwrap().status,
         Status::Succeeded

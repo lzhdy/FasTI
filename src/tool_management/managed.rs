@@ -254,6 +254,15 @@ impl ToolCatalog {
                 registry.register("tool_catalog", &capability)?;
                 return client.execute(authorization, gate.authority()?, &registry);
             }
+            match gate.authority()?.execution_instance() {
+                Ok(Some(_)) => {
+                    return Err("绑定执行实例时禁止进程内执行，须通过独立执行进程".into());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!("决策服务不可用，变更已暂停：{error}"));
+                }
+            }
             let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
             let mut execution = ExecutionAuthority::new(decisions);
             if let Some(observer) = &gate.observer {

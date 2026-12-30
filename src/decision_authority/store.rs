@@ -29,6 +29,10 @@ impl SqliteDecisionStore {
                slot INTEGER PRIMARY KEY CHECK (slot = 1),
                identity TEXT NOT NULL, version TEXT NOT NULL,
                generation INTEGER NOT NULL CHECK (generation >= 1)
+             );
+             CREATE TABLE IF NOT EXISTS execution_admission (
+               slot INTEGER PRIMARY KEY CHECK (slot = 1),
+               paused INTEGER NOT NULL CHECK (paused IN (0, 1))
              );",
             )
             .map_err(|e| e.to_string())?;
@@ -51,6 +55,27 @@ fn decode(row: Row) -> Result<DecisionRecord, String> {
 
 fn row_values(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn consumed_execution(
+    connection: &Connection,
+    instance: &ExecutionInstance,
+) -> Result<bool, String> {
+    let consumed = serde_json::to_string(&Status::Consumed).map_err(|e| e.to_string())?;
+    let mut statement = connection
+        .prepare("SELECT record FROM decisions WHERE status=?1")
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query(params![consumed])
+        .map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let encoded: String = row.get(0).map_err(|e| e.to_string())?;
+        let record: DecisionRecord = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+        if record.execution_instance.as_ref() == Some(instance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl DecisionStore for SqliteDecisionStore {
@@ -181,6 +206,22 @@ impl DecisionStore for SqliteDecisionStore {
             transaction.rollback().map_err(|e| e.to_string())?;
             return Ok(false);
         }
+        if let Some(expected) = expected_current {
+            let paused: Option<i64> = transaction
+                .query_row(
+                    "SELECT paused FROM execution_admission WHERE slot = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if paused.unwrap_or(0) == 0
+                || consumed_execution(&transaction, expected)?
+            {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+        }
         transaction
             .execute(
                 "INSERT INTO execution_instance (slot, identity, version, generation)
@@ -194,5 +235,34 @@ impl DecisionStore for SqliteDecisionStore {
             .map_err(|e| e.to_string())?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        let paused: Option<i64> = self
+            .connection()?
+            .query_row(
+                "SELECT paused FROM execution_admission WHERE slot = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(paused.unwrap_or(0) != 0)
+    }
+
+    fn set_execution_admission_paused(&self, paused: bool) -> Result<(), String> {
+        self.connection()?
+            .execute(
+                "INSERT INTO execution_admission (slot, paused) VALUES (1, ?1)
+                 ON CONFLICT(slot) DO UPDATE SET paused = excluded.paused",
+                params![if paused { 1 } else { 0 }],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn has_consumed_execution(&self, instance: &ExecutionInstance) -> Result<bool, String> {
+        let connection = self.connection()?;
+        consumed_execution(&connection, instance)
     }
 }

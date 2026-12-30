@@ -85,6 +85,21 @@ impl DecisionStore for CrashAfterConsume {
             .activate_execution_instance(decision_id, expected_current, next)
     }
 
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.0.execution_admission_paused()
+    }
+
+    fn set_execution_admission_paused(&self, paused: bool) -> Result<(), String> {
+        self.0.set_execution_admission_paused(paused)
+    }
+
+    fn has_consumed_execution(
+        &self,
+        instance: &fasthi_loop::authority_contracts::ExecutionInstance,
+    ) -> Result<bool, String> {
+        self.0.has_consumed_execution(instance)
+    }
+
     fn transition(
         &self,
         id: &str,
