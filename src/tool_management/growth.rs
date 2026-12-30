@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::catalog::{prepare, Entry, StaticTool};
 use super::{Executors, Revision, ToolCatalog, ToolDefinition, ToolSource, ToolStore, CREATE};
@@ -8,12 +8,24 @@ use crate::{
     ToolOutputLimits, TurnHooks,
 };
 
-struct PendingEdit {
-    revision: Revision,
+enum PendingEdit {
+    Prepared(Revision),
     #[cfg(feature = "decision-authority")]
-    operation: &'static str,
-    #[cfg(feature = "decision-authority")]
-    authorization: Option<crate::decision_authority::Authorization>,
+    Authorized {
+        operation: &'static str,
+        definition: ToolDefinition,
+        authorization: crate::decision_authority::Authorization,
+    },
+}
+
+impl PendingEdit {
+    fn name(&self) -> &str {
+        match self {
+            Self::Prepared(revision) => revision.name(),
+            #[cfg(feature = "decision-authority")]
+            Self::Authorized { definition, .. } => &definition.name,
+        }
+    }
 }
 
 type Pending = Arc<Mutex<BTreeMap<String, PendingEdit>>>;
@@ -26,6 +38,19 @@ struct EditTool {
     schema: String,
     #[cfg(feature = "decision-authority")]
     gate: Option<super::managed::Gate>,
+}
+
+impl EditTool {
+    fn pending_for(
+        &self,
+        name: &str,
+    ) -> Result<MutexGuard<'_, BTreeMap<String, PendingEdit>>, String> {
+        let pending = self.pending.lock().map_err(|_| "工具变更队列无法访问")?;
+        if pending.values().any(|edit| edit.name() == name) {
+            return Err(format!("工具 {name} 本步已有待生效的变更"));
+        }
+        Ok(pending)
+    }
 }
 
 impl Tool for EditTool {
@@ -51,55 +76,52 @@ impl Tool for EditTool {
         }
         let definition: ToolDefinition =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))?;
-        let source = self.sources.get(&definition.name).copied();
-        let revision = prepare(self.name, definition, source, &self.executors)?;
-        let name = revision.name();
+        let name = &definition.name;
+        let source = self.sources.get(name).copied();
         if ctx.is_cancelled() {
             return Err("工具变更已取消".into());
         }
 
-        let mut pending = self.pending.lock().map_err(|_| "工具变更队列无法访问")?;
-        if pending.values().any(|edit| edit.revision.name() == name) {
-            return Err(format!("工具 {name} 本步已有待生效的变更"));
-        }
         #[cfg(feature = "decision-authority")]
-        let authorization = self
-            .gate
-            .as_ref()
-            .map(|gate| {
-                let change = gate.change(
-                    name,
-                    self.name,
-                    super::managed::definition_payload(&revision.definition)?,
-                );
-                gate.authorize(
-                    change,
-                    crate::decision_authority::Principal::new("model", "agent-model"),
-                    Some(ctx.call_id().into()),
-                )
-            })
-            .transpose()?;
-        let result = format!("{} 已接受 {name}，下一个模型请求可用", self.name);
-        #[cfg(feature = "decision-authority")]
-        let result = if let Some(grant) = &authorization {
-            format!(
-                "{} 已接受 {name}。决策 {} 已批准，待步边界核验并发布。",
+        if let Some(gate) = &self.gate {
+            super::catalog::check_edit(self.name, name, source)?;
+            let mut pending = self.pending_for(name)?;
+            let change = gate.change(
+                name,
                 self.name,
-                grant.decision_id()
-            )
-        } else {
-            result
-        };
-        pending.insert(
-            ctx.call_id().to_owned(),
-            PendingEdit {
-                revision,
-                #[cfg(feature = "decision-authority")]
-                operation: self.name,
-                #[cfg(feature = "decision-authority")]
-                authorization,
-            },
+                super::managed::definition_payload(&definition)?,
+            );
+            let authorization = gate.authorize(
+                change,
+                crate::decision_authority::Principal::new("model", "agent-model"),
+                Some(ctx.call_id().into()),
+            )?;
+            let result = format!(
+                "{} 已接受 {name}。决策 {} 已批准，待步边界核验、装配并发布。",
+                self.name,
+                authorization.decision_id()
+            );
+            pending.insert(
+                ctx.call_id().to_owned(),
+                PendingEdit::Authorized {
+                    operation: self.name,
+                    definition,
+                    authorization,
+                },
+            );
+            return Ok(ToolOutput::ok(result));
+        }
+        let revision = prepare(self.name, definition, source, &self.executors)?;
+        if ctx.is_cancelled() {
+            return Err("工具变更已取消".into());
+        }
+        let mut pending = self.pending_for(revision.name())?;
+        let result = format!(
+            "{} 已接受 {}，下一个模型请求可用",
+            self.name,
+            revision.name()
         );
+        pending.insert(ctx.call_id().to_owned(), PendingEdit::Prepared(revision));
         Ok(ToolOutput::ok(result))
     }
 }
@@ -209,20 +231,42 @@ impl Growth {
         registry
     }
 
-    fn publish_edit(&self, edit: PendingEdit) -> Result<(), String> {
-        #[cfg(feature = "decision-authority")]
-        if let Some(gate) = self.catalog.gate() {
-            let authorization = edit.authorization.as_ref().ok_or("缺少发布授权")?;
-            let actual = gate.change(
-                edit.revision.name(),
-                edit.operation,
-                super::managed::definition_payload(&edit.revision.definition)?,
-            );
-            return gate.execute(&self.catalog, authorization, actual, || {
-                self.catalog.publish(edit.revision)
-            });
+    fn publish_edit(&self, edit: PendingEdit, notes: &mut Vec<String>) {
+        let name = edit.name().to_owned();
+        let result = match edit {
+            PendingEdit::Prepared(revision) => self.catalog.publish(revision),
+            #[cfg(feature = "decision-authority")]
+            PendingEdit::Authorized {
+                operation,
+                definition,
+                authorization,
+            } => {
+                let id = authorization.decision_id();
+                let publish = || {
+                    let gate = self.catalog.gate().ok_or("缺少受管理目录")?;
+                    let actual = gate.change(
+                        &name,
+                        operation,
+                        super::managed::definition_payload(&definition)?,
+                    );
+                    gate.execute(&self.catalog, &authorization, actual, || {
+                        self.catalog.edit(operation, definition)
+                    })
+                };
+                publish().and_then(|execution| {
+                    if let Some(error) = execution.record_error {
+                        let actual = if execution.result.is_ok() { "已发布" } else { "未发布" };
+                        notes.push(format!(
+                            "工具 {name} {actual}。决策 {id} 的终态记录异常，后续工具变更已暂停：{error}"
+                        ));
+                    }
+                    execution.result
+                }).map_err(|error| format!("决策 {id}：{error}"))
+            }
+        };
+        if let Err(error) = result {
+            notes.push(format!("工具 {name} 的发布失败：{error}"));
         }
-        self.catalog.publish(edit.revision)
     }
 
     fn refresh(&self) -> Option<HookUpdate> {
@@ -278,16 +322,7 @@ impl TurnHooks for Growth {
         for (id, is_error, _) in &info.tool_results {
             if !is_error {
                 if let Some(edit) = pending.remove(id) {
-                    let name = edit.revision.name().to_owned();
-                    #[cfg(feature = "decision-authority")]
-                    let name = edit
-                        .authorization
-                        .as_ref()
-                        .map(|grant| format!("{name}（决策 {}）", grant.decision_id()))
-                        .unwrap_or(name);
-                    if let Err(error) = self.publish_edit(edit) {
-                        notes.push(format!("工具 {name} 的发布失败：{error}"));
-                    }
+                    self.publish_edit(edit, &mut notes);
                 }
             }
         }

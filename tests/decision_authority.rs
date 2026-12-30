@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,11 +10,12 @@ use fasthi_loop::decision_authority::{
 };
 use fasthi_loop::observability::{FactQuery, Observation};
 use fasthi_loop::tool_management::{
-    Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition, ToolStore,
+    Executable, Executor, Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition,
+    ToolStore,
 };
 use fasthi_loop::{
     Agent, CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream, Msg,
-    RunOutcome, ToolCall,
+    RunOutcome, ToolCall, ToolCtx,
 };
 use futures_util::stream;
 use serde_json::json;
@@ -52,7 +54,9 @@ impl Policy for TestPolicy {
     }
     fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
         let approved = match proposal.proposer.kind.as_str() {
-            "model" => proposal.change.operation == "create_tool",
+            "model" => {
+                proposal.change.operation == "create_tool" && proposal.change.target.id == "scale"
+            }
             "user" => matches!(
                 proposal.change.operation.as_str(),
                 "pin" | "unpin" | "unload"
@@ -135,6 +139,8 @@ fn exact_grant_is_single_use_and_durable() {
     }
     service
         .execute(&grant, &proposal.change, || Ok(()))
+        .unwrap()
+        .result
         .unwrap();
     assert!(service
         .execute::<()>(&grant, &proposal.change, || panic!("重放"))
@@ -149,6 +155,8 @@ fn exact_grant_is_single_use_and_durable() {
     assert_eq!(
         service
             .execute::<()>(&failed, &proposal.change, || Err("执行错误".into()))
+            .unwrap()
+            .result
             .unwrap_err(),
         "执行错误"
     );
@@ -217,7 +225,10 @@ fn result(request: &ModelRequest, id: &str, error: bool) -> String {
 }
 
 #[derive(Default)]
-struct Script(Cell<usize>);
+struct Script {
+    step: Cell<usize>,
+    fail_terminal_write: bool,
+}
 
 impl Model for Script {
     fn stream<'a>(
@@ -225,8 +236,8 @@ impl Model for Script {
         request: &'a ModelRequest,
         _cancel: &'a CancelToken,
     ) -> Result<ModelStream<'a>, ModelError> {
-        let step = self.0.get();
-        self.0.set(step + 1);
+        let step = self.step.get();
+        self.step.set(step + 1);
         let scale = request.tools.iter().find(|tool| tool.name == "scale");
         let mut events = vec![ModelEvent::Start];
         let action = match step {
@@ -237,6 +248,15 @@ impl Model for Script {
             1 => {
                 assert_eq!(scale.unwrap().description, "乘以 2");
                 assert!(result(request, "call-0", false).contains("已批准"));
+                if self.fail_terminal_write {
+                    assert!(request.messages.iter().any(|msg| matches!(
+                        msg, Msg::Context(text) if text.contains("scale 已发布")
+                            && text.contains("终态记录异常") && text.contains("变更已暂停")
+                    )));
+                    assert!(!request.messages.iter().any(|msg| matches!(
+                        msg, Msg::Context(text) if text.contains("发布失败")
+                    )));
+                }
                 Some(("scale", json!({"n": 7})))
             }
             2 => {
@@ -244,7 +264,12 @@ impl Model for Script {
                 Some(("update_tool", serde_json::to_value(definition(3)).unwrap()))
             }
             3 => {
-                assert!(result(request, "call-2", true).contains("拒绝"));
+                let expected = if self.fail_terminal_write {
+                    "暂停"
+                } else {
+                    "拒绝"
+                };
+                assert!(result(request, "call-2", true).contains(expected));
                 assert_eq!(scale.unwrap().description, "乘以 2");
                 Some(("scale", json!({"n": 8})))
             }
@@ -413,4 +438,136 @@ fn unavailable_storage_fails_closed() {
         .unwrap();
     assert!(!existing.is_error);
     assert_eq!(existing.content, "16");
+}
+
+struct CountingExecutor {
+    assemblies: Arc<AtomicUsize>,
+    authority: Option<Arc<Authority>>,
+}
+
+impl Executor for CountingExecutor {
+    fn assemble(&self, implementation: &serde_json::Value) -> Result<Box<dyn Executable>, String> {
+        if let Some(authority) = &self.authority {
+            let records = authority.recent(10).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].status, Status::Consumed);
+        }
+        self.assemblies.fetch_add(1, Ordering::Relaxed);
+        QuickJs.assemble(implementation)
+    }
+}
+
+#[test]
+fn rejected_and_unavailable_model_edits_do_not_assemble() {
+    let temp = Scratch::new("no-assembly");
+    let service = Authority::new(
+        SqliteDecisionStore::open(temp.0.join("decisions.sqlite")).unwrap(),
+        TestPolicy,
+        Duration::from_secs(20),
+    );
+    for (authority, expected) in [(Some(Arc::new(service)), "拒绝"), (None, "不可用")] {
+        let assemblies = Arc::new(AtomicUsize::new(0));
+        let mut executors = Executors::default();
+        executors.register(
+            "quickjs",
+            CountingExecutor {
+                assemblies: assemblies.clone(),
+                authority: None,
+            },
+        );
+        let mut growth = Growth::managed(executors, authority);
+        let saved = JsonToolStore(temp.0.join(format!("{expected}.json")));
+        saved.save(&definition(2)).unwrap();
+        growth.restore(Box::new(saved)).unwrap();
+        assert_eq!(assemblies.swap(0, Ordering::Relaxed), 1);
+        let registry = growth.registry();
+        let ctx = ToolCtx::new("update".into(), CancelToken::default(), Arc::new(|_| {}));
+        let error = registry
+            .get("update_tool")
+            .unwrap()
+            .run(&serde_json::to_string(&definition(3)).unwrap(), &ctx)
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        let mut new_tool = definition(4);
+        new_tool.name = "other".into();
+        let error = registry
+            .get("create_tool")
+            .unwrap()
+            .run(&serde_json::to_string(&new_tool).unwrap(), &ctx)
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(assemblies.load(Ordering::Relaxed), 0);
+    }
+}
+
+struct FailTerminalStore(SqliteDecisionStore);
+
+impl DecisionStore for FailTerminalStore {
+    fn insert(&self, record: &DecisionRecord) -> Result<(), String> {
+        self.0.insert(record)
+    }
+    fn get(&self, id: &str) -> Result<Option<DecisionRecord>, String> {
+        self.0.get(id)
+    }
+    fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
+        self.0.recent(limit)
+    }
+    fn transition(
+        &self,
+        id: &str,
+        from: Status,
+        to: Status,
+        error: Option<&str>,
+    ) -> Result<bool, String> {
+        if from == Status::Consumed {
+            return Err("故意阻断终态写入".into());
+        }
+        self.0.transition(id, from, to, error)
+    }
+}
+
+#[tokio::test]
+async fn terminal_write_failure_reports_published_tool_and_pauses_growth() {
+    let temp = Scratch::new("terminal-write");
+    let path = temp.0.join("decisions.sqlite");
+    let service = Arc::new(Authority::new(
+        FailTerminalStore(SqliteDecisionStore::open(&path).unwrap()),
+        TestPolicy,
+        Duration::from_secs(20),
+    ));
+    let assemblies = Arc::new(AtomicUsize::new(0));
+    let mut executors = Executors::default();
+    executors.register(
+        "quickjs",
+        CountingExecutor {
+            assemblies: assemblies.clone(),
+            authority: Some(service.clone()),
+        },
+    );
+    let growth = Growth::managed(executors, Some(service.clone()));
+    let registry = growth.registry();
+    let mut agent = Agent::new(Box::new(Script {
+        fail_terminal_write: true,
+        ..Script::default()
+    }))
+    .tools(registry)
+    .turn_hooks(Box::new(growth));
+    assert_eq!(agent.run("创建并调用工具").await, RunOutcome::Completed);
+    // Creation was assembled exactly once. The subsequent update was blocked before assembly.
+    assert_eq!(assemblies.load(Ordering::Relaxed), 1);
+    assert!(service.decide(proposal()).is_err());
+    let records = service.recent(10).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].status, Status::Consumed);
+    drop(agent);
+    drop(service);
+    assert_eq!(
+        SqliteDecisionStore::open(&path)
+            .unwrap()
+            .get(&records[0].id)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Consumed
+    );
 }

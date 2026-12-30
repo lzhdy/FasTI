@@ -142,6 +142,13 @@ pub trait DecisionObserver: Send + Sync {
     fn record(&self, fact: DecisionFact<'_>);
 }
 
+/// The operation result is independent of the terminal decision write.
+#[derive(Debug)]
+pub struct Execution<T> {
+    pub result: Result<T, String>,
+    pub record_error: Option<String>,
+}
+
 pub struct Authority {
     store: Box<dyn DecisionStore>,
     policy: Box<dyn Policy>,
@@ -294,13 +301,15 @@ impl Authority {
 
     /// The trusted adapter supplies the exact operation and the current target revision.
     /// The callback runs only after durable consumption. A crash can lose an operation,
-    /// but the consumed grant is never run again. The same check applies after failures.
+    /// but the consumed grant is never run again. An outer error means the execution
+    /// boundary was not crossed. Terminal write errors pause new growth and are reported
+    /// separately from the actual operation result.
     pub fn execute<T>(
         &self,
         authorization: &Authorization,
         actual: &Change,
         apply: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<Execution<T>, String> {
         self.check_available()?;
         if !Arc::ptr_eq(&authorization.issuer, &self.issuer) {
             return Err("授权不属于当前决策实例".into());
@@ -348,16 +357,25 @@ impl Authority {
         } else {
             Status::Failed
         };
-        if !self.durable(self.store.transition(
+        let recorded = self.store.transition(
             id,
             Status::Consumed,
             status,
             result.as_ref().err().map(String::as_str),
-        ))? {
+        );
+        let record_error = match recorded {
+            Ok(true) => None,
+            Ok(false) => Some("未写入终态，消费记录不匹配".to_owned()),
+            Err(error) => Some(error),
+        };
+        if record_error.is_some() {
             self.paused.store(true, Ordering::Release);
-            return Err(format!("决策 {id} 已消费，无法写入执行结果，变更已暂停"));
+            self.emit(id, &record.proposal, "recording", "error");
         }
-        result
+        Ok(Execution {
+            result,
+            record_error,
+        })
     }
 }
 

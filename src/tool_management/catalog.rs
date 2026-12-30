@@ -506,7 +506,16 @@ pub(super) fn prepare(
     source: Option<ToolSource>,
     executors: &Executors,
 ) -> Result<Revision, String> {
-    let name = &definition.name;
+    check_edit(operation, &definition.name, source)?;
+    Revision::assemble(definition, executors)
+}
+
+/// Validate the requested operation without loading or running any executor.
+pub(super) fn check_edit(
+    operation: &str,
+    name: &str,
+    source: Option<ToolSource>,
+) -> Result<(), String> {
     if source.is_some_and(|source| source != ToolSource::Dynamic) {
         return Err(format!(
             "工具 {name} 由宿主提供，不能由会话修改。请另选工具名创建动态工具。"
@@ -519,5 +528,5 @@ pub(super) fn prepare(
             format!("工具 {name} 不存在，请先使用 create_tool")
         });
     }
-    Revision::assemble(definition, executors)
+    Ok(())
 }

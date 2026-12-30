@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde_json::Value;
 
 use crate::decision_authority::{
-    self, Authority, Authorization, Change, Principal, Proposal, References, Target,
+    self, Authority, Authorization, Change, Execution, Principal, Proposal, References, Target,
 };
 
 use super::{ToolCatalog, ToolDefinition, CREATE, UPDATE};
@@ -87,7 +87,7 @@ impl Gate {
         authorization: &Authorization,
         actual: Change,
         apply: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<Execution<T>, String> {
         let name = actual.target.id.clone();
         let version = actual
             .target
@@ -156,7 +156,7 @@ impl ToolCatalog {
         };
         match approved {
             Some((gate, authorization, actual)) => {
-                gate.execute(self, &authorization, actual, apply)
+                gate.execute(self, &authorization, actual, apply)?.result
             }
             None => apply(),
         }
