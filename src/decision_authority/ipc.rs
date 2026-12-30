@@ -220,6 +220,18 @@ impl DecisionPort for DecisionClient {
             Err(message) => Err(message),
         }
     }
+
+    fn confirm_execution_instance(
+        &self,
+        expected: Option<&ExecutionInstance>,
+    ) -> Result<(), String> {
+        let current = <Self as DecisionService>::execution_instance(self)?;
+        if current.as_ref() == expected {
+            Ok(())
+        } else {
+            Err("执行实例已失效".into())
+        }
+    }
 }
 
 impl DecisionService for DecisionClient {

@@ -1,6 +1,6 @@
 use super::{Call, Channel, Job};
 use crate::authority_contracts::{
-    millis, Authorization, Change, DecisionService, Execution, Receipt, Status,
+    millis, Authorization, Change, DecisionService, Execution, ExecutionInstance, Receipt, Status,
 };
 use crate::execution_authority::{Capability, ExecutionFact, ExecutionObserver};
 use std::{
@@ -38,6 +38,7 @@ impl<'a> CapabilityRegistry<'a> {
 struct Endpoint {
     address: SocketAddr,
     key: [u8; 32],
+    instance: Option<ExecutionInstance>,
     interrupted: Option<String>,
     observer: Option<Arc<dyn ExecutionObserver>>,
 }
@@ -49,7 +50,7 @@ impl Endpoint {
         }
         let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(3))
             .map_err(|_| "执行服务不可用")?;
-        Channel::open(stream, &self.key, false)
+        Channel::open(stream, &self.key, false, self.instance.as_ref())
     }
 }
 
@@ -62,9 +63,17 @@ impl ExecutionClient {
         Self(Mutex::new(Endpoint {
             address,
             key,
+            instance: None,
             interrupted: None,
             observer: None,
         }))
+    }
+
+    /// Bind this client to the execution instance it expects the authenticated worker to have.
+    /// Unconfigured clients keep the legacy unbound behavior.
+    pub fn with_instance(mut self, instance: ExecutionInstance) -> Self {
+        self.0.get_mut().expect("执行客户端锁中毒").instance = Some(instance);
+        self
     }
 
     /// Runtime-side facts for delivery failures. Normal select/apply/report
@@ -126,6 +135,7 @@ impl ExecutionClient {
         let next = Endpoint {
             address,
             key,
+            instance: endpoint.instance.clone(),
             interrupted: None,
             observer: endpoint.observer.clone(),
         };
@@ -144,6 +154,16 @@ impl ExecutionClient {
         let mut endpoint = self.0.try_lock().map_err(|_| PAUSED)?;
         if endpoint.interrupted.is_some() {
             return Err(PAUSED.into());
+        }
+        if grant.execution_instance.as_ref() != endpoint.instance.as_ref() {
+            Self::emit(
+                &endpoint,
+                grant,
+                "instance",
+                "error",
+                Some("执行实例与授权不匹配"),
+            );
+            return Err("执行实例与授权不匹配".into());
         }
         let mut state = Session::default();
         let wire = endpoint
@@ -297,8 +317,13 @@ impl Session {
                         && change == grant.change
                         && acceptance == grant.acceptance =>
                 {
+                    let instance_valid = decisions
+                        .execution_instance()
+                        .is_ok_and(|current| current == grant.execution_instance);
                     let outcome = if millis() >= grant.expires_at_ms {
                         Err("授权已过期，未执行变更".into())
+                    } else if !instance_valid {
+                        Err("执行实例已失效，未实施变更".into())
                     } else if cap.current(&change).as_ref() != Ok(&change) {
                         Err("消费期间执行现场已变化".into())
                     } else {

@@ -5,7 +5,9 @@ mod client;
 pub use client::{CapabilityRegistry, ExecutionClient};
 
 use super::{Capability, ExecutionAuthority, ExecutionObserver};
-use crate::authority_contracts::{Authorization, Change, DecisionPort, ExecutionReport, Receipt};
+use crate::authority_contracts::{
+    Authorization, Change, DecisionPort, ExecutionInstance, ExecutionReport, Receipt,
+};
 use channel::Channel;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -85,6 +87,29 @@ pub fn serve(
     key: [u8; 32],
     observer: Option<Arc<dyn ExecutionObserver>>,
 ) -> Result<(), String> {
+    serve_inner(listener, key, None, observer)
+}
+
+/// Serve an authenticated worker bound to one durable execution instance. Both peers must
+/// declare the same identity, version and generation before any grant is processed.
+pub fn serve_with_instance(
+    listener: TcpListener,
+    key: [u8; 32],
+    instance: ExecutionInstance,
+    observer: Option<Arc<dyn ExecutionObserver>>,
+) -> Result<(), String> {
+    if instance.identity.is_empty() || instance.version.is_empty() || instance.generation == 0 {
+        return Err("执行实例配置无效".into());
+    }
+    serve_inner(listener, key, Some(instance), observer)
+}
+
+fn serve_inner(
+    listener: TcpListener,
+    key: [u8; 32],
+    instance: Option<ExecutionInstance>,
+    observer: Option<Arc<dyn ExecutionObserver>>,
+) -> Result<(), String> {
     if !listener
         .local_addr()
         .map_err(|e| e.to_string())?
@@ -96,7 +121,7 @@ pub fn serve(
     for stream in listener.incoming() {
         let stream = stream.map_err(|_| "执行服务监听失败")?;
         // Isolate malformed or interrupted sessions. No retry or result cache.
-        let _ = handle(stream, &key, observer.clone());
+        let _ = handle(stream, &key, instance.as_ref(), observer.clone());
     }
     Ok(())
 }
@@ -104,10 +129,15 @@ pub fn serve(
 fn handle(
     stream: TcpStream,
     key: &[u8; 32],
+    instance: Option<&ExecutionInstance>,
     observer: Option<Arc<dyn ExecutionObserver>>,
 ) -> Result<(), String> {
-    let mut channel = Channel::open(stream, key, true)?;
+    let mut channel = Channel::open(stream, key, true, instance)?;
     let Job { grant, matches } = channel.recv()?;
+    if grant.execution_instance.as_ref() != instance {
+        channel.send(&Call::Finish(Err("执行实例与授权不匹配".into())))?;
+        return Ok(());
+    }
     let runtime = Runtime {
         channel: RefCell::new(channel),
         lost: Cell::new(false),

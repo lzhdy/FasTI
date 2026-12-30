@@ -176,6 +176,15 @@ pub struct Decision {
 pub trait DecisionPort {
     fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String>;
     fn report(&self, report: ExecutionReport) -> Result<(), String>;
+
+    /// Reconfirm the instance bound to a grant is still effective before applying it.
+    /// Ports without instance records keep the legacy unbound behavior.
+    fn confirm_execution_instance(
+        &self,
+        _expected: Option<&ExecutionInstance>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Proposal submission, read-only queries, consumption and reporting.

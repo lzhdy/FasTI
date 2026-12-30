@@ -464,6 +464,19 @@ impl DecisionPort for Authority {
         }
         recorded
     }
+
+    fn confirm_execution_instance(
+        &self,
+        expected: Option<&ExecutionInstance>,
+    ) -> Result<(), String> {
+        self.check_available()?;
+        let effective = self.durable(self.store.execution_instance())?;
+        if effective.as_ref() == expected {
+            Ok(())
+        } else {
+            Err("执行实例已失效".into())
+        }
+    }
 }
 
 impl DecisionService for Authority {
