@@ -12,6 +12,8 @@ pub mod agent_task;
 pub mod assembler;
 pub mod compaction;
 pub mod contracts;
+#[cfg(feature = "decision-authority")]
+pub mod decision_authority;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod inbox;

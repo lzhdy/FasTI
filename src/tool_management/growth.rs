@@ -8,7 +8,15 @@ use crate::{
     ToolOutputLimits, TurnHooks,
 };
 
-type Pending = Arc<Mutex<BTreeMap<String, Revision>>>;
+struct PendingEdit {
+    revision: Revision,
+    #[cfg(feature = "decision-authority")]
+    operation: &'static str,
+    #[cfg(feature = "decision-authority")]
+    authorization: Option<crate::decision_authority::Authorization>,
+}
+
+type Pending = Arc<Mutex<BTreeMap<String, PendingEdit>>>;
 
 struct EditTool {
     name: &'static str,
@@ -16,6 +24,8 @@ struct EditTool {
     executors: Arc<Executors>,
     pending: Pending,
     schema: String,
+    #[cfg(feature = "decision-authority")]
+    gate: Option<super::managed::Gate>,
 }
 
 impl Tool for EditTool {
@@ -49,11 +59,47 @@ impl Tool for EditTool {
         }
 
         let mut pending = self.pending.lock().map_err(|_| "工具变更队列无法访问")?;
-        if pending.values().any(|tool| tool.name() == name) {
+        if pending.values().any(|edit| edit.revision.name() == name) {
             return Err(format!("工具 {name} 本步已有待生效的变更"));
         }
+        #[cfg(feature = "decision-authority")]
+        let authorization = self
+            .gate
+            .as_ref()
+            .map(|gate| {
+                let change = gate.change(
+                    name,
+                    self.name,
+                    super::managed::definition_payload(&revision.definition)?,
+                );
+                gate.authorize(
+                    change,
+                    crate::decision_authority::Principal::new("model", "agent-model"),
+                    Some(ctx.call_id().into()),
+                )
+            })
+            .transpose()?;
         let result = format!("{} 已接受 {name}，下一个模型请求可用", self.name);
-        pending.insert(ctx.call_id().to_owned(), revision);
+        #[cfg(feature = "decision-authority")]
+        let result = if let Some(grant) = &authorization {
+            format!(
+                "{} 已接受 {name}。决策 {} 已批准，待步边界核验并发布。",
+                self.name,
+                grant.decision_id()
+            )
+        } else {
+            result
+        };
+        pending.insert(
+            ctx.call_id().to_owned(),
+            PendingEdit {
+                revision,
+                #[cfg(feature = "decision-authority")]
+                operation: self.name,
+                #[cfg(feature = "decision-authority")]
+                authorization,
+            },
+        );
         Ok(ToolOutput::ok(result))
     }
 }
@@ -71,6 +117,16 @@ impl Growth {
             catalog: ToolCatalog::new(executors),
             pending: Pending::default(),
         }
+    }
+
+    #[cfg(feature = "decision-authority")]
+    pub fn managed(
+        executors: Executors,
+        authority: Option<Arc<crate::decision_authority::Authority>>,
+    ) -> Self {
+        let growth = Self::new(executors);
+        growth.catalog.state.borrow_mut().gate = Some(super::managed::Gate::new(authority));
+        growth
     }
 
     #[cfg(feature = "codemode")]
@@ -98,6 +154,10 @@ impl Growth {
     }
 
     pub fn registry(&self) -> Registry {
+        #[cfg(feature = "decision-authority")]
+        if let Some(gate) = &mut self.catalog.state.borrow_mut().gate {
+            gate.sealed = true;
+        }
         let state = self.catalog.state.borrow();
         let entries = &state.entries;
         let sources = Arc::new(
@@ -120,6 +180,8 @@ impl Growth {
                         executors: self.catalog.executors.clone(),
                         pending: self.pending.clone(),
                         schema: schema.clone(),
+                        #[cfg(feature = "decision-authority")]
+                        gate: state.gate.clone(),
                     }),
                     #[cfg(feature = "codemode")]
                     StaticTool::CodeMode(limits) => {
@@ -145,6 +207,22 @@ impl Growth {
             registry.register(tool);
         }
         registry
+    }
+
+    fn publish_edit(&self, edit: PendingEdit) -> Result<(), String> {
+        #[cfg(feature = "decision-authority")]
+        if let Some(gate) = self.catalog.gate() {
+            let authorization = edit.authorization.as_ref().ok_or("缺少发布授权")?;
+            let actual = gate.change(
+                edit.revision.name(),
+                edit.operation,
+                super::managed::definition_payload(&edit.revision.definition)?,
+            );
+            return gate.execute(&self.catalog, authorization, actual, || {
+                self.catalog.publish(edit.revision)
+            });
+        }
+        self.catalog.publish(edit.revision)
     }
 
     fn refresh(&self) -> Option<HookUpdate> {
@@ -196,13 +274,27 @@ impl TurnHooks for Growth {
 
     async fn after_step(&mut self, info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
         let mut pending = std::mem::take(&mut *self.pending.lock().expect("growth pending"));
+        let mut notes = Vec::new();
         for (id, is_error, _) in &info.tool_results {
             if !is_error {
-                if let Some(revision) = pending.remove(id) {
-                    self.catalog.publish(revision);
+                if let Some(edit) = pending.remove(id) {
+                    let name = edit.revision.name().to_owned();
+                    #[cfg(feature = "decision-authority")]
+                    let name = edit
+                        .authorization
+                        .as_ref()
+                        .map(|grant| format!("{name}（决策 {}）", grant.decision_id()))
+                        .unwrap_or(name);
+                    if let Err(error) = self.publish_edit(edit) {
+                        notes.push(format!("工具 {name} 的发布失败：{error}"));
+                    }
                 }
             }
         }
-        (StepDecision::Default, self.refresh())
+        let mut update = self.refresh();
+        if !notes.is_empty() {
+            update.get_or_insert_with(HookUpdate::default).notes = notes;
+        }
+        (StepDecision::Default, update)
     }
 }

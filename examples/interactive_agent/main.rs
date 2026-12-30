@@ -2,6 +2,8 @@
 
 #[path = "../support/live_chat.rs"]
 mod chat;
+#[cfg(feature = "decision-authority")]
+mod decisions;
 #[cfg(test)]
 mod tests;
 #[path = "../support/tool_prompt.rs"]
@@ -11,11 +13,12 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fasthi_loop::tool_management::{
-    Executors, Growth, JsonToolStore, QuickJs, ToolCatalog, ToolStore,
-};
+#[cfg(any(test, not(feature = "decision-authority")))]
+use fasthi_loop::tool_management::{Executors, QuickJs};
+use fasthi_loop::tool_management::{Growth, JsonToolStore, ToolCatalog, ToolStore};
 use fasthi_loop::{Agent, Model, Tool};
 
+#[cfg(any(test, not(feature = "decision-authority")))]
 fn interactive_agent(
     model: Box<dyn Model>,
     store: Option<Box<dyn ToolStore>>,
@@ -24,7 +27,17 @@ fn interactive_agent(
 ) -> Result<(Agent, ToolCatalog), String> {
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
-    let mut growth = Growth::new(executors).with_host_tools(host_tools)?;
+    assemble_agent(model, store, host_tools, codemode, Growth::new(executors))
+}
+
+fn assemble_agent(
+    model: Box<dyn Model>,
+    store: Option<Box<dyn ToolStore>>,
+    host_tools: Vec<Arc<dyn Tool>>,
+    codemode: bool,
+    growth: Growth,
+) -> Result<(Agent, ToolCatalog), String> {
+    let mut growth = growth.with_host_tools(host_tools)?;
     if codemode {
         #[cfg(feature = "codemode")]
         growth.enable_codemode(Default::default())?;
@@ -103,6 +116,22 @@ async fn run_interactive(
             return Some(Err(format!("用法：{command} <工具名>")));
         };
         Some((|| {
+            #[cfg(feature = "decision-authority")]
+            if catalog.is_managed() {
+                use fasthi_loop::decision_authority::Principal;
+                use fasthi_loop::tool_management::ToolChange;
+                let change = match command {
+                    "/pin" => ToolChange::Pin(name.into()),
+                    "/unpin" => ToolChange::Unpin(name.into()),
+                    _ => ToolChange::Unload(name.into()),
+                };
+                catalog.request_change(change, Principal::new("user", "local_cli"))?;
+                return Ok(match command {
+                    "/pin" => format!("已固化工具 {name}"),
+                    "/unpin" => format!("已取消固化工具 {name}"),
+                    _ => format!("已从当前会话卸载工具 {name}"),
+                });
+            }
             if command == "/unload" {
                 return if catalog.unload(name) {
                     Ok(format!("已从当前会话卸载工具 {name}"))
@@ -157,6 +186,14 @@ async fn main() -> Result<(), String> {
         Ok("0" | "") | Err(std::env::VarError::NotPresent) => false,
         _ => return Err("FASTI_ENABLE_CODEMODE 只接受 0 或 1".into()),
     };
+    #[cfg(feature = "decision-authority")]
+    let (agent, catalog) = decisions::assemble(
+        chat::openai_model("interactive_agent example")?,
+        store,
+        tools,
+        codemode,
+    )?;
+    #[cfg(not(feature = "decision-authority"))]
     let (agent, catalog) = interactive_agent(
         chat::openai_model("interactive_agent example")?,
         store,

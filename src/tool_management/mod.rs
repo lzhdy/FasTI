@@ -5,6 +5,8 @@ mod catalog;
 #[cfg(feature = "codemode")]
 mod codemode;
 mod growth;
+#[cfg(feature = "decision-authority")]
+mod managed;
 #[cfg(feature = "quickjs")]
 mod quickjs;
 mod store;
@@ -15,6 +17,8 @@ pub use catalog::{ToolCatalog, ToolInfo, ToolSource};
 #[cfg(feature = "codemode")]
 pub use codemode::DataLimits;
 pub use growth::Growth;
+#[cfg(feature = "decision-authority")]
+pub use managed::ToolChange;
 #[cfg(feature = "quickjs")]
 pub use quickjs::QuickJs;
 pub use store::{JsonToolStore, ToolStore};

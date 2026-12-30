@@ -107,6 +107,8 @@ impl Entry {
 pub(super) struct State {
     pub entries: BTreeMap<String, Entry>,
     pub needs_refresh: bool,
+    #[cfg(feature = "decision-authority")]
+    pub(super) gate: Option<super::managed::Gate>,
     store: Option<Box<dyn ToolStore>>,
     lifecycle: Option<Arc<dyn ToolLifecycleSink>>,
 }
@@ -163,7 +165,8 @@ impl ToolCatalog {
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<ToolInfo> {        self.state
+    pub fn get(&self, name: &str) -> Option<ToolInfo> {
+        self.state
             .borrow()
             .entries
             .get(name)
@@ -200,13 +203,19 @@ impl ToolCatalog {
         active: bool,
     ) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
+        #[cfg(feature = "decision-authority")]
+        if state.gate.as_ref().is_some_and(|gate| gate.sealed) {
+            return Err("受管理目录已开始运行，宿主工具只能在初始装配时注册".into());
+        }
         if state.entries.contains_key(&name) {
             let error = format!("宿主工具名冲突：{name}");
             drop(state);
             self.emit_lifecycle("register", &name, None, "error", Some(error.clone()));
             return Err(error);
         }
-        state.entries.insert(name.clone(), Entry::Static { tool, active });
+        state
+            .entries
+            .insert(name.clone(), Entry::Static { tool, active });
         state.needs_refresh = true;
         drop(state);
         self.emit_lifecycle("register", &name, None, "ok", None);
@@ -216,6 +225,10 @@ impl ToolCatalog {
     /// Only the application can change authorization of non-dynamic tools.
     pub fn set_active(&self, name: &str, enabled: bool) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
+        #[cfg(feature = "decision-authority")]
+        if state.gate.as_ref().is_some_and(|gate| gate.sealed) {
+            return Err("宿主能力范围只能在可信初始装配时配置".into());
+        }
         let Some(Entry::Static { active, .. }) = state.entries.get_mut(name) else {
             let error = format!("找不到宿主管理的工具 {name}");
             drop(state);
@@ -238,14 +251,32 @@ impl ToolCatalog {
     }
 
     pub fn create(&self, definition: ToolDefinition) -> Result<(), String> {
+        #[cfg(feature = "decision-authority")]
+        if self.gate().is_some() {
+            return self
+                .request_change(
+                    super::ToolChange::Create(definition),
+                    super::managed::direct_caller(),
+                )
+                .map(|_| ());
+        }
         self.edit(CREATE, definition)
     }
 
     pub fn update(&self, definition: ToolDefinition) -> Result<(), String> {
+        #[cfg(feature = "decision-authority")]
+        if self.gate().is_some() {
+            return self
+                .request_change(
+                    super::ToolChange::Update(definition),
+                    super::managed::direct_caller(),
+                )
+                .map(|_| ());
+        }
         self.edit(UPDATE, definition)
     }
 
-    fn edit(&self, operation: &str, definition: ToolDefinition) -> Result<(), String> {
+    pub(super) fn edit(&self, operation: &str, definition: ToolDefinition) -> Result<(), String> {
         let name = definition.name.clone();
         let source = self
             .state
@@ -260,11 +291,10 @@ impl ToolCatalog {
                 return Err(error);
             }
         };
-        self.publish(revision);
-        Ok(())
+        self.publish(revision)
     }
 
-    pub(super) fn publish(&self, mut revision: Revision) {
+    pub(super) fn publish(&self, mut revision: Revision) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         let entry = state
             .entries
@@ -278,7 +308,7 @@ impl ToolCatalog {
             current, version, ..
         } = entry
         {
-            *version += 1;
+            *version = version.checked_add(1).ok_or("工具版本已耗尽")?;
             let published_version = *version;
             revision.version = Some(published_version);
             let name = revision.definition.name.clone();
@@ -286,6 +316,9 @@ impl ToolCatalog {
             state.needs_refresh = true;
             drop(state);
             self.emit_lifecycle("publish", &name, Some(published_version), "ok", None);
+            Ok(())
+        } else {
+            Err("目标已被宿主工具占用".into())
         }
     }
 
@@ -294,6 +327,19 @@ impl ToolCatalog {
     }
 
     pub fn pin(&self, name: &str) -> Result<(), String> {
+        #[cfg(feature = "decision-authority")]
+        if self.gate().is_some() {
+            return self
+                .request_change(
+                    super::ToolChange::Pin(name.into()),
+                    super::managed::direct_caller(),
+                )
+                .map(|_| ());
+        }
+        self.pin_inner(name)
+    }
+
+    pub(super) fn pin_inner(&self, name: &str) -> Result<(), String> {
         let definition = self
             .definition(name)
             .ok_or_else(|| format!("找不到已发布的工具 {name}"))?;
@@ -317,6 +363,17 @@ impl ToolCatalog {
     }
 
     pub fn unpin(&self, name: &str) -> Result<bool, String> {
+        #[cfg(feature = "decision-authority")]
+        if self.gate().is_some() {
+            return self.request_change(
+                super::ToolChange::Unpin(name.into()),
+                super::managed::direct_caller(),
+            );
+        }
+        self.unpin_inner(name)
+    }
+
+    pub(super) fn unpin_inner(&self, name: &str) -> Result<bool, String> {
         let result = self
             .state
             .borrow()
@@ -347,9 +404,25 @@ impl ToolCatalog {
     }
 
     pub fn unload(&self, name: &str) -> bool {
+        #[cfg(feature = "decision-authority")]
+        if self.gate().is_some() {
+            return self
+                .request_change(
+                    super::ToolChange::Unload(name.into()),
+                    super::managed::direct_caller(),
+                )
+                .unwrap_or(false);
+        }
+        self.unload_inner(name)
+    }
+
+    pub(super) fn unload_inner(&self, name: &str) -> bool {
         let mut state = self.state.borrow_mut();
         let Some(Entry::Dynamic {
-            current, pinned, version, ..
+            current,
+            pinned,
+            version,
+            ..
         }) = state.entries.get_mut(name)
         else {
             return false;
@@ -368,6 +441,16 @@ impl ToolCatalog {
     }
 
     pub(super) fn restore(&self, store: Box<dyn ToolStore>) -> Result<(), String> {
+        #[cfg(feature = "decision-authority")]
+        if self
+            .state
+            .borrow()
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.sealed)
+        {
+            return Err("已授权状态只能在初始装配时恢复".into());
+        }
         if self.has_store() {
             return Err("当前会话已配置工具存储".into());
         }
@@ -400,6 +483,10 @@ impl ToolCatalog {
         }
         let restored_names: Vec<String> = restored.keys().cloned().collect();
         let mut state = self.state.borrow_mut();
+        #[cfg(feature = "decision-authority")]
+        if let Some(gate) = &mut state.gate {
+            gate.restored(&restored_names);
+        }
         state.store = Some(store);
         state.entries.extend(restored);
         state.needs_refresh = true;

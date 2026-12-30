@@ -1106,3 +1106,41 @@ fn turn_end(reason: &TurnEnd) -> (&'static str, Option<ErrorDetail>) {
         TurnEnd::Restarted => ("restarted", None),
     }
 }
+
+#[cfg(feature = "decision-authority")]
+impl crate::decision_authority::DecisionObserver for AgentObservation {
+    fn references(&self, call_id: Option<&str>) -> crate::decision_authority::References {
+        let trace = self.trace.lock().expect("观察运行轨迹锁中毒");
+        let Some(run) = trace.run.as_ref() else {
+            return Default::default();
+        };
+        let operation_id = run
+            .active_step
+            .and_then(|position| run.steps.get(&position))
+            .map(|step| {
+                call_id
+                    .and_then(|id| step.tools.get(id).cloned())
+                    .unwrap_or_else(|| step.operation_id.clone())
+            });
+        crate::decision_authority::References {
+            run_id: Some(run.run_id.clone()),
+            operation_id,
+            ..Default::default()
+        }
+    }
+
+    fn record(&self, fact: crate::decision_authority::DecisionFact<'_>) {
+        let (turn, step) = self.active_position();
+        let mut event = FactEvent::new(format!("decision.{}", fact.kind), fact.status)
+            .operation(fact.id)
+            .data("decision_id", fact.id)
+            .data("action", fact.operation)
+            .data("target_kind", fact.target.kind.as_str())
+            .data("target", fact.target.id.as_str())
+            .data("version", fact.target.version);
+        event.call_id = fact.references.call_id.clone();
+        event.run_id = fact.references.run_id.clone();
+        event.caused_by = fact.references.operation_id.clone();
+        self.emit("decision", event, turn, step);
+    }
+}
