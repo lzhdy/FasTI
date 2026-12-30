@@ -83,7 +83,10 @@ fn page_from_iter(
 }
 
 fn retain_error_or_gap(fact: &Fact) -> bool {
-    fact.error.is_some() || fact.status == "error" || fact.kind == "observation.gap"
+    fact.error.is_some()
+        || fact.status == "error"
+        || fact.kind == "observation.gap"
+        || fact.kind == "observation.delivery_unknown"
 }
 
 /// 一文件一日志，每行一个 JSON 对象。单进程内多线程共享一个写锁；

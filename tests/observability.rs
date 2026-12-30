@@ -1313,6 +1313,208 @@ impl FactTransport for LoseAckOnce {
     }
 }
 
+fn reconciliation_wire_fact(
+    producer: &str,
+    module: &str,
+    instance: &str,
+    source_seq: u64,
+    operation_id: &str,
+    kind: &str,
+    data: serde_json::Value,
+) -> Fact {
+    serde_json::from_value(serde_json::json!({
+        "id": 0,
+        "producer_id": producer,
+        "operation_id": operation_id,
+        "module": module,
+        "instance": instance,
+        "kind": kind,
+        "ts_ms": 1,
+        "source_seq": source_seq,
+        "status": if kind == "observation.gap" { "gap" } else { "ok" },
+        "data": data,
+    }))
+    .unwrap()
+}
+
+fn unknown_gap_wire_fact(producer: &str, from_seq: u64, to_seq: u64) -> Fact {
+    reconciliation_wire_fact(
+        producer,
+        "observation",
+        "recorder",
+        1,
+        "observation-gap-unknown",
+        "observation.gap",
+        serde_json::json!({
+            "source_module": "ack-reconcile",
+            "source_instance": "runtime-A",
+            "from_seq": from_seq,
+            "to_seq": to_seq,
+            "missing_count": to_seq - from_seq + 1,
+            "reason": "simulated ambiguous publish",
+            "delivery": "unknown",
+        }),
+    )
+}
+
+#[test]
+fn unresolved_delivery_is_explicit_unknown_when_history_may_be_pruned() {
+    let observation = Observation::with_store(
+        Box::new(MemoryFactStore::new()),
+        ObservationConfig {
+            retention: Some(fasthi_loop::observability::Retention {
+                max_age_ms: u64::MAX,
+                keep_errors_and_gaps: true,
+            }),
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let producer = "producer-unknown";
+    let gap = unknown_gap_wire_fact(producer, 1, 1);
+    let later = reconciliation_wire_fact(
+        producer,
+        "ack-reconcile",
+        "runtime-A",
+        2,
+        "op-2",
+        "test.fact",
+        serde_json::json!({"message": "later"}),
+    );
+    observation
+        .ingest(TransportBatch::new(producer, vec![gap, later]))
+        .unwrap();
+
+    let unknown = observation
+        .query(
+            &FactQuery::new()
+                .kind("observation.delivery_unknown")
+                .limit(10),
+        )
+        .unwrap()
+        .facts;
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].status, "unknown");
+    assert_eq!(unknown[0].data["delivery"], "unknown");
+    assert_eq!(unknown[0].data["from_seq"], 1);
+    assert!(observation
+        .query(&FactQuery::new().kind("observation.gap").limit(10))
+        .unwrap()
+        .facts
+        .is_empty());
+}
+
+#[test]
+fn receiver_gap_reconciliation_keeps_only_unpersisted_holes() {
+    let observation = Observation::with_store(
+        Box::new(MemoryFactStore::new()),
+        ObservationConfig::default(),
+    )
+    .unwrap();
+    let producer = "producer-partial";
+    let facts = [1, 3]
+        .into_iter()
+        .map(|seq| {
+            reconciliation_wire_fact(
+                producer,
+                "ack-reconcile",
+                "runtime-A",
+                seq,
+                &format!("op-{seq}"),
+                "test.fact",
+                serde_json::json!({"message": "persisted"}),
+            )
+        })
+        .collect();
+    observation
+        .ingest(TransportBatch::new(producer, facts))
+        .unwrap();
+    let mut gap = unknown_gap_wire_fact(producer, 1, 3);
+    gap.source_seq = 90;
+    let later = reconciliation_wire_fact(
+        producer,
+        "ack-reconcile",
+        "runtime-A",
+        4,
+        "op-4",
+        "test.fact",
+        serde_json::json!({"message": "later"}),
+    );
+    observation
+        .ingest(TransportBatch::new(producer, vec![gap, later]))
+        .unwrap();
+
+    let gaps = observation
+        .query(&FactQuery::new().kind("observation.gap").limit(10))
+        .unwrap()
+        .facts;
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].data["from_seq"], 2);
+    assert_eq!(gaps[0].data["to_seq"], 2);
+    assert_eq!(gaps[0].data["missing_count"], 1);
+    assert_eq!(gaps[0].data["delivery"], "confirmed_missing");
+}
+
+#[test]
+fn lost_ack_without_retry_does_not_create_a_false_gap() {
+    let temp = TempDir::new("tcp-lost-ack");
+    let mut observer = spawn_observer(temp.path(), None);
+    let addr = observer.addr.clone();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let writer = LoseAckOnce {
+        inner: TcpFactTransport::new(&addr),
+        sent: sent.clone(),
+        lose_next: true,
+    };
+    let observation = Observation::with_transport(
+        Box::new(writer),
+        Some(Box::new(TcpFactTransport::new(&addr))),
+        ObservationConfig {
+            transport_attempts: 1,
+            transport_retry_delay_ms: 0,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let source = observation.source("ack-reconcile", "runtime-A");
+
+    source.emit(FactEventExt::fact("durable-but-ack-lost"));
+    observation.flush().unwrap();
+    source.emit(FactEventExt::fact("second"));
+    observation.flush().unwrap();
+    let health = observation.health();
+    assert_eq!(health.write_failures, 1);
+    assert_eq!(health.dropped_facts, 0, "ack 丢失不等于确定丢弃");
+
+    let facts = remote_query(&addr, "ack-reconcile");
+    assert_eq!(
+        facts
+            .iter()
+            .map(|fact| (fact.source_seq, fact.data["message"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![(1, "durable-but-ack-lost"), (2, "second")]
+    );
+    let gaps = {
+        let mut transport = TcpFactTransport::new(&addr);
+        transport
+            .query(&FactQuery::new().kind("observation.gap").limit(100))
+            .unwrap()
+            .facts
+    };
+    assert!(
+        gaps.iter().all(|fact| {
+            fact.data
+                .get("source_module")
+                .and_then(|value| value.as_str())
+                != Some("ack-reconcile")
+        }),
+        "已持久化的 seq 1 不得被报告为缺口：{gaps:?}"
+    );
+
+    drop(observation);
+    observer.stop();
+}
+
 #[test]
 fn ambiguous_publish_retry_and_observer_restart_do_not_duplicate_facts() {
     let temp = TempDir::new("tcp-idempotent");

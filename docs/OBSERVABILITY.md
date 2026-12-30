@@ -71,7 +71,9 @@ FASTI_OBSERVABILITY_ADDR=127.0.0.1:4317 fasti-host
 
 接收端忽略发送方填写的 `Fact.id`，由存储侧统一分配稳定游标，并保存 `producer_id`。幂等键是 `(producer_id, module, instance, source_seq)`：同一批在确认丢失后重试、同一来源重复发送以及观察进程重启后的重放都不会重复写入。启动时从仍保留的历史记录重建去重索引；若旧记录已被保留期清理，极旧批次的重启后重放不在去重保证范围内。
 
-远程写入沿用有界队列。`transport_attempts`（默认 3）和 `transport_retry_delay_ms`（默认 100ms）控制单批重试；队列满、重试耗尽或连接断开会丢弃当前发送项并记录来源缺口，重连成功后随下一批写入独立的 `observation.gap`。因此传输故障只表示未确认 / 缺失，不会伪造成功事实。`flush` 和查询会等待此前队列处理完成；正常 `emit` 不在 Agent 线程做网络 I/O，最后一个句柄关闭时的优雅 flush 可能等待有限重试。
+远程写入沿用有界队列。`transport_attempts`（默认 3）和 `transport_retry_delay_ms`（默认 100ms）控制单批重试。队列满等尚未进入网络发布的丢弃标记为 `confirmed_missing`；发布调用返回错误只表示交付状态未知（包括连接失败、超时和确认丢失），不计入确定丢弃数。下一次成功发送会携带待调和区间，接收端依据该生产者、模块和实例已经持久化的 `source_seq` 剔除已落盘序号，只给剩余区间生成记录。
+
+未配置保留期清理且已有更晚来源事实时，接收端完整历史可确认剩余序号缺失，仍写入 `observation.gap`；因此观察进程停止期间形成的真实断线缺口会保留。若可能发生保留期清理，或尚无更晚事实作为续接证据，则不能把未知结果断言为丢失，改写 `observation.delivery_unknown`、`status=unknown` 和 `data.delivery=unknown`。调和拆分出的多条区间分别记录，不会把已持久化序号包进缺口；观察记录另按稳定 `operation_id` 去重。`flush` 和查询会等待此前队列处理完成；正常 `emit` 不在 Agent 线程做网络 I/O，最后一个句柄关闭时的优雅 flush 可能等待有限重试。
 
 远程模式的 `prune_before` 不由运行域执行；请在观察域使用保留期配置。远程 `subscribe` 通过定期查询历史实现续读，进程内 `SubscriptionItem::Gap` 不会作为独立实时消息跨进程转发；持久缺口仍可通过 `observation.gap` 查询。TCP 适配器没有认证和加密，默认只应用于回环或受信网络；不要直接暴露到不可信网络。
 

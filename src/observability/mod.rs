@@ -31,7 +31,7 @@ pub use transport::{
     PublishAck, TcpFactTransport, TransportBatch, FACT_TRANSPORT_PROTOCOL,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -203,6 +203,46 @@ enum WriterMsg {
     Shutdown(std::sync::mpsc::SyncSender<()>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryCertainty {
+    /// 事实在发送前已确定丢弃，或接收端有完整历史可确认区间内没有该序号。
+    ConfirmedMissing,
+    /// 发送结果未知，例如请求可能已落盘但确认在回程丢失。
+    Unknown,
+}
+
+impl DeliveryCertainty {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmedMissing => "confirmed_missing",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        if self == Self::Unknown || other == Self::Unknown {
+            Self::Unknown
+        } else {
+            Self::ConfirmedMissing
+        }
+    }
+
+    fn from_gap_data(value: Option<&serde_json::Value>) -> Self {
+        match value.and_then(serde_json::Value::as_str) {
+            Some("confirmed_missing") => Self::ConfirmedMissing,
+            // 旧版本没有 delivery 字段时，无法区分确定丢弃与确认丢失，
+            // 按未知处理；后续完整历史仍可将其调和为确认缺口。
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingGap {
+    range: RecordGap,
+    delivery: DeliveryCertainty,
+}
+
 struct SourceState {
     next_seq: AtomicU64,
     emit_lock: Mutex<()>,
@@ -217,7 +257,7 @@ struct Inner {
     query_transport: Option<Arc<Mutex<Box<dyn FactQueryTransport>>>>,
     sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
-    pending_gaps: Mutex<HashMap<String, Vec<RecordGap>>>,
+    pending_gaps: Mutex<HashMap<String, Vec<PendingGap>>>,
     write_failures: AtomicU64,
     dropped_facts: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -265,7 +305,8 @@ impl Observation {
             .query(&FactQuery::new().limit(1))
             .map(|page| page.invalid_records)
             .unwrap_or_default();
-        let seen = load_seen(store.as_ref())?;
+        let seen = load_replay_index(store.as_ref())?;
+        let next_gap_seq = seen.next_gap_seq;
         let (gap_tx, _) = broadcast::channel(256);
         let store: Arc<Mutex<Box<dyn FactStore>>> = Arc::new(Mutex::new(store));
         let capacity = config.queue_capacity.max(1);
@@ -280,6 +321,10 @@ impl Observation {
             open_warnings,
             config,
         );
+        observation
+            .inner
+            .gap_seq
+            .store(next_gap_seq, Ordering::Relaxed);
         Self::spawn_writer(&observation, Some(store), None, seen, receiver)?;
         if let Some(retention) = observation.inner.config.retention {
             let now = now_ms();
@@ -317,7 +362,10 @@ impl Observation {
             &observation,
             None,
             Some(transport),
-            HashSet::new(),
+            ReplayIndex {
+                next_gap_seq: 1,
+                ..ReplayIndex::default()
+            },
             receiver,
         )?;
         Ok(observation)
@@ -335,7 +383,7 @@ impl Observation {
         observation: &Observation,
         store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
         mut transport: Option<Box<dyn FactTransport>>,
-        mut seen: HashSet<FactKey>,
+        mut seen: ReplayIndex,
         receiver: std::sync::mpsc::Receiver<WriterMsg>,
     ) -> Result<(), String> {
         let weak = Arc::downgrade(&observation.inner);
@@ -357,12 +405,17 @@ impl Observation {
                         } => {
                             let (facts, persisted_gaps) =
                                 prepare_append(&inner, facts, &source_key, source_seq);
+                            let delivery = if transport.is_some() {
+                                DeliveryCertainty::Unknown
+                            } else {
+                                DeliveryCertainty::ConfirmedMissing
+                            };
                             let result = if let Some(store) = &store {
                                 let mut store = store.lock().expect("观察存储锁中毒");
                                 let result = store.append(&facts);
                                 if result.is_ok() {
                                     for fact in &facts {
-                                        seen.insert(fact_key(fact));
+                                        seen.remember(fact);
                                     }
                                 }
                                 result
@@ -390,7 +443,8 @@ impl Observation {
                                     &source_key,
                                     source_seq,
                                     &error,
-                                    true,
+                                    delivery == DeliveryCertainty::ConfirmedMissing,
+                                    delivery,
                                 ),
                             }
                         }
@@ -578,7 +632,7 @@ impl Observation {
             .expect("观察缺口锁中毒")
             .values()
             .flatten()
-            .cloned()
+            .map(|gap| gap.range.clone())
             .collect();
         gaps.sort_by(|left, right| {
             left.source_module
@@ -698,6 +752,7 @@ impl Observation {
             seq,
             error,
             count_dropped,
+            DeliveryCertainty::ConfirmedMissing,
         );
     }
 }
@@ -726,6 +781,33 @@ impl Drop for Observation {
 }
 
 type FactKey = (String, String, String, u64);
+type ProducerSourceKey = (String, String, String);
+
+#[derive(Default)]
+struct ReplayIndex {
+    keys: HashSet<FactKey>,
+    source_sequences: HashMap<ProducerSourceKey, BTreeSet<u64>>,
+    gap_operations: HashSet<(String, String)>,
+    next_gap_seq: u64,
+}
+
+impl ReplayIndex {
+    fn remember(&mut self, fact: &Fact) {
+        let producer = fact.producer_id.clone().unwrap_or_default();
+        self.keys.insert(fact_key(fact));
+        self.source_sequences
+            .entry((producer.clone(), fact.module.clone(), fact.instance.clone()))
+            .or_default()
+            .insert(fact.source_seq);
+        if fact.module == "observation" && fact.instance == "recorder" {
+            self.next_gap_seq = self.next_gap_seq.max(fact.source_seq.saturating_add(1));
+            if fact.kind == "observation.gap" || fact.kind == "observation.delivery_unknown" {
+                self.gap_operations
+                    .insert((producer, fact.operation_id.clone()));
+            }
+        }
+    }
+}
 
 fn fact_key(fact: &Fact) -> FactKey {
     (
@@ -737,13 +819,16 @@ fn fact_key(fact: &Fact) -> FactKey {
 }
 
 /// 启动时分页重建幂等索引。查询存储本身即可，不要求自定义存储增加接口。
-fn load_seen(store: &dyn FactStore) -> Result<HashSet<FactKey>, String> {
-    let mut seen = HashSet::new();
+fn load_replay_index(store: &dyn FactStore) -> Result<ReplayIndex, String> {
+    let mut seen = ReplayIndex {
+        next_gap_seq: 1,
+        ..ReplayIndex::default()
+    };
     let mut after_id = 0;
     loop {
         let page = store.query(&FactQuery::new().after_id(after_id).limit(1000))?;
         for fact in &page.facts {
-            seen.insert(fact_key(fact));
+            seen.remember(fact);
         }
         if !page.has_more || page.facts.is_empty() {
             break;
@@ -756,47 +841,215 @@ fn load_seen(store: &dyn FactStore) -> Result<HashSet<FactKey>, String> {
     Ok(seen)
 }
 
+struct GapCandidate {
+    target: ProducerSourceKey,
+    from_seq: u64,
+    to_seq: u64,
+    certainty: DeliveryCertainty,
+}
+
+fn gap_candidate(fact: &Fact) -> Option<GapCandidate> {
+    if fact.kind != "observation.gap" {
+        return None;
+    }
+    let source_module = fact.data.get("source_module")?.as_str()?;
+    let source_instance = fact.data.get("source_instance")?.as_str()?;
+    let from_seq = fact.data.get("from_seq")?.as_u64()?;
+    let to_seq = fact.data.get("to_seq")?.as_u64()?;
+    Some(GapCandidate {
+        target: (
+            fact.producer_id.clone().unwrap_or_default(),
+            source_module.to_string(),
+            source_instance.to_string(),
+        ),
+        from_seq,
+        to_seq,
+        certainty: DeliveryCertainty::from_gap_data(fact.data.get("delivery")),
+    })
+}
+
+fn remove_seq_from_regions(regions: Vec<(u64, u64)>, sequence: u64) -> Vec<(u64, u64)> {
+    let mut remaining = Vec::with_capacity(regions.len() + 1);
+    for (from, to) in regions {
+        if sequence < from || sequence > to {
+            remaining.push((from, to));
+            continue;
+        }
+        if from < sequence {
+            remaining.push((from, sequence - 1));
+        }
+        if sequence < to {
+            remaining.push((sequence + 1, to));
+        }
+    }
+    remaining
+}
+
 fn ingest_batch(
     inner: &Arc<Inner>,
     store: &Arc<Mutex<Box<dyn FactStore>>>,
-    seen: &mut HashSet<FactKey>,
+    seen: &mut ReplayIndex,
     batch: TransportBatch,
 ) -> Result<PublishAck, String> {
     if batch.producer_id.trim().is_empty() {
         return Err("观察批次缺少 producer_id".into());
     }
     let original_count = batch.facts.len();
-    let mut queued = HashSet::new();
-    let mut fresh = Vec::new();
-    for mut fact in batch.facts {
+    let mut batch = batch;
+    for fact in &mut batch.facts {
         fact.producer_id = Some(batch.producer_id.clone());
-        if let Some(error) = fact.error {
-            fact.error = Some(ErrorDetail {
-                code: error.code,
-                message: sanitize(&error.message, inner.config.max_error_chars),
-            });
+        if fact.module == "observation" && fact.instance == "recorder" {
+            inner
+                .gap_seq
+                .fetch_max(fact.source_seq.saturating_add(1), Ordering::Relaxed);
         }
-        let key = fact_key(&fact);
-        if seen.contains(&key) || !queued.insert(key) {
+        if let Some(error) = &mut fact.error {
+            error.message = sanitize(&error.message, inner.config.max_error_chars);
+        }
+    }
+
+    // 本批即将写入的普通事实也参与缺口调和：它们可能正是上一请求中
+    // 已落盘但 ack 丢失的序号，或者与缺口位于同一批次。
+    let mut batch_sequences: HashMap<ProducerSourceKey, BTreeSet<u64>> = HashMap::new();
+    for fact in &batch.facts {
+        if gap_candidate(fact).is_none() {
+            batch_sequences
+                .entry((
+                    batch.producer_id.clone(),
+                    fact.module.clone(),
+                    fact.instance.clone(),
+                ))
+                .or_default()
+                .insert(fact.source_seq);
+        }
+    }
+
+    let mut queued = HashSet::new();
+    let mut queued_operations = HashSet::new();
+    let mut fresh = Vec::new();
+    for fact in batch.facts {
+        let Some(candidate) = gap_candidate(&fact) else {
+            let key = fact_key(&fact);
+            if seen.keys.contains(&key) || !queued.insert(key) {
+                continue;
+            }
+            let mut fact = fact;
+            fact.id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+            fresh.push(fact);
             continue;
+        };
+
+        let (producer, _, _) = &candidate.target;
+        let mut persisted = Vec::new();
+        if let Some(sequences) = seen.source_sequences.get(&candidate.target) {
+            persisted.extend(
+                sequences
+                    .range(candidate.from_seq..=candidate.to_seq)
+                    .copied(),
+            );
         }
-        fact.id = inner.next_id.fetch_add(1, Ordering::Relaxed);
-        fresh.push(fact);
+        if let Some(sequences) = batch_sequences.get(&candidate.target) {
+            persisted.extend(
+                sequences
+                    .range(candidate.from_seq..=candidate.to_seq)
+                    .copied(),
+            );
+        }
+        persisted.sort_unstable();
+        persisted.dedup();
+        let mut regions = vec![(candidate.from_seq, candidate.to_seq)];
+        for sequence in persisted {
+            regions = remove_seq_from_regions(regions, sequence);
+        }
+
+        let persisted_progress = seen
+            .source_sequences
+            .get(&candidate.target)
+            .and_then(BTreeSet::last)
+            .copied()
+            .unwrap_or(0);
+        let batch_progress = batch_sequences
+            .get(&candidate.target)
+            .and_then(BTreeSet::last)
+            .copied()
+            .unwrap_or(0);
+        let progress = persisted_progress.max(batch_progress);
+        let complete_history = inner.config.retention.is_none();
+        let region_count = regions.len();
+
+        for (index, (from_seq, to_seq)) in regions.into_iter().enumerate() {
+            // 没有保留期清理且已有更晚来源事实时，接收端完整历史可以确认
+            // 区间内剩余序号确实不存在；否则只能标记交付状态未知。
+            let confirmed = candidate.certainty == DeliveryCertainty::ConfirmedMissing
+                || (complete_history && progress > candidate.to_seq);
+            let mut output = fact.clone();
+            let unchanged = region_count == 1
+                && index == 0
+                && from_seq == candidate.from_seq
+                && to_seq == candidate.to_seq;
+            let preserve_operation = unchanged && confirmed && fact.kind == "observation.gap";
+            output.kind = if confirmed {
+                "observation.gap".to_string()
+            } else {
+                "observation.delivery_unknown".to_string()
+            };
+            output.status = if confirmed { "gap" } else { "unknown" }.to_string();
+            if !preserve_operation {
+                output.operation_id = format!(
+                    "{}:{}:{from_seq}-{to_seq}",
+                    fact.operation_id,
+                    if confirmed { "missing" } else { "unknown" }
+                );
+            }
+            // 接收端为调和后的观察记录分配独立序号，避免与多个生产者
+            // 自带的 gap_seq 或拆分出的多条区间互相碰撞。
+            output.source_seq = inner.gap_seq.fetch_add(1, Ordering::Relaxed);
+            let data = &mut output.data;
+            data.insert("from_seq".into(), from_seq.into());
+            data.insert("to_seq".into(), to_seq.into());
+            data.insert(
+                "missing_count".into(),
+                to_seq.saturating_sub(from_seq).saturating_add(1).into(),
+            );
+            data.insert(
+                "delivery".into(),
+                if confirmed {
+                    DeliveryCertainty::ConfirmedMissing.as_str().into()
+                } else {
+                    DeliveryCertainty::Unknown.as_str().into()
+                },
+            );
+            let operation_key = (producer.clone(), output.operation_id.clone());
+            if seen.gap_operations.contains(&operation_key)
+                || !queued_operations.insert(operation_key)
+            {
+                continue;
+            }
+            let key = fact_key(&output);
+            if !queued.insert(key) {
+                continue;
+            }
+            output.id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+            fresh.push(output);
+        }
     }
     let accepted = fresh.len();
     if !fresh.is_empty() {
         let mut store = store.lock().expect("观察存储锁中毒");
         if let Err(error) = store.append(&fresh) {
             // 存储错误不保证整批未写入。重新扫描已确认记录，之后重试只会补缺失项。
-            if let Ok(reloaded) = load_seen(store.as_ref()) {
+            if let Ok(reloaded) = load_replay_index(store.as_ref()) {
                 *seen = reloaded;
             }
             return Err(error);
         }
     }
     for fact in &fresh {
-        seen.insert(fact_key(fact));
+        seen.remember(fact);
     }
+    inner
+        .gap_seq
+        .fetch_max(seen.next_gap_seq, Ordering::Relaxed);
     Ok(PublishAck {
         accepted,
         duplicates: original_count.saturating_sub(accepted),
@@ -831,7 +1084,7 @@ fn prepare_append(
     facts: Vec<Fact>,
     source_key: &str,
     source_seq: u64,
-) -> (Vec<Fact>, Vec<RecordGap>) {
+) -> (Vec<Fact>, Vec<PendingGap>) {
     let pending = inner
         .pending_gaps
         .lock()
@@ -847,9 +1100,9 @@ fn prepare_append(
         // 即使旧状态或并发合并把当前序号包进了区间，也必须先把它剔除：
         // 本批事实即将成功写入，不能把成功序号报告成缺失。
         for piece in subtract_range(vec![gap], source_seq, source_seq) {
-            if piece.to_seq < source_seq {
+            if piece.range.to_seq < source_seq {
                 leading.push(gap_fact(inner, &piece, template));
-            } else if piece.from_seq > source_seq {
+            } else if piece.range.from_seq > source_seq {
                 trailing.push(gap_fact(inner, &piece, template));
             } else {
                 continue;
@@ -867,7 +1120,8 @@ fn prepare_append(
     (batch, persisted_gaps)
 }
 
-fn gap_fact(inner: &Arc<Inner>, gap: &RecordGap, template: Option<&Fact>) -> Fact {
+fn gap_fact(inner: &Arc<Inner>, pending: &PendingGap, template: Option<&Fact>) -> Fact {
+    let gap = &pending.range;
     let gap_seq = inner.gap_seq.fetch_add(1, Ordering::Relaxed);
     let from_seq = gap.from_seq;
     let to_seq = gap.to_seq;
@@ -899,6 +1153,7 @@ fn gap_fact(inner: &Arc<Inner>, gap: &RecordGap, template: Option<&Fact>) -> Fac
             "to_seq": to_seq,
             "reason": gap.reason,
             "missing_count": missing_count,
+            "delivery": pending.delivery.as_str(),
         })
         .as_object()
         .expect("gap object")
@@ -910,7 +1165,7 @@ fn recover_append(
     inner: &Arc<Inner>,
     source_key: &str,
     source_seq: u64,
-    persisted_gaps: &[RecordGap],
+    persisted_gaps: &[PendingGap],
 ) {
     let mut pending = inner.pending_gaps.lock().expect("观察缺口锁中毒");
     let Some(gaps) = pending.get_mut(source_key) else {
@@ -918,7 +1173,7 @@ fn recover_append(
     };
     let mut remaining = std::mem::take(gaps);
     for gap in persisted_gaps {
-        remaining = subtract_range(remaining, gap.from_seq, gap.to_seq);
+        remaining = subtract_range(remaining, gap.range.from_seq, gap.range.to_seq);
     }
     // 成功写入的事实永远不能留在待报告缺口里。
     remaining = subtract_range(remaining, source_seq, source_seq);
@@ -930,47 +1185,50 @@ fn recover_append(
 }
 
 /// 从有序且不重叠的区间集合中切掉 `[from_seq, to_seq]`，保留两侧的独立区间。
-fn subtract_range(gaps: Vec<RecordGap>, from_seq: u64, to_seq: u64) -> Vec<RecordGap> {
+fn subtract_range(gaps: Vec<PendingGap>, from_seq: u64, to_seq: u64) -> Vec<PendingGap> {
     let remove_from = from_seq.min(to_seq);
     let remove_to = from_seq.max(to_seq);
     let mut remaining = Vec::with_capacity(gaps.len() + 1);
     for gap in gaps {
-        if gap.to_seq < remove_from || gap.from_seq > remove_to {
+        if gap.range.to_seq < remove_from || gap.range.from_seq > remove_to {
             remaining.push(gap);
             continue;
         }
-        if gap.from_seq < remove_from {
+        if gap.range.from_seq < remove_from {
             let mut left = gap.clone();
-            left.to_seq = gap.to_seq.min(remove_from.saturating_sub(1));
+            left.range.to_seq = gap.range.to_seq.min(remove_from.saturating_sub(1));
             remaining.push(left);
         }
-        if gap.to_seq > remove_to {
+        if gap.range.to_seq > remove_to {
             let mut right = gap;
-            right.from_seq = right.from_seq.max(remove_to.saturating_add(1));
+            right.range.from_seq = right.range.from_seq.max(remove_to.saturating_add(1));
             remaining.push(right);
         }
     }
     remaining
 }
 
-fn insert_gap(gaps: &mut Vec<RecordGap>, mut gap: RecordGap) {
-    let mut from_seq = gap.from_seq;
-    let mut to_seq = gap.to_seq;
+fn insert_gap(gaps: &mut Vec<PendingGap>, mut gap: PendingGap) {
+    let mut from_seq = gap.range.from_seq;
+    let mut to_seq = gap.range.to_seq;
+    let mut delivery = gap.delivery;
     let mut separate = Vec::new();
     for existing in gaps.drain(..) {
-        let touches = existing.from_seq <= to_seq.saturating_add(1)
-            && from_seq <= existing.to_seq.saturating_add(1);
+        let touches = existing.range.from_seq <= to_seq.saturating_add(1)
+            && from_seq <= existing.range.to_seq.saturating_add(1);
         if touches {
-            from_seq = from_seq.min(existing.from_seq);
-            to_seq = to_seq.max(existing.to_seq);
+            from_seq = from_seq.min(existing.range.from_seq);
+            to_seq = to_seq.max(existing.range.to_seq);
+            delivery = delivery.merge(existing.delivery);
         } else {
             separate.push(existing);
         }
     }
-    gap.from_seq = from_seq;
-    gap.to_seq = to_seq;
+    gap.range.from_seq = from_seq;
+    gap.range.to_seq = to_seq;
+    gap.delivery = delivery;
     separate.push(gap);
-    separate.sort_by_key(|gap| (gap.from_seq, gap.to_seq));
+    separate.sort_by_key(|gap| (gap.range.from_seq, gap.range.to_seq));
     *gaps = separate;
 }
 
@@ -982,6 +1240,7 @@ fn record_failure_inner(
     seq: u64,
     error: &str,
     count_dropped: bool,
+    delivery: DeliveryCertainty,
 ) {
     inner.write_failures.fetch_add(1, Ordering::Relaxed);
     if count_dropped {
@@ -989,17 +1248,25 @@ fn record_failure_inner(
     }
     let message = sanitize(error, inner.config.max_error_chars);
     *inner.last_error.lock().expect("观察错误锁中毒") = Some(message.clone());
+    let reason = if delivery == DeliveryCertainty::Unknown {
+        format!("交付状态未知：{message}")
+    } else {
+        message
+    };
     let mut gaps = inner.pending_gaps.lock().expect("观察缺口锁中毒");
     let notification = RecordGap {
         source_module: module.to_string(),
         source_instance: instance.to_string(),
         from_seq: seq,
         to_seq: seq,
-        reason: message,
+        reason: reason.clone(),
     };
     insert_gap(
         gaps.entry(source_key.to_string()).or_default(),
-        notification.clone(),
+        PendingGap {
+            range: notification.clone(),
+            delivery,
+        },
     );
     drop(gaps);
     let _ = inner.gap_tx.send(notification);
