@@ -388,6 +388,17 @@ impl ToolCatalog {
                 return Err(error);
             }
         };
+        #[cfg(feature = "decision-authority")]
+        if !removed && self.is_managed() {
+            self.emit_lifecycle(
+                "unpin",
+                name,
+                None,
+                "error",
+                Some("工具存储未移除定义".into()),
+            );
+            return Ok(false);
+        }
         let mut state = self.state.borrow_mut();
         if let Some(Entry::Dynamic {
             current, pinned, ..

@@ -3,10 +3,13 @@
 mod store;
 pub use store::SqliteDecisionStore;
 
+use crate::authority_contracts::{millis, DecisionPort, ExecutionReport, Receipt};
+pub use crate::authority_contracts::{Authorization, Change, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,21 +25,6 @@ impl Principal {
             id: id.into(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Target {
-    pub kind: String,
-    pub id: String,
-    pub version: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Change {
-    pub target: Target,
-    pub operation: String,
-    pub scope: String,
-    pub payload: Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +57,11 @@ pub trait Policy: Send + Sync {
     fn decider(&self) -> Principal;
     fn version(&self) -> &str;
     fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String>;
+
+    /// Conditions are chosen by the policy. Capabilities must reject unknown conditions.
+    fn acceptance(&self, _proposal: &Proposal) -> Value {
+        serde_json::json!({"status":"applied"})
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +80,8 @@ pub struct DecisionRecord {
     pub decider: Principal,
     pub policy_version: String,
     pub evaluation: Evaluation,
+    #[serde(default)]
+    pub acceptance: Value,
     pub decided_at_ms: u64,
     pub expires_at_ms: Option<u64>,
     pub status: Status,
@@ -106,18 +101,6 @@ pub trait DecisionStore: Send + Sync {
         to: Status,
         error: Option<&str>,
     ) -> Result<bool, String>;
-}
-
-pub struct Authorization {
-    id: String,
-    issuer: Arc<()>,
-    deadline: Instant,
-}
-
-impl Authorization {
-    pub fn decision_id(&self) -> &str {
-        &self.id
-    }
 }
 
 pub struct Decision {
@@ -142,18 +125,25 @@ pub trait DecisionObserver: Send + Sync {
     fn record(&self, fact: DecisionFact<'_>);
 }
 
-/// The operation result is independent of the terminal decision write.
-#[derive(Debug)]
-pub struct Execution<T> {
-    pub result: Result<T, String>,
-    pub record_error: Option<String>,
+// Only the decision service holds monotonic deadlines and outstanding credentials.
+// Restart invalidates outstanding credentials. Durable consumption still prevents replay.
+#[derive(Default)]
+struct Tickets {
+    ready: HashMap<String, ([u8; 32], Instant)>,
+    reporting: HashMap<String, ([u8; 32], Proposal)>,
+}
+
+fn secret() -> Result<[u8; 32], String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("无法签发授权凭据：{e}"))?;
+    Ok(bytes)
 }
 
 pub struct Authority {
     store: Box<dyn DecisionStore>,
     policy: Box<dyn Policy>,
     observer: Option<Arc<dyn DecisionObserver>>,
-    issuer: Arc<()>,
+    tickets: Mutex<Tickets>,
     ttl: Duration,
     paused: AtomicBool,
 }
@@ -168,7 +158,7 @@ impl Authority {
             store: Box::new(store),
             policy: Box::new(policy),
             observer: None,
-            issuer: Arc::new(()),
+            tickets: Mutex::default(),
             ttl,
             paused: AtomicBool::new(false),
         }
@@ -266,6 +256,11 @@ impl Authority {
                     reason: format!("决策策略不可用：{error}"),
                 })
         };
+        let acceptance = if evaluation.approved {
+            self.policy.acceptance(proposal)
+        } else {
+            Value::Null
+        };
         let deadline = Instant::now()
             .checked_add(self.ttl)
             .ok_or("授权有效期超限")?;
@@ -284,47 +279,67 @@ impl Authority {
                 .approved
                 .then(|| now.saturating_add(self.ttl.as_millis().try_into().unwrap_or(u64::MAX))),
             evaluation,
+            acceptance,
             decided_at_ms: now,
             execution_error: None,
         };
+        let authorization = match record.expires_at_ms {
+            Some(expires_at_ms) => Some(Authorization {
+                id: id.into(),
+                token: secret()?,
+                change: record.proposal.change.clone(),
+                acceptance: record.acceptance.clone(),
+                expires_at_ms,
+            }),
+            None => None,
+        };
         self.durable(self.store.insert(&record))?;
-        let authorization = record.evaluation.approved.then(|| Authorization {
-            id: id.into(),
-            issuer: self.issuer.clone(),
-            deadline,
-        });
+        if let Some(grant) = &authorization {
+            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
+            let now = Instant::now();
+            tickets.ready.retain(|_, (_, end)| *end > now);
+            tickets.ready.insert(id.into(), (grant.token, deadline));
+        }
         Ok(Decision {
             record,
             authorization,
         })
     }
+}
 
-    /// The trusted adapter supplies the exact operation and the current target revision.
-    /// The callback runs only after durable consumption. A crash can lose an operation,
-    /// but the consumed grant is never run again. An outer error means the execution
-    /// boundary was not crossed. Terminal write errors pause new growth and are reported
-    /// separately from the actual operation result.
-    pub fn execute<T>(
-        &self,
-        authorization: &Authorization,
-        actual: &Change,
-        apply: impl FnOnce() -> Result<T, String>,
-    ) -> Result<Execution<T>, String> {
+impl DecisionPort for Authority {
+    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
         self.check_available()?;
-        if !Arc::ptr_eq(&authorization.issuer, &self.issuer) {
-            return Err("授权不属于当前决策实例".into());
-        }
-        let id = authorization.decision_id();
+        let id = grant.decision_id();
         let record = self.get(id)?.ok_or("找不到授权的决策记录")?;
         let verify = || {
             if record.status != Status::Ready || !record.evaluation.approved {
                 return Err("授权已消费或未获准".into());
             }
-            if Instant::now() >= authorization.deadline {
-                return Err("授权已过期".into());
+            if &record.proposal.change != actual
+                || grant.change != *actual
+                || grant.acceptance != record.acceptance
+                || Some(grant.expires_at_ms) != record.expires_at_ms
+            {
+                return Err("执行目标、版本、范围、内容或条件与授权不匹配".into());
             }
-            if &record.proposal.change != actual {
-                return Err("执行目标、版本、范围或内容与授权不匹配".into());
+            let (token, deadline) = self
+                .tickets
+                .lock()
+                .map_err(|_| "授权服务不可用")?
+                .ready
+                .get(id)
+                .copied()
+                .ok_or("授权无效或已过期")?;
+            if grant.token != token {
+                return Err("授权凭据不匹配".into());
+            }
+            let receipt = Receipt {
+                id: id.into(),
+                token: secret()?,
+            };
+            if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
+                return Err("授权已过期".into());
             }
             if !self.durable(
                 self.store
@@ -332,60 +347,71 @@ impl Authority {
             )? {
                 return Err("授权已消费".into());
             }
-            Ok(())
+            Ok((receipt, deadline))
         };
-        if let Err(error) = verify() {
+        let (receipt, deadline) = verify().map_err(|error: String| {
             self.emit(id, &record.proposal, "execution", "rejected");
+            error
+        })?;
+        {
+            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
+            tickets.ready.remove(id);
+            tickets
+                .reporting
+                .insert(id.into(), (receipt.token, record.proposal));
+        }
+        // A blocked durable write can outlive the lease. Never release an expired permit.
+        let valid = self.check_available().and_then(|()| {
+            if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
+                Err("授权在消费期间过期，未执行变更".into())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = valid {
+            self.report(ExecutionReport {
+                receipt,
+                result: Err(error.clone()),
+            })?;
             return Err(error);
         }
-
-        // The durable write can wait for the database lock. A grant that expired
-        // during that wait stays consumed but cannot start the requested change.
-        let result = if Instant::now() >= authorization.deadline {
-            Err("授权在消费期间过期，未执行变更".into())
-        } else {
-            self.check_available().and_then(|()| apply())
-        };
-        self.emit(
-            id,
-            &record.proposal,
-            "execution",
-            if result.is_ok() { "ok" } else { "error" },
-        );
-        let status = if result.is_ok() {
-            Status::Succeeded
-        } else {
-            Status::Failed
-        };
-        let recorded = self.store.transition(
-            id,
-            Status::Consumed,
-            status,
-            result.as_ref().err().map(String::as_str),
-        );
-        let record_error = match recorded {
-            Ok(true) => None,
-            Ok(false) => Some("未写入终态，消费记录不匹配".to_owned()),
-            Err(error) => Some(error),
-        };
-        if record_error.is_some() {
-            self.paused.store(true, Ordering::Release);
-            self.emit(id, &record.proposal, "recording", "error");
-        }
-        Ok(Execution {
-            result,
-            record_error,
-        })
+        Ok(receipt)
     }
-}
 
-fn millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
+    fn report(&self, report: ExecutionReport) -> Result<(), String> {
+        let id = report.receipt.id.as_str();
+        let proposal = {
+            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
+            let (token, _) = tickets.reporting.get(id).ok_or("回执无效或已使用")?;
+            if *token != report.receipt.token {
+                return Err("回执凭据不匹配".into());
+            }
+            tickets.reporting.remove(id).expect("verified receipt").1
+        };
+        let (status, outcome) = if report.result.is_ok() {
+            (Status::Succeeded, "ok")
+        } else {
+            (Status::Failed, "error")
+        };
+        self.emit(id, &proposal, "execution", outcome);
+        let recorded = self
+            .store
+            .transition(
+                id,
+                Status::Consumed,
+                status,
+                report.result.as_ref().err().map(String::as_str),
+            )
+            .and_then(|ok| {
+                ok.then_some(())
+                    .ok_or_else(|| "未写入终态，消费记录不匹配".into())
+            });
+        if recorded.is_err() {
+            self.paused.store(true, Ordering::Release);
+            self.emit(id, &proposal, "recording", "error");
+        }
+        recorded
+    }
 }
 
 pub(crate) fn new_id(prefix: &str) -> String {

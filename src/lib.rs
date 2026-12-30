@@ -10,10 +10,14 @@ mod agent_storage;
 #[cfg(feature = "task-runtime")]
 pub mod agent_task;
 pub mod assembler;
+#[cfg(any(feature = "decision-authority", feature = "execution-authority"))]
+pub mod authority_contracts;
 pub mod compaction;
 pub mod contracts;
 #[cfg(feature = "decision-authority")]
 pub mod decision_authority;
+#[cfg(feature = "execution-authority")]
+pub mod execution_authority;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod inbox;

@@ -242,18 +242,12 @@ impl Growth {
                 authorization,
             } => {
                 let id = authorization.decision_id();
-                let publish = || {
-                    let gate = self.catalog.gate().ok_or("缺少受管理目录")?;
-                    let actual = gate.change(
-                        &name,
-                        operation,
-                        super::managed::definition_payload(&definition)?,
-                    );
-                    gate.execute(&self.catalog, &authorization, actual, || {
-                        self.catalog.edit(operation, definition)
-                    })
+                let request = match operation {
+                    CREATE => super::ToolChange::Create(definition),
+                    super::UPDATE => super::ToolChange::Update(definition),
+                    _ => unreachable!("only edit tools enqueue definitions"),
                 };
-                publish().and_then(|execution| {
+                self.catalog.execute_authorized(request, &authorization).and_then(|execution| {
                     if let Some(error) = execution.record_error {
                         let actual = if execution.result.is_ok() { "已发布" } else { "未发布" };
                         notes.push(format!(

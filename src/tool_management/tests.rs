@@ -155,3 +155,74 @@ fn codemode_and_registry_share_the_same_authorization_and_revision_snapshot() {
     assert!(catalog.unload("scale"));
     assert_eq!(compose(&growth.registry())["calls"][1]["status"], "denied");
 }
+
+#[cfg(all(
+    feature = "decision-authority",
+    feature = "quickjs",
+    not(feature = "execution-authority")
+))]
+#[test]
+fn missing_execution_pauses_managed_changes_but_keeps_restored_tools() {
+    use super::{JsonToolStore, QuickJs, ToolStore};
+    use crate::decision_authority::{
+        Authority, Evaluation, Policy, Principal, Proposal, SqliteDecisionStore,
+    };
+
+    struct Permit;
+    impl Policy for Permit {
+        fn decider(&self) -> Principal {
+            Principal::new("policy", "test")
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn evaluate(&self, _: &Proposal) -> Result<Evaluation, String> {
+            Ok(Evaluation {
+                approved: true,
+                reason: "allowed".into(),
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(crate::decision_authority::new_id("missing-execution"));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let store = JsonToolStore(dir.join("saved.json"));
+        let saved = definition("scale", 2);
+        store.save(&saved).unwrap();
+        let service = Arc::new(Authority::new(
+            SqliteDecisionStore::open(dir.join("decisions.sqlite")).unwrap(),
+            Permit,
+            std::time::Duration::from_secs(20),
+        ));
+        let mut executors = Executors::default();
+        executors.register("quickjs", QuickJs);
+        let mut growth = Growth::managed(executors, Some(service.clone()));
+        growth.restore(Box::new(store)).unwrap();
+        let registry = growth.registry();
+        let catalog = growth.catalog();
+        let new = definition("other", 3);
+        let update = definition("scale", 3);
+        for (op, def) in [("create_tool", &new), ("update_tool", &update)] {
+            let args = serde_json::to_string(def).unwrap();
+            assert!(call(&registry, op, &args)
+                .unwrap_err()
+                .contains("执行权未启用"));
+        }
+        assert!(catalog.create(new).is_err());
+        assert!(catalog.update(update).is_err());
+        assert!(catalog.pin("scale").is_err());
+        assert!(catalog.unpin("scale").is_err());
+        assert!(!catalog.unload("scale"));
+        assert!(service.recent(1).unwrap().is_empty());
+        assert!(catalog.get("other").is_none());
+        assert_eq!(catalog.get("scale").unwrap().pinned_definition, Some(saved));
+        assert_eq!(
+            call(&growth.registry(), "scale", r#"{"n":8}"#)
+                .unwrap()
+                .content,
+            "16"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

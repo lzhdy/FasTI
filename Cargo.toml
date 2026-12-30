@@ -11,7 +11,8 @@ path = "src/lib.rs"
 # 默认保留原装配。关闭默认项时只编译 L0–L2，可注入模型、工具和会话日志。
 default = ["task-runtime", "jsonl", "sqlite", "file-tools", "llm", "host", "observability"]
 observability = ["dep:fs2"]
-decision-authority = ["dep:rusqlite"]
+decision-authority = ["dep:rusqlite", "dep:getrandom"]
+execution-authority = []
 task-runtime = []
 jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
@@ -48,6 +49,7 @@ aws-smithy-runtime-api = { version = "1.23.0", optional = true }
 aws-smithy-types = { version = "1.10.0", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"], optional = true }
 rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
+getrandom = { version = "0.4", optional = true }
 fs2 = { version = "0.4.3", optional = true }
 rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 
@@ -124,4 +126,4 @@ required-features = ["observability"]
 
 [[test]]
 name = "decision_authority"
-required-features = ["decision-authority", "quickjs", "observability"]
+required-features = ["decision-authority", "execution-authority", "quickjs", "observability"]

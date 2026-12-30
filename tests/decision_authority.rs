@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fasthi_loop::authority_contracts::{Authorization, DecisionPort, ExecutionReport, Receipt};
 use fasthi_loop::decision_authority::{
     Authority, Change, DecisionRecord, DecisionStore, Evaluation, Policy, Principal, Proposal,
     References, SqliteDecisionStore, Status, Target,
 };
+use fasthi_loop::execution_authority::{Capability, ExecutionAuthority};
 use fasthi_loop::observability::{FactQuery, Observation};
 use fasthi_loop::tool_management::{
     Executable, Executor, Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition,
@@ -96,6 +98,52 @@ fn proposal() -> Proposal {
     }
 }
 
+// Exercise a transport boundary in both directions, without sharing any grant object.
+fn wire<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+    serde_json::from_slice(&serde_json::to_vec(value).unwrap()).unwrap()
+}
+
+struct WirePort<'a>(&'a Authority);
+
+impl DecisionPort for WirePort<'_> {
+    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+        self.0
+            .consume(&wire(grant), &wire(actual))
+            .map(|r| wire(&r))
+    }
+
+    fn report(&self, report: ExecutionReport) -> Result<(), String> {
+        self.0.report(wire(&report))
+    }
+}
+
+struct TestCapability {
+    actual: Change,
+    calls: Cell<usize>,
+    fail: bool,
+}
+
+impl Capability for TestCapability {
+    fn supports(&self, change: &Change) -> bool {
+        change.target.kind == self.actual.target.kind
+    }
+
+    fn current(&self, _: &Change) -> Result<Change, String> {
+        Ok(self.actual.clone())
+    }
+
+    fn apply(&self, actual: &Change, acceptance: &serde_json::Value) -> Result<(), String> {
+        assert_eq!(actual, &self.actual);
+        assert_eq!(acceptance, &json!({"status":"applied"}));
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            Err("执行错误".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[test]
 fn exact_grant_is_single_use_and_durable() {
     let temp = Scratch::new("consumption");
@@ -103,7 +151,14 @@ fn exact_grant_is_single_use_and_durable() {
     let proposal = proposal();
     let service = authority(&path, Duration::from_secs(20));
     let decision = service.decide(proposal.clone()).unwrap();
-    let grant = decision.authorization.unwrap();
+    let grant = wire(&decision.authorization.unwrap());
+    let port = WirePort(&service);
+    let execution = ExecutionAuthority::new(&port);
+    let mut capability = TestCapability {
+        actual: proposal.change.clone(),
+        calls: Cell::new(0),
+        fail: false,
+    };
     let id = grant.decision_id().to_owned();
     for mismatch in [
         Change {
@@ -133,18 +188,42 @@ fn exact_grant_is_single_use_and_durable() {
             ..proposal.change.clone()
         },
     ] {
-        assert!(service
-            .execute::<()>(&grant, &mismatch, || panic!("越权执行"))
-            .is_err());
+        capability.actual = mismatch.clone();
+        assert!(execution.execute(&grant, &[&capability]).is_err());
+        let mut forged = grant.clone();
+        forged.change = mismatch;
+        assert!(execution.execute(&forged, &[&capability]).is_err());
     }
-    service
-        .execute(&grant, &proposal.change, || Ok(()))
+    capability.actual = proposal.change.clone();
+    let mut forged = grant.clone();
+    forged.token[0] ^= 1;
+    assert!(execution.execute(&forged, &[&capability]).is_err());
+    let mut forged = grant.clone();
+    forged.acceptance = json!(null);
+    assert!(execution.execute(&forged, &[&capability]).is_err());
+    let mut forged = grant.clone();
+    forged.expires_at_ms += 1;
+    assert!(execution.execute(&forged, &[&capability]).is_err());
+    assert!(execution.execute(&grant, &[]).is_err());
+    assert!(execution
+        .execute(&grant, &[&capability, &capability])
+        .is_err());
+    assert_eq!(capability.calls.get(), 0);
+    assert_eq!(service.get(&id).unwrap().unwrap().status, Status::Ready);
+    let mut unrelated = TestCapability {
+        actual: proposal.change.clone(),
+        calls: Cell::new(0),
+        fail: true,
+    };
+    unrelated.actual.target.kind = "other".into();
+    execution
+        .execute(&grant, &[&unrelated, &capability])
         .unwrap()
         .result
         .unwrap();
-    assert!(service
-        .execute::<()>(&grant, &proposal.change, || panic!("重放"))
-        .is_err());
+    assert_eq!(unrelated.calls.get(), 0);
+    assert!(execution.execute(&grant, &[&capability]).is_err());
+    assert_eq!(capability.calls.get(), 1);
 
     let failed = service
         .decide(proposal.clone())
@@ -152,17 +231,17 @@ fn exact_grant_is_single_use_and_durable() {
         .authorization
         .unwrap();
     let failed_id = failed.decision_id().to_owned();
+    capability.fail = true;
     assert_eq!(
-        service
-            .execute::<()>(&failed, &proposal.change, || Err("执行错误".into()))
+        execution
+            .execute(&failed, &[&capability])
             .unwrap()
             .result
             .unwrap_err(),
         "执行错误"
     );
-    assert!(service
-        .execute::<()>(&failed, &proposal.change, || panic!("失败后重放"))
-        .is_err());
+    assert!(execution.execute(&failed, &[&capability]).is_err());
+    assert_eq!(capability.calls.get(), 2);
     drop(service);
 
     let reopened = authority(&path, Duration::ZERO);
@@ -173,21 +252,57 @@ fn exact_grant_is_single_use_and_durable() {
     let failure = reopened.get(&failed_id).unwrap().unwrap();
     assert_eq!(failure.status, Status::Failed);
     assert_eq!(failure.execution_error.as_deref(), Some("执行错误"));
-    assert!(reopened
-        .execute::<()>(&grant, &proposal.change, || panic!("重启后重放"))
-        .is_err());
+    let execution = ExecutionAuthority::new(&reopened);
+    assert!(execution.execute(&grant, &[&capability]).is_err());
     let expired = reopened
         .decide(proposal.clone())
         .unwrap()
         .authorization
         .unwrap();
-    assert!(reopened
-        .execute::<()>(&expired, &proposal.change, || panic!("过期后执行"))
+    assert!(execution
+        .execute(&expired, &[&capability])
         .unwrap_err()
         .contains("过期"));
+    assert_eq!(capability.calls.get(), 2);
     let mut admin = proposal.clone();
     admin.change.target.kind = "decision_authority".into();
     assert!(reopened.decide(admin).unwrap().authorization.is_none());
+}
+
+#[test]
+fn only_the_consumer_can_report_once() {
+    let temp = Scratch::new("receipt");
+    let service = authority(&temp.0.join("decisions.sqlite"), Duration::from_secs(20));
+    let grant = service.decide(proposal()).unwrap().authorization.unwrap();
+    let receipt = service.consume(&grant, &grant.change).unwrap();
+    let mut fake = wire(&receipt);
+    fake.token[0] ^= 1;
+    assert!(service
+        .report(ExecutionReport {
+            receipt: fake,
+            result: Ok(())
+        })
+        .is_err());
+    assert_eq!(
+        service.get(&grant.id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+    service
+        .report(ExecutionReport {
+            receipt: wire(&receipt),
+            result: Err("apply failed".into()),
+        })
+        .unwrap();
+    assert!(service
+        .report(ExecutionReport {
+            receipt,
+            result: Ok(())
+        })
+        .is_err());
+    assert_eq!(
+        service.get(&grant.id).unwrap().unwrap().status,
+        Status::Failed
+    );
 }
 
 fn definition(factor: u64) -> ToolDefinition {
@@ -224,10 +339,20 @@ fn result(request: &ModelRequest, id: &str, error: bool) -> String {
         .expect("缺少真实工具回灌")
 }
 
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Update {
+    #[default]
+    Denied,
+    Paused,
+    Applied,
+    Fault,
+    Unmet,
+}
+
 #[derive(Default)]
 struct Script {
     step: Cell<usize>,
-    fail_terminal_write: bool,
+    update: Update,
 }
 
 impl Model for Script {
@@ -248,7 +373,7 @@ impl Model for Script {
             1 => {
                 assert_eq!(scale.unwrap().description, "乘以 2");
                 assert!(result(request, "call-0", false).contains("已批准"));
-                if self.fail_terminal_write {
+                if self.update == Update::Paused {
                     assert!(request.messages.iter().any(|msg| matches!(
                         msg, Msg::Context(text) if text.contains("scale 已发布")
                             && text.contains("终态记录异常") && text.contains("变更已暂停")
@@ -261,20 +386,40 @@ impl Model for Script {
             }
             2 => {
                 assert_eq!(result(request, "call-1", false), "14");
-                Some(("update_tool", serde_json::to_value(definition(3)).unwrap()))
+                let mut update = definition(3);
+                if self.update == Update::Fault {
+                    update.implementation = json!({"source":"("});
+                }
+                Some(("update_tool", serde_json::to_value(update).unwrap()))
             }
             3 => {
-                let expected = if self.fail_terminal_write {
-                    "暂停"
+                match self.update {
+                    Update::Denied => assert!(result(request, "call-2", true).contains("拒绝")),
+                    Update::Paused => assert!(result(request, "call-2", true).contains("暂停")),
+                    Update::Applied | Update::Fault | Update::Unmet => {
+                        assert!(result(request, "call-2", false).contains("已批准"));
+                        if self.update != Update::Applied {
+                            assert!(request.messages.iter().any(|msg| matches!(msg,
+                                Msg::Context(text) if text.contains("scale") && text.contains("发布失败")
+                            )));
+                        }
+                    }
+                }
+                let expected = if self.update == Update::Applied {
+                    "乘以 3"
                 } else {
-                    "拒绝"
+                    "乘以 2"
                 };
-                assert!(result(request, "call-2", true).contains(expected));
-                assert_eq!(scale.unwrap().description, "乘以 2");
+                assert_eq!(scale.unwrap().description, expected);
                 Some(("scale", json!({"n": 8})))
             }
             4 => {
-                assert_eq!(result(request, "call-3", false), "16");
+                let expected = if self.update == Update::Applied {
+                    "24"
+                } else {
+                    "16"
+                };
+                assert_eq!(result(request, "call-3", false), expected);
                 events.push(ModelEvent::TextEnd {
                     index: 0,
                     content: "完成".into(),
@@ -386,6 +531,135 @@ async fn managed_quickjs_growth_and_observation() {
                 .any(|f| &f.operation_id == id && f.kind == kind && f.status == status),
             "缺少事实 {kind} {status}"
         );
+    }
+}
+
+#[test]
+fn failed_unpin_keeps_catalog_and_generation_unchanged() {
+    let temp = Scratch::new("unpin");
+    let service = Arc::new(authority(
+        &temp.0.join("decisions.sqlite"),
+        Duration::from_secs(20),
+    ));
+    let saved = JsonToolStore(temp.0.join("tools.json"));
+    saved.save(&definition(2)).unwrap();
+    let mut growth = Growth::managed(executors(), Some(service.clone()));
+    growth
+        .restore(Box::new(JsonToolStore(saved.0.clone())))
+        .unwrap();
+    let catalog = growth.catalog();
+    let user = Principal::new("user", "test");
+    assert!(saved.remove("scale").unwrap());
+    assert!(catalog
+        .request_change(ToolChange::Unpin("scale".into()), user.clone())
+        .is_err());
+    assert_eq!(
+        catalog.get("scale").unwrap().pinned_definition,
+        Some(definition(2))
+    );
+    catalog
+        .request_change(ToolChange::Pin("scale".into()), user)
+        .unwrap();
+    let records = service.recent(2).unwrap();
+    assert_eq!(records[1].status, Status::Failed);
+    assert_eq!(records[0].status, Status::Succeeded);
+    assert_eq!(records[0].proposal.change.target.version, Some(1));
+}
+
+struct EditPolicy(Update);
+
+impl Policy for EditPolicy {
+    fn decider(&self) -> Principal {
+        TestPolicy.decider()
+    }
+    fn version(&self) -> &str {
+        "edits-1"
+    }
+    fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
+        Ok(Evaluation {
+            approved: proposal.proposer.kind == "model"
+                && proposal.change.target.id == "scale"
+                && matches!(
+                    proposal.change.operation.as_str(),
+                    "create_tool" | "update_tool"
+                ),
+            reason: "scripted edits".into(),
+        })
+    }
+    fn acceptance(&self, proposal: &Proposal) -> serde_json::Value {
+        let expected = match proposal.change.operation.as_str() {
+            "create_tool" => 1,
+            _ if self.0 == Update::Unmet => 99,
+            _ => 2,
+        };
+        json!({"generation":expected})
+    }
+}
+
+#[tokio::test]
+async fn approved_update_publishes_only_on_success_and_reports_actual_result() {
+    for update in [Update::Applied, Update::Fault, Update::Unmet] {
+        let temp = Scratch::new("update");
+        let observation = Observation::open_dir(temp.0.join("facts")).unwrap();
+        let trace = observation.agent("execution-test");
+        let service = Arc::new(
+            Authority::new(
+                SqliteDecisionStore::open(temp.0.join("decisions.sqlite")).unwrap(),
+                EditPolicy(update),
+                Duration::from_secs(20),
+            )
+            .with_observer(Arc::new(trace.clone())),
+        );
+        let growth = Growth::managed(executors(), Some(service.clone()));
+        let catalog = growth.catalog();
+        let mut agent = Agent::new(Box::new(Script {
+            update,
+            ..Default::default()
+        }))
+        .tools(growth.registry())
+        .turn_hooks(Box::new(growth))
+        .add_loop_sink(trace.into_sink());
+        assert_eq!(agent.run("更新并调用").await, RunOutcome::Completed);
+        let success = update == Update::Applied;
+        let records = service.recent(10).unwrap();
+        assert_eq!(records.len(), 2);
+        let record = &records[0];
+        assert_eq!(record.proposal.change.operation, "update_tool");
+        assert_eq!(record.proposal.change.target.version, Some(1));
+        assert_eq!(
+            record.proposal.references.call_id.as_deref(),
+            Some("call-2")
+        );
+        assert_eq!(
+            record.status,
+            if success {
+                Status::Succeeded
+            } else {
+                Status::Failed
+            }
+        );
+        assert_eq!(record.execution_error.is_some(), !success);
+        if update == Update::Unmet {
+            assert!(record
+                .execution_error
+                .as_ref()
+                .unwrap()
+                .contains("验收条件"));
+        }
+        assert_eq!(
+            catalog.get("scale").unwrap().version,
+            Some(if success { 2 } else { 1 })
+        );
+        observation.flush().unwrap();
+        let facts = observation
+            .query(&FactQuery::new().limit(500))
+            .unwrap()
+            .facts;
+        let expected = if success { "ok" } else { "error" };
+        assert!(facts.iter().any(|f| f.operation_id == record.id
+            && f.kind == "decision.execution"
+            && f.status == expected
+            && f.call_id == record.proposal.references.call_id));
     }
 }
 
@@ -547,7 +821,7 @@ async fn terminal_write_failure_reports_published_tool_and_pauses_growth() {
     let growth = Growth::managed(executors, Some(service.clone()));
     let registry = growth.registry();
     let mut agent = Agent::new(Box::new(Script {
-        fail_terminal_write: true,
+        update: Update::Paused,
         ..Script::default()
     }))
     .tools(registry)

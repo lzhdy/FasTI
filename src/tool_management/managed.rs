@@ -3,8 +3,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde_json::Value;
 
 use crate::decision_authority::{
-    self, Authority, Authorization, Change, Execution, Principal, Proposal, References, Target,
+    self, Authority, Authorization, Change, Principal, Proposal, References, Target,
 };
+
+use crate::authority_contracts::Execution;
+#[cfg(feature = "execution-authority")]
+use crate::execution_authority::{Capability, ExecutionAuthority};
 
 use super::{ToolCatalog, ToolDefinition, CREATE, UPDATE};
 
@@ -65,6 +69,9 @@ impl Gate {
         proposer: Principal,
         call_id: Option<String>,
     ) -> Result<Authorization, String> {
+        if !cfg!(feature = "execution-authority") {
+            return Err("执行权未启用，工具变更已暂停".into());
+        }
         let decision = self.authority()?.decide(Proposal {
             proposer,
             change,
@@ -80,34 +87,78 @@ impl Gate {
             )
         })
     }
+}
 
-    pub(super) fn execute<T>(
-        &self,
-        catalog: &ToolCatalog,
-        authorization: &Authorization,
-        actual: Change,
-        apply: impl FnOnce() -> Result<T, String>,
-    ) -> Result<Execution<T>, String> {
-        let name = actual.target.id.clone();
+#[cfg(feature = "execution-authority")]
+struct ToolCapability<'a> {
+    catalog: &'a ToolCatalog,
+    request: ToolChange,
+}
+
+#[cfg(feature = "execution-authority")]
+impl Capability for ToolCapability<'_> {
+    fn supports(&self, change: &Change) -> bool {
+        change.target.kind == "tool"
+            && matches!(
+                change.operation.as_str(),
+                CREATE | UPDATE | "pin" | "unpin" | "unload"
+            )
+    }
+
+    fn current(&self, _: &Change) -> Result<Change, String> {
+        let gate = self.catalog.gate().ok_or("受管理目录配置缺失")?;
+        self.catalog.intent(&self.request, &gate)
+    }
+
+    fn apply(&self, actual: &Change, acceptance: &Value) -> Result<(), String> {
+        // Recheck at the mutation boundary even if consumption involved a round trip.
+        if &self.current(actual)? != actual {
+            return Err("消费期间工具状态已变化".into());
+        }
         let version = actual
             .target
             .version
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("工具代数已耗尽")?;
-        self.authority()?.execute(authorization, &actual, || {
-            let result = apply()?;
-            // Advance only after the catalog or its configured storage actually changed.
-            catalog
-                .state
-                .borrow_mut()
-                .gate
-                .as_mut()
-                .expect("managed catalog")
-                .versions
-                .insert(name, version);
-            Ok(result)
-        })
+        if acceptance != &serde_json::json!({"status":"applied"})
+            && acceptance != &serde_json::json!({"generation":version})
+        {
+            return Err("不支持或无法满足工具验收条件".into());
+        }
+        let name = &actual.target.id;
+        match &self.request {
+            ToolChange::Create(def) => self.catalog.edit(CREATE, def.clone())?,
+            ToolChange::Update(def) => self.catalog.edit(UPDATE, def.clone())?,
+            ToolChange::Pin(_) => self.catalog.pin_inner(name)?,
+            ToolChange::Unpin(_) => {
+                if self
+                    .catalog
+                    .get(name)
+                    .is_none_or(|info| info.pinned_definition.is_none())
+                {
+                    return Err(format!("找不到已固化的工具 {name}"));
+                }
+                if !self.catalog.unpin_inner(name)? {
+                    return Err(format!("工具存储未移除 {name}"));
+                }
+            }
+            ToolChange::Unload(_) => {
+                if !self.catalog.unload_inner(name) {
+                    return Err(format!("找不到可卸载的工具 {name}"));
+                }
+            }
+        }
+        // Advance only after a successful catalog or storage change.
+        self.catalog
+            .state
+            .borrow_mut()
+            .gate
+            .as_mut()
+            .expect("managed catalog")
+            .versions
+            .insert(name.clone(), version);
+        Ok(())
     }
 }
 
@@ -122,43 +173,31 @@ impl ToolCatalog {
 
     /// `proposer` comes from the trusted host, never from a model's tool arguments.
     pub fn request_change(&self, request: ToolChange, proposer: Principal) -> Result<bool, String> {
-        let approved = self
-            .gate()
-            .map(|gate| {
-                let authorization =
-                    gate.authorize(self.intent(&request, &gate)?, proposer, None)?;
-                // Re-read execution state after the decision, at the point of mutation.
-                let current = self.gate().ok_or("受管理目录配置缺失")?;
-                let actual = self.intent(&request, &current)?;
-                Ok::<_, String>((current, authorization, actual))
-            })
-            .transpose()?;
-        let apply = || match request {
-            ToolChange::Create(def) => self.edit(CREATE, def).map(|()| true),
-            ToolChange::Update(def) => self.edit(UPDATE, def).map(|()| true),
-            ToolChange::Pin(name) => self.pin_inner(&name).map(|()| true),
-            ToolChange::Unpin(name) => {
-                if self
-                    .get(&name)
-                    .is_none_or(|info| info.pinned_definition.is_none())
-                {
-                    return Err(format!("找不到已固化的工具 {name}"));
-                }
-                self.unpin_inner(&name).and_then(|ok| {
-                    ok.then_some(true)
-                        .ok_or_else(|| format!("工具存储未移除 {name}"))
-                })
-            }
-            ToolChange::Unload(name) => self
-                .unload_inner(&name)
-                .then_some(true)
-                .ok_or_else(|| format!("找不到可卸载的工具 {name}")),
-        };
-        match approved {
-            Some((gate, authorization, actual)) => {
-                gate.execute(self, &authorization, actual, apply)?.result
-            }
-            None => apply(),
+        let gate = self.gate().ok_or("需要受管理目录")?;
+        let authorization = gate.authorize(self.intent(&request, &gate)?, proposer, None)?;
+        self.execute_authorized(request, &authorization)?
+            .result
+            .map(|()| true)
+    }
+
+    pub(super) fn execute_authorized(
+        &self,
+        request: ToolChange,
+        authorization: &Authorization,
+    ) -> Result<Execution, String> {
+        #[cfg(feature = "execution-authority")]
+        {
+            let gate = self.gate().ok_or("受管理目录配置缺失")?;
+            let capability = ToolCapability {
+                catalog: self,
+                request,
+            };
+            ExecutionAuthority::new(gate.authority()?).execute(authorization, &[&capability])
+        }
+        #[cfg(not(feature = "execution-authority"))]
+        {
+            let _ = (request, authorization);
+            Err("执行权未启用，工具变更已暂停".into())
         }
     }
 

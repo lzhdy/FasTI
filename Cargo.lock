@@ -793,6 +793,7 @@ dependencies = [
  "bytes",
  "fs2",
  "futures-util",
+ "getrandom 0.4.4",
  "google-cloud-auth",
  "httpdate",
  "libc",
