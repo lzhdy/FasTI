@@ -144,7 +144,7 @@ impl Growth {
     #[cfg(feature = "decision-authority")]
     pub fn managed(
         executors: Executors,
-        authority: Option<Arc<crate::decision_authority::Authority>>,
+        authority: Option<Arc<dyn crate::authority_contracts::DecisionService>>,
     ) -> Self {
         let growth = Self::new(executors);
         growth.catalog.state.borrow_mut().gate = Some(super::managed::Gate::new(authority));

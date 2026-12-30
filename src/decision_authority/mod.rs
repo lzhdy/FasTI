@@ -3,54 +3,25 @@
 mod store;
 pub use store::SqliteDecisionStore;
 
-use crate::authority_contracts::{millis, DecisionPort, ExecutionReport, Receipt};
-pub use crate::authority_contracts::{Authorization, Change, Target};
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "decision-ipc")]
+pub mod ipc;
+
+use crate::authority_contracts::{
+    millis, DecisionPort, DecisionService, ExecutionReport, Receipt,
+};
+pub use crate::authority_contracts::{
+    Authorization, Change, Decision, DecisionRecord, Evaluation, Principal, Proposal, References,
+    Status, Target,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Principal {
-    pub kind: String,
-    pub id: String,
-}
-
-impl Principal {
-    pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
-        Self {
-            kind: kind.into(),
-            id: id.into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct References {
-    pub evidence_ids: Vec<String>,
-    pub run_id: Option<String>,
-    pub operation_id: Option<String>,
-    pub call_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Proposal {
-    pub proposer: Principal,
-    pub change: Change,
-    pub references: References,
-}
-
 /// A host scheduler or observation consumer can produce the same proposals as an immediate caller.
 pub trait ProposalSource {
     fn next_proposal(&mut self) -> Result<Option<Proposal>, String>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Evaluation {
-    pub approved: bool,
-    pub reason: String,
 }
 
 pub trait Policy: Send + Sync {
@@ -62,30 +33,6 @@ pub trait Policy: Send + Sync {
     fn acceptance(&self, _proposal: &Proposal) -> Value {
         serde_json::json!({"status":"applied"})
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Status {
-    Denied,
-    Ready,
-    Consumed,
-    Succeeded,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionRecord {
-    pub id: String,
-    pub proposal: Proposal,
-    pub decider: Principal,
-    pub policy_version: String,
-    pub evaluation: Evaluation,
-    #[serde(default)]
-    pub acceptance: Value,
-    pub decided_at_ms: u64,
-    pub expires_at_ms: Option<u64>,
-    pub status: Status,
-    pub execution_error: Option<String>,
 }
 
 /// insert and successful transitions must be durable before returning. transition performs
@@ -101,11 +48,6 @@ pub trait DecisionStore: Send + Sync {
         to: Status,
         error: Option<&str>,
     ) -> Result<bool, String>;
-}
-
-pub struct Decision {
-    pub record: DecisionRecord,
-    pub authorization: Option<Authorization>,
 }
 
 /// Observation contains identifiers and status only. It has no grant or store access.
@@ -411,6 +353,20 @@ impl DecisionPort for Authority {
             self.emit(id, &proposal, "recording", "error");
         }
         recorded
+    }
+}
+
+impl DecisionService for Authority {
+    fn decide(&self, proposal: Proposal) -> Result<Decision, String> {
+        self.decide(proposal)
+    }
+
+    fn get(&self, id: &str) -> Result<Option<DecisionRecord>, String> {
+        self.get(id)
+    }
+
+    fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
+        self.recent(limit)
     }
 }
 

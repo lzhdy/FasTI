@@ -62,21 +62,22 @@ pub(super) fn assemble(
                     .map(|store| Authority::new(store, LocalPolicy, Duration::from_secs(30)))
             },
         );
-    let authority = match authority {
-        Ok(authority) => {
-            #[cfg(feature = "observability")]
-            let authority = if let Some(observer) = &observation {
-                authority.with_observer(Arc::new(observer.clone()))
-            } else {
-                authority
-            };
-            Some(Arc::new(authority))
-        }
-        Err(error) => {
-            eprintln!("工具成长已暂停：{error}");
-            None
-        }
-    };
+    let authority: Option<Arc<dyn fasthi_loop::authority_contracts::DecisionService>> =
+        match authority {
+            Ok(authority) => {
+                #[cfg(feature = "observability")]
+                let authority = if let Some(observer) = &observation {
+                    authority.with_observer(Arc::new(observer.clone()))
+                } else {
+                    authority
+                };
+                Some(Arc::new(authority))
+            }
+            Err(error) => {
+                eprintln!("工具成长已暂停：{error}");
+                None
+            }
+        };
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
     let (agent, catalog) = super::assemble_agent(

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fasthi_loop::authority_contracts::{Authorization, DecisionPort, ExecutionReport, Receipt};
+use fasthi_loop::authority_contracts::{
+    Authorization, DecisionPort, DecisionService, ExecutionReport, Receipt,
+};
 use fasthi_loop::decision_authority::{
     Authority, Change, DecisionRecord, DecisionStore, Evaluation, Policy, Principal, Proposal,
     References, SqliteDecisionStore, Status, Target,
@@ -880,7 +882,10 @@ fn rejected_and_unavailable_model_edits_do_not_assemble() {
         TestPolicy,
         Duration::from_secs(20),
     );
-    for (authority, expected) in [(Some(Arc::new(service)), "拒绝"), (None, "不可用")] {
+    for (authority, expected) in [
+        (Some(Arc::new(service) as Arc<dyn DecisionService>), "拒绝"),
+        (None, "不可用"),
+    ] {
         let assemblies = Arc::new(AtomicUsize::new(0));
         let mut executors = Executors::default();
         executors.register(

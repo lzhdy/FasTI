@@ -46,11 +46,86 @@ pub struct ExecutionReport {
     pub result: Result<(), String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub kind: String,
+    pub id: String,
+}
+
+impl Principal {
+    pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            id: id.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct References {
+    pub evidence_ids: Vec<String>,
+    pub run_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub call_id: Option<String>,
+}
+
+/// A proposal is submitted by an authenticated principal for policy evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub proposer: Principal,
+    pub change: Change,
+    pub references: References,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evaluation {
+    pub approved: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Denied,
+    Ready,
+    Consumed,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub id: String,
+    pub proposal: Proposal,
+    pub decider: Principal,
+    pub policy_version: String,
+    pub evaluation: Evaluation,
+    #[serde(default)]
+    pub acceptance: Value,
+    pub decided_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub status: Status,
+    pub execution_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Decision {
+    pub record: DecisionRecord,
+    pub authorization: Option<Authorization>,
+}
+
 /// A successful consume means the exact change was durably claimed once.
 /// A transport adapter must authenticate the service and protect both bearer credentials.
 pub trait DecisionPort {
     fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String>;
     fn report(&self, report: ExecutionReport) -> Result<(), String>;
+}
+
+/// Proposal submission, read-only queries, consumption and reporting.
+/// Implementations either hold the decision authority in-process or authenticate to an adapter.
+pub trait DecisionService: DecisionPort + Send + Sync {
+    fn decide(&self, proposal: Proposal) -> Result<Decision, String>;
+    fn get(&self, id: &str) -> Result<Option<DecisionRecord>, String>;
+    fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String>;
 }
 
 /// Actual application and the terminal write can succeed or fail independently.

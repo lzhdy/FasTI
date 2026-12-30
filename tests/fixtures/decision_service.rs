@@ -1,0 +1,169 @@
+//! 仅用于 `decision_ipc` 集成测试的独立决策进程。持有策略与 SQLite 决策库，
+//! 通过受认证的本地 Unix 域套接字提供服务。不是产品入口，也不回显凭据。
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use fasthi_loop::decision_authority::ipc::{DecisionServer, ServerCredential};
+use fasthi_loop::decision_authority::{
+    Authority, DecisionRecord, DecisionStore, Evaluation, Policy, Principal, Proposal,
+    SqliteDecisionStore, Status,
+};
+
+struct FixturePolicy;
+
+impl Policy for FixturePolicy {
+    fn decider(&self) -> Principal {
+        Principal::new("policy", "ipc-fixture")
+    }
+
+    fn version(&self) -> &str {
+        "ipc-fixture-1"
+    }
+
+    fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
+        let change = &proposal.change;
+        let approved = change.target.kind == "tool"
+            && match proposal.proposer.kind.as_str() {
+                "model" => {
+                    matches!(change.operation.as_str(), "create_tool" | "update_tool")
+                        && change.target.id == "scale"
+                }
+                "system" => {
+                    change.operation == "create_tool" && change.target.id == "scale"
+                }
+                "user" => matches!(change.operation.as_str(), "pin" | "unpin" | "unload"),
+                _ => false,
+            };
+        Ok(Evaluation {
+            approved,
+            reason: if approved {
+                "fixture approved"
+            } else {
+                "fixture denied"
+            }
+            .into(),
+        })
+    }
+}
+
+/// 测试用故障注入：在 Ready->Consumed 持久化成功后立即退出进程，模拟结果不明。
+struct CrashAfterConsume(SqliteDecisionStore);
+
+impl DecisionStore for CrashAfterConsume {
+    fn insert(&self, record: &DecisionRecord) -> Result<(), String> {
+        self.0.insert(record)
+    }
+
+    fn get(&self, id: &str) -> Result<Option<DecisionRecord>, String> {
+        self.0.get(id)
+    }
+
+    fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
+        self.0.recent(limit)
+    }
+
+    fn transition(
+        &self,
+        id: &str,
+        from: Status,
+        to: Status,
+        error: Option<&str>,
+    ) -> Result<bool, String> {
+        let changed = self.0.transition(id, from, to, error)?;
+        if changed && from == Status::Ready && to == Status::Consumed {
+            std::process::exit(23);
+        }
+        Ok(changed)
+    }
+}
+
+fn required(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("决策测试夹具缺少 {name}"))
+}
+
+fn decode_token(value: &str) -> Result<[u8; 32], String> {
+    if value.len() != 64 {
+        return Err("FASTI_DECISION_TOKEN 格式无效".into());
+    }
+    let mut bytes = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let high = hex(*pair.first().ok_or("FASTI_DECISION_TOKEN 格式无效")?)?;
+        let low = hex(*pair.get(1).ok_or("FASTI_DECISION_TOKEN 格式无效")?)?;
+        bytes[index] = (high << 4) | low;
+    }
+    Ok(bytes)
+}
+
+fn hex(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("FASTI_DECISION_TOKEN 格式无效".into()),
+    }
+}
+
+fn parse_proposers(value: &str) -> Result<Vec<Principal>, String> {
+    let mut proposers = Vec::new();
+    for item in value.split(',').filter(|item| !item.is_empty()) {
+        let (kind, id) = item
+            .split_once(':')
+            .ok_or("FASTI_DECISION_PROPOSERS 格式无效")?;
+        proposers.push(Principal::new(kind, id));
+    }
+    if proposers.is_empty() {
+        return Err("FASTI_DECISION_PROPOSERS 不能为空".into());
+    }
+    Ok(proposers)
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("decision-service-fixture: {error}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let database = PathBuf::from(required("FASTI_DECISION_DB")?);
+    let socket = PathBuf::from(required("FASTI_DECISION_SOCKET")?);
+    let client_id = required("FASTI_DECISION_CLIENT_ID")?;
+    let token = decode_token(&required("FASTI_DECISION_TOKEN")?)?;
+    let proposers = parse_proposers(&required("FASTI_DECISION_PROPOSERS")?)?;
+    let ttl = match std::env::var("FASTI_DECISION_TTL_SECS") {
+        Ok(value) => value
+            .parse::<u64>()
+            .map_err(|_| "FASTI_DECISION_TTL_SECS 格式无效".to_string())?,
+        Err(_) => 30,
+    };
+    let crash_after = std::env::var("FASTI_DECISION_CRASH_AFTER").ok();
+    if crash_after.as_deref().is_some_and(|mode| mode != "consume") {
+        return Err("FASTI_DECISION_CRASH_AFTER 只支持 consume".into());
+    }
+    let store = SqliteDecisionStore::open(&database)
+        .map_err(|error| format!("打开决策数据库失败：{error}"))?;
+    let authority = if crash_after.is_some() {
+        Authority::new(
+            CrashAfterConsume(store),
+            FixturePolicy,
+            Duration::from_secs(ttl),
+        )
+    } else {
+        Authority::new(store, FixturePolicy, Duration::from_secs(ttl))
+    };
+    let server = DecisionServer::bind(
+        &socket,
+        authority,
+        vec![ServerCredential {
+            id: client_id,
+            token,
+            proposers,
+        }],
+    )?;
+    if let Ok(ready) = std::env::var("FASTI_DECISION_READY_FILE") {
+        std::fs::write(&ready, b"ready")
+            .map_err(|error| format!("写入就绪标记失败：{error}"))?;
+    }
+    server.serve()
+}

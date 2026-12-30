@@ -2,11 +2,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde_json::Value;
 
-use crate::decision_authority::{
-    self, Authority, Authorization, Change, Principal, Proposal, References, Target,
+use crate::authority_contracts::{
+    Authorization, Change, DecisionService, Execution, Principal, Proposal, References, Target,
 };
+use crate::decision_authority::new_id;
 
-use crate::authority_contracts::Execution;
 #[cfg(feature = "execution-authority")]
 use crate::execution_authority::{Capability, ExecutionAuthority, ExecutionObserver};
 
@@ -23,7 +23,7 @@ pub enum ToolChange {
 
 #[derive(Clone)]
 pub(super) struct Gate {
-    authority: Option<Arc<Authority>>,
+    authority: Option<Arc<dyn DecisionService>>,
     #[cfg(feature = "execution-authority")]
     observer: Option<Arc<dyn ExecutionObserver>>,
     scope: String,
@@ -32,12 +32,12 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn new(authority: Option<Arc<Authority>>) -> Self {
+    pub(super) fn new(authority: Option<Arc<dyn DecisionService>>) -> Self {
         Self {
             authority,
             #[cfg(feature = "execution-authority")]
             observer: None,
-            scope: decision_authority::new_id("tool-session"),
+            scope: new_id("tool-session"),
             versions: BTreeMap::new(),
             sealed: false,
         }
@@ -61,7 +61,7 @@ impl Gate {
         }
     }
 
-    fn authority(&self) -> Result<&Authority, String> {
+    fn authority(&self) -> Result<&dyn DecisionService, String> {
         self.authority
             .as_deref()
             .ok_or_else(|| "决策权不可用，工具变更已暂停".into())
@@ -204,7 +204,8 @@ impl ToolCatalog {
                 catalog: self,
                 request,
             };
-            let mut execution = ExecutionAuthority::new(gate.authority()?);
+            let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
+            let mut execution = ExecutionAuthority::new(decisions);
             if let Some(observer) = &gate.observer {
                 execution = execution.with_observer(observer.clone());
             }

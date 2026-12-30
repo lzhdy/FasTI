@@ -1,9 +1,10 @@
 # 决策权与执行权
 
-`decision-authority` 和 `execution-authority` 是两个默认关闭、独立于 L0–L3 的横向特性。决策端审核目标、范围和验收条件。执行端选择能力、实施变更并反馈结果。观察系统记录事实。单独编译执行权无需 SQLite、工具管理或观察系统。
+`decision-authority`、`execution-authority` 和 `decision-ipc` 是默认关闭、独立于 L0–L3 的横向特性。决策端审核目标、范围和验收条件。执行端选择能力、实施变更并反馈结果。观察系统记录事实。单独编译执行权无需 SQLite、工具管理或观察系统。
 
 ## 契约与装配
 
+- 稳定契约位于 [authority_contracts](../src/authority_contracts.rs)。保留 `Authorization`、`Receipt`、`ExecutionReport` 和 `DecisionPort` 语义，并提供 `DecisionService` 提交提案（`decide`）及只读查询（`get`、`recent`）。`Authority` 与本地 IPC 客户端实现同一组契约，工具管理只依赖契约而不依赖具体 `Authority`。
 - `Authority::decide` 接收即时提案。`ProposalSource` 供观察事件或定期分析接入。提案包含发起者、目标类别与标识、当前版本、操作、范围、确切 JSON 内容及证据引用。发起者由可信适配器提供。
 - `Policy::evaluate` 给出许可或拒绝及理由。`Policy::acceptance` 为批准的变更指定验收条件。决策记录和授权同时绑定这些条件。旧记录仍可查询。
 - [交付契约](../src/authority_contracts.rs)包含可序列化的 `Authorization`、`Receipt` 和 `ExecutionReport`。授权和回执携带不同的一次性随机凭据。决策记录、模型消息和观察事实均不保存凭据。
@@ -12,9 +13,23 @@
 - `DecisionPort::report` 使用回执关联执行结果。决策端记录 `Succeeded` 或 `Failed`，重复报告无法改写终态。`Execution.result` 与 `record_error` 分开返回。终态写入故障会暂停后续成长，已消费授权不会重放。
 - `DecisionStore` 可替换。SQLite 后端独立持久化，支持 `Authority::get` 与 `recent` 查询。安装观察出口时，`decision.proposed`、`decision.decided`、`decision.execution` 和记录异常 `decision.recording` 共用决策 ID。观察信息只用于关联。
 
+## 本地进程间适配器
+
+`decision-ipc` 特性在 [decision_authority::ipc](../src/decision_authority/ipc.rs) 提供一个可替换的本地适配器，用于把决策权放到独立进程：
+
+- 决策进程通过 `DecisionServer::bind` 持有 `Authority`、策略和 SQLite 决策库；客户端通过 `DecisionClient::new` 仅配置本地套接字路径、客户端标识和通信凭据，不持有数据库句柄，不能直接修改决策记录。
+- 只监听本地 Unix 域套接字，不提供 TCP 或远程接口。套接字文件权限设为 `0600`，宿主应放在仅当前用户可访问的目录中。帧为长度前缀 JSON，大小有上限。
+- 每个 `ServerCredential` 绑定客户端标识、32 字节通信凭据和允许提交的发起者列表。连接时双方用随机挑战和 HMAC-SHA256 相互认证，不在套接字上传输通信凭据原文。服务端在处理提案前核对提案发起者属于该客户端允许的列表；伪造发起者在写入决策记录前被拒绝。
+- 客户端在连接、认证、协议或 IO 异常时将自身置为暂停并返回不含凭据的固定错误。暂停状态保持到宿主替换客户端为止，不自动重连、重试、重放消费或报告。服务端正常返回的策略拒绝和存储错误不改变连接状态；存储错误仍由决策权暂停后续变更。
+- 客户端通过 `DecisionService` 与 `DecisionPort` 接入执行权和工具管理。决策权仍只在服务端签发授权、保存一次性凭据并核验消费。独立决策进程可持有并查询记录，不依赖运行域生命周期。
+
+`tests/fixtures/decision_service.rs` 是仅用于离线验证的进程夹具，不是产品入口。集成测试通过真实子进程验证工具创建、更新、拒绝、执行结果回传、运行域退出后的只读查询、重启、断开与结果不明、伪造凭据与重复消费。
+
+当前边界：本地适配器只实现 Unix 域套接字版本并在 Linux 离线测试中验证。Windows（以及非 Unix 平台）编译为明确返回不可用的占位实现，没有命名管道或网络回退，本轮未在 Windows 实测。进程内 `Authority` 装配方式不受影响。
+
 ## 工具目录接入
 
-受治理工具需要同时启用 `decision-authority`、`execution-authority` 和 `tool-management`。缺少执行特性时，`Growth::managed` 暂停所有变更，普通对话和已恢复工具仍可用。`Growth::new` 仍供显式选择非治理模式的应用使用。受管理目录没有回退到该模式的路径。
+受治理工具需要同时启用 `decision-authority`、`execution-authority` 和 `tool-management`。缺少执行特性时，`Growth::managed` 暂停所有变更，普通对话和已恢复工具仍可用。`Growth::managed` 接受 `Option<Arc<dyn DecisionService>>`，可传入进程内 `Authority` 或本地 IPC 客户端。`Growth::new` 仍供显式选择非治理模式的应用使用。受管理目录没有回退到该模式的路径。
 
 [工具适配器](../src/tool_management/managed.rs)接受默认条件 `{"status":"applied"}` 或指定变更后目录代数的 `{"generation":2}`。代数按工具名计数，涵盖固化和卸载等变更，与动态工具的发布版本分开。其余条件在装配或写入前拒绝。
 
@@ -34,6 +49,7 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
+cargo test --locked --no-default-features --features decision-ipc,execution-authority,quickjs,observability --test decision_ipc
 cargo test --locked --no-default-features --features decision-authority,quickjs --lib tool_management::tests
 cargo test --locked --no-default-features --test minimal_core
 ```
@@ -42,6 +58,6 @@ cargo test --locked --no-default-features --test minimal_core
 
 本轮只迁移工具目录的创建、更新、固化、取消固化和卸载。普通工具调用、可信初始装配和恢复保持原路径。其他成长域尚未接入。
 
-当前使用进程内 `DecisionPort`，离线测试对授权、消费请求、回执和报告做 JSON 往返。未实现 IPC、远程身份认证或跨进程时钟协调。传输端须保护凭据并认证双方。凭据及单调时钟期限只在签发服务内存中有效，重启后失效。
+当前提供进程内 `DecisionPort` 和本地 Unix 域套接字适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。Windows 未实现本地 IPC 也未实测。
 
-工具存储与授权消费分属不同事务。消费后崩溃或终态写入失败可能留下 `Consumed` 记录，需要宿主核实实际状态。没有自动恢复、重试或补偿。SQLite 文件权限与已授权恢复文件由宿主管理。
+工具存储与授权消费分属不同事务。消费后崩溃或终态写入失败可能留下 `Consumed` 记录，需要宿主核实实际状态。没有自动恢复、重试或补偿。本地适配器的客户端在连接异常后保持暂停，直到宿主确认并替换客户端。SQLite 文件权限、套接字所在目录与已授权恢复文件由宿主管理。
