@@ -47,6 +47,9 @@ impl ResponsesProtocol {
 }
 
 impl ChatProtocol for ResponsesProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = ResponsesTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {

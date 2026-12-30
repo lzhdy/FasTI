@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use crate::Tool;
 
-use super::{Executors, Revision, ToolDefinition, ToolStore, CREATE, UPDATE};
+use super::{
+    Executors, Revision, ToolDefinition, ToolLifecycleEvent, ToolLifecycleSink, ToolStore, CREATE,
+    UPDATE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSource {
@@ -105,6 +108,7 @@ pub(super) struct State {
     pub entries: BTreeMap<String, Entry>,
     pub needs_refresh: bool,
     store: Option<Box<dyn ToolStore>>,
+    lifecycle: Option<Arc<dyn ToolLifecycleSink>>,
 }
 
 /// Session handle for the application. Make changes between turns. A registry already
@@ -133,8 +137,33 @@ impl ToolCatalog {
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<ToolInfo> {
-        self.state
+    /// 安装公开生命周期出口；重复设置会替换此前出口。
+    pub fn set_lifecycle_sink(&self, sink: Arc<dyn ToolLifecycleSink>) {
+        self.state.borrow_mut().lifecycle = Some(sink);
+    }
+
+    fn emit_lifecycle(
+        &self,
+        operation: &str,
+        name: &str,
+        version: Option<u64>,
+        status: &str,
+        error: Option<String>,
+    ) {
+        let sink = self.state.borrow().lifecycle.clone();
+        if let Some(sink) = sink {
+            sink.on_tool_lifecycle(ToolLifecycleEvent {
+                operation: operation.into(),
+                name: name.into(),
+                version,
+                status: status.into(),
+                call_id: None,
+                error,
+            });
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<ToolInfo> {        self.state
             .borrow()
             .entries
             .get(name)
@@ -172,10 +201,15 @@ impl ToolCatalog {
     ) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         if state.entries.contains_key(&name) {
-            return Err(format!("宿主工具名冲突：{name}"));
+            let error = format!("宿主工具名冲突：{name}");
+            drop(state);
+            self.emit_lifecycle("register", &name, None, "error", Some(error.clone()));
+            return Err(error);
         }
-        state.entries.insert(name, Entry::Static { tool, active });
+        state.entries.insert(name.clone(), Entry::Static { tool, active });
         state.needs_refresh = true;
+        drop(state);
+        self.emit_lifecycle("register", &name, None, "ok", None);
         Ok(())
     }
 
@@ -183,12 +217,23 @@ impl ToolCatalog {
     pub fn set_active(&self, name: &str, enabled: bool) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         let Some(Entry::Static { active, .. }) = state.entries.get_mut(name) else {
-            return Err(format!("找不到宿主管理的工具 {name}"));
+            let error = format!("找不到宿主管理的工具 {name}");
+            drop(state);
+            self.emit_lifecycle("set_active", name, None, "error", Some(error.clone()));
+            return Err(error);
         };
         if *active != enabled {
             *active = enabled;
             state.needs_refresh = true;
         }
+        drop(state);
+        self.emit_lifecycle(
+            if enabled { "activate" } else { "deactivate" },
+            name,
+            None,
+            "ok",
+            None,
+        );
         Ok(())
     }
 
@@ -201,18 +246,25 @@ impl ToolCatalog {
     }
 
     fn edit(&self, operation: &str, definition: ToolDefinition) -> Result<(), String> {
+        let name = definition.name.clone();
         let source = self
             .state
             .borrow()
             .entries
             .get(&definition.name)
             .and_then(Entry::reserved_source);
-        let revision = prepare(operation, definition, source, &self.executors)?;
+        let revision = match prepare(operation, definition, source, &self.executors) {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.emit_lifecycle(operation, &name, None, "error", Some(error.clone()));
+                return Err(error);
+            }
+        };
         self.publish(revision);
         Ok(())
     }
 
-    pub(super) fn publish(&self, revision: Revision) {
+    pub(super) fn publish(&self, mut revision: Revision) {
         let mut state = self.state.borrow_mut();
         let entry = state
             .entries
@@ -227,8 +279,13 @@ impl ToolCatalog {
         } = entry
         {
             *version += 1;
+            let published_version = *version;
+            revision.version = Some(published_version);
+            let name = revision.definition.name.clone();
             *current = Some(Box::new(revision));
             state.needs_refresh = true;
+            drop(state);
+            self.emit_lifecycle("publish", &name, Some(published_version), "ok", None);
         }
     }
 
@@ -240,26 +297,40 @@ impl ToolCatalog {
         let definition = self
             .definition(name)
             .ok_or_else(|| format!("找不到已发布的工具 {name}"))?;
-        self.state
-            .borrow()
-            .store
-            .as_ref()
-            .ok_or("未配置工具存储")?
-            .save(&definition)?;
-        if let Some(Entry::Dynamic { pinned, .. }) = self.state.borrow_mut().entries.get_mut(name) {
-            *pinned = Some(Box::new(definition));
-        }
-        Ok(())
-    }
-
-    pub fn unpin(&self, name: &str) -> Result<bool, String> {
-        let removed = self
+        let result = self
             .state
             .borrow()
             .store
             .as_ref()
-            .ok_or("未配置工具存储")?
-            .remove(name)?;
+            .ok_or_else(|| "未配置工具存储".to_string())
+            .and_then(|store| store.save(&definition));
+        if let Err(error) = result {
+            self.emit_lifecycle("pin", name, None, "error", Some(error.clone()));
+            return Err(error);
+        }
+        if let Some(Entry::Dynamic { pinned, .. }) = self.state.borrow_mut().entries.get_mut(name) {
+            *pinned = Some(Box::new(definition));
+        }
+        let version = self.get(name).and_then(|info| info.version);
+        self.emit_lifecycle("pin", name, version, "ok", None);
+        Ok(())
+    }
+
+    pub fn unpin(&self, name: &str) -> Result<bool, String> {
+        let result = self
+            .state
+            .borrow()
+            .store
+            .as_ref()
+            .ok_or_else(|| "未配置工具存储".to_string())
+            .and_then(|store| store.remove(name));
+        let removed = match result {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.emit_lifecycle("unpin", name, None, "error", Some(error.clone()));
+                return Err(error);
+            }
+        };
         let mut state = self.state.borrow_mut();
         if let Some(Entry::Dynamic {
             current, pinned, ..
@@ -270,13 +341,15 @@ impl ToolCatalog {
                 state.entries.remove(name);
             }
         }
+        drop(state);
+        self.emit_lifecycle("unpin", name, None, "ok", None);
         Ok(removed)
     }
 
     pub fn unload(&self, name: &str) -> bool {
         let mut state = self.state.borrow_mut();
         let Some(Entry::Dynamic {
-            current, pinned, ..
+            current, pinned, version, ..
         }) = state.entries.get_mut(name)
         else {
             return false;
@@ -284,10 +357,13 @@ impl ToolCatalog {
         if current.take().is_none() {
             return false;
         }
+        let unloaded_version = *version;
         if pinned.is_none() {
             state.entries.remove(name);
         }
         state.needs_refresh = true;
+        drop(state);
+        self.emit_lifecycle("unload", name, Some(unloaded_version), "ok", None);
         true
     }
 
@@ -296,13 +372,23 @@ impl ToolCatalog {
             return Err("当前会话已配置工具存储".into());
         }
         let mut restored = BTreeMap::new();
-        for definition in store.load()? {
+        let definitions = match store.load() {
+            Ok(definitions) => definitions,
+            Err(error) => {
+                self.emit_lifecycle("restore", "*", None, "error", Some(error.clone()));
+                return Err(error);
+            }
+        };
+        for definition in definitions {
             let name = definition.name.clone();
             if self.state.borrow().entries.contains_key(&name) {
-                return Err(format!("固化工具 {name} 与宿主工具同名或已注册"));
+                let error = format!("固化工具 {name} 与宿主工具同名或已注册");
+                self.emit_lifecycle("restore", &name, None, "error", Some(error.clone()));
+                return Err(error);
             }
-            let revision = Revision::assemble(definition, &self.executors)
+            let mut revision = Revision::assemble(definition, &self.executors)
                 .map_err(|error| format!("无法恢复工具 {name}：{error}"))?;
+            revision.version = Some(1);
             let entry = Entry::Dynamic {
                 pinned: Some(Box::new(revision.definition.clone())),
                 current: Some(Box::new(revision)),
@@ -312,10 +398,15 @@ impl ToolCatalog {
                 return Err(format!("重复的工具定义：{name}"));
             }
         }
+        let restored_names: Vec<String> = restored.keys().cloned().collect();
         let mut state = self.state.borrow_mut();
         state.store = Some(store);
         state.entries.extend(restored);
         state.needs_refresh = true;
+        drop(state);
+        for name in restored_names {
+            self.emit_lifecycle("restore", &name, Some(1), "ok", None);
+        }
         Ok(())
     }
 }

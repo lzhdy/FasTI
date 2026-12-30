@@ -51,6 +51,9 @@ impl AnthropicProtocol {
 }
 
 impl ChatProtocol for AnthropicProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = AnthropicStreamTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {

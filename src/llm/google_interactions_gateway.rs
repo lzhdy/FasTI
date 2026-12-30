@@ -38,6 +38,9 @@ impl InteractionsProtocol {
 }
 
 impl ChatProtocol for InteractionsProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = InteractionsTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {

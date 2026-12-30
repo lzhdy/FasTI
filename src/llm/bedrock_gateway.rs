@@ -189,6 +189,9 @@ fn exception_code(name: &str) -> ErrorCode {
 }
 
 impl<T: HttpTransport> Model for BedrockModel<T> {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.protocol.model)
+    }
     fn stream<'a>(
         &'a self,
         request: &'a ModelRequest,

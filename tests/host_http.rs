@@ -416,6 +416,85 @@ async fn wait_calls(calls: &Rc<Cell<usize>>, expected: usize) {
     panic!("模型调用未达到 {expected} 次，实际 {}", calls.get());
 }
 
+#[cfg(feature = "observability")]
+#[tokio::test]
+async fn http_connection_request_and_output_are_observed_without_url_or_body_secrets() {
+    LocalSet::new()
+        .run_until(async {
+            use fasthi_loop::observability::{
+                FactQuery, MemoryFactStore, Observation, ObservationConfig,
+            };
+
+            let observation = Observation::with_store(
+                Box::new(MemoryFactStore::new()),
+                ObservationConfig::default(),
+            )
+            .unwrap();
+            let calls = Rc::new(Cell::new(0));
+            let agent = Agent::new(Box::new(CountModel {
+                calls: calls.clone(),
+            }))
+            .add_loop_sink(observation.agent("http-observation-test").into_sink());
+            let mut host = Host::new(agent).unwrap();
+            host.set_event_sink(Arc::new(observation.host()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::task::spawn_local(host.serve(listener));
+
+            let (status, body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"HTTP_BODY_MUST_NOT_BE_RECORDED","request_id":"obs-http-r1"}"#,
+            )
+            .await;
+            assert_eq!(status, 202, "body={body}");
+            wait_calls(&calls, 1).await;
+            let (status, _) = post_json(
+                port,
+                "/v1/turns?access_token=QUERY_SECRET_MUST_NOT_BE_RECORDED",
+                r#"{"text":"HTTP_BODY_MUST_NOT_BE_RECORDED","request_id":"obs-http-r2"}"#,
+            )
+            .await;
+            assert_eq!(status, 400);
+
+            let mut facts = Vec::new();
+            for _ in 0..100 {
+                facts = observation
+                    .query(&FactQuery::new().limit(1000))
+                    .unwrap()
+                    .facts;
+                if facts
+                    .iter()
+                    .filter(|fact| fact.kind == "http.connection.closed")
+                    .count()
+                    >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for kind in [
+                "http.connection.accepted",
+                "http.request.received",
+                "http.response.headers_written",
+                "http.output.closed",
+                "http.connection.closed",
+            ] {
+                assert!(facts.iter().any(|fact| fact.kind == kind), "缺少 {kind}");
+            }
+            let request = facts
+                .iter()
+                .find(|fact| fact.kind == "http.request.received")
+                .unwrap();
+            assert_eq!(request.data["route"], "/v1/turns");
+            assert_eq!(request.data["method"], "POST");
+            let serialized = serde_json::to_string(&facts).unwrap();
+            assert!(!serialized.contains("HTTP_BODY_MUST_NOT_BE_RECORDED"));
+            assert!(!serialized.contains("QUERY_SECRET_MUST_NOT_BE_RECORDED"));
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn http_submit_drives_agent_and_dedupes_request_id() {
     LocalSet::new()

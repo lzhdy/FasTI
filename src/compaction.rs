@@ -13,7 +13,7 @@ use crate::contracts::{
 };
 use crate::contracts::{Event, Record};
 use crate::ledger::Ledger;
-use crate::ports::{CancelToken, Compactor, Model};
+use crate::ports::{CancelToken, CompactionOutcome, Compactor, Model};
 use crate::session::History;
 
 const SUMMARY_SYSTEM_PROMPT: &str =
@@ -321,16 +321,22 @@ impl ModelCompactor {
         projected > context_window.saturating_sub(self.reserve_tokens)
     }
 
-    async fn compact(&self, ledger: &History, cancel: &CancelToken) -> Option<(u64, String)> {
+    async fn compact_detailed(
+        &self,
+        ledger: &History,
+        cancel: &CancelToken,
+    ) -> Result<Option<(u64, String)>, String> {
         let records = ledger.records();
-        let cutoff = select_cutoff(records)?;
+        let Some(cutoff) = select_cutoff(records) else {
+            return Ok(None);
+        };
 
         let previous_checkpoint = records.iter().rev().find_map(|record| match &record.event {
             Event::Compaction { up_to_seq, .. } => Some(*up_to_seq),
             _ => None,
         });
         if previous_checkpoint.is_some_and(|up_to_seq| up_to_seq >= cutoff) {
-            return None;
+            return Ok(None);
         }
         let messages = summary_source(ledger.project_for_model_through(cutoff));
         let has_new_history = match previous_checkpoint {
@@ -338,7 +344,7 @@ impl ModelCompactor {
             None => !messages.is_empty(),
         };
         if !has_new_history {
-            return None;
+            return Ok(None);
         }
 
         let mut request_messages = messages;
@@ -353,13 +359,17 @@ impl ModelCompactor {
             },
         };
 
-        let mut stream = self.model.stream(&request, cancel).ok()?;
+        let mut stream = self
+            .model
+            .stream(&request, cancel)
+            .map_err(|error| format!("压缩模型请求失败（{:?}）：{}", error.code, error.message))?;
         let mut text_parts = BTreeMap::<u32, String>::new();
         let mut done_reason = None;
         let mut saw_tool_call = false;
+        let mut stream_error = None;
         while let Some(event) = stream.next().await {
             if cancel.is_cancelled() {
-                return None;
+                return Ok(None);
             }
             match event {
                 ModelEvent::TextDelta { index, delta } => {
@@ -371,7 +381,13 @@ impl ModelCompactor {
                 ModelEvent::ToolCallStart { .. }
                 | ModelEvent::ToolCallDelta { .. }
                 | ModelEvent::ToolCallEnd { .. } => saw_tool_call = true,
-                ModelEvent::Error { .. } => return None,
+                ModelEvent::Error { error, .. } => {
+                    stream_error = Some(format!(
+                        "压缩模型流失败（{:?}）：{}",
+                        error.code, error.message
+                    ));
+                    break;
+                }
                 ModelEvent::Done { reason, .. } => {
                     done_reason = Some(reason);
                     break;
@@ -380,9 +396,21 @@ impl ModelCompactor {
             }
         }
 
+        if let Some(error) = stream_error {
+            return Err(error);
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         // 截断、工具调用或缺少权威 Done 的流都可能只有半截摘要；不能用它替换旧历史。
-        if done_reason != Some(DoneReason::Stop) || saw_tool_call {
-            return None;
+        if saw_tool_call {
+            return Err("压缩模型返回了工具调用，摘要检查点未采用".into());
+        }
+        if done_reason != Some(DoneReason::Stop) {
+            return Err(match done_reason {
+                Some(reason) => format!("压缩摘要未正常结束（{reason:?}），检查点未采用"),
+                None => "压缩模型流在权威 Done 前结束，检查点未采用".into(),
+            });
         }
 
         let summary = text_parts
@@ -392,9 +420,9 @@ impl ModelCompactor {
             .trim()
             .to_string();
         if summary.is_empty() {
-            return None;
+            return Err("压缩模型未返回非空摘要，检查点未采用".into());
         }
-        Some((cutoff, summary))
+        Ok(Some((cutoff, summary)))
     }
 }
 
@@ -406,10 +434,21 @@ impl Compactor for ModelCompactor {
         fixed_context_tokens: u64,
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
+        self.maybe_compact_with_diagnostic(ledger, fixed_context_tokens, cancel)
+            .await
+            .checkpoint
+    }
+
+    async fn maybe_compact_with_diagnostic(
+        &self,
+        ledger: &Ledger,
+        fixed_context_tokens: u64,
+        cancel: &CancelToken,
+    ) -> CompactionOutcome {
         if !self.threshold_exceeded(ledger.history(), fixed_context_tokens) {
-            return None;
+            return CompactionOutcome::no_checkpoint();
         }
-        self.compact(ledger.history(), cancel).await
+        self.compact_detailed(ledger.history(), cancel).await.into()
     }
 
     async fn compact_on_overflow(
@@ -417,7 +456,17 @@ impl Compactor for ModelCompactor {
         ledger: &Ledger,
         cancel: &CancelToken,
     ) -> Option<(u64, String)> {
-        self.compact(ledger.history(), cancel).await
+        self.compact_on_overflow_with_diagnostic(ledger, cancel)
+            .await
+            .checkpoint
+    }
+
+    async fn compact_on_overflow_with_diagnostic(
+        &self,
+        ledger: &Ledger,
+        cancel: &CancelToken,
+    ) -> CompactionOutcome {
+        self.compact_detailed(ledger.history(), cancel).await.into()
     }
 }
 
@@ -637,9 +686,19 @@ mod tests {
             })
         };
         let compactor = ModelCompactor::new(model()).with_threshold(Some(100), 20);
+        #[cfg(feature = "observability")]
+        let observation = crate::observability::Observation::with_store(
+            Box::new(crate::observability::MemoryFactStore::new()),
+            crate::observability::ObservationConfig::default(),
+        )
+        .unwrap();
         let mut agent = Agent::new(model())
             .system("s".repeat(400))
             .compactor(Box::new(compactor));
+        #[cfg(feature = "observability")]
+        {
+            agent = agent.add_loop_sink(observation.agent("compaction-test").into_sink());
+        }
         agent.session = crate::session_state::SessionState::from_ledger(ledger);
 
         let outcome = agent.run(Turn::new("当前任务")).await;
@@ -658,6 +717,21 @@ mod tests {
             .records()
             .iter()
             .any(|record| matches!(record.event, Event::Compaction { .. })));
+        #[cfg(feature = "observability")]
+        {
+            let facts = observation
+                .query(&crate::observability::FactQuery::new().limit(1000))
+                .unwrap()
+                .facts;
+            assert!(facts
+                .iter()
+                .any(|fact| fact.kind == "context.compaction.started"));
+            let finished = facts
+                .iter()
+                .find(|fact| fact.kind == "context.compaction.finished")
+                .unwrap();
+            assert_eq!(finished.status, "committed");
+        }
     }
 
     #[test]
@@ -1051,12 +1125,16 @@ mod tests {
 
         for (name, events) in cases {
             let compactor = ModelCompactor::new(Box::new(FixedEventsModel { events }));
-            assert_eq!(
-                compactor
-                    .compact_on_overflow(&ledger, &CancelToken::default())
-                    .await,
-                None,
+            let outcome = compactor
+                .compact_on_overflow_with_diagnostic(&ledger, &CancelToken::default())
+                .await;
+            assert!(
+                outcome.checkpoint.is_none(),
                 "{name} 不得产生可替换旧历史的摘要检查点"
+            );
+            assert!(
+                outcome.error.is_some(),
+                "{name} 必须保留未采用摘要的诊断原因"
             );
         }
     }

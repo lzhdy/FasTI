@@ -13,16 +13,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::contracts::{Audience, Event, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::contracts::{
-    CallOptions, CancelSource, ErrorCode, ImagePart, ModelRequest, RunRecovery, RunStateEvent,
-    StepCheckpoint, StepCheckpointPhase, Stop, ToolCall, ToolOutput, TurnEnd,
+    CallOptions, CancelSource, ErrorCode, ImagePart, ModelAttemptEnd, ModelRequest, RunOrigin,
+    RunRecovery, RunStateEvent, StepCheckpoint, StepCheckpointPhase, Stop, ToolCall,
+    ToolExecutionEnd, ToolFact, ToolOutput, TurnEnd,
 };
 use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ports::{
     bound_tool_output, Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner,
-    LoopEvent, LoopRecorder, LoopSink, MessagePhase, Model, NoHook, NoHooks, NoLoopSink, NoSink,
-    Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, ToolCtx,
-    ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
+    LoopEvent, LoopRecorder, LoopSink, MessagePhase, Model, NoHook, NoHooks,
+    NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo,
+    StreamSink, ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
 use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
@@ -74,11 +75,170 @@ enum StepExit {
     },
 }
 
-/// 工作线程回报的工具进度（跨线程通道消息）。
+/// 工作线程回报的工具进度文本。
 struct ProgressMsg {
     call_id: String,
     name: String,
     text: String,
+}
+
+/// 工作线程回报的工具进度或内部结构化事实。
+enum WorkerMsg {
+    Progress(ProgressMsg),
+    Fact { call_id: String, fact: ToolFact },
+}
+
+/// 同时保留宿主 / 用户既有出口，并追加观察出口。
+struct FanoutLoopSink {
+    primary: Box<dyn LoopSink>,
+    additional: Box<dyn LoopSink>,
+}
+
+impl LoopSink for FanoutLoopSink {
+    fn on_loop_event(&mut self, event: &LoopEvent) {
+        self.primary.on_loop_event(event);
+        self.additional.on_loop_event(event);
+    }
+
+    fn on_inbox_changed(
+        &mut self,
+        flow: &crate::inbox_flow::InboxFlow,
+        changed_ids: &[u64],
+    ) {
+        self.primary.on_inbox_changed(flow, changed_ids);
+        self.additional.on_inbox_changed(flow, changed_ids);
+    }
+
+    fn on_turn_ended(
+        &mut self,
+        flow: &crate::inbox_flow::InboxFlow,
+        claimed_ids: &[u64],
+        history: &crate::ledger::TurnHistory,
+    ) {
+        self.primary.on_turn_ended(flow, claimed_ids, history);
+        self.additional.on_turn_ended(flow, claimed_ids, history);
+    }
+
+    fn on_run_started(&mut self, origin: Option<&RunOrigin>) {
+        self.primary.on_run_started(origin);
+        self.additional.on_run_started(origin);
+    }
+
+    fn on_model_attempt_started(
+        &mut self,
+        turn: u64,
+        step: u64,
+        request_id: u64,
+        attempt: u32,
+        model: Option<&str>,
+    ) {
+        self.primary
+            .on_model_attempt_started(turn, step, request_id, attempt, model);
+        self.additional
+            .on_model_attempt_started(turn, step, request_id, attempt, model);
+    }
+
+    fn on_model_attempt_ended(
+        &mut self,
+        turn: u64,
+        step: u64,
+        request_id: u64,
+        attempt: u32,
+        end: &ModelAttemptEnd,
+    ) {
+        self.primary
+            .on_model_attempt_ended(turn, step, request_id, attempt, end);
+        self.additional
+            .on_model_attempt_ended(turn, step, request_id, attempt, end);
+    }
+
+    fn on_tool_execution_started(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call_id: &str,
+        name: &str,
+        version: Option<&str>,
+    ) {
+        self.primary
+            .on_tool_execution_started(turn, step, call_id, name, version);
+        self.additional
+            .on_tool_execution_started(turn, step, call_id, name, version);
+    }
+
+    fn on_tool_execution_ended(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call_id: &str,
+        end: &ToolExecutionEnd,
+    ) {
+        self.primary.on_tool_execution_ended(turn, step, call_id, end);
+        self.additional
+            .on_tool_execution_ended(turn, step, call_id, end);
+    }
+
+    fn on_tool_prepare_failed(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call_id: &str,
+        name: &str,
+        reason: &str,
+    ) {
+        self.primary
+            .on_tool_prepare_failed(turn, step, call_id, name, reason);
+        self.additional
+            .on_tool_prepare_failed(turn, step, call_id, name, reason);
+    }
+
+    fn on_tool_fact(&mut self, turn: u64, step: u64, call_id: &str, fact: &ToolFact) {
+        self.primary.on_tool_fact(turn, step, call_id, fact);
+        self.additional.on_tool_fact(turn, step, call_id, fact);
+    }
+
+    fn on_session_read(&mut self, turn: u64, step: u64, kind: &str, count: usize) {
+        self.primary.on_session_read(turn, step, kind, count);
+        self.additional.on_session_read(turn, step, kind, count);
+    }
+
+    fn on_storage_error(&mut self, error: &std::io::Error) {
+        self.primary.on_storage_error(error);
+        self.additional.on_storage_error(error);
+    }
+
+    fn on_recovery_completed(
+        &mut self,
+        resume: bool,
+        cold_start: bool,
+        max_turn: u64,
+        event_count: usize,
+    ) {
+        self.primary
+            .on_recovery_completed(resume, cold_start, max_turn, event_count);
+        self.additional
+            .on_recovery_completed(resume, cold_start, max_turn, event_count);
+    }
+
+    fn on_compaction_started(&mut self, turn: u64, step: u64, phase: &str) {
+        self.primary.on_compaction_started(turn, step, phase);
+        self.additional.on_compaction_started(turn, step, phase);
+    }
+
+    fn on_compaction(
+        &mut self,
+        turn: u64,
+        step: u64,
+        phase: &str,
+        committed: bool,
+        cancelled: bool,
+        error: Option<String>,
+    ) {
+        self.primary
+            .on_compaction(turn, step, phase, committed, cancelled, error.clone());
+        self.additional
+            .on_compaction(turn, step, phase, committed, cancelled, error);
+    }
 }
 
 pub struct Agent<B = LedgerSession> {
@@ -120,6 +280,8 @@ pub struct Agent<B = LedgerSession> {
     runtime_context: Option<String>,
     /// 已向模型声明过的工具名集合；`None` 表示首个请求前尚未建立基线。
     announced_tools: Option<BTreeSet<String>>,
+    /// 下一次 begin_run 时交给公开 LoopSink 的外部因果来源；finish 后清除。
+    run_origin: Option<RunOrigin>,
 }
 
 /// 一轮外部输入。纯文本可直接 `agent.run("...")`，来源和定向均可省略。
@@ -357,6 +519,7 @@ impl<B: Backend> Agent<B> {
             system_prompt: None,
             runtime_context: None,
             announced_tools: None,
+            run_origin: None,
         }
     }
 
@@ -410,9 +573,30 @@ impl<B: Backend> Agent<B> {
         self
     }
 
+    /// 追加一个公开 loop 出口，保留此前安装的宿主 / 用户出口。
+    pub fn add_loop_sink(mut self, sink: Box<dyn LoopSink>) -> Self {
+        let primary = std::mem::replace(&mut self.loop_sink, Box::new(NoLoopSink));
+        self.loop_sink = Box::new(FanoutLoopSink {
+            primary,
+            additional: sink,
+        });
+        self
+    }
+
+    /// 为下一次驱动设置显式外部因果来源；finish 后自动清除，不使用全局当前 Step。
+    pub fn set_run_origin(&mut self, origin: RunOrigin) {
+        self.run_origin = Some(origin);
+    }
+
     /// 设置首次模型请求前可用的工具注册表；运行中换工具应走 `TurnHooks` 的更新。
     pub fn tools(mut self, tools: Registry) -> Self {
         self.tools = Arc::new(tools);
+        self
+    }
+
+    /// 设置同一批次内工具的执行方式；单个工具声明 Sequential 时仍整批串行。
+    pub fn tool_execution_mode(mut self, mode: ToolExecutionMode) -> Self {
+        self.execution_mode = mode;
         self
     }
 
@@ -652,6 +836,7 @@ impl<B: Backend> Agent<B> {
             self.cancel.reset_local();
         }
         self.drain_run_state_requests()?;
+        self.loop_sink.on_run_started(self.run_origin.as_ref());
         self.loop_sink.on_loop_event(&LoopEvent::RunStarted);
         self.recover_once()
     }
@@ -668,6 +853,7 @@ impl<B: Backend> Agent<B> {
         self.loop_sink.on_loop_event(&LoopEvent::RunEnded {
             reason: TurnEnd::from(&outcome),
         });
+        self.run_origin = None;
         outcome
     }
 
@@ -1273,7 +1459,7 @@ impl<B: Backend> Agent<B> {
         let mut overflow_retried = false;
         let (reply, usage) = loop {
             // 可选的持久压缩先于插话认领，随后从当前会话重新投影。
-            self.compact_ledger(MessagePhase::BeforeRequest).await?;
+            self.compact_ledger(turn, step, MessagePhase::BeforeRequest).await?;
 
             // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
             if self.cancel.is_cancelled() {
@@ -1321,6 +1507,8 @@ impl<B: Backend> Agent<B> {
             self.announce_tool_changes(turn, step)?;
 
             let messages = self.session.messages();
+            self.loop_sink
+                .on_session_read(turn, step, "model_messages", messages.len());
             let messages = self
                 .hooks
                 .transform_messages(MessagePhase::BeforeRequest, &messages, &self.cancel)
@@ -1348,7 +1536,7 @@ impl<B: Backend> Agent<B> {
             };
             if overflow && !overflow_retried {
                 // 两条路径共用一次恢复机会。只有写入检查点才重新认领插话并准备请求。
-                if self.compact_ledger(MessagePhase::Overflow).await? {
+                if self.compact_ledger(turn, step, MessagePhase::Overflow).await? {
                     overflow_retried = true;
                     continue;
                 }
@@ -1538,7 +1726,16 @@ impl<B: Backend> Agent<B> {
                 // 逐个准备、启动、执行、落结果，保持账本 Started/Result 交错顺序。
                 for call in &reply.calls {
                     let output = match self.prepare_call(call, truncated) {
-                        Err(output) => output,
+                        Err((output, reason)) => {
+                            self.loop_sink.on_tool_prepare_failed(
+                                turn,
+                                step,
+                                &call.id,
+                                &call.name,
+                                reason,
+                            );
+                            output
+                        }
                         Ok(()) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
@@ -1563,7 +1760,16 @@ impl<B: Backend> Agent<B> {
                 let mut prepared: Vec<(ToolCall, Option<ToolOutput>)> = Vec::new();
                 for call in &reply.calls {
                     match self.prepare_call(call, truncated) {
-                        Err(output) => prepared.push((call.clone(), Some(output))),
+                        Err((output, reason)) => {
+                            self.loop_sink.on_tool_prepare_failed(
+                                turn,
+                                step,
+                                &call.id,
+                                &call.name,
+                                reason,
+                            );
+                            prepared.push((call.clone(), Some(output)));
+                        }
                         Ok(()) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
@@ -1616,19 +1822,32 @@ impl<B: Backend> Agent<B> {
 
     /// 单个调用执行前的统一闸门：截断残参、已取消、未知工具、before 钩子。
     /// 返回 `Err(output)` 表示不真正启动（不写 `ToolStarted`）。
-    fn prepare_call(&mut self, call: &ToolCall, truncated: bool) -> Result<(), ToolOutput> {
+    fn prepare_call(
+        &mut self,
+        call: &ToolCall,
+        truncated: bool,
+    ) -> Result<(), (ToolOutput, &'static str)> {
         if truncated {
-            return Err(ToolOutput::error(
-                "输出被长度截断，参数不完整，该调用未执行",
+            return Err((
+                ToolOutput::error("输出被长度截断，参数不完整，该调用未执行"),
+                "truncated_arguments",
             ));
         }
         if self.cancel.is_cancelled() {
-            return Err(ToolOutput::error("操作已取消，该工具调用未执行"));
+            return Err((
+                ToolOutput::error("操作已取消，该工具调用未执行"),
+                "cancelled",
+            ));
         }
         if !self.tools.has(&call.name) {
-            return Err(ToolOutput::error(format!("未知工具：{}", call.name)));
+            return Err((
+                ToolOutput::error(format!("未知工具：{}", call.name)),
+                "unknown_tool",
+            ));
         }
-        self.hook.before(call)?;
+        self.hook
+            .before(call)
+            .map_err(|output| (output, "before_hook_rejected"))?;
         Ok(())
     }
 
@@ -1669,7 +1888,7 @@ impl<B: Backend> Agent<B> {
         runner: Arc<dyn ToolRunner>,
         cancel: CancelToken,
         call: ToolCall,
-        progress_tx: mpsc::UnboundedSender<ProgressMsg>,
+        progress_tx: mpsc::UnboundedSender<WorkerMsg>,
     ) -> oneshot::Receiver<ToolOutput> {
         let (result_tx, result_rx) = oneshot::channel();
         std::thread::spawn(move || {
@@ -1682,36 +1901,79 @@ impl<B: Backend> Agent<B> {
             };
             let pid = call.id.clone();
             let pname = call.name.clone();
+            let fact_call_id = call.id.clone();
+            let fact_tx = progress_tx.clone();
             let ctx = ToolCtx::new(
                 call.id.clone(),
                 cancel,
                 Arc::new(move |text: &str| {
-                    let _ = progress_tx.send(ProgressMsg {
+                    let _ = progress_tx.send(WorkerMsg::Progress(ProgressMsg {
                         call_id: pid.clone(),
                         name: pname.clone(),
                         text: text.to_string(),
-                    });
+                    }));
                 }),
-            );
+            )
+            .with_fact_reporter(Arc::new(move |fact| {
+                let _ = fact_tx.send(WorkerMsg::Fact {
+                    call_id: fact_call_id.clone(),
+                    fact,
+                });
+            }));
             let output = runner.execute(tool, &call, &ctx);
             let _ = result_tx.send(output);
         });
         result_rx
     }
 
-    fn emit_tool_progress(&mut self, turn: u64, step: u64, progress: ProgressMsg) {
-        self.loop_sink.on_loop_event(&LoopEvent::ToolProgress {
-            turn,
-            step,
-            call_id: progress.call_id,
-            name: progress.name,
-            text: progress.text,
-        });
+    fn emit_worker_msg(&mut self, turn: u64, step: u64, message: WorkerMsg) {
+        match message {
+            WorkerMsg::Progress(progress) => {
+                self.loop_sink.on_loop_event(&LoopEvent::ToolProgress {
+                    turn,
+                    step,
+                    call_id: progress.call_id,
+                    name: progress.name,
+                    text: progress.text,
+                });
+            }
+            WorkerMsg::Fact { call_id, fact } => {
+                self.loop_sink
+                    .on_tool_fact(turn, step, &call_id, &fact);
+            }
+        }
+    }
+
+    fn tool_version(&self, name: &str) -> Option<String> {
+        self.tools.get(name).and_then(|tool| tool.version())
+    }
+
+    fn tool_execution_end(
+        output: &ToolOutput,
+        started: std::time::Instant,
+    ) -> ToolExecutionEnd {
+        ToolExecutionEnd {
+            duration_ms: started.elapsed().as_millis() as u64,
+            is_error: output.is_error,
+            terminate: output.terminate,
+            output_bytes: output.content.len(),
+            context_bytes: output.context.as_ref().map_or(0, String::len),
+            error: output.is_error.then(|| output.content.clone()),
+        }
     }
 
     /// 在独立工作线程执行一个已放行的调用；等待时让出执行器，不阻塞宿主连接。
     async fn run_tool_threaded(&mut self, turn: u64, step: u64, call: &ToolCall) -> ToolOutput {
-        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressMsg>();
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<WorkerMsg>();
+        let version = self.tool_version(&call.name);
+        self.loop_sink.on_tool_execution_started(
+            turn,
+            step,
+            &call.id,
+            &call.name,
+            version.as_deref(),
+        );
+        let started = std::time::Instant::now();
         let mut result_rx = Self::spawn_tool(
             self.tools.clone(),
             self.runner.clone(),
@@ -1722,8 +1984,8 @@ impl<B: Backend> Agent<B> {
 
         let output = loop {
             tokio::select! {
-                Some(progress) = progress_rx.recv() => {
-                    self.emit_tool_progress(turn, step, progress);
+                Some(message) = progress_rx.recv() => {
+                    self.emit_worker_msg(turn, step, message);
                 }
                 result = &mut result_rx => {
                     break result.unwrap_or_else(|_| {
@@ -1732,9 +1994,15 @@ impl<B: Backend> Agent<B> {
                 }
             }
         };
+        self.loop_sink.on_tool_execution_ended(
+            turn,
+            step,
+            &call.id,
+            &Self::tool_execution_end(&output, started),
+        );
         // result 与 progress 是两个通道；等工作线程退出并关闭唯一发送端，确保末尾进度不丢。
-        while let Some(progress) = progress_rx.recv().await {
-            self.emit_tool_progress(turn, step, progress);
+        while let Some(message) = progress_rx.recv().await {
+            self.emit_worker_msg(turn, step, message);
         }
         output
     }
@@ -1746,9 +2014,19 @@ impl<B: Backend> Agent<B> {
         step: u64,
         calls: &[ToolCall],
     ) -> Vec<ToolOutput> {
-        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressMsg>();
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<WorkerMsg>();
         let mut pending = FuturesUnordered::new();
+        let mut started_at = Vec::with_capacity(calls.len());
         for (index, call) in calls.iter().enumerate() {
+            let version = self.tool_version(&call.name);
+            self.loop_sink.on_tool_execution_started(
+                turn,
+                step,
+                &call.id,
+                &call.name,
+                version.as_deref(),
+            );
+            started_at.push(std::time::Instant::now());
             let result_rx = Self::spawn_tool(
                 self.tools.clone(),
                 self.runner.clone(),
@@ -1764,21 +2042,27 @@ impl<B: Backend> Agent<B> {
         let mut remaining = calls.len();
         while remaining > 0 {
             tokio::select! {
-                Some(progress) = progress_rx.recv() => {
-                    self.emit_tool_progress(turn, step, progress);
+                Some(message) = progress_rx.recv() => {
+                    self.emit_worker_msg(turn, step, message);
                 }
                 Some((index, result)) = pending.next() => {
                     let output = result.unwrap_or_else(|_| {
                         ToolOutput::error(format!("工具 {} 执行线程异常", calls[index].name))
                     });
+                    self.loop_sink.on_tool_execution_ended(
+                        turn,
+                        step,
+                        &calls[index].id,
+                        &Self::tool_execution_end(&output, started_at[index]),
+                    );
                     outputs[index] = Some(output);
                     remaining -= 1;
                 }
                 else => break,
             }
         }
-        while let Some(progress) = progress_rx.recv().await {
-            self.emit_tool_progress(turn, step, progress);
+        while let Some(message) = progress_rx.recv().await {
+            self.emit_worker_msg(turn, step, message);
         }
 
         outputs
@@ -1829,11 +2113,19 @@ impl<B: Backend> Agent<B> {
             None
         };
         let cold_start = resume && !self.session.is_restored();
-        let (max_turn, mut events) = self.session.recovery_events(resume, recovery)?;
+        let recovered = self.session.recovery_events(resume, recovery);
+        let (max_turn, mut events) = match recovered {
+            Ok(value) => value,
+            Err(error) => {
+                self.loop_sink.on_storage_error(&error);
+                return Err(error);
+            }
+        };
         if let Some(request) = recovery {
             events.push(Event::RunState(RunStateEvent::Recovered(request)));
         }
         // 先提交再发布，事务失败后保留冷恢复资格。JSONL 仍能从任意完整行前缀续补。
+        let event_count = events.len();
         if !events.is_empty() {
             self.record_batch(events)?;
         }
@@ -1845,6 +2137,12 @@ impl<B: Backend> Agent<B> {
                 None => {}
             }
         }
+        self.loop_sink.on_recovery_completed(
+            resume,
+            cold_start,
+            max_turn,
+            event_count,
+        );
         Ok(())
     }
 }

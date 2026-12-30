@@ -182,14 +182,24 @@ fn bind_tools<'js>(
             Some(target) => invoke_tool(target, &js, args, &budget, &outer, &mut data),
             None => Err("此工具不在脚本可调用范围内".into()),
         };
-        calls.borrow_mut().push(Call {
-            tool: name.chars().take(64).collect(),
-            status: match (&target, &result) {
-                (None, _) => "denied",
-                (_, Ok(_)) => "ok",
-                (_, Err(_)) => "error",
-            },
-        });
+        let status = match (&target, &result) {
+            (None, _) => "denied",
+            (_, Ok(_)) => "ok",
+            (_, Err(_)) => "error",
+        };
+        let call_index = {
+            let mut recorded = calls.borrow_mut();
+            recorded.push(Call {
+                tool: name.chars().take(64).collect(),
+                status,
+            });
+            recorded.len().saturating_sub(1)
+        };
+        outer.report_fact(
+            crate::contracts::ToolFact::new("codemode.internal_call", status)
+                .data("index", call_index)
+                .data("tool", name.chars().take(64).collect::<String>()),
+        );
         let value = result.map_err(|e| Exception::throw_message(&js, &e))?;
         js.json_parse(value)
     });

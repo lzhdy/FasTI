@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::contracts::{AssistantReply, CallOptions, Event, Msg, ToolCall, ToolOutput, ToolSpec};
+use crate::contracts::{
+    AssistantReply, CallOptions, Event, ModelAttemptEnd, Msg, RunOrigin, ToolCall,
+    ToolExecutionEnd, ToolFact, ToolOutput, ToolSpec,
+};
 pub use crate::contracts::{
     CancelToken, LoopEvent, Model, ModelStream, Sleeper, StreamSink, Tool, ToolCtx,
     ToolExecutionMode, ToolOutputLimits, ToolRunner,
@@ -151,6 +154,99 @@ pub trait LoopSink {
     /// 均已完成，`claimed_ids` 可用于只发布本轮提交的最终结果和历史，不必等
     /// 同一次 `run_pending` 后续 turn 全部排空。
     fn on_turn_ended(&mut self, _flow: &InboxFlow, _claimed_ids: &[u64], _history: &TurnHistory) {}
+
+    /// 新驱动开始前的外部因果来源；与 RunStarted 事件成对，不含输入正文。
+    fn on_run_started(&mut self, _origin: Option<&RunOrigin>) {}
+
+    /// 模型适配器边界。request_id 标识逻辑请求，attempt 标识其中一次真实流尝试。
+    fn on_model_attempt_started(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _request_id: u64,
+        _attempt: u32,
+        _model: Option<&str>,
+    ) {
+    }
+
+    fn on_model_attempt_ended(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _request_id: u64,
+        _attempt: u32,
+        _end: &ModelAttemptEnd,
+    ) {
+    }
+
+    /// 通过准备阶段并真正交给 ToolRunner 的执行。
+    fn on_tool_execution_started(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _call_id: &str,
+        _name: &str,
+        _version: Option<&str>,
+    ) {
+    }
+
+    fn on_tool_execution_ended(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _call_id: &str,
+        _end: &ToolExecutionEnd,
+    ) {
+    }
+
+    /// 工具在参数校验、准入或 before hook 阶段被拦截，未进入执行器。
+    fn on_tool_prepare_failed(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _call_id: &str,
+        _name: &str,
+        _reason: &str,
+    ) {
+    }
+
+    /// 工具内部子操作主动上报的开放事实。
+    fn on_tool_fact(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _call_id: &str,
+        _fact: &ToolFact,
+    ) {
+    }
+
+    /// 从当前会话投影读取模型消息；count 是消息条数，不是正文。
+    fn on_session_read(&mut self, _turn: u64, _step: u64, _kind: &str, _count: usize) {}
+
+    /// 账本 / 自定义 Session 提交失败。不能依赖成功后的 Recorded 事件发现它。
+    fn on_storage_error(&mut self, _error: &std::io::Error) {}
+
+    fn on_recovery_completed(
+        &mut self,
+        _resume: bool,
+        _cold_start: bool,
+        _max_turn: u64,
+        _event_count: usize,
+    ) {
+    }
+
+    fn on_compaction_started(&mut self, _turn: u64, _step: u64, _phase: &str) {}
+
+    fn on_compaction(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _phase: &str,
+        _committed: bool,
+        _cancelled: bool,
+        _error: Option<String>,
+    ) {
+    }
 }
 
 /// 只在一次提交或一次模型请求期间借用。普通事件和重试计划共享同一个确认与发布顺序。
@@ -211,7 +307,13 @@ impl<'a> LoopRecorder<'a> {
                 event: record.event.clone(),
             });
         };
-        self.target.write(events, &mut publish)
+        match self.target.write(events, &mut publish) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.sink.on_storage_error(&error);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -219,6 +321,42 @@ impl<'a> LoopRecorder<'a> {
 pub struct NoLoopSink;
 
 impl LoopSink for NoLoopSink {}
+
+/// 压缩器返回的检查点与可选诊断。普通“无需压缩”使用 `checkpoint=None, error=None`；
+/// 模型失败或摘要未通过完整性校验时把原因放入 error，不能伪报为无需压缩。
+#[derive(Debug, Clone)]
+pub struct CompactionOutcome {
+    pub checkpoint: Option<(u64, String)>,
+    pub error: Option<String>,
+}
+
+impl CompactionOutcome {
+    pub fn no_checkpoint() -> Self {
+        Self {
+            checkpoint: None,
+            error: None,
+        }
+    }
+
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            checkpoint: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+impl From<Result<Option<(u64, String)>, String>> for CompactionOutcome {
+    fn from(result: Result<Option<(u64, String)>, String>) -> Self {
+        match result {
+            Ok(checkpoint) => Self {
+                checkpoint,
+                error: None,
+            },
+            Err(error) => Self::failed(error),
+        }
+    }
+}
 
 /// Ledger 会话可选的持久压缩策略。仅裁剪本次请求时使用 [`TurnHooks::transform_messages`]。
 ///
@@ -237,6 +375,19 @@ pub trait Compactor {
         cancel: &CancelToken,
     ) -> Option<(u64, String)>;
 
+    /// Agent 实际调用的诊断版本。默认兼容旧压缩器；具备内部失败信息的实现可覆盖。
+    async fn maybe_compact_with_diagnostic(
+        &self,
+        ledger: &Ledger,
+        fixed_context_tokens: u64,
+        cancel: &CancelToken,
+    ) -> CompactionOutcome {
+        CompactionOutcome {
+            checkpoint: self.maybe_compact(ledger, fixed_context_tokens, cancel).await,
+            error: None,
+        }
+    }
+
     /// 模型返回“上下文过长”后的反应式压缩。返回新检查点则内核用更小上下文重试一次；
     /// 默认不支持，直接把超长错误结束本轮。
     async fn compact_on_overflow(
@@ -245,6 +396,17 @@ pub trait Compactor {
         _cancel: &CancelToken,
     ) -> Option<(u64, String)> {
         None
+    }
+
+    async fn compact_on_overflow_with_diagnostic(
+        &self,
+        ledger: &Ledger,
+        cancel: &CancelToken,
+    ) -> CompactionOutcome {
+        CompactionOutcome {
+            checkpoint: self.compact_on_overflow(ledger, cancel).await,
+            error: None,
+        }
     }
 }
 

@@ -19,6 +19,21 @@ pub use growth::Growth;
 pub use quickjs::QuickJs;
 pub use store::{JsonToolStore, ToolStore};
 
+/// 工具目录主动暴露的生命周期事实；不含工具实现、定义正文或调用参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolLifecycleEvent {
+    pub operation: String,
+    pub name: String,
+    pub version: Option<u64>,
+    pub status: String,
+    pub call_id: Option<String>,
+    pub error: Option<String>,
+}
+
+pub trait ToolLifecycleSink: Send + Sync {
+    fn on_tool_lifecycle(&self, event: ToolLifecycleEvent);
+}
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -108,6 +123,7 @@ struct Revision {
     schema: String,
     required: Vec<String>,
     executable: Arc<dyn Executable>,
+    version: Option<u64>,
 }
 
 impl Revision {
@@ -153,6 +169,7 @@ impl Revision {
             definition,
             required,
             executable: Arc::from(executable),
+            version: None,
         })
     }
 
@@ -188,6 +205,10 @@ impl Tool for Revision {
 
     fn json_schema(&self) -> &str {
         &self.schema
+    }
+
+    fn version(&self) -> Option<String> {
+        self.version.map(|version| version.to_string())
     }
 
     fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {

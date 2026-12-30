@@ -40,6 +40,9 @@ impl GoogleProtocol {
 }
 
 impl ChatProtocol for GoogleProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = GoogleStreamTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {
@@ -156,6 +159,9 @@ impl VertexProtocol {
 }
 
 impl ChatProtocol for VertexProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = GoogleStreamTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {

@@ -23,6 +23,8 @@ pub mod ledger;
 #[cfg(feature = "llm")]
 pub mod llm;
 pub mod ports;
+#[cfg(feature = "observability")]
+pub mod observability;
 pub mod recovery;
 #[cfg(feature = "task-runtime")]
 pub mod scheduler;
@@ -68,7 +70,7 @@ pub use host::{Host, HostHandle, HostTaskError};
 pub use inbox::Inbox;
 pub use ledger::{Event, Ledger, Record};
 pub use ports::{
-    Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner, LoopEvent, LoopSink,
+    Admission, AllowAll, CancelToken, CompactionOutcome, Compactor, HookUpdate, InProcessRunner, LoopEvent, LoopSink,
     MessagePhase, Model, ModelStream, NoCompaction, NoHook, NoHooks, NoLoopSink, NoSink, NoSleep,
     Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, Tool, ToolCtx,
     ToolExecutionMode, ToolHook, ToolOutputLimits, ToolRunner, TurnHooks,

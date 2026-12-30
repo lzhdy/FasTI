@@ -48,6 +48,9 @@ impl OpenAiProtocol {
 }
 
 impl ChatProtocol for OpenAiProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = OpenAiStreamTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {

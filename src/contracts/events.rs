@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::input::{NewSubmission, SettleOutcome};
 use super::types::{
-    ErrorCode, ImagePart, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop, ToolCall, TurnEnd,
-    Usage,
+    ErrorCode, ImagePart, ModelError, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop, ToolCall,
+    TurnEnd, Usage,
 };
 
 /// 收件箱生命周期事件；顺序即事实，重放结果必须确定。
@@ -112,6 +112,38 @@ pub struct Record {
     /// 账本信封中的 Unix 毫秒时间；重开时保留原值，不用于排序或证明先后。
     pub ts_ms: u64,
     pub event: Event,
+}
+
+/// 外部任务 / 接入层赋予一次 Agent 驱动的因果来源。
+/// 它只携带身份，不携带用户输入或任务正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOrigin {
+    /// 触发本次驱动的外部操作身份，例如 task invocation。
+    pub caused_by: String,
+    /// 可选的父操作身份，例如 `task:<id>:attempt:<n>`。
+    pub parent_id: Option<String>,
+}
+
+/// 一次真实模型流尝试的终态摘要。错误只含统一分类与消息，不含请求 / 响应正文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelAttemptEnd {
+    pub duration_ms: u64,
+    pub output_started: bool,
+    pub stop: Option<Stop>,
+    pub usage: Option<Usage>,
+    pub error: Option<ModelError>,
+}
+
+/// 工具真实执行结果的元数据；内容字节数仅用于诊断，不携带内容本身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionEnd {
+    pub duration_ms: u64,
+    pub is_error: bool,
+    pub terminate: bool,
+    pub output_bytes: usize,
+    pub context_bytes: usize,
+    /// 工具标记为错误时的诊断文本；观察适配器会再次脱敏、截断，不记录成功输出。
+    pub error: Option<String>,
 }
 
 /// loop 生命周期与易失实时事件（对应 pi `AgentEvent` 的编排 / 增量部分）。

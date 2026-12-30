@@ -9,7 +9,8 @@ path = "src/lib.rs"
 
 [features]
 # 默认保留原装配。关闭默认项时只编译 L0–L2，可注入模型、工具和会话日志。
-default = ["task-runtime", "jsonl", "sqlite", "file-tools", "llm", "host"]
+default = ["task-runtime", "jsonl", "sqlite", "file-tools", "llm", "host", "observability"]
+observability = ["dep:fs2"]
 task-runtime = []
 jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
@@ -114,3 +115,7 @@ required-features = ["jsonl"]
 [[test]]
 name = "http_tool_loop"
 required-features = ["llm", "file-tools", "jsonl"]
+
+[[test]]
+name = "observability"
+required-features = ["observability"]

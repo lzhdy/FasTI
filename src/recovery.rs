@@ -7,13 +7,15 @@
 //!
 //! 厂商协议适配、流式、鉴权是同一模型层的接入部分，不改变这里与循环的边界。
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 
 use crate::assembler::Assembler;
 use crate::contracts::{
-    AssistantReply, ErrorCode, ErrorTerm, ModelError, ModelEvent, ModelRequest, Stop, Usage,
+    AssistantReply, ErrorCode, ErrorTerm, ModelAttemptEnd, ModelError, ModelEvent, ModelRequest,
+    Stop, Usage,
 };
 use crate::ledger::{Event, Ledger};
 use crate::ports::{CancelToken, LoopEvent, LoopRecorder, LoopSink, Model, Sleeper, StreamSink};
@@ -379,6 +381,8 @@ pub(crate) async fn complete_with_recorder(
     cancel: &CancelToken,
 ) -> Result<ModelCompletion, CompletionError> {
     let mut retries_done = 0u32;
+    static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
 
     loop {
         if cancel.is_cancelled() {
@@ -388,6 +392,15 @@ pub(crate) async fn complete_with_recorder(
             )));
         }
 
+        let attempt_no = retries_done.saturating_add(1);
+        let started = Instant::now();
+        recorder.sink.on_model_attempt_started(
+            turn,
+            step,
+            request_id,
+            attempt_no,
+            model.model_id(),
+        );
         let (attempt, output_started) = consume_once(
             model,
             request,
@@ -399,6 +412,29 @@ pub(crate) async fn complete_with_recorder(
             step,
         )
         .await;
+        let end = match &attempt {
+            Ok(completion) => ModelAttemptEnd {
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_started,
+                stop: Some(completion.reply.stop.clone()),
+                usage: completion.usage.clone(),
+                error: None,
+            },
+            Err(error) => ModelAttemptEnd {
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_started,
+                stop: None,
+                usage: None,
+                error: Some(error.clone()),
+            },
+        };
+        recorder.sink.on_model_attempt_ended(
+            turn,
+            step,
+            request_id,
+            attempt_no,
+            &end,
+        );
 
         match attempt {
             Ok(completion) => return Ok(completion),

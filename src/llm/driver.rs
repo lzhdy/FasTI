@@ -41,6 +41,11 @@ pub trait ChatProtocol {
 
     /// 2xx 建连后创建一个全新的帧解码器。
     fn decoder(&self) -> Self::Decoder;
+
+    /// 协议配置中的真实模型 id；未暴露时为 None，不用逻辑路由名冒充。
+    fn model_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 走标准 HTTP+SSE 的模型网关：协议 `P` 负责翻译，传输 `T` 负责字节。
@@ -59,6 +64,10 @@ impl<P: ChatProtocol, T: HttpTransport> HttpChatModel<P, T> {
 }
 
 impl<P: ChatProtocol, T: HttpTransport> Model for HttpChatModel<P, T> {
+    fn model_id(&self) -> Option<&str> {
+        self.protocol.model_id()
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a ModelRequest,

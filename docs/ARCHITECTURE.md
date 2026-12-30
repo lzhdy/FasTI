@@ -14,7 +14,9 @@
 | L3 可选运行时 | [task_runtime](../src/task_runtime.rs) 提供任务执行与调度能力。[agent_task](../src/agent_task.rs) 把任务接到 Agent。 |
 | L4 可选连接与编排 | [Host](../src/host.rs) 提供 HTTP 等外部接入。Host 与任务适配器共同解释[来源和定向](../src/agent_task/input_metadata.rs)，保留旧输入协议。 |
 
-层级描述职责，Cargo 特性决定实际装配。[Cargo.toml](../Cargo.toml) 默认开启完整装配。`task-runtime` 启用 L3，当前 `host` 和 `sqlite` 都会带入它。`jsonl`、`llm`、`file-tools` 也可按需启用。L4 是外层职责的称呼，没有同名特性。
+层级描述职责，Cargo 特性决定实际装配。[Cargo.toml](../Cargo.toml) 默认开启完整装配。`task-runtime` 启用 L3，当前 `host` 和 `sqlite` 都会带入它。`jsonl`、`llm`、`file-tools`、`observability` 也可按需启用。L4 是外层职责的称呼，没有同名特性。
+
+[统一观察系统](OBSERVABILITY.md)是独立于 L0–L2 与会话账本的横向设施：模块通过公开 sink 主动暴露事实，观察器提供 JSONL/内存存储、查询、订阅和缺口健康状态。它只记录身份、状态、消耗与诊断，不保存会话正文，不做分析或决策；未安装观察器时不改变 Agent 运行。
 
 ## 已完成的接入方式
 

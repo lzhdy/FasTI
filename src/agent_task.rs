@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, RunOutcome, Turn};
-use crate::contracts::{Audience, InputSource, NewSubmission, QueueMode};
+use crate::contracts::{Audience, InputSource, NewSubmission, QueueMode, RunOrigin};
 use crate::contracts::{CancelSource, ErrorCode, ImagePart, RunRecovery};
 use crate::inbox_flow::{FlowStatus, InboxFlow};
 use crate::ports::CancelToken;
@@ -274,6 +274,11 @@ impl<A: std::borrow::BorrowMut<Agent>> TaskExecutor for AgentDrainExecutor<A> {
         task: TaskRecord,
         progress: &mut TaskProgress<'_>,
     ) -> TaskExecution {
+        let invocation_id = format!("task:{}:attempt:{}", task.id, task.attempt);
+        self.agent.borrow_mut().set_run_origin(RunOrigin {
+            caused_by: invocation_id.clone(),
+            parent_id: Some(invocation_id),
+        });
         let prepared = self.agent.borrow_mut().begin_scoped_run(
             task.abort_requested.then_some(CancelSource::Parent),
             startup_recovery(&task, progress.startup_abort),

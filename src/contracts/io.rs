@@ -20,6 +20,32 @@ pub struct ToolCtx {
     call_id: String,
     cancel: CancelToken,
     progress: Arc<dyn Fn(&str) + Send + Sync>,
+    fact: Arc<dyn Fn(ToolFact) + Send + Sync>,
+}
+
+/// 工具内部子操作主动暴露的开放事实；不得携带参数、结果或会话正文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolFact {
+    pub kind: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ToolFact {
+    pub fn new(kind: impl Into<String>, status: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            status: status.into(),
+            error: None,
+            data: serde_json::Map::new(),
+        }
+    }
+
+    pub fn data(mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        self.data.insert(key.into(), value.into());
+        self
+    }
 }
 
 impl ToolCtx {
@@ -33,6 +59,17 @@ impl ToolCtx {
             call_id,
             cancel,
             progress,
+            fact: Arc::new(|_| {}),
+        }
+    }
+
+    /// 替换内部子操作事实出口；由 Agent 在构造每次调用上下文时安装。
+    pub fn with_fact_reporter(self, reporter: Arc<dyn Fn(ToolFact) + Send + Sync>) -> Self {
+        Self {
+            call_id: self.call_id,
+            cancel: self.cancel,
+            progress: self.progress,
+            fact: reporter,
         }
     }
 
@@ -55,6 +92,11 @@ impl ToolCtx {
     pub fn progress(&self, text: impl Into<String>) {
         (self.progress)(&text.into());
     }
+
+    /// 上报工具内部子操作；实现不得在此复制参数或输出正文。
+    pub fn report_fact(&self, fact: ToolFact) {
+        (self.fact)(fact);
+    }
 }
 
 /// 一个工具。参数与结果都是 JSON 字符串；`Err` 会被内核转成错误工具结果。
@@ -68,6 +110,10 @@ pub trait Tool: Send + Sync {
     }
     fn json_schema(&self) -> &str {
         "{}"
+    }
+    /// 工具定义的实际版本；未暴露时为 None，观察者不会伪造版本号。
+    fn version(&self) -> Option<String> {
+        None
     }
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String>;
 
@@ -140,6 +186,11 @@ pub trait Model {
         request: &'a ModelRequest,
         cancel: &'a CancelToken,
     ) -> Result<ModelStream<'a>, ModelError>;
+
+    /// 当前实际提供服务的模型 id；未知自定义适配器可返回 None。
+    fn model_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 流式事件的外发口（界面对应 pi 的 `message_update` / DSH 的 chunk 订阅）。

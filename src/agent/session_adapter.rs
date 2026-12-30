@@ -48,32 +48,53 @@ impl Agent {
 
 impl<B: Backend> Agent<B> {
     /// 只有配置了账本压缩器才计算预算。返回 true 表示已提交检查点，须重新投影。
-    pub(super) async fn compact_ledger(&mut self, phase: MessagePhase) -> std::io::Result<bool> {
+    pub(super) async fn compact_ledger(
+        &mut self,
+        turn: u64,
+        step: u64,
+        phase: MessagePhase,
+    ) -> std::io::Result<bool> {
         let Some(compactor) = &self.compactor else {
             return Ok(false);
         };
         let Some(source) = self.session.compaction_source() else {
             return Ok(false);
         };
-        let checkpoint = match phase {
+        let phase_name = match phase {
+            MessagePhase::BeforeRequest => "before_request",
+            MessagePhase::Overflow => "overflow",
+        };
+        self.loop_sink
+            .on_compaction_started(turn, step, phase_name);
+        let outcome = match phase {
             MessagePhase::BeforeRequest => {
                 let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
                     self.system_prompt.as_deref(),
                     &self.tools.specs(),
                 );
                 compactor
-                    .maybe_compact(source, fixed_tokens, &self.cancel)
+                    .maybe_compact_with_diagnostic(source, fixed_tokens, &self.cancel)
                     .await
             }
-            MessagePhase::Overflow => compactor.compact_on_overflow(source, &self.cancel).await,
+            MessagePhase::Overflow => {
+                compactor
+                    .compact_on_overflow_with_diagnostic(source, &self.cancel)
+                    .await
+            }
         };
         if self.cancel.is_cancelled() {
+            self.loop_sink
+                .on_compaction(turn, step, phase_name, false, true, None);
             return Ok(false);
         }
-        if let Some((up_to_seq, summary)) = checkpoint {
+        if let Some((up_to_seq, summary)) = outcome.checkpoint {
             self.record(Event::Compaction { up_to_seq, summary })?;
+            self.loop_sink
+                .on_compaction(turn, step, phase_name, true, false, None);
             return Ok(true);
         }
+        self.loop_sink
+            .on_compaction(turn, step, phase_name, false, false, outcome.error);
         Ok(false)
     }
 }

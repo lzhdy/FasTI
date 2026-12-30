@@ -13,6 +13,8 @@
 //!   `fasthi.agent-drain` task 驱动同一个 Agent。未设置时保留直接排空的旧路径。
 //!   已由 Host 唤醒与最早 Sleep 到期定时器驱动，尚无跨进程定时选举 / 全局扫描、
 //!   HTTP task 管理或跨进程 abort watch。
+//! - `FASTI_OBSERVABILITY_DIR`：可选观察日志目录；设置后追加写入 `facts.jsonl`，
+//!   记录运行因果骨架、状态、消耗与错误摘要，不记录会话正文。未设置时完全不启用观察器。
 //! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，启用请求前
 //!   投影估算阈值压缩，并按响应 usage 识别静默超长 / 零输出 length 截断、触发一次压缩重试。
 //!   自定义兼容端点的模型 id 不足以可靠推断窗口，因此未设置时关闭这些窗口相关判定。
@@ -239,6 +241,14 @@ async fn run() -> Result<(), String> {
 
     let compactor = ModelCompactor::new(compactor_model)
         .with_threshold(config.context_window, DEFAULT_COMPACTION_RESERVE_TOKENS);
+    #[cfg(feature = "observability")]
+    let observation = match optional_nonempty("FASTI_OBSERVABILITY_DIR")? {
+        Some(directory) => Some(
+            fasthi_loop::observability::Observation::open_dir(&directory)
+                .map_err(|error| format!("打开观察日志失败：{error}"))?,
+        ),
+        None => None,
+    };
     let mut agent = Agent::new(model)
         .compactor(Box::new(compactor))
         .context_window(config.context_window)
@@ -247,6 +257,10 @@ async fn run() -> Result<(), String> {
             config.enable_read_file,
             config.read_file_root.as_deref(),
         )?);
+    #[cfg(feature = "observability")]
+    if let Some(observation) = &observation {
+        agent = agent.add_loop_sink(observation.agent("http-host-default").into_sink());
+    }
     let mut torn_tail_bytes = 0usize;
     if let Some(path) = config.journal.as_deref() {
         let stamp = SystemTime::now()
@@ -266,13 +280,35 @@ async fn run() -> Result<(), String> {
         Some(path) => acquire_task_db_lock(path)?,
         None => None,
     };
-    let host = if let Some(path) = config.tasks_db.as_deref() {
+    let mut host;
+    if let Some(path) = config.tasks_db.as_deref() {
         let store = SqliteStore::open(path).map_err(|e| format!("打开 SQLite 任务库失败：{e}"))?;
-        Host::with_task_store(agent, store)
-            .map_err(|e| format!("初始化持久任务调度失败，拒绝启动：{e}"))?
+        #[cfg(feature = "observability")]
+        {
+            use fasthi_loop::observability::ObservedTaskStore;
+            let store = match &observation {
+                Some(observation) => ObservedTaskStore::new(store, observation),
+                None => ObservedTaskStore::passthrough(store),
+            };
+            let tasks = fasthi_loop::SharedTaskRuntime::open(store)
+                .map_err(|e| format!("初始化持久任务调度失败，拒绝启动：{e}"))?;
+            host = Host::with_task_runtime(agent, tasks)
+                .map_err(|e| format!("初始化持久任务调度失败，拒绝启动：{e}"))?;
+        }
+        #[cfg(not(feature = "observability"))]
+        {
+            host = Host::with_task_store(agent, store)
+                .map_err(|e| format!("初始化持久任务调度失败，拒绝启动：{e}"))?;
+        }
     } else {
-        Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?
-    };
+        let built = Host::new(agent).map_err(|e| format!("恢复收件箱投影失败，拒绝启动：{e}"))?;
+        host = built.cast_without_tasks();
+    }
+    #[cfg(feature = "observability")]
+    if let Some(observation) = &observation {
+        host.set_event_sink(std::sync::Arc::new(observation.host()));
+        eprintln!("fasti-host 观察日志已启用：facts.jsonl（不记录会话正文）");
+    }
 
     if torn_tail_bytes > 0 {
         // 不输出路径或残尾内容；启动日志写失败不能阻止只读查询与 Queued 恢复。

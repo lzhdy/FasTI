@@ -36,6 +36,9 @@ impl MistralProtocol {
 }
 
 impl ChatProtocol for MistralProtocol {
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.model)
+    }
     type Decoder = MistralStreamTranslator;
 
     fn build_wire(&self, request: &ModelRequest) -> Result<WireRequest, ModelError> {
