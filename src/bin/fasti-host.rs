@@ -243,10 +243,15 @@ async fn run() -> Result<(), String> {
         .with_threshold(config.context_window, DEFAULT_COMPACTION_RESERVE_TOKENS);
     #[cfg(feature = "observability")]
     let observation = match optional_nonempty("FASTI_OBSERVABILITY_DIR")? {
-        Some(directory) => Some(
-            fasthi_loop::observability::Observation::open_dir(&directory)
-                .map_err(|error| format!("打开观察日志失败：{error}"))?,
-        ),
+        Some(directory) => match fasthi_loop::observability::Observation::open_dir(&directory) {
+            Ok(observation) => Some(observation),
+            Err(error) => {
+                eprintln!("fasti-host: 观察日志不可用，继续启动并保留进程内缺口：{error}");
+                Some(fasthi_loop::observability::Observation::unavailable(format!(
+                    "打开观察日志失败：{error}"
+                )))
+            }
+        },
         None => None,
     };
     let mut agent = Agent::new(model)

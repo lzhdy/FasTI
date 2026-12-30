@@ -88,6 +88,7 @@ use crate::agent_task::input_metadata::{
 use crate::agent_task::{
     parse_agent_drain_input, AgentLifecycle, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION,
 };
+use crate::contracts::RunOrigin;
 use crate::inbox_flow::{FlowError, FlowStatus, FlowSubmission, InboxFlow};
 use crate::ledger::{Event, Record, TurnHistory};
 use crate::ports::{CancelToken, LoopEvent, LoopSink};
@@ -569,12 +570,15 @@ pub struct HostHandle {
     tool_calls: broadcast::Sender<LiveToolCall>,
     host_events: Arc<Mutex<Option<Arc<dyn HostEventSink>>>>,
     connection_seq: Arc<AtomicU64>,
+    request_seq: Arc<AtomicU64>,
 }
 
 /// 一次 HTTP 连接 / 请求的公开事实。route 是归一化模板，不含路径里的提交 id 或查询值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEvent {
     pub connection_id: String,
+    /// 连接级事件使用 connection_id；每个 HTTP 请求使用独立 request operation。
+    pub operation_id: String,
     pub kind: String,
     pub status: String,
     pub method: Option<String>,
@@ -999,6 +1003,7 @@ impl<S: TaskStore + 'static> Host<S> {
             tool_calls,
             host_events: Arc::new(Mutex::new(None)),
             connection_seq: Arc::new(AtomicU64::new(1)),
+            request_seq: Arc::new(AtomicU64::new(1)),
         };
         // 启动即从账本投影已有提交与历史，不等首次 run_pending 结束。否则重开后若
         // 模型调用长时间阻塞，连接任务对已落账 rid 仍会误报 404。此时 Agent 的
@@ -1148,6 +1153,7 @@ impl<S: TaskStore + 'static> Host<S> {
             let connection_id = handle.next_connection_id();
             handle.emit_host_event(HostEvent {
                 connection_id: connection_id.clone(),
+                operation_id: connection_id.clone(),
                 kind: "http.connection.accepted".into(),
                 status: "accepted".into(),
                 method: None,
@@ -1161,13 +1167,15 @@ impl<S: TaskStore + 'static> Host<S> {
                 stream,
                 connection_id.clone(),
                 handle.host_event_sink(),
+                handle.request_seq.clone(),
             );
             tokio::task::spawn_local(async move {
                 let _permit = permit;
                 // 单连接错误（对端提前断开、超长等）只影响该连接；响应已尽量写出。
                 let result = handle_connection(observed_stream, handle.clone(), task_read).await;
                 handle.emit_host_event(HostEvent {
-                    connection_id,
+                    connection_id: connection_id.clone(),
+                    operation_id: connection_id,
                     kind: "http.connection.closed".into(),
                     status: if result.is_ok() { "closed" } else { "error" }.into(),
                     method: None,
@@ -4532,9 +4540,12 @@ fn parse_request_target<'a>(
 struct ObservedStream {
     inner: TcpStream,
     connection_id: String,
+    request_seq: Arc<AtomicU64>,
+    operation_id: Option<String>,
     sink: Option<Arc<dyn HostEventSink>>,
     method: Option<String>,
     route: Option<String>,
+    request_id: Option<String>,
     response_status: Option<u16>,
     bytes_written: u64,
 }
@@ -4544,29 +4555,75 @@ impl ObservedStream {
         inner: TcpStream,
         connection_id: String,
         sink: Option<Arc<dyn HostEventSink>>,
+        request_seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
             inner,
             connection_id,
+            request_seq,
+            operation_id: None,
             sink,
             method: None,
             route: None,
+            request_id: None,
             response_status: None,
             bytes_written: 0,
         }
+    }
+
+    fn begin_request(&mut self) {
+        self.emit_output_closed();
+        let sequence = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        self.operation_id = Some(format!("{}:request:{sequence}", self.connection_id));
+        self.method = None;
+        self.route = None;
+        self.request_id = None;
+        self.response_status = None;
+        self.bytes_written = 0;
+    }
+
+    fn emit_output_closed(&self) {
+        if self.response_status.is_none() {
+            return;
+        }
+        if let Some(sink) = &self.sink {
+            sink.on_host_event(HostEvent {
+                connection_id: self.connection_id.clone(),
+                operation_id: self
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| self.connection_id.clone()),
+                kind: "http.output.closed".into(),
+                status: "closed".into(),
+                method: self.method.clone(),
+                route: self.route.clone(),
+                http_status: self.response_status,
+                bytes: Some(self.bytes_written),
+                request_id: self.request_id.clone(),
+                error: None,
+            });
+        }
+    }
+
+    fn set_request_id(&mut self, request_id: &str) {
+        self.request_id = Some(request_id.chars().take(256).collect());
     }
 
     fn emit(&self, kind: &str, status: &str, http_status: Option<u16>, error: Option<String>) {
         if let Some(sink) = &self.sink {
             sink.on_host_event(HostEvent {
                 connection_id: self.connection_id.clone(),
+                operation_id: self
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| self.connection_id.clone()),
                 kind: kind.into(),
                 status: status.into(),
                 method: self.method.clone(),
                 route: self.route.clone(),
                 http_status,
                 bytes: None,
-                request_id: None,
+                request_id: self.request_id.clone(),
                 error,
             });
         }
@@ -4627,21 +4684,7 @@ impl AsyncWrite for ObservedStream {
 
 impl Drop for ObservedStream {
     fn drop(&mut self) {
-        if self.response_status.is_some() {
-            if let Some(sink) = &self.sink {
-                sink.on_host_event(HostEvent {
-                    connection_id: self.connection_id.clone(),
-                    kind: "http.output.closed".into(),
-                    status: "closed".into(),
-                    method: self.method.clone(),
-                    route: self.route.clone(),
-                    http_status: self.response_status,
-                    bytes: Some(self.bytes_written),
-                    request_id: None,
-                    error: None,
-                });
-            }
-        }
+        self.emit_output_closed();
     }
 }
 
@@ -4675,22 +4718,43 @@ fn normalize_host_route(target: &str) -> String {
 
 trait HostConnection: AsyncRead + AsyncWrite + Unpin {
     fn observe_request(&mut self, _method: &str, _target: &str) {}
+    fn observe_request_id(&mut self, _request_id: &str) {}
     fn observe_submission(&mut self, _request_id: &str, _accepted: bool) {}
+    fn run_origin(&self) -> Option<RunOrigin> {
+        None
+    }
 }
 
 impl HostConnection for TcpStream {}
 
 impl HostConnection for ObservedStream {
     fn observe_request(&mut self, method: &str, target: &str) {
+        self.begin_request();
         self.method = Some(method.chars().take(16).collect());
         self.route = Some(normalize_host_route(target));
         self.emit("http.request.received", "received", None, None);
     }
 
+    fn observe_request_id(&mut self, request_id: &str) {
+        self.set_request_id(request_id);
+    }
+
+    fn run_origin(&self) -> Option<RunOrigin> {
+        self.operation_id.as_ref().map(|operation| RunOrigin {
+            caused_by: operation.clone(),
+            parent_id: Some(self.connection_id.clone()),
+        })
+    }
+
     fn observe_submission(&mut self, request_id: &str, accepted: bool) {
+        self.set_request_id(request_id);
         if let Some(sink) = &self.sink {
             sink.on_host_event(HostEvent {
                 connection_id: self.connection_id.clone(),
+                operation_id: self
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| self.connection_id.clone()),
                 kind: if accepted {
                     "http.submission.accepted".into()
                 } else {
@@ -5153,6 +5217,7 @@ where
                     .await;
                 }
             };
+            sock.observe_request_id(&rid);
             return stream_submission_events(
                 &mut sock,
                 &handle,
@@ -5189,6 +5254,7 @@ where
                     .await;
                 }
             };
+            sock.observe_request_id(&rid);
             return get_submission_events(&mut sock, &handle, &rid, raw_query, head_request).await;
         }
         if method != "GET" && method != "HEAD" {
@@ -5223,6 +5289,7 @@ where
                 .await;
             }
         };
+        sock.observe_request_id(&rid);
         if let Err(message) = reject_unknown_query(raw_query, &[]) {
             return respond_json(
                 head_request,
@@ -6001,6 +6068,7 @@ where
         .filter(|request_id| !request_id.trim().is_empty())
     {
         if let Some(submission) = handle.existing(request_id) {
+            sock.observe_submission(request_id, false);
             return respond_json(head_request, &mut sock, 200, "OK", &submission).await;
         }
     }
@@ -6123,6 +6191,9 @@ where
         }
     }
 
+    if let Some(origin) = sock.run_origin() {
+        turn = turn.origin(origin);
+    }
     let outcome = match handle.submit(turn) {
         Ok(outcome) => outcome,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {

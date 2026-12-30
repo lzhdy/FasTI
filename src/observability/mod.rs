@@ -28,7 +28,7 @@ pub use store::{FactStore, JsonlFactStore, MemoryFactStore};
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -47,6 +47,8 @@ pub struct ObservationConfig {
     pub max_error_chars: usize,
     /// 打开观察器时执行一次保留期清理；`None` 表示不自动清理。
     pub retention: Option<Retention>,
+    /// 后台写线程之前的有界消息队列容量；满后丢弃新事实并形成可见缺口。
+    pub queue_capacity: usize,
 }
 
 impl Default for ObservationConfig {
@@ -57,6 +59,7 @@ impl Default for ObservationConfig {
             record_task_reads: false,
             max_error_chars: 1600,
             retention: None,
+            queue_capacity: 4096,
         }
     }
 }
@@ -119,7 +122,6 @@ impl FactEvent {
 
     pub fn error(mut self, error: ErrorDetail) -> Self {
         self.error = Some(error);
-        self.status = "error".into();
         self
     }
 
@@ -149,7 +151,7 @@ pub struct Source {
     observation: Observation,
     module: String,
     instance: String,
-    next_seq: Arc<AtomicU64>,
+    state: Arc<SourceState>,
 }
 
 impl Source {
@@ -161,11 +163,6 @@ impl Source {
         &self.instance
     }
 
-    #[cfg(feature = "host")]
-    pub(crate) fn observation(&self) -> &Observation {
-        &self.observation
-    }
-
     pub fn emit(&self, mut event: FactEvent) {
         if event.operation_id.is_none() {
             event.operation_id = Some(new_operation_id("op"));
@@ -174,14 +171,34 @@ impl Source {
     }
 }
 
-#[derive(Default)]
-struct WriterState {
-    store: Option<Box<dyn FactStore>>,
-    next_id: u64,
+enum WriterMsg {
+    Append {
+        facts: Vec<Fact>,
+        source_key: String,
+        source_module: String,
+        source_instance: String,
+        source_seq: u64,
+    },
+    Prune {
+        before_ms: u64,
+        keep_errors_and_gaps: bool,
+        reply: std::sync::mpsc::Sender<Result<usize, String>>,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+    Shutdown(std::sync::mpsc::SyncSender<()>),
+}
+
+struct SourceState {
+    next_seq: AtomicU64,
+    emit_lock: Mutex<()>,
 }
 
 struct Inner {
-    writer: Mutex<WriterState>,
+    external_handles: AtomicUsize,
+    next_id: AtomicU64,
+    sources: Mutex<HashMap<String, Arc<SourceState>>>,
+    store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+    sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
     pending_gaps: Mutex<HashMap<String, RecordGap>>,
     write_failures: AtomicU64,
     dropped_facts: AtomicU64,
@@ -189,15 +206,22 @@ struct Inner {
     open_warnings: Vec<InvalidRecord>,
     notify: Notify,
     gap_tx: broadcast::Sender<RecordGap>,
-    causation: Mutex<HashMap<String, String>>,
     config: ObservationConfig,
     gap_seq: AtomicU64,
 }
 
 /// 观察器句柄可 Clone，共享同一存储与健康状态。
-#[derive(Clone)]
 pub struct Observation {
     inner: Arc<Inner>,
+}
+
+impl Clone for Observation {
+    fn clone(&self) -> Self {
+        self.inner.external_handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 impl Observation {
@@ -224,24 +248,83 @@ impl Observation {
             .map(|page| page.invalid_records)
             .unwrap_or_default();
         let (gap_tx, _) = broadcast::channel(256);
-        let observation = Self {
-            inner: Arc::new(Inner {
-                writer: Mutex::new(WriterState {
-                    store: Some(store),
-                    next_id,
-                }),
-                pending_gaps: Mutex::new(HashMap::new()),
-                write_failures: AtomicU64::new(0),
-                dropped_facts: AtomicU64::new(0),
-                last_error: Mutex::new(None),
-                open_warnings,
-                notify: Notify::new(),
-                gap_tx,
-                causation: Mutex::new(HashMap::new()),
-                config,
-                gap_seq: AtomicU64::new(1),
-            }),
-        };
+        let store: Arc<Mutex<Box<dyn FactStore>>> = Arc::new(Mutex::new(store));
+        let capacity = config.queue_capacity.max(1);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
+        let observation = Self::new_inner(
+            next_id,
+            Some(store.clone()),
+            Some(sender),
+            gap_tx,
+            open_warnings,
+            config,
+        );
+        let weak = Arc::downgrade(&observation.inner);
+        std::thread::Builder::new()
+            .name("fasti-observability-writer".into())
+            .spawn(move || {
+                let mut shutdown_ack = None;
+                while let Ok(message) = receiver.recv() {
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    match message {
+                        WriterMsg::Append {
+                            facts,
+                            source_key,
+                            source_module,
+                            source_instance,
+                            source_seq,
+                        } => {
+                            let (facts, covered_to) =
+                                prepare_append(&inner, facts, &source_key, source_seq);
+                            let result = store.lock().expect("观察存储锁中毒").append(&facts);
+                            match result {
+                                Ok(()) => {
+                                    recover_gap(
+                                        &inner,
+                                        &source_key,
+                                        covered_to.unwrap_or(source_seq),
+                                    );
+                                    inner.notify.notify_waiters();
+                                }
+                                Err(error) => record_failure_inner(
+                                    &inner,
+                                    &source_module,
+                                    &source_instance,
+                                    &source_key,
+                                    source_seq,
+                                    &error,
+                                    true,
+                                ),
+                            }
+                        }
+                        WriterMsg::Prune {
+                            before_ms,
+                            keep_errors_and_gaps,
+                            reply,
+                        } => {
+                            let result = store
+                                .lock()
+                                .expect("观察存储锁中毒")
+                                .prune(before_ms, keep_errors_and_gaps);
+                            let _ = reply.send(result);
+                        }
+                        WriterMsg::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                        WriterMsg::Shutdown(ack) => {
+                            shutdown_ack = Some(ack);
+                            break;
+                        }
+                    }
+                }
+                drop(store);
+                if let Some(ack) = shutdown_ack {
+                    let _ = ack.send(());
+                }
+            })
+            .map_err(|error| format!("启动观察写线程失败：{error}"))?;
         if let Some(retention) = observation.inner.config.retention {
             let now = now_ms();
             let before = now.saturating_sub(retention.max_age_ms);
@@ -252,12 +335,72 @@ impl Observation {
         Ok(observation)
     }
 
+    /// 存储打开失败时的降级句柄：保留健康状态和实时缺口通知，但不伪装成已持久化。
+    pub fn unavailable(error: impl Into<String>) -> Self {
+        let (gap_tx, _) = broadcast::channel(256);
+        let message = sanitize(&error.into(), 1600);
+        let observation = Self::new_inner(
+            1,
+            None,
+            None,
+            gap_tx,
+            Vec::new(),
+            ObservationConfig::default(),
+        );
+        *observation.inner.last_error.lock().expect("观察错误锁中毒") = Some(message);
+        observation
+    }
+
+    fn new_inner(
+        next_id: u64,
+        store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+        sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
+        gap_tx: broadcast::Sender<RecordGap>,
+        open_warnings: Vec<InvalidRecord>,
+        config: ObservationConfig,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                external_handles: AtomicUsize::new(1),
+                next_id: AtomicU64::new(next_id),
+                sources: Mutex::new(HashMap::new()),
+                store,
+                sender,
+                pending_gaps: Mutex::new(HashMap::new()),
+                write_failures: AtomicU64::new(0),
+                dropped_facts: AtomicU64::new(0),
+                last_error: Mutex::new(None),
+                open_warnings,
+                notify: Notify::new(),
+                gap_tx,
+                config,
+                gap_seq: AtomicU64::new(1),
+            }),
+        }
+    }
+
     pub fn source(&self, module: impl Into<String>, instance: impl Into<String>) -> Source {
+        let module = module.into();
+        let instance = instance.into();
+        let key = source_key(&module, &instance);
+        let state = self
+            .inner
+            .sources
+            .lock()
+            .expect("观察来源锁中毒")
+            .entry(key)
+            .or_insert_with(|| {
+                Arc::new(SourceState {
+                    next_seq: AtomicU64::new(1),
+                    emit_lock: Mutex::new(()),
+                })
+            })
+            .clone();
         Source {
             observation: self.clone(),
-            module: module.into(),
-            instance: instance.into(),
-            next_seq: Arc::new(AtomicU64::new(1)),
+            module,
+            instance,
+            state,
         }
     }
 
@@ -265,28 +408,28 @@ impl Observation {
         AgentObservation::new(self.clone(), session_id.into())
     }
 
-    /// 记录外部幂等键与请求操作的关联，供提交事实补充 caused_by。
-    pub fn remember_causation(&self, key: impl Into<String>, operation_id: impl Into<String>) {
-        self.inner
-            .causation
-            .lock()
-            .expect("观察因果锁中毒")
-            .insert(key.into(), operation_id.into());
-    }
-
-    pub fn causation(&self, key: &str) -> Option<String> {
-        self.inner
-            .causation
-            .lock()
-            .expect("观察因果锁中毒")
-            .get(key)
-            .cloned()
-    }
-
     pub fn query(&self, query: &FactQuery) -> Result<FactPage, String> {
-        let writer = self.inner.writer.lock().expect("观察写锁中毒");
-        let store = writer.store.as_ref().ok_or("观察存储已卸载")?;
-        store.query(query)
+        self.flush()?;
+        let store = self.inner.store.as_ref().ok_or("观察存储不可用")?;
+        store.lock().expect("观察存储锁中毒").query(query)
+    }
+
+    /// 等待调用前已入队的写入完成；只阻塞查询 / 维护调用者，不阻塞事实生产端。
+    pub fn flush(&self) -> Result<(), String> {
+        let Some(sender) = &self.inner.sender else {
+            return if self.inner.store.is_some() {
+                Ok(())
+            } else {
+                Err("观察存储不可用".into())
+            };
+        };
+        let (reply, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(WriterMsg::Flush(reply))
+            .map_err(|_| "观察写线程已停止".to_string())?;
+        receiver
+            .recv()
+            .map_err(|_| "观察写线程未返回刷新结果".to_string())
     }
 
     pub fn subscribe(&self, after_id: u64) -> FactSubscription {
@@ -327,12 +470,20 @@ impl Observation {
         before_ms: u64,
         keep_errors_and_gaps: bool,
     ) -> Result<usize, String> {
-        let mut writer = self.inner.writer.lock().expect("观察写锁中毒");
-        writer
-            .store
-            .as_mut()
-            .ok_or("观察存储已卸载")?
-            .prune(before_ms, keep_errors_and_gaps)
+        let Some(sender) = &self.inner.sender else {
+            return Err("观察存储不可用".into());
+        };
+        let (reply, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(WriterMsg::Prune {
+                before_ms,
+                keep_errors_and_gaps,
+                reply,
+            })
+            .map_err(|_| "观察写线程已停止".to_string())?;
+        receiver
+            .recv()
+            .map_err(|_| "观察写线程未返回清理结果".to_string())?
     }
 
     fn write(&self, source: &Source, event: FactEvent) {
@@ -362,92 +513,35 @@ impl Observation {
             data: event.data,
         };
 
-        // 来源序号与全局记录号在同一写锁内分配，保证并发 emit 时两者顺序一致。
-        let mut writer = self.inner.writer.lock().expect("观察写锁中毒");
-        let source_seq = source.next_seq.fetch_add(1, Ordering::Relaxed);
+        // 同一来源的序号分配与入袋保持同序；锁内没有磁盘 I/O。
+        let _order = source.state.emit_lock.lock().expect("观察来源顺序锁中毒");
+        let source_seq = source.state.next_seq.fetch_add(1, Ordering::Relaxed);
         fact.source_seq = source_seq;
         let source_key = source_key(&source.module, &source.instance);
-        let mut batch = Vec::with_capacity(2);
-        let previous_gap = self
-            .inner
-            .pending_gaps
-            .lock()
-            .expect("观察缺口锁中毒")
-            .remove(&source_key);
-        let had_previous_gap = previous_gap.is_some();
-        if let Some(mut gap) = previous_gap {
-            gap.to_seq = gap.to_seq.max(source_seq.saturating_sub(1));
-            if gap.from_seq <= gap.to_seq {
-                let gap_seq = self.inner.gap_seq.fetch_add(1, Ordering::Relaxed);
-                batch.push(Fact {
-                    id: self.take_id(&mut writer),
-                    run_id: fact.run_id.clone(),
-                    operation_id: format!("observation-gap-{}", gap_seq),
-                    parent_id: None,
-                    caused_by: None,
-                    session_id: fact.session_id.clone(),
-                    turn: fact.turn,
-                    step: fact.step,
-                    request_id: None,
-                    attempt: None,
-                    call_id: None,
-                    module: "observation".into(),
-                    instance: "recorder".into(),
-                    kind: "observation.gap".into(),
-                    ts_ms: now_ms(),
-                    source_seq: gap_seq,
-                    status: "gap".into(),
-                    error: None,
-                    data: serde_json::json!({
-                        "source_module": gap.source_module,
-                        "source_instance": gap.source_instance,
-                        "from_seq": gap.from_seq,
-                        "to_seq": gap.to_seq,
-                        "reason": gap.reason,
-                        "missing_count": gap.missing_count(),
-                    })
-                    .as_object()
-                    .expect("gap object")
-                    .clone(),
-                });
-            }
-            // 尚未发生的当前事实如果再次写失败，会并入同一缺口区间。
-            gap.to_seq = gap.to_seq.max(source_seq);
-            self.inner
-                .pending_gaps
-                .lock()
-                .expect("观察缺口锁中毒")
-                .insert(source_key.clone(), gap);
-        }
-        fact.id = self.take_id(&mut writer);
-        batch.push(fact);
+        let batch = vec![fact];
 
-        let Some(store) = writer.store.as_mut() else {
-            self.record_failure(source, &source_key, source_seq, "观察存储已卸载", false);
+        let Some(sender) = &self.inner.sender else {
+            self.record_failure(source, &source_key, source_seq, "观察存储不可用", true);
             return;
         };
-        match store.append(&batch) {
-            Ok(()) => {
-                if had_previous_gap {
-                    // 当前批次已成功；若没有新的失败，移除临时合并区间。
-                    self.inner
-                        .pending_gaps
-                        .lock()
-                        .expect("观察缺口锁中毒")
-                        .remove(&source_key);
+        let message = WriterMsg::Append {
+            facts: batch,
+            source_key: source_key.clone(),
+            source_module: source.module.clone(),
+            source_instance: source.instance.clone(),
+            source_seq,
+        };
+        if let Err(error) = sender.try_send(message) {
+            let reason = match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    "观察写入队列已满，当前事实被丢弃".to_string()
                 }
-                self.inner.notify.notify_waiters();
-            }
-            Err(error) => {
-                self.record_failure(source, &source_key, source_seq, &error, true);
-            }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    "观察写线程已停止，当前事实被丢弃".to_string()
+                }
+            };
+            self.record_failure(source, &source_key, source_seq, &reason, true);
         }
-    }
-
-    fn take_id(&self, writer: &mut WriterState) -> u64 {
-        let id = writer.next_id;
-        writer.next_id = writer.next_id.saturating_add(1);
-        id
     }
 
     fn record_failure(
@@ -458,27 +552,156 @@ impl Observation {
         error: &str,
         count_dropped: bool,
     ) {
-        self.inner.write_failures.fetch_add(1, Ordering::Relaxed);
-        if count_dropped {
-            self.inner.dropped_facts.fetch_add(1, Ordering::Relaxed);
-        }
-        let message = sanitize(error, self.inner.config.max_error_chars);
-        *self.inner.last_error.lock().expect("观察错误锁中毒") = Some(message.clone());
-        let mut gaps = self.inner.pending_gaps.lock().expect("观察缺口锁中毒");
-        let gap = gaps
-            .entry(source_key.to_string())
-            .or_insert_with(|| RecordGap {
-                source_module: source.module.clone(),
-                source_instance: source.instance.clone(),
-                from_seq: seq,
-                to_seq: seq,
-                reason: message.clone(),
-            });
-        gap.from_seq = gap.from_seq.min(seq);
-        gap.to_seq = gap.to_seq.max(seq);
-        gap.reason = message;
-        let _ = self.inner.gap_tx.send(gap.clone());
+        record_failure_inner(
+            &self.inner,
+            &source.module,
+            &source.instance,
+            source_key,
+            seq,
+            error,
+            count_dropped,
+        );
     }
+}
+
+impl Drop for Observation {
+    fn drop(&mut self) {
+        if self.inner.external_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = self.flush();
+            if let Some(sender) = &self.inner.sender {
+                let (ack, receiver) = std::sync::mpsc::sync_channel(0);
+                if sender.send(WriterMsg::Shutdown(ack)).is_ok() {
+                    let _ = receiver.recv();
+                }
+            }
+        }
+    }
+}
+
+fn prepare_append(
+    inner: &Arc<Inner>,
+    facts: Vec<Fact>,
+    source_key: &str,
+    source_seq: u64,
+) -> (Vec<Fact>, Option<u64>) {
+    let previous_gap = inner
+        .pending_gaps
+        .lock()
+        .expect("观察缺口锁中毒")
+        .get(source_key)
+        .cloned();
+    let template = facts.last();
+    let mut leading = Vec::new();
+    let mut trailing = Vec::new();
+    let mut covered_to = None;
+    if let Some(gap) = previous_gap {
+        covered_to = Some(gap.to_seq);
+        if gap.from_seq < source_seq {
+            let end = gap.to_seq.min(source_seq.saturating_sub(1));
+            if gap.from_seq <= end {
+                leading.push(gap_fact(inner, &gap, gap.from_seq, end, template));
+            }
+        }
+        if gap.to_seq > source_seq {
+            let start = gap.from_seq.max(source_seq.saturating_add(1));
+            if start <= gap.to_seq {
+                trailing.push(gap_fact(inner, &gap, start, gap.to_seq, template));
+            }
+        }
+    }
+    let mut batch = Vec::with_capacity(leading.len() + facts.len() + trailing.len());
+    batch.extend(leading);
+    batch.extend(facts);
+    batch.extend(trailing);
+    for fact in &mut batch {
+        fact.id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+    }
+    (batch, covered_to)
+}
+
+fn gap_fact(
+    inner: &Arc<Inner>,
+    gap: &RecordGap,
+    from_seq: u64,
+    to_seq: u64,
+    template: Option<&Fact>,
+) -> Fact {
+    let gap_seq = inner.gap_seq.fetch_add(1, Ordering::Relaxed);
+    let missing_count = to_seq.saturating_sub(from_seq).saturating_add(1);
+    Fact {
+        id: 0,
+        run_id: template.and_then(|fact| fact.run_id.clone()),
+        operation_id: format!("observation-gap-{}", gap_seq),
+        parent_id: None,
+        caused_by: None,
+        session_id: template.and_then(|fact| fact.session_id.clone()),
+        turn: template.and_then(|fact| fact.turn),
+        step: template.and_then(|fact| fact.step),
+        request_id: None,
+        attempt: None,
+        call_id: None,
+        module: "observation".into(),
+        instance: "recorder".into(),
+        kind: "observation.gap".into(),
+        ts_ms: now_ms(),
+        source_seq: gap_seq,
+        status: "gap".into(),
+        error: None,
+        data: serde_json::json!({
+            "source_module": gap.source_module,
+            "source_instance": gap.source_instance,
+            "from_seq": from_seq,
+            "to_seq": to_seq,
+            "reason": gap.reason,
+            "missing_count": missing_count,
+        })
+        .as_object()
+        .expect("gap object")
+        .clone(),
+    }
+}
+
+fn recover_gap(inner: &Arc<Inner>, source_key: &str, recovered_to_seq: u64) {
+    let mut gaps = inner.pending_gaps.lock().expect("观察缺口锁中毒");
+    let Some(gap) = gaps.get_mut(source_key) else {
+        return;
+    };
+    if gap.to_seq <= recovered_to_seq {
+        gaps.remove(source_key);
+    } else if gap.from_seq <= recovered_to_seq {
+        gap.from_seq = recovered_to_seq.saturating_add(1);
+    }
+}
+
+fn record_failure_inner(
+    inner: &Arc<Inner>,
+    module: &str,
+    instance: &str,
+    source_key: &str,
+    seq: u64,
+    error: &str,
+    count_dropped: bool,
+) {
+    inner.write_failures.fetch_add(1, Ordering::Relaxed);
+    if count_dropped {
+        inner.dropped_facts.fetch_add(1, Ordering::Relaxed);
+    }
+    let message = sanitize(error, inner.config.max_error_chars);
+    *inner.last_error.lock().expect("观察错误锁中毒") = Some(message.clone());
+    let mut gaps = inner.pending_gaps.lock().expect("观察缺口锁中毒");
+    let gap = gaps
+        .entry(source_key.to_string())
+        .or_insert_with(|| RecordGap {
+            source_module: module.to_string(),
+            source_instance: instance.to_string(),
+            from_seq: seq,
+            to_seq: seq,
+            reason: message.clone(),
+        });
+    gap.from_seq = gap.from_seq.min(seq);
+    gap.to_seq = gap.to_seq.max(seq);
+    gap.reason = message;
+    let _ = inner.gap_tx.send(gap.clone());
 }
 
 /// 历史读取与实时通知共用同一查询路径；断线后用最后 fact.id 续读。
@@ -574,9 +797,10 @@ pub fn sanitize_error(message: &str, max_chars: usize) -> String {
         "access_token",
         "refresh_token",
         "token=",
+        "token:",
         "secret",
         "password",
-        "bearer ",
+        "bearer",
     ];
     let mut cleaned = Vec::new();
     let mut redact_next = false;
@@ -584,7 +808,11 @@ pub fn sanitize_error(message: &str, max_chars: usize) -> String {
         let lower = token.to_ascii_lowercase();
         if redact_next {
             cleaned.push("[REDACTED]".to_string());
-            redact_next = false;
+            // Authorization: Bearer <secret> 需要继续消费认证方案后面的凭证。
+            redact_next = matches!(
+                lower.trim_matches(|c: char| { c.is_ascii_punctuation() || c.is_whitespace() }),
+                "bearer" | "basic"
+            );
             continue;
         }
         if token.starts_with("sk-") && token.len() >= 10 {
@@ -597,9 +825,22 @@ pub fn sanitize_error(message: &str, max_chars: usize) -> String {
         }
         if MARKERS.iter().any(|marker| lower.contains(marker)) {
             cleaned.push("[REDACTED]".to_string());
-            if lower.contains("bearer") && !lower.contains("bearer=") {
-                redact_next = true;
-            }
+            let inline_value = lower
+                .split_once([':', '='])
+                .map(|(_, value)| {
+                    !value
+                        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+                        .is_empty()
+                })
+                .unwrap_or(false);
+            let is_label = lower.ends_with(':')
+                || lower.ends_with('=')
+                || lower.trim_end_matches(['"', '\'']).ends_with(':');
+            let is_auth_scheme = matches!(
+                lower.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()),
+                "bearer" | "basic"
+            );
+            redact_next = (!inline_value && is_label) || is_auth_scheme;
             continue;
         }
         cleaned.push(token.to_string());

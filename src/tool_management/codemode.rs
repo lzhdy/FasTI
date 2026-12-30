@@ -66,6 +66,15 @@ enum Target {
     Compute(Revision),
 }
 
+impl Target {
+    fn version(&self) -> Option<String> {
+        match self {
+            Target::ReadFile(tool) => tool.version(),
+            Target::Compute(revision) => revision.version.map(|version| version.to_string()),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Script {
@@ -195,11 +204,26 @@ fn bind_tools<'js>(
             });
             recorded.len().saturating_sub(1)
         };
-        outer.report_fact(
-            crate::contracts::ToolFact::new("codemode.internal_call", status)
-                .data("index", call_index)
-                .data("tool", name.chars().take(64).collect::<String>()),
-        );
+        let internal_call_id = format!("{}:internal:{call_index}", outer.call_id());
+        let version = target.and_then(Target::version);
+        let error = result.as_ref().err().map(|error| {
+            let mut summary: String = error.chars().take(300).collect();
+            if error.chars().count() > 300 {
+                summary.push('…');
+            }
+            summary
+        });
+        let mut fact = crate::contracts::ToolFact::new("codemode.internal_call", status)
+            .data("index", call_index)
+            .data("call_id", internal_call_id)
+            .data("parent_call_id", outer.call_id().to_string())
+            .data("tool", name.chars().take(64).collect::<String>())
+            .data("error_bytes", result.as_ref().err().map(|error| error.len()));
+        if let Some(version) = version {
+            fact = fact.data("version", version);
+        }
+        fact.error = error;
+        outer.report_fact(fact);
         let value = result.map_err(|e| Exception::throw_message(&js, &e))?;
         js.json_parse(value)
     });
@@ -334,6 +358,66 @@ mod tests {
         }))
         .unwrap();
         Revision::assemble(definition, &executors).unwrap()
+    }
+
+    struct FailingReadTool;
+
+    impl Tool for FailingReadTool {
+        fn name(&self) -> &str {
+            "read_file"
+        }
+
+        fn version(&self) -> Option<String> {
+            Some("read-file-test-v7".into())
+        }
+
+        fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+            Err(format!(
+                "simulated read failure: {}",
+                "x".repeat(5_000)
+            ))
+        }
+    }
+
+    #[test]
+    fn failed_internal_call_reports_identity_version_and_bounded_error() {
+        let tool = Codemode::new(
+            Some(Arc::new(FailingReadTool)),
+            &BTreeMap::new(),
+            DataLimits::default(),
+        );
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reporter = recorded.clone();
+        let ctx = ToolCtx::new(
+            "outer-call".into(),
+            CancelToken::default(),
+            Arc::new(|_| {}),
+        )
+        .with_fact_reporter(Arc::new(move |fact| {
+            reporter.lock().unwrap().push(fact);
+        }));
+        let output = tool
+            .run(
+                &json!({"script": "return callTool('read_file', {path:'x'});"}).to_string(),
+                &ctx,
+            )
+            .unwrap();
+        assert!(output.is_error);
+
+        let recorded = recorded.lock().unwrap();
+        let fact = recorded
+            .iter()
+            .find(|fact| fact.kind == "codemode.internal_call")
+            .expect("缺少内部调用事实");
+        assert_eq!(fact.status, "error");
+        assert_eq!(fact.data["call_id"], "outer-call:internal:0");
+        assert_eq!(fact.data["parent_call_id"], "outer-call");
+        assert_eq!(fact.data["version"], "read-file-test-v7");
+        assert_eq!(fact.data["index"], 0);
+        assert!(fact.data["error_bytes"].as_u64().unwrap() > 5_000);
+        let error = fact.error.as_ref().expect("缺少安全错误摘要");
+        assert!(error.chars().count() <= 301);
+        assert!(error.starts_with("simulated read failure:"));
     }
 
     #[test]

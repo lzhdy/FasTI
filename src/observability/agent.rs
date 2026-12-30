@@ -20,6 +20,8 @@ use super::{new_operation_id, FactEvent, Observation, Source};
 #[derive(Default)]
 struct TurnState {
     operation_id: String,
+    submission_ids: Vec<u64>,
+    origin: Option<RunOrigin>,
 }
 
 #[derive(Default)]
@@ -40,9 +42,16 @@ struct RunState {
     active_step: Option<(u64, u64)>,
 }
 
+#[derive(Clone)]
+struct SubmissionCausation {
+    request_id: String,
+    origin: Option<RunOrigin>,
+}
+
 #[derive(Default)]
 struct TraceState {
     run: Option<RunState>,
+    submissions: HashMap<u64, SubmissionCausation>,
 }
 
 struct Sources {
@@ -130,6 +139,29 @@ impl AgentObservation {
                         .map(|turn| turn.operation_id.clone());
                 }
             }
+            if let Some(turn_no) = turn {
+                if let Some(turn_state) = run.turns.get(&turn_no) {
+                    if !turn_state.submission_ids.is_empty() {
+                        event
+                            .data
+                            .entry("submission_ids".to_string())
+                            .or_insert_with(|| {
+                                Value::Array(
+                                    turn_state
+                                        .submission_ids
+                                        .iter()
+                                        .map(|id| Value::from(*id))
+                                        .collect(),
+                                )
+                            });
+                    }
+                    if event.caused_by.is_none() {
+                        if let Some(origin) = &turn_state.origin {
+                            event.caused_by = Some(origin.caused_by.clone());
+                        }
+                    }
+                }
+            }
         }
         drop(trace);
         self.sources.get(module).emit(event);
@@ -182,6 +214,7 @@ impl AgentObservation {
             .entry(turn)
             .or_insert_with(|| TurnState {
                 operation_id: format!("{}:turn:{turn}", run.run_id),
+                ..TurnState::default()
             })
             .operation_id
             .clone()
@@ -225,6 +258,15 @@ impl AgentObservation {
         let mut attempt = None;
         {
             let mut trace = self.trace.lock().expect("观察运行轨迹锁中毒");
+            if let Event::Inbox(InboxEvent::Submitted { id, draft }) = event {
+                trace.submissions.insert(
+                    *id,
+                    SubmissionCausation {
+                        request_id: draft.request_id.clone(),
+                        origin: submission_origin(&draft.input),
+                    },
+                );
+            }
             if let Some(run) = trace.run.as_mut() {
                 if let Some(turn_no) = turn {
                     let turn_op = Self::ensure_turn(run, turn_no);
@@ -253,10 +295,9 @@ impl AgentObservation {
                             state.active_request = None;
                         }
                     }
-                    Event::TurnEnded { turn, .. } => {
+                    Event::TurnEnded { turn: _, .. } => {
                         run.active_step = None;
                         run.active_turn = None;
-                        run.turns.remove(turn);
                     }
                     Event::ToolStarted { call_id: id } | Event::ToolResult { call_id: id, .. } => {
                         call_id = Some(id.clone());
@@ -575,10 +616,22 @@ impl AgentObservation {
             .operation(operation_id)
             .data("ledger_seq", seq);
         event.data = data;
-        if let Some(request_id) = request_id {
-            if let Some(caused_by) = self.observation.causation(&request_id) {
-                event.caused_by = Some(caused_by);
+        let saved = submission_id.and_then(|id| {
+            self.trace
+                .lock()
+                .expect("观察运行轨迹锁中毒")
+                .submissions
+                .get(&id)
+                .cloned()
+        });
+        let request_id =
+            request_id.or_else(|| saved.as_ref().map(|saved| saved.request_id.clone()));
+        if event.caused_by.is_none() {
+            if let Some(origin) = saved.as_ref().and_then(|saved| saved.origin.as_ref()) {
+                event.caused_by = Some(origin.caused_by.clone());
             }
+        }
+        if let Some(request_id) = request_id {
             event.data.insert("request_id".into(), request_id.into());
         }
         self.emit("session", event, None, None);
@@ -686,6 +739,53 @@ impl LoopSink for AgentObservation {
             | LoopEvent::ModelThinkingDelta { .. }
             | LoopEvent::ModelToolCallArgumentsDelta { .. }
             | LoopEvent::ToolProgress { .. } => {}
+        }
+    }
+
+    fn on_turn_started(&mut self, turn: u64, flow: &InboxFlow, claimed_ids: &[u64]) {
+        let mut single_origin = None;
+        if claimed_ids.len() == 1 {
+            if let Some(id) = claimed_ids.first() {
+                if let Some(submission) = flow.submissions.get(id) {
+                    let origin = submission_origin(&submission.draft.input);
+                    self.trace
+                        .lock()
+                        .expect("观察运行轨迹锁中毒")
+                        .submissions
+                        .insert(
+                            *id,
+                            SubmissionCausation {
+                                request_id: submission.draft.request_id.clone(),
+                                origin: origin.clone(),
+                            },
+                        );
+                    single_origin = origin;
+                }
+            }
+        } else {
+            let mut trace = self.trace.lock().expect("观察运行轨迹锁中毒");
+            for id in claimed_ids {
+                if let Some(submission) = flow.submissions.get(id) {
+                    trace.submissions.insert(
+                        *id,
+                        SubmissionCausation {
+                            request_id: submission.draft.request_id.clone(),
+                            origin: submission_origin(&submission.draft.input),
+                        },
+                    );
+                }
+            }
+        }
+        let mut trace = self.trace.lock().expect("观察运行轨迹锁中毒");
+        if let Some(run) = trace.run.as_mut() {
+            let turn_op = Self::ensure_turn(run, turn);
+            let _ = turn_op;
+            let state = run.turns.get_mut(&turn).expect("turn inserted");
+            state.submission_ids = claimed_ids.to_vec();
+            state.origin = single_origin.clone();
+            if run.origin.is_none() {
+                run.origin = single_origin;
+            }
         }
     }
 
@@ -830,11 +930,23 @@ impl LoopSink for AgentObservation {
 
     fn on_tool_fact(&mut self, turn: u64, step: u64, call_id: &str, fact: &ToolFact) {
         let parent = self.tool_operation(turn, step, call_id);
+        let internal_call_id = fact
+            .data
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or(call_id)
+            .to_string();
         let mut event = FactEvent::new(fact.kind.clone(), fact.status.clone())
-            .operation(new_operation_id("tool-fact"))
-            .parent(parent)
-            .data("data", fact.data.clone());
-        event.call_id = Some(call_id.to_string());
+            .operation(format!(
+                "{parent}:internal:{}",
+                fact.data.get("index").and_then(Value::as_u64).unwrap_or(0)
+            ))
+            .parent(parent);
+        event.data = fact.data.clone();
+        event
+            .data
+            .insert("parent_call_id".into(), Value::from(call_id));
+        event.call_id = Some(internal_call_id);
         event.error = fact
             .error
             .clone()
@@ -921,6 +1033,13 @@ impl AgentObservation {
             run.and_then(|run| run.active_step.map(|(_, step)| step)),
         )
     }
+}
+
+fn submission_origin(input: &crate::contracts::UserInput) -> Option<RunOrigin> {
+    input.caused_by.as_ref().map(|caused_by| RunOrigin {
+        caused_by: caused_by.clone(),
+        parent_id: input.parent_id.clone(),
+    })
 }
 
 fn explicit_position(event: &Event) -> Option<(Option<u64>, Option<u64>)> {

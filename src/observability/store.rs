@@ -51,9 +51,7 @@ impl FactStore for MemoryFactStore {
     fn prune(&mut self, before_ms: u64, keep_errors_and_gaps: bool) -> StoreResult<usize> {
         let before = self.facts.len();
         self.facts.retain(|fact| {
-            fact.ts_ms >= before_ms
-                || (keep_errors_and_gaps
-                    && (fact.status == "error" || fact.kind == "observation.gap"))
+            fact.ts_ms >= before_ms || (keep_errors_and_gaps && retain_error_or_gap(fact))
         });
         Ok(before - self.facts.len())
     }
@@ -82,6 +80,10 @@ fn page_from_iter(
     }
     page.invalid_records = invalid_records;
     page
+}
+
+fn retain_error_or_gap(fact: &Fact) -> bool {
+    fact.error.is_some() || fact.status == "error" || fact.kind == "observation.gap"
 }
 
 /// 一文件一日志，每行一个 JSON 对象。单进程内多线程共享一个写锁；
@@ -137,6 +139,56 @@ impl JsonlFactStore {
             .read_to_end(&mut bytes)
             .map_err(|error| format!("读取观察日志失败：{error}"))?;
         Ok(bytes)
+    }
+
+    fn high_water_path(&self) -> PathBuf {
+        self.path.with_extension("highwater")
+    }
+
+    fn read_high_water(&self) -> StoreResult<u64> {
+        let path = self.high_water_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("读取观察编号高水位失败：{error}")),
+        };
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| "观察编号高水位不是 UTF-8 数字".to_string())?;
+        text.trim()
+            .parse::<u64>()
+            .map_err(|error| format!("观察编号高水位无效：{error}"))
+    }
+
+    fn persist_high_water(&self, id: u64) -> StoreResult<()> {
+        if id <= self.read_high_water()? {
+            return Ok(());
+        }
+        let path = self.high_water_path();
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let temporary = parent.join(format!(
+            ".facts-highwater-{}-{}.tmp",
+            std::process::id(),
+            super::now_nanos()
+        ));
+        let result = (|| -> StoreResult<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(|error| format!("创建观察编号高水位临时文件失败：{error}"))?;
+            file.write_all(id.to_string().as_bytes())
+                .map_err(|error| format!("写入观察编号高水位失败：{error}"))?;
+            file.sync_all()
+                .map_err(|error| format!("同步观察编号高水位失败：{error}"))?;
+            std::fs::rename(&temporary, &path)
+                .map_err(|error| format!("替换观察编号高水位失败：{error}"))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn decode(bytes: &[u8]) -> (Vec<Fact>, Vec<InvalidRecord>, bool) {
@@ -209,7 +261,9 @@ fn file_needs_newline(path: &Path) -> StoreResult<bool> {
 impl FactStore for JsonlFactStore {
     fn latest_id(&self) -> StoreResult<u64> {
         let (facts, _, _) = Self::decode(&self.read_bytes()?);
-        Ok(facts.iter().map(|fact| fact.id).max().unwrap_or(0))
+        let max_fact = facts.iter().map(|fact| fact.id).max().unwrap_or(0);
+        // 清理会移走最大编号；独立高水位保证重启后也不会重用旧游标。
+        Ok(max_fact.max(self.read_high_water()?))
     }
 
     fn append(&mut self, facts: &[Fact]) -> StoreResult<()> {
@@ -254,13 +308,14 @@ impl FactStore for JsonlFactStore {
         let retained: Vec<Fact> = facts
             .iter()
             .filter(|fact| {
-                fact.ts_ms >= before_ms
-                    || (keep_errors_and_gaps
-                        && (fact.status == "error" || fact.kind == "observation.gap"))
+                fact.ts_ms >= before_ms || (keep_errors_and_gaps && retain_error_or_gap(fact))
             })
             .cloned()
             .collect();
         let removed = facts.len().saturating_sub(retained.len());
+        let highest_id = facts.iter().map(|fact| fact.id).max().unwrap_or(0);
+        // 必须先持久化高水位再替换日志：即使在两步之间崩溃，也不会退回旧编号。
+        self.persist_high_water(highest_id)?;
         let parent = self
             .path
             .parent()

@@ -150,6 +150,9 @@ pub trait LoopSink {
     /// 提交批次，可据此只发布 queued / claimed / running / unanswered 等即时状态。
     fn on_inbox_changed(&mut self, _flow: &InboxFlow, _changed_ids: &[u64]) {}
 
+    /// 一个 turn 已认领提交、尚未写入 TurnStarted 时回调；用于建立提交与轮步的因果。
+    fn on_turn_started(&mut self, _turn: u64, _flow: &InboxFlow, _claimed_ids: &[u64]) {}
+
     /// 一个 turn 的 `TurnEnded` 已落账并应用到投影后回调。此时该轮认领与结算
     /// 均已完成，`claimed_ids` 可用于只发布本轮提交的最终结果和历史，不必等
     /// 同一次 `run_pending` 后续 turn 全部排空。

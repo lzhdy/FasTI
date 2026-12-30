@@ -449,6 +449,13 @@ async fn http_connection_request_and_output_are_observed_without_url_or_body_sec
             .await;
             assert_eq!(status, 202, "body={body}");
             wait_calls(&calls, 1).await;
+            let (status, replay_body) = post_json(
+                port,
+                "/v1/turns",
+                r#"{"text":"REPLAY_MUST_NOT_OVERWRITE_ORIGIN","request_id":"obs-http-r1"}"#,
+            )
+            .await;
+            assert_eq!(status, 200, "重放应返回原提交：{replay_body}");
             let (status, _) = post_json(
                 port,
                 "/v1/turns?access_token=QUERY_SECRET_MUST_NOT_BE_RECORDED",
@@ -467,7 +474,7 @@ async fn http_connection_request_and_output_are_observed_without_url_or_body_sec
                     .iter()
                     .filter(|fact| fact.kind == "http.connection.closed")
                     .count()
-                    >= 2
+                    >= 3
                 {
                     break;
                 }
@@ -488,8 +495,51 @@ async fn http_connection_request_and_output_are_observed_without_url_or_body_sec
                 .unwrap();
             assert_eq!(request.data["route"], "/v1/turns");
             assert_eq!(request.data["method"], "POST");
+
+            let accepted = facts
+                .iter()
+                .find(|fact| {
+                    fact.kind == "http.submission.accepted"
+                        && fact.data.get("request_id").and_then(Value::as_str)
+                            == Some("obs-http-r1")
+                })
+                .unwrap();
+            let original_operation = accepted.operation_id.clone();
+            let replayed = facts
+                .iter()
+                .find(|fact| fact.kind == "http.submission.replayed")
+                .unwrap();
+            assert_ne!(replayed.operation_id, original_operation);
+            let submitted: Vec<_> = facts
+                .iter()
+                .filter(|fact| {
+                    fact.kind == "session.submission.submitted"
+                        && fact.data.get("request_id").and_then(Value::as_str)
+                            == Some("obs-http-r1")
+                })
+                .collect();
+            assert_eq!(submitted.len(), 1, "幂等重放不得产生第二次首次提交");
+            assert_eq!(submitted[0].caused_by.as_deref(), Some(original_operation.as_str()));
+            let turn = facts
+                .iter()
+                .find(|fact| fact.kind == "turn.started")
+                .unwrap();
+            assert_eq!(turn.caused_by.as_deref(), Some(original_operation.as_str()));
+            let output = facts
+                .iter()
+                .find(|fact| {
+                    fact.kind == "http.output.closed"
+                        && fact.operation_id == original_operation
+                })
+                .unwrap();
+            assert_eq!(
+                output.data.get("request_id").and_then(Value::as_str),
+                Some("obs-http-r1")
+            );
+
             let serialized = serde_json::to_string(&facts).unwrap();
             assert!(!serialized.contains("HTTP_BODY_MUST_NOT_BE_RECORDED"));
+            assert!(!serialized.contains("REPLAY_MUST_NOT_OVERWRITE_ORIGIN"));
             assert!(!serialized.contains("QUERY_SECRET_MUST_NOT_BE_RECORDED"));
         })
         .await;

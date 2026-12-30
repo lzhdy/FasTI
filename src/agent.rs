@@ -109,6 +109,16 @@ impl LoopSink for FanoutLoopSink {
         self.additional.on_inbox_changed(flow, changed_ids);
     }
 
+    fn on_turn_started(
+        &mut self,
+        turn: u64,
+        flow: &crate::inbox_flow::InboxFlow,
+        claimed_ids: &[u64],
+    ) {
+        self.primary.on_turn_started(turn, flow, claimed_ids);
+        self.additional.on_turn_started(turn, flow, claimed_ids);
+    }
+
     fn on_turn_ended(
         &mut self,
         flow: &crate::inbox_flow::InboxFlow,
@@ -298,6 +308,8 @@ pub struct Turn {
     /// 入队模式：默认 [`QueueMode::FollowUp`]（本轮停后再处理）；
     /// [`QueueMode::Steer`] 在下一个步边界并入当前轮（插话）。
     pub mode: QueueMode,
+    /// 接入层显式提供的外部因果；随首次提交持久化，不使用 request_id 事后猜测。
+    pub origin: Option<RunOrigin>,
 }
 
 impl Turn {
@@ -309,6 +321,7 @@ impl Turn {
             audience: None,
             request_id: None,
             mode: QueueMode::FollowUp,
+            origin: None,
         }
     }
 
@@ -337,6 +350,12 @@ impl Turn {
     /// 设置调用方幂等键；空或纯空白字符串等价于未设置，非空字符串原样保留。
     pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
+        self
+    }
+
+    /// 设置本次提交的外部因果来源；幂等重放不会覆盖首次提交中的值。
+    pub fn origin(mut self, origin: RunOrigin) -> Self {
+        self.origin = Some(origin);
         self
     }
 }
@@ -688,14 +707,7 @@ impl<B: Backend> Agent<B> {
         let turn = turn.into();
         let result = async {
             self.begin_run()?;
-            self.submit_turn(
-                turn.text,
-                turn.images,
-                turn.source,
-                turn.audience,
-                turn.request_id,
-                turn.mode,
-            )?;
+            self.submit_turn(turn)?;
             self.drain_turns(None).await
         }
         .await;
@@ -794,14 +806,7 @@ impl<B: Backend> Agent<B> {
         let turn = turn.into();
         self.drain_run_state_requests()?;
         self.recover_once()?;
-        self.submit_turn(
-            turn.text,
-            turn.images,
-            turn.source,
-            turn.audience,
-            turn.request_id,
-            turn.mode,
-        )
+        self.submit_turn(turn)
     }
 
     /// 当前收件箱投影。启动恢复后由账本 fold 建立，运行期随每条控制事件增量更新；
@@ -905,6 +910,11 @@ impl<B: Backend> Agent<B> {
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             let turn = self.session.next_turn();
+            self.loop_sink.on_turn_started(
+                turn,
+                self.session.inbox_projection(),
+                &ids,
+            );
             self.record(Event::TurnStarted { turn })?;
 
             outcome = self
@@ -1027,15 +1037,16 @@ impl<B: Backend> Agent<B> {
     /// 不再追加 `Submitted`、不分配新 id，直接复用首次提交；其内容 / 来源 / 定向以
     /// 首次为准。已结算提交不在队列中，因此不会被再次执行；仍 Queued 的（如步前
     /// 拒绝 / 取消退回）则由本次 `run` 继续认领。
-    fn submit_turn(
-        &mut self,
-        text: impl Into<String>,
-        images: Vec<ImagePart>,
-        source: Option<InputSource>,
-        audience: Option<Audience>,
-        request_id: Option<String>,
-        mode: QueueMode,
-    ) -> std::io::Result<u64> {
+    fn submit_turn(&mut self, turn: Turn) -> std::io::Result<u64> {
+        let Turn {
+            text,
+            images,
+            source,
+            audience,
+            request_id,
+            mode,
+            origin,
+        } = turn;
         // HTTP 入口早已把空白键视为缺失；库入口保持同一语义，避免多个调用方
         // 以 "" 或纯空白作为共享幂等键而互相吞掉新输入。非空键不做 trim。
         let request_id = request_id.filter(|rid| !rid.trim().is_empty());
@@ -1068,6 +1079,10 @@ impl<B: Backend> Agent<B> {
         draft.source = source;
         draft.audience = audience;
         draft.mode = mode;
+        if let Some(origin) = origin {
+            draft.input.caused_by = Some(origin.caused_by);
+            draft.input.parent_id = origin.parent_id;
+        }
         self.record(Event::Inbox(InboxEvent::Submitted { id, draft }))?;
         Ok(id)
     }
@@ -1138,14 +1153,7 @@ impl<B: Backend> Agent<B> {
     /// 因此重复投递 / 重试不会产生第二条提交。
     fn flush_steer_requests(&mut self) -> std::io::Result<()> {
         for turn in self.steers.take_pending() {
-            self.submit_turn(
-                turn.text,
-                turn.images,
-                turn.source,
-                turn.audience,
-                turn.request_id,
-                turn.mode,
-            )?;
+            self.submit_turn(turn)?;
         }
         Ok(())
     }

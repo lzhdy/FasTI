@@ -42,7 +42,7 @@ for fact in page.facts {
 - 工具目录执行 `catalog.set_lifecycle_sink(Arc::new(agent_observation.clone()))` 后记录生命周期。
 - 未来模块用 `Observation::source(module, instance)` 和 `Source::emit(FactEvent)` 主动暴露任意字符串 `kind` 与 JSON `data`，无需修改封闭事件枚举。
 
-`fasti-host` 在设置 `FASTI_OBSERVABILITY_DIR` 时启用 Agent、HTTP Host 和 SQLite 任务存储观察；未设置时不创建观察器。日志固定为该目录下的 `facts.jsonl`。通用任务执行器和工具目录是否启用，取决于应用是否安装上述装饰器或 sink。
+`fasti-host` 在设置 `FASTI_OBSERVABILITY_DIR` 时启用 Agent、HTTP Host 和 SQLite 任务存储观察；未设置时不创建观察器。日志固定为该目录下的 `facts.jsonl`。观察目录打开失败时，Host 会打印告警并以降级观察器继续启动：健康状态和进程内缺口仍可见，但不会伪装成已持久化。通用任务执行器和工具目录是否启用，取决于应用是否安装上述装饰器或 sink。
 
 ## 身份与因果
 
@@ -64,7 +64,9 @@ for fact in page.facts {
 | `error` | 可选错误分类与脱敏、截断后的消息 |
 | `data` | 模块定义的扩展字段，只允许身份、状态、消耗、计数、耗时和诊断信息 |
 
-并发工具使用各自 `call_id` 和 `operation_id`，不读取全局“当前 Step”。后台任务通过 `RunOrigin` 显式传入 invocation 因果；跨会话运行保留自己的 `run_id`。HTTP `request_id` 与提交事件的进程内关联表不持久化，重启后仍可按事实中的 `request_id` 字段查询。
+并发工具使用各自 `call_id`，操作身份还包含 run、turn、step，不读取全局“当前 Step”。后台任务通过 `RunOrigin` 显式传入 invocation 因果；跨会话运行保留自己的 `run_id`。
+
+HTTP 每个连接有独立 connection operation，每个请求另有 `connection:<id>:request:<n>` operation。首次提交把该 operation 作为 `caused_by`、connection operation 作为 `parent_id`，随 `UserInput` 的 `caused_by` / `parent_id` 一起持久化；后续 turn、step、模型和工具事实沿用这一来源。相同 `request_id` 的幂等重放只记录当前 HTTP operation 的 `http.submission.replayed`，不会再次提交，也不会覆盖首次来源。GET 事件流等路径会把解码后的提交 `request_id` 关联到当前响应 operation。这里不再使用裸 `request_id` 的进程内事后因果表，重启后已提交来源仍可从账本输入恢复。
 
 ## 查询、订阅与缺口
 
@@ -76,17 +78,21 @@ for fact in page.facts {
 
 写入失败时：
 
+- 同一 `Observation` 内重复调用 `source(module, instance)` 会复用同一来源序号；不同 instance 独立计数。`instance` 应标识一个真实来源实例，进程重启后的新实例应使用新的唯一标识。
+- 写入和清理在单一后台线程执行，生产端只做有界队列入袋，不在 Agent Loop 中做磁盘 I/O。默认队列容量为 4096，可用 `queue_capacity` 调整；队列满或写线程断开时丢弃当前事实并记录缺口。
+- `query` 会先等待此前入队的写入完成，再读取存储，因此实时订阅、立即查询和重启前关闭具有一致的历史语义；等待只阻塞查询调用者，不阻塞事实生产端。最后一个 `Observation` 句柄关闭时会刷新并停止写线程、释放文件锁。
 - `ObservationHealth` 提供失败次数、丢弃事实数、待恢复缺口、最近错误和打开时发现的坏行。
-- 来源序号缺口记录缺失区间；后续成功写入会尝试追加 `observation.gap`。
+- 来源序号缺口记录缺失区间；后续成功写入会追加 `observation.gap`。
 - 全局 `id` 可能因失败的批次分配而出现空洞；它是稳定游标，不承诺连续。
 
 ## JSONL 与保留策略
 
-首版存储每行一个 JSON 对象，使用进程内写锁和文件排他锁。锁文件为 `facts.jsonl.lock`，**不支持两个写入者同时追加同一文件**。查询会读取并扫描整个文件，适合首版简单部署，不是高吞吐索引或多进程日志服务。
+首版存储每行一个 JSON 对象，使用进程内存储锁和文件排他锁。锁文件为 `facts.jsonl.lock`，**不支持两个写入者同时追加同一文件**。查询会读取并扫描整个文件，适合首版简单部署，不是高吞吐索引或多进程日志服务。
 
-- 启动时恢复最大有效 `id`；未闭合尾行和坏行保留并报告，下次追加前先补换行，避免粘连。
-- `sync_each=false` 时不逐条 `fsync`；掉电、系统崩溃或存储故障可能丢失尚未同步的写入。
-- `Retention` 按 `ts_ms` 清理旧记录，可保留错误和 `observation.gap`；打开观察器时执行一次，也可手动调用 `prune_before`。
+- 启动时恢复最大有效 `id`，并读取独立的 `facts.highwater`；高水位与现存最大 `id` 取最大值。清理前先持久化最高编号，因此清理、重启以及清理过程中的步骤间崩溃不会重用旧游标。
+- 未闭合尾行和坏行保留并报告，下次追加前先补换行，避免粘连。
+- `sync_each=false` 时不逐条 `fsync`；掉电、系统崩溃或存储故障可能丢失尚未同步的写入。高水位文件采用临时文件替换，但目录项的掉电持久化和 Windows 替换语义未作专门验证。
+- `Retention` 按 `ts_ms` 清理旧记录；`keep_errors_and_gaps=true` 时保留所有 `error` 字段非空的事实（包括 `failed`、`blocked` 等状态）、`status=error` 和 `observation.gap`，不只看状态字符串。打开观察器时执行一次清理，也可手动调用 `prune_before`。
 - 存在坏行或未闭合尾部时拒绝清理，避免销毁损坏证据。
 
 `ObservationConfig` 还可关闭每次会话投影读取或任务快照读取等高频正常事实；错误仍记录。`max_error_chars` 限制错误摘要长度。
@@ -104,10 +110,10 @@ for fact in page.facts {
 | L1 会话与存储 | 已提交记录的序号/类型、用户输入和收件箱摘要、投影读取计数、恢复完成、提交/恢复异常、压缩检查点提交 |
 | L2 Agent Loop | run/turn/step 起止与结束原因、模型请求和 attempt、重试、工具准备/执行、中止、插队提交、步检查点 |
 | 模型适配器 | 主循环边界的实际模型 id（适配器提供时）、尝试耗时、是否已有输出、停止原因、usage 和错误；各真实 HTTP/Bedrock 协议已暴露配置的模型 id |
-| 上下文处理 | 投影提交、压缩开始/完成、committed/no_checkpoint/cancelled/error、未采用摘要的原因；压缩器内部模型调用尚未逐条计为 attempt |
-| 工具与执行器 | 统一执行出口覆盖文件、Shell、动态工具等真实注册工具；记录名称、版本、call id、耗时、状态、输出字节和错误。CodeMode 内部 `callTool` 上报不含正文的子调用事实 |
+| 上下文处理 | 投影提交、压缩开始/完成、committed/no_checkpoint/cancelled/error、未采用摘要的原因；压缩器内部摘要模型调用尚未逐条计为 request/attempt |
+| 工具与执行器 | 统一执行出口覆盖文件、Shell、动态工具等真实注册工具；记录名称、版本、call id、耗时、状态、输出字节和错误。CodeMode 内部 `callTool` 上报扁平的子调用事实，含 `<outer-call>:internal:<index>`、父 call id、实际工具版本（工具提供时）、错误字节数和截断错误摘要 |
 | 工具管理 | 注册、启停、创建/更新失败、发布、pin/unpin、unload、restore 等公开生命周期事件；需应用安装 sink |
-| L3 | 任务存储提交、读取失败、事务失败、状态/等待/唤醒/重启摘要；通用执行器装饰器记录 invocation、耗时、Complete/Sleep/Wait 类别及失败。自动启用范围取决于装配，`fasti-host` 当前启用任务存储装饰器 |
-| L4 Host | 连接接受/关闭、请求接收、响应头写出、输出关闭字节数和连接/请求异常；`fasti-host` 可通过环境变量启用 |
+| L3 | 任务存储提交、读取失败、事务失败、状态/等待/唤醒/重启摘要；通用执行器装饰器记录 invocation、耗时、Complete/Sleep/Wait 类别及失败。`fasti-host` 实际自动装配的是任务存储装饰器；其 `AgentDrainExecutor` 直接由生命周期驱动，未额外安装 `ObservedTaskExecutor`，因此不能声称 Host 已有独立任务执行耗时事实 |
+| L4 Host | 连接接受/关闭、逐请求接收、响应头写出、输出关闭字节数和连接/请求异常；请求、首次提交、运行链和输出通过显式 operation 关联。`fasti-host` 可通过环境变量启用 |
 
 首版不提供专用前端、分析系统、决策/执行模块或 HTTP 查询 API。真实模型、真实凭证、Windows/macOS 平台差异、跨进程同时写入、崩溃时的内核缓冲丢失和超大规模日志扫描未在本次本地模拟测试中验证。

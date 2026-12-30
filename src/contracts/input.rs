@@ -13,6 +13,12 @@ pub struct UserInput {
     /// 内部派生的 step 消息为 `None`。旧数据缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_id: Option<u64>,
+    /// 外部接入层传入的因果操作身份；仅透传和持久化关联，不进入模型消息。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
+    /// 外部因果父操作身份；与 caused_by 一起在首次提交时固定，重放不覆盖。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 impl UserInput {
@@ -21,6 +27,8 @@ impl UserInput {
             text: text.into(),
             images: Vec::new(),
             flow_id: None,
+            caused_by: None,
+            parent_id: None,
         }
     }
 
@@ -29,6 +37,8 @@ impl UserInput {
             text: text.into(),
             images,
             flow_id: None,
+            caused_by: None,
+            parent_id: None,
         }
     }
 }

@@ -90,6 +90,44 @@ fn invalid_journal_exits_2_before_serving() {
     assert!(!text.contains("panicked"), "{text}");
 }
 
+#[cfg(feature = "observability")]
+#[test]
+fn observation_open_failure_does_not_prevent_host_from_serving() {
+    let model = MockModel::start();
+    let unique = format!(
+        "fasti_host_bad_observation_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let observation_path = dir.join("not-a-directory");
+    std::fs::write(&observation_path, "x").unwrap();
+    let observation_path = observation_path.to_str().unwrap();
+    let journal = dir.join("journal.jsonl");
+
+    let (mut host, port) = HostProcess::start_with(
+        host_command(),
+        &journal,
+        model.port,
+        &[("FASTI_OBSERVABILITY_DIR", observation_path)],
+    );
+    let input = serde_json::json!({
+        "text": "host-must-continue-without-observation",
+        "request_id": "bad-observation-continues"
+    });
+    let (status, body) = request_json(port, "POST", "/v1/turns", Some(&input));
+    assert_eq!(status, 202, "{body}");
+    let submission = wait_for_status(port, "bad-observation-continues", "answered");
+    assert_eq!(submission["status"], "answered");
+
+    host.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn invalid_desired_max_output_exits_2_before_serving() {
     let output = run_with_env(&[

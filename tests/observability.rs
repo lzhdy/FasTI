@@ -685,14 +685,187 @@ fn error_diagnostics_redact_credential_fragments() {
         fasthi_loop::observability::FactEvent::new("test.error", "error").error(
             fasthi_loop::observability::ErrorDetail::new(
                 "injected",
-                "Authorization: Bearer BEARER_SECRET api_key=API_KEY_SECRET https://user:URL_SECRET@example.com",
+                "Authorization: Bearer opaque-demo-019283 api_key: demo-token-value \
+                 Authorization: Bearer BEARER_SECRET api_key=API_KEY_SECRET \
+                 https://user:URL_SECRET@example.com",
             ),
         ),
     );
     let serialized = serde_json::to_string(&all_facts(&obs)).unwrap();
-    for secret in ["BEARER_SECRET", "API_KEY_SECRET", "URL_SECRET"] {
+    for secret in [
+        "opaque-demo-019283",
+        "demo-token-value",
+        "BEARER_SECRET",
+        "API_KEY_SECRET",
+        "URL_SECRET",
+    ] {
         assert!(!serialized.contains(secret), "凭证进入观察记录：{secret}");
     }
+}
+
+#[test]
+fn prune_keeps_failed_and_blocked_errors_then_preserves_cursor_high_water() {
+    let temp = TempDir::new("cursor-highwater");
+    {
+        let obs = Observation::open_dir(temp.path()).unwrap();
+        let source = obs.source("test", "retention");
+        source.emit(FactEventExt::fact("ordinary"));
+        for (kind, status) in [("test.failed", "failed"), ("test.blocked", "blocked")] {
+            source.emit(
+                fasthi_loop::observability::FactEvent::new(kind, status).error(
+                    fasthi_loop::observability::ErrorDetail::new("injected", status),
+                ),
+            );
+        }
+
+        assert_eq!(obs.prune_before(u64::MAX, true).unwrap(), 1);
+        let retained = all_facts(&obs);
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().any(|fact| fact.status == "failed"));
+        assert!(retained.iter().any(|fact| fact.status == "blocked"));
+        assert!(retained.iter().all(|fact| fact.error.is_some()));
+
+        assert_eq!(obs.prune_before(u64::MAX, false).unwrap(), 2);
+        assert!(all_facts(&obs).is_empty());
+    }
+
+    let reopened = Observation::open_dir(temp.path()).unwrap();
+    reopened
+        .source("test", "after-restart")
+        .emit(FactEventExt::fact("new"));
+    let page = reopened
+        .query(&FactQuery::new().after_id(3).limit(10))
+        .unwrap();
+    assert_eq!(page.facts.len(), 1);
+    assert_eq!(page.facts[0].id, 4, "清理和重启后不得重用 id=1");
+    assert_eq!(page.facts[0].data["message"], "new");
+    assert_eq!(
+        reopened
+            .query(&FactQuery::new().after_id(1).limit(10))
+            .unwrap()
+            .facts[0]
+            .id,
+        4
+    );
+}
+
+#[test]
+fn http_origin_is_part_of_persisted_user_input_and_old_input_defaults_to_none() {
+    let mut input = fasthi_loop::contracts::UserInput::text("body");
+    input.caused_by = Some("conn:request:7".into());
+    input.parent_id = Some("conn".into());
+    let encoded = serde_json::to_string(&input).unwrap();
+    let restored: fasthi_loop::contracts::UserInput = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(restored.caused_by.as_deref(), Some("conn:request:7"));
+    assert_eq!(restored.parent_id.as_deref(), Some("conn"));
+
+    let old: fasthi_loop::contracts::UserInput =
+        serde_json::from_str(r#"{"text":"old","images":[],"flow_id":null}"#).unwrap();
+    assert_eq!(old.caused_by, None);
+    assert_eq!(old.parent_id, None);
+}
+
+#[test]
+fn recreating_same_source_reuses_sequence_and_other_instances_are_independent() {
+    let obs = observation();
+    let first = obs.source("model", "same-instance");
+    first.emit(FactEventExt::fact("one"));
+    drop(first);
+    let second = obs.source("model", "same-instance");
+    second.emit(FactEventExt::fact("two"));
+    let other = obs.source("model", "other-instance");
+    other.emit(FactEventExt::fact("other"));
+
+    let facts = all_facts(&obs);
+    let same: Vec<u64> = facts
+        .iter()
+        .filter(|fact| fact.instance == "same-instance")
+        .map(|fact| fact.source_seq)
+        .collect();
+    assert_eq!(same, vec![1, 2]);
+    let other = facts
+        .iter()
+        .find(|fact| fact.instance == "other-instance")
+        .unwrap();
+    assert_eq!(other.source_seq, 1);
+}
+
+struct BlockingStore {
+    inner: MemoryFactStore,
+    block_next: bool,
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl FactStore for BlockingStore {
+    fn latest_id(&self) -> Result<u64, String> {
+        self.inner.latest_id()
+    }
+    fn append(&mut self, facts: &[Fact]) -> Result<(), String> {
+        if self.block_next {
+            self.block_next = false;
+            self.entered.send(()).unwrap();
+            self.release.recv().unwrap();
+        }
+        self.inner.append(facts)
+    }
+    fn query(&self, query: &FactQuery) -> Result<fasthi_loop::observability::FactPage, String> {
+        self.inner.query(query)
+    }
+    fn prune(&mut self, before: u64, keep: bool) -> Result<usize, String> {
+        self.inner.prune(before, keep)
+    }
+}
+
+#[test]
+fn stalled_io_does_not_block_producer_and_queue_overflow_is_a_visible_gap() {
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(0);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let obs = Observation::with_store(
+        Box::new(BlockingStore {
+            inner: MemoryFactStore::new(),
+            block_next: true,
+            entered,
+            release: release_rx,
+        }),
+        ObservationConfig {
+            queue_capacity: 1,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let source = obs.source("test", "bounded");
+
+    source.emit(FactEventExt::fact("blocked-writer"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    source.emit(FactEventExt::fact("queued"));
+    let started = std::time::Instant::now();
+    source.emit(FactEventExt::fact("must-drop"));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "队列满时生产端被观察 I/O 阻塞"
+    );
+    release_tx.send(()).unwrap();
+
+    let facts = all_facts(&obs);
+    let gap = facts
+        .iter()
+        .find(|fact| fact.kind == "observation.gap")
+        .expect("缺少持久缺口");
+    assert_eq!(gap.data["from_seq"], 3);
+    assert_eq!(gap.data["to_seq"], 3);
+    assert!(facts.iter().any(|fact| {
+        fact.data.get("message").and_then(serde_json::Value::as_str) == Some("blocked-writer")
+    }));
+    assert!(facts.iter().any(|fact| {
+        fact.data.get("message").and_then(serde_json::Value::as_str) == Some("queued")
+    }));
+    assert!(!facts.iter().any(|fact| {
+        fact.data.get("message").and_then(serde_json::Value::as_str) == Some("must-drop")
+    }));
+    let health = obs.health();
+    assert!(health.dropped_facts >= 1);
+    assert!(health.last_error.is_some());
 }
 
 #[cfg(feature = "task-runtime")]
