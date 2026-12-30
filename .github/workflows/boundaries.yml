@@ -31,7 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
+      - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --all-targets -- -D warnings
       - run: cargo test --offline --locked
       - run: python scripts/check_boundaries.py
+
+  governance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-authority,quickjs,observability --test decision_ipc --test governance_integration
