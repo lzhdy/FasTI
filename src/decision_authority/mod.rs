@@ -10,8 +10,8 @@ use crate::authority_contracts::{
     millis, DecisionPort, DecisionService, ExecutionReport, Receipt,
 };
 pub use crate::authority_contracts::{
-    Authorization, Change, Decision, DecisionRecord, Evaluation, Principal, Proposal, References,
-    Status, Target,
+    Authorization, Change, Decision, DecisionRecord, Evaluation, ExecutionActivation,
+    ExecutionInstance, Principal, Proposal, References, Status, Target,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -48,6 +48,22 @@ pub trait DecisionStore: Send + Sync {
         to: Status,
         error: Option<&str>,
     ) -> Result<bool, String>;
+
+    /// Stores without explicit execution-instance records keep the legacy unbound behavior.
+    fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        Ok(None)
+    }
+
+    /// Atomically mark the approved switch decision Succeeded and compare-and-set the effective
+    /// instance from `expected_current` to `next`, advancing generation by exactly one.
+    fn activate_execution_instance(
+        &self,
+        _decision_id: &str,
+        _expected_current: Option<&ExecutionInstance>,
+        _next: &ExecutionInstance,
+    ) -> Result<bool, String> {
+        Err("决策存储不支持执行实例激活".into())
+    }
 }
 
 /// Observation contains identifiers and status only. It has no grant or store access.
@@ -148,6 +164,10 @@ impl Authority {
         }
     }
 
+    pub fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        self.durable(self.store.execution_instance())
+    }
+
     pub fn decide(&self, proposal: Proposal) -> Result<Decision, String> {
         let id = new_id("decision");
         // Observer-provided correlations are recording metadata. They cannot affect evaluation.
@@ -183,6 +203,7 @@ impl Authority {
         recorded: &Proposal,
     ) -> Result<Decision, String> {
         self.check_available()?;
+        let execution_instance = self.durable(self.store.execution_instance())?;
         // Scope and policy administration is an out-of-band host operation. A submitted
         // proposal can never change this authority's policy or enlarge its own grant.
         let evaluation = if proposal.change.target.kind == "decision_authority" {
@@ -224,6 +245,7 @@ impl Authority {
             acceptance,
             decided_at_ms: now,
             execution_error: None,
+            execution_instance: execution_instance.clone(),
         };
         let authorization = match record.expires_at_ms {
             Some(expires_at_ms) => Some(Authorization {
@@ -232,6 +254,7 @@ impl Authority {
                 change: record.proposal.change.clone(),
                 acceptance: record.acceptance.clone(),
                 expires_at_ms,
+                execution_instance,
             }),
             None => None,
         };
@@ -247,6 +270,80 @@ impl Authority {
             authorization,
         })
     }
+
+    pub fn activate_execution_instance(
+        &self,
+        grant: &Authorization,
+    ) -> Result<ExecutionInstance, String> {
+        self.check_available()?;
+        let id = grant.decision_id();
+        let record = self.get(id)?.ok_or("找不到授权的决策记录")?;
+        let verify = || -> Result<(ExecutionInstance, Instant), String> {
+            if record.status != Status::Ready || !record.evaluation.approved {
+                return Err("授权已消费或未获准".into());
+            }
+            if grant.change != record.proposal.change
+                || grant.acceptance != record.acceptance
+                || Some(grant.expires_at_ms) != record.expires_at_ms
+            {
+                return Err("执行目标、版本、范围、内容或条件与授权不匹配".into());
+            }
+            if grant.execution_instance != record.execution_instance {
+                return Err("授权执行实例绑定不匹配".into());
+            }
+            let (token, deadline) = self
+                .tickets
+                .lock()
+                .map_err(|_| "授权服务不可用")?
+                .ready
+                .get(id)
+                .copied()
+                .ok_or("授权无效或已过期")?;
+            if grant.token != token {
+                return Err("授权凭据不匹配".into());
+            }
+            if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
+                return Err("授权已过期".into());
+            }
+            let activation = ExecutionActivation::parse(&record.proposal.change)?;
+            let current = self.durable(self.store.execution_instance())?;
+            if current != record.execution_instance {
+                return Err("执行实例已失效".into());
+            }
+            let current_generation = current.as_ref().map(|i| i.generation).unwrap_or(0);
+            if activation.expected_generation != current_generation {
+                return Err("执行实例代次不匹配".into());
+            }
+            let generation = activation
+                .expected_generation
+                .checked_add(1)
+                .ok_or("执行实例代次已耗尽")?;
+            let next = ExecutionInstance {
+                identity: activation.identity,
+                version: activation.version,
+                generation,
+            };
+            let switched = self.durable(self.store.activate_execution_instance(
+                id,
+                current.as_ref(),
+                &next,
+            ))?;
+            if !switched {
+                return Err("执行实例激活冲突或授权已消费".into());
+            }
+            Ok((next, deadline))
+        };
+        let (next, _) = verify().map_err(|error: String| {
+            self.emit(id, &record.proposal, "execution", "rejected");
+            error
+        })?;
+        {
+            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
+            tickets.ready.remove(id);
+        }
+        self.emit(id, &record.proposal, "execution", "ok");
+        Ok(next)
+    }
 }
 
 impl DecisionPort for Authority {
@@ -257,6 +354,12 @@ impl DecisionPort for Authority {
         let verify = || {
             if record.status != Status::Ready || !record.evaluation.approved {
                 return Err("授权已消费或未获准".into());
+            }
+            if record.proposal.change.target.kind
+                == crate::authority_contracts::EXECUTION_DOMAIN_TARGET_KIND
+                || record.proposal.change.scope == "execution-domain"
+            {
+                return Err("执行实例切换决策只能通过激活入口".into());
             }
             if &record.proposal.change != actual
                 || grant.change != *actual
@@ -282,6 +385,13 @@ impl DecisionPort for Authority {
             };
             if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
                 return Err("授权已过期".into());
+            }
+            if grant.execution_instance != record.execution_instance {
+                return Err("授权执行实例绑定不匹配".into());
+            }
+            let effective = self.durable(self.store.execution_instance())?;
+            if effective != record.execution_instance {
+                return Err("执行实例已失效".into());
             }
             if !self.durable(
                 self.store
@@ -367,6 +477,17 @@ impl DecisionService for Authority {
 
     fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
         self.recent(limit)
+    }
+
+    fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        self.execution_instance()
+    }
+
+    fn activate_execution_instance(
+        &self,
+        grant: &Authorization,
+    ) -> Result<ExecutionInstance, String> {
+        self.activate_execution_instance(grant)
     }
 }
 

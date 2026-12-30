@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use super::Authority;
 use crate::authority_contracts::{
-    Authorization, Change, Decision, DecisionPort, DecisionRecord, DecisionService, ExecutionReport,
-    Principal, Proposal, Receipt,
+    Authorization, Change, Decision, DecisionPort, DecisionRecord, DecisionService, ExecutionInstance,
+    ExecutionReport, Principal, Proposal, Receipt,
 };
 
 #[cfg(unix)]
-const PROTOCOL: u16 = 1;
+const PROTOCOL: u16 = 2;
 #[cfg(unix)]
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -69,6 +69,8 @@ enum Request {
     Recent { limit: usize },
     Consume { grant: Authorization, actual: Change },
     Report { report: ExecutionReport },
+    Instance,
+    Activate { grant: Authorization },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +80,8 @@ enum Response {
     Record { record: Option<DecisionRecord> },
     Records { records: Vec<DecisionRecord> },
     Receipt { receipt: Receipt },
+    Instance { instance: Option<ExecutionInstance> },
+    Activated { instance: ExecutionInstance },
     Done,
     Error { message: String },
 }
@@ -240,6 +244,29 @@ impl DecisionService for DecisionClient {
     fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
         match self.call(Request::Recent { limit }) {
             Ok(Response::Records { records }) => Ok(records),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        match self.call(Request::Instance) {
+            Ok(Response::Instance { instance }) => Ok(instance),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn activate_execution_instance(
+        &self,
+        grant: &Authorization,
+    ) -> Result<ExecutionInstance, String> {
+        match self.call(Request::Activate {
+            grant: grant.clone(),
+        }) {
+            Ok(Response::Activated { instance }) => Ok(instance),
             Ok(Response::Error { message }) => Err(message),
             Ok(_) => self.protocol_error(),
             Err(message) => Err(message),
@@ -484,6 +511,14 @@ fn handle_connection(
         },
         Request::Report { report } => match authority.report(report) {
             Ok(()) => Response::Done,
+            Err(message) => Response::Error { message },
+        },
+        Request::Instance => match authority.execution_instance() {
+            Ok(instance) => Response::Instance { instance },
+            Err(message) => Response::Error { message },
+        },
+        Request::Activate { grant } => match authority.activate_execution_instance(&grant) {
+            Ok(instance) => Response::Activated { instance },
             Err(message) => Response::Error { message },
         },
     };

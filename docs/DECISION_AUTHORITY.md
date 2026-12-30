@@ -13,6 +13,13 @@
 - `DecisionPort::report` 使用回执关联执行结果。决策端记录 `Succeeded` 或 `Failed`，重复报告无法改写终态。`Execution.result` 与 `record_error` 分开返回。终态写入故障会暂停后续成长，已消费授权不会重放。
 - `DecisionStore` 可替换。SQLite 后端独立持久化，支持 `Authority::get` 与 `recent` 查询。安装观察出口时，`decision.proposed`、`decision.decided`、`decision.execution` 和记录异常 `decision.recording` 共用决策 ID。观察信息只用于关联。
 
+## 有效执行实例契约
+
+- `Authority` 通过 `DecisionService::execution_instance` 读取持久化的当前执行实例 `ExecutionInstance { identity, version, generation }`。SQLite 存储使用单行 `execution_instance` 表保存该记录，重启不会重置单调递增的 `generation`。
+- 执行实例切换必须提交受治理的 `ExecutionActivation { identity, version, expected_generation }` 变更决策（目标 `execution_domain` / `executor`，操作 `activate_instance`，目标版本等于 `expected_generation`）。经策略批准后，调用 `DecisionService::activate_execution_instance`（进程内为 `Authority::activate_execution_instance`）原子地标记决策 `Succeeded` 并按 `expected_generation` 比较更新实例记录，新代次严格加一。代次不匹配、授权重复或并发冲突时拒绝且不覆盖当前实例；多个并发切换只有一个成功。
+- 批准的授权与决策记录绑定签发时的有效实例。`consume` 核对授权绑定与当前持久实例：实例失效或绑定不符时返回明确错误，不消费授权、不调用能力也不自动重放；即使回滚到相同的身份和版本，新代次也拒绝旧代次签发的凭据。切换决策只能通过激活入口实施，不能走普通变更消费。
+- 没有执行实例记录的存储或旧决策记录保持原有未绑定行为，现有独立执行和普通 Agent 流程兼容。本轮不实现进程启动、更替编排或自动恢复。
+
 ## 本地进程间适配器
 
 `decision-ipc` 特性在 [decision_authority::ipc](../src/decision_authority/ipc.rs) 提供一个可替换的本地适配器，用于把决策权放到独立进程：

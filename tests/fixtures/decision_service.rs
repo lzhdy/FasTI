@@ -63,6 +63,22 @@ impl DecisionStore for CrashAfterConsume {
         self.0.recent(limit)
     }
 
+    fn execution_instance(
+        &self,
+    ) -> Result<Option<fasthi_loop::authority_contracts::ExecutionInstance>, String> {
+        self.0.execution_instance()
+    }
+
+    fn activate_execution_instance(
+        &self,
+        decision_id: &str,
+        expected_current: Option<&fasthi_loop::authority_contracts::ExecutionInstance>,
+        next: &fasthi_loop::authority_contracts::ExecutionInstance,
+    ) -> Result<bool, String> {
+        self.0
+            .activate_execution_instance(decision_id, expected_current, next)
+    }
+
     fn transition(
         &self,
         id: &str,
