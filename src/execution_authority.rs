@@ -1,4 +1,7 @@
 //! Optional, domain-independent dispatch of authorized changes.
+#[cfg(feature = "execution-ipc")]
+pub mod ipc;
+
 use crate::authority_contracts::{
     millis, Authorization, Change, DecisionPort, Execution, ExecutionReport, Target,
 };
@@ -68,6 +71,17 @@ impl<'a> ExecutionAuthority<'a> {
         grant: &Authorization,
         capabilities: &[&dyn Capability],
     ) -> Result<Execution, String> {
+        self.dispatch(grant, capabilities, || true)
+    }
+
+    // A disconnected adapter cannot attest that a mutation failed. Do not report
+    // a fabricated failure in place of the missing result.
+    fn dispatch(
+        &self,
+        grant: &Authorization,
+        capabilities: &[&dyn Capability],
+        confirmed: impl FnOnce() -> bool,
+    ) -> Result<Execution, String> {
         let reject = |stage, summary| {
             self.emit(grant, stage, Some(summary));
             summary.to_owned()
@@ -96,6 +110,9 @@ impl<'a> ExecutionAuthority<'a> {
             Err(reject("delivery", "授权在交付期间过期，未执行变更"))
         } else {
             let result = capability.apply(&actual, &grant.acceptance);
+            if !confirmed() {
+                return Err(reject("unknown", "执行结果未确认，禁止重放"));
+            }
             self.emit(
                 grant,
                 "apply",
