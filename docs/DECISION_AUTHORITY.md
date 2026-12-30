@@ -51,7 +51,7 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 - **执行进程**。单独构建 `fasti-executor`，通过私有标准输入管道交付 32 字节随机密钥，读取标准输出首行的回环监听地址。每次部署使用新密钥，勿通过命令行、日志或模型消息传递。双方以随机挑战和 HKDF-SHA256 派生双向密钥，用 ChaCha20-Poly1305 认证和加密每帧。每个连接只处理一次请求，单帧上限 1 MiB，读写超时 15 秒。
 - **能力与决策**。运行进程通过 `CapabilityRegistry` 注册借用的 `Capability`，只公布当前请求的匹配名称。执行进程选择唯一能力、核验现场并驱动消费、实施和回报。运行端只允许本次请求的顺序回调，复核目标、版本、范围、内容和验收条件。工具目录、QuickJS 和会话始终留在运行端。运行端转接已有 `DecisionService`，执行进程没有提案接口或决策数据库。
-- **观察**。构建执行进程时加上 `observability`，将 `FASTI_EXECUTION_OBSERVER` 设为独立 `fasti-observer` 的本机监听地址。执行进程主动发送 `execution.*` 事实，使用决策 ID 关联，来源会话为 `executor-<PID>`。观察故障不决定变更结果。
+- **观察**。构建执行进程时加上 `observability`，将 `FASTI_EXECUTION_OBSERVER` 设为独立 `fasti-observer` 的本机监听地址。执行进程主动发送 `execution.*` 事实，使用决策 ID 关联，来源会话为 `executor-<PID>`。观察故障不决定变更结果。运行端可通过 `ExecutionClient::with_observer` 或 `ToolCatalog::set_execution_observer` 安装同一观察出口；后者会把出口传给已装配或随后装配的 IPC 客户端。仅在 IPC 中断时，运行端补充 `execution.delivery` / `execution.unknown`：未确认消费时为 `status=not_executed`，已消费或实施结果无法确认时为 `status=unknown`，已有真实结果时保留原结果并记 `status=interrupted`，若 apply 回复未送出则补一条真实的 `execution.apply`。正常执行路径不重复记录 apply，所有新增诊断均为固定文本，不包含授权、回执、凭据或原始传输错误。
 - **恢复**。每个独立暂停的成长域使用一个客户端。传输或认证故障、结果不明时客户端暂停。对话和已有工具仍可用。应用显式调用 `reconnect` 查询中断决策并认证新地址。若状态为 `Ready`，仍有效的授权可由持有者显式重新提交，目录不会自动重放排队的编辑。若状态为 `Consumed` 且没有终态，客户端拒绝恢复，需核对实际效果。已有终态的授权不可复用。若运行端已实施但回报丢失，保留实际结果并独立返回记录异常。
 - **平台**。执行进程和观察进程支持 Windows 与 Unix。现有独立决策进程仍限 Unix 域套接字。Windows 联合测试在运行进程内装配决策权，Unix 联合测试另启决策进程。执行服务只监听回环地址，串行处理请求，进程监督、密钥分发和故障后的人工核对由应用负责。
 

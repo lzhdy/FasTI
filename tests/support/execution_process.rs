@@ -1,13 +1,17 @@
 //! Exercise the actual worker and observer on Windows and Unix. On Unix use
 //! the existing separate decision service as well.
 use super::*;
+use fasthi_loop::authority_contracts::{
+    Authorization, Decision, DecisionPort, ExecutionReport, Receipt,
+};
 use fasthi_loop::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
-use std::cell::RefCell;
+use fasthi_loop::observability::{AgentObservation, Observation, ObservationConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 
 struct Worker {
-    process: RefCell<Child>,
+    process: Mutex<Child>,
     addr: SocketAddr,
     key: [u8; 32],
 }
@@ -39,7 +43,7 @@ impl Worker {
             .parse()
             .unwrap();
         Self {
-            process: RefCell::new(child),
+            process: Mutex::new(child),
             addr,
             key,
         }
@@ -50,7 +54,7 @@ impl Worker {
     }
 
     fn stop(&self) {
-        let mut child = self.process.borrow_mut();
+        let mut child = self.process.lock().unwrap();
         let _ = child.kill();
         child.wait().unwrap();
     }
@@ -60,6 +64,18 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn runtime_observation(addr: impl Into<String>) -> (Observation, Arc<AgentObservation>) {
+    let addr = addr.into();
+    let observation = Observation::with_transport(
+        Box::new(TcpFactTransport::new(addr.clone())),
+        Some(Box::new(TcpFactTransport::new(addr))),
+        ObservationConfig::default(),
+    )
+    .unwrap();
+    let sink = Arc::new(observation.agent("managed-execution-runtime"));
+    (observation, sink)
 }
 
 struct Services {
@@ -232,9 +248,12 @@ async fn managed_agent_uses_worker_and_keeps_tools_after_it_stops() {
     let client = Arc::new(worker.client());
     let growth = Growth::managed(executors(), Some(services.decisions.clone()));
     let catalog = growth.catalog();
+    let (runtime_observation, runtime_sink) = runtime_observation(services.observer.addr.clone());
+    catalog.set_execution_observer(runtime_sink.clone());
     catalog.set_execution_client(client.clone()).unwrap();
     let mut agent = Agent::new(Box::new(EditModel(Cell::new(0))))
         .tools(growth.registry())
+        .add_loop_sink((*runtime_sink).clone().into_sink())
         .turn_hooks(Box::new(growth));
     assert_eq!(
         agent.run("创建、调用、更新和调用").await,
@@ -248,10 +267,19 @@ async fn managed_agent_uses_worker_and_keeps_tools_after_it_stops() {
         assert_eq!(fact.status, "ok");
         assert_eq!(
             fact.session_id,
-            Some(format!("executor-{}", worker.process.borrow().id()))
+            Some(format!("executor-{}", worker.process.lock().unwrap().id()))
         );
         assert_eq!(fact.data["target"], "scale");
         assert!(!fact.json_value().to_string().contains("token"));
+        let facts = remote_facts(&services.observer.addr, "execution");
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|f| f.operation_id == record.id && f.kind == "execution.apply")
+                .count(),
+            1,
+            "正常执行不能由运行端重复记录 apply"
+        );
     }
     worker.stop();
     assert_eq!(
@@ -264,6 +292,20 @@ async fn managed_agent_uses_worker_and_keeps_tools_after_it_stops() {
     let records = services.decisions.recent(10).unwrap();
     assert_eq!(records.len(), 3);
     assert_eq!(records[0].status, Status::Ready);
+    runtime_observation.flush().unwrap();
+    let failure = services.execution_fact(&records[0].id, "execution.delivery");
+    assert_eq!(failure.status, "not_executed");
+    assert_eq!(failure.data["decision_id"], records[0].id);
+    assert_eq!(failure.data["stage"], "delivery");
+    assert_eq!(
+        failure.error.as_ref().map(|error| error.message.as_str()),
+        Some("执行服务连接或交付失败，未实施变更")
+    );
+    let facts = remote_facts(&services.observer.addr, "execution");
+    assert!(!facts
+        .iter()
+        .any(|fact| { fact.operation_id == records[0].id && fact.kind == "execution.apply" }));
+    assert!(!failure.json_value().to_string().contains("token"));
     let restarted = Worker::start(&services.observer);
     assert_eq!(
         client
@@ -320,6 +362,45 @@ impl Capability for Probe<'_> {
             worker.stop();
         }
         Ok(())
+    }
+}
+
+struct LoseConsumeAck<'a> {
+    decisions: &'a dyn DecisionService,
+    worker: &'a Worker,
+}
+
+impl DecisionPort for LoseConsumeAck<'_> {
+    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+        self.decisions.consume(grant, actual)?;
+        // The decision is already Consumed, but the worker dies before it can
+        // receive the receipt or send an Apply request.
+        self.worker.stop();
+        Err("simulated lost consume acknowledgment".into())
+    }
+
+    fn report(&self, report: ExecutionReport) -> Result<(), String> {
+        self.decisions.report(report)
+    }
+}
+
+impl DecisionService for LoseConsumeAck<'_> {
+    fn decide(&self, proposal: Proposal) -> Result<Decision, String> {
+        self.decisions.decide(proposal)
+    }
+
+    fn get(
+        &self,
+        id: &str,
+    ) -> Result<Option<fasthi_loop::decision_authority::DecisionRecord>, String> {
+        self.decisions.get(id)
+    }
+
+    fn recent(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<fasthi_loop::decision_authority::DecisionRecord>, String> {
+        self.decisions.recent(limit)
     }
 }
 
@@ -390,7 +471,8 @@ fn authenticated_discovery_and_explicit_ready_recovery() {
 fn lost_worker_after_apply_preserves_effect_and_blocks_replay() {
     let services = Services::start();
     let worker = Worker::start(&services.observer);
-    let client = worker.client();
+    let (runtime_observation, runtime_sink) = runtime_observation(services.observer.addr.clone());
+    let client = worker.client().with_observer(runtime_sink);
     let decisions = services.decisions.as_ref();
     let grant = decisions
         .decide(update_proposal())
@@ -407,6 +489,14 @@ fn lost_worker_after_apply_preserves_effect_and_blocks_replay() {
     assert!(outcome.result.is_ok());
     assert!(outcome.record_error.is_some());
     assert!(client.is_paused());
+    runtime_observation.flush().unwrap();
+    let applied = services.execution_fact(&grant.id, "execution.apply");
+    assert_eq!(applied.status, "ok");
+    let interrupted = services.execution_fact(&grant.id, "execution.delivery");
+    assert_eq!(interrupted.status, "interrupted");
+    assert!(remote_facts(&services.observer.addr, "execution")
+        .iter()
+        .all(|fact| fact.operation_id != grant.id || fact.kind != "execution.unknown"));
     let restarted = Worker::start(&services.observer);
     assert!(client
         .reconnect(restarted.addr, restarted.key, decisions)
@@ -417,6 +507,57 @@ fn lost_worker_after_apply_preserves_effect_and_blocks_replay() {
         .execute(&grant, decisions, &registry)
         .is_err());
     assert_eq!(probe.applies.get(), 1);
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+}
+
+#[test]
+fn ambiguous_consume_is_unknown_without_fabricating_apply_failure() {
+    let services = Services::start();
+    let worker = Worker::start(&services.observer);
+    let (runtime_observation, runtime_sink) = runtime_observation(services.observer.addr.clone());
+    let client = worker.client().with_observer(runtime_sink);
+    let decisions = services.decisions.as_ref();
+    let grant = decisions
+        .decide(update_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
+    let probe = Probe {
+        applies: Cell::new(0),
+        stop_after_apply: None,
+    };
+    let mut registry = CapabilityRegistry::default();
+    registry.register("probe", &probe).unwrap();
+    let ambiguous = LoseConsumeAck {
+        decisions,
+        worker: &worker,
+    };
+
+    assert!(client.execute(&grant, &ambiguous, &registry).is_err());
+    assert!(client.is_paused());
+    assert_eq!(probe.applies.get(), 0);
+    runtime_observation.flush().unwrap();
+
+    let unknown = services.execution_fact(&grant.id, "execution.unknown");
+    assert_eq!(unknown.status, "unknown");
+    assert_eq!(unknown.data["decision_id"], grant.id);
+    assert_eq!(
+        unknown.error.as_ref().map(|error| error.message.as_str()),
+        Some("执行交付中断，授权消费或实施结果未知，禁止重放")
+    );
+    let facts = remote_facts(&services.observer.addr, "execution");
+    assert!(!facts
+        .iter()
+        .any(|fact| fact.operation_id == grant.id && fact.kind == "execution.apply"));
+    assert!(!facts.iter().any(|fact| {
+        fact.operation_id == grant.id
+            && fact.kind == "execution.delivery"
+            && fact.status == "not_executed"
+    }));
+    assert!(!unknown.json_value().to_string().contains("token"));
     assert_eq!(
         decisions.get(&grant.id).unwrap().unwrap().status,
         Status::Consumed

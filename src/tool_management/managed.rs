@@ -191,6 +191,9 @@ impl ToolCatalog {
         if gate.sealed || gate.worker.is_some() {
             return Err("仅在初始装配时选择执行服务".into());
         }
+        if let Some(observer) = &gate.observer {
+            client.set_observer(observer.clone());
+        }
         gate.worker = Some(client);
         Ok(())
     }
@@ -199,6 +202,10 @@ impl ToolCatalog {
     #[cfg(feature = "execution-authority")]
     pub fn set_execution_observer(&self, observer: Arc<dyn ExecutionObserver>) {
         if let Some(gate) = &mut self.state.borrow_mut().gate {
+            #[cfg(feature = "execution-ipc")]
+            if let Some(worker) = &gate.worker {
+                worker.set_observer(observer.clone());
+            }
             gate.observer = Some(observer);
         }
     }

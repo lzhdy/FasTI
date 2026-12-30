@@ -2,11 +2,11 @@ use super::{Call, Channel, Job};
 use crate::authority_contracts::{
     millis, Authorization, Change, DecisionService, Execution, Receipt, Status,
 };
-use crate::execution_authority::Capability;
+use crate::execution_authority::{Capability, ExecutionFact, ExecutionObserver};
 use std::{
     collections::BTreeMap,
     net::{SocketAddr, TcpStream},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -39,6 +39,7 @@ struct Endpoint {
     address: SocketAddr,
     key: [u8; 32],
     interrupted: Option<String>,
+    observer: Option<Arc<dyn ExecutionObserver>>,
 }
 
 impl Endpoint {
@@ -62,7 +63,45 @@ impl ExecutionClient {
             address,
             key,
             interrupted: None,
+            observer: None,
         }))
+    }
+
+    /// Runtime-side facts for delivery failures. Normal select/apply/report
+    /// facts remain owned by the worker and are not duplicated here.
+    pub fn with_observer(mut self, observer: Arc<dyn ExecutionObserver>) -> Self {
+        self.0.get_mut().expect("执行客户端锁中毒").observer = Some(observer);
+        self
+    }
+
+    pub fn set_observer(&self, observer: Arc<dyn ExecutionObserver>) {
+        let mut endpoint = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        endpoint.observer = Some(observer);
+    }
+
+    fn emit(
+        endpoint: &Endpoint,
+        grant: &Authorization,
+        stage: &'static str,
+        status: &'static str,
+        error: Option<&'static str>,
+    ) {
+        let Some(observer) = &endpoint.observer else {
+            return;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observer.record(ExecutionFact {
+                decision_id: grant.decision_id(),
+                target: &grant.change.target,
+                operation: &grant.change.operation,
+                stage,
+                status,
+                error,
+            })
+        }));
     }
 
     pub fn is_paused(&self) -> bool {
@@ -88,6 +127,7 @@ impl ExecutionClient {
             address,
             key,
             interrupted: None,
+            observer: endpoint.observer.clone(),
         };
         // Authenticate without submitting any work.
         next.connect()?;
@@ -109,6 +149,9 @@ impl ExecutionClient {
         let wire = endpoint
             .connect()
             .and_then(|mut channel| state.exchange(&mut channel, grant, decisions, registry));
+        if wire.is_err() {
+            Self::observe_interruption(&endpoint, grant, &state);
+        }
         if wire.is_err() || state.record_error.is_some() || state.uncertain {
             endpoint.interrupted = Some(grant.id.clone());
         }
@@ -128,6 +171,55 @@ impl ExecutionClient {
             _ => Err(INVALID.into()),
         }
     }
+
+    fn observe_interruption(endpoint: &Endpoint, grant: &Authorization, state: &Session) {
+        if let Some(result) = &state.actual {
+            if !state.apply_started {
+                Self::emit(
+                    endpoint,
+                    grant,
+                    "delivery",
+                    "not_executed",
+                    Some("执行前置条件未满足，未实施变更"),
+                );
+                return;
+            }
+            // If the apply reply may have reached the worker, its normal apply
+            // fact already exists. Otherwise preserve the real local outcome here.
+            if !state.apply_reply_sent {
+                Self::emit(
+                    endpoint,
+                    grant,
+                    "apply",
+                    if result.is_ok() { "ok" } else { "error" },
+                    result.is_err().then_some("执行能力实施变更失败"),
+                );
+            }
+            Self::emit(
+                endpoint,
+                grant,
+                "delivery",
+                "interrupted",
+                Some("执行结果已确认，后续交付中断，禁止重放"),
+            );
+        } else if state.consumed || state.uncertain {
+            Self::emit(
+                endpoint,
+                grant,
+                "unknown",
+                "unknown",
+                Some("执行交付中断，授权消费或实施结果未知，禁止重放"),
+            );
+        } else {
+            Self::emit(
+                endpoint,
+                grant,
+                "delivery",
+                "not_executed",
+                Some("执行服务连接或交付失败，未实施变更"),
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -135,6 +227,9 @@ struct Session {
     actual: Option<Result<(), String>>,
     record_error: Option<String>,
     uncertain: bool,
+    consumed: bool,
+    apply_started: bool,
+    apply_reply_sent: bool,
 }
 
 impl Session {
@@ -190,6 +285,7 @@ impl Session {
                     }
                     channel.send(&consumed)?;
                     receipt = consumed.ok();
+                    self.consumed = receipt.is_some();
                     if receipt.as_ref().is_some_and(|r| r.id != grant.id) {
                         return Err(INVALID.into());
                     }
@@ -206,10 +302,12 @@ impl Session {
                     } else if cap.current(&change).as_ref() != Ok(&change) {
                         Err("消费期间执行现场已变化".into())
                     } else {
+                        self.apply_started = true;
                         cap.apply(&change, &acceptance)
                     };
                     self.actual = Some(outcome);
                     channel.send(self.actual.as_ref().unwrap())?;
+                    self.apply_reply_sent = true;
                 }
                 Call::Report(report) => {
                     let expected = receipt.as_ref().ok_or(INVALID)?;
