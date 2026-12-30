@@ -9,6 +9,7 @@ mod facts;
 #[cfg(feature = "host")]
 mod host;
 mod store;
+mod transport;
 
 #[cfg(feature = "task-runtime")]
 mod task;
@@ -25,8 +26,12 @@ pub use facts::{
 #[cfg(feature = "host")]
 pub use host::HostObservation;
 pub use store::{FactStore, JsonlFactStore, MemoryFactStore};
+pub use transport::{
+    serve_tcp, FactQueryTransport, FactTransport, ObservationRequest, ObservationResponse,
+    PublishAck, TcpFactTransport, TransportBatch, FACT_TRANSPORT_PROTOCOL,
+};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +54,10 @@ pub struct ObservationConfig {
     pub retention: Option<Retention>,
     /// 后台写线程之前的有界消息队列容量；满后丢弃新事实并形成可见缺口。
     pub queue_capacity: usize,
+    /// 远程传输单批事实的总尝试次数（含首次）；失败后仍按来源序号形成缺口。
+    pub transport_attempts: usize,
+    /// 远程传输两次尝试之间的退避时间。
+    pub transport_retry_delay_ms: u64,
 }
 
 impl Default for ObservationConfig {
@@ -60,6 +69,8 @@ impl Default for ObservationConfig {
             max_error_chars: 1600,
             retention: None,
             queue_capacity: 4096,
+            transport_attempts: 3,
+            transport_retry_delay_ms: 100,
         }
     }
 }
@@ -185,6 +196,10 @@ enum WriterMsg {
         reply: std::sync::mpsc::Sender<Result<usize, String>>,
     },
     Flush(std::sync::mpsc::Sender<()>),
+    Ingest {
+        batch: TransportBatch,
+        reply: std::sync::mpsc::Sender<Result<PublishAck, String>>,
+    },
     Shutdown(std::sync::mpsc::SyncSender<()>),
 }
 
@@ -196,9 +211,12 @@ struct SourceState {
 struct Inner {
     external_handles: AtomicUsize,
     next_id: AtomicU64,
+    producer_id: String,
     sources: Mutex<HashMap<String, Arc<SourceState>>>,
     store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+    query_transport: Option<Arc<Mutex<Box<dyn FactQueryTransport>>>>,
     sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     pending_gaps: Mutex<HashMap<String, Vec<RecordGap>>>,
     write_failures: AtomicU64,
     dropped_facts: AtomicU64,
@@ -247,20 +265,81 @@ impl Observation {
             .query(&FactQuery::new().limit(1))
             .map(|page| page.invalid_records)
             .unwrap_or_default();
+        let seen = load_seen(store.as_ref())?;
         let (gap_tx, _) = broadcast::channel(256);
         let store: Arc<Mutex<Box<dyn FactStore>>> = Arc::new(Mutex::new(store));
         let capacity = config.queue_capacity.max(1);
         let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
         let observation = Self::new_inner(
             next_id,
+            new_operation_id("producer"),
             Some(store.clone()),
+            None,
             Some(sender),
             gap_tx,
             open_warnings,
             config,
         );
+        Self::spawn_writer(&observation, Some(store), None, seen, receiver)?;
+        if let Some(retention) = observation.inner.config.retention {
+            let now = now_ms();
+            let before = now.saturating_sub(retention.max_age_ms);
+            if let Err(error) = observation.prune_before(before, retention.keep_errors_and_gaps) {
+                *observation.inner.last_error.lock().expect("观察错误锁中毒") = Some(error);
+            }
+        }
+        Ok(observation)
+    }
+
+    /// 使用自定义远程传输。查询适配器可以与写入传输不同；不支持远程查询时传 `None`。
+    pub fn with_transport(
+        transport: Box<dyn FactTransport>,
+        query_transport: Option<Box<dyn FactQueryTransport>>,
+        config: ObservationConfig,
+    ) -> Result<Self, String> {
+        let (gap_tx, _) = broadcast::channel(256);
+        let capacity = config.queue_capacity.max(1);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
+        let query_transport = query_transport
+            .map(|transport| Arc::new(Mutex::new(transport)))
+            .map(|transport| transport as Arc<Mutex<Box<dyn FactQueryTransport>>>);
+        let observation = Self::new_inner(
+            1,
+            new_operation_id("producer"),
+            None,
+            query_transport,
+            Some(sender),
+            gap_tx,
+            Vec::new(),
+            config,
+        );
+        Self::spawn_writer(
+            &observation,
+            None,
+            Some(transport),
+            HashSet::new(),
+            receiver,
+        )?;
+        Ok(observation)
+    }
+
+    /// 连接独立的 `fasti-observer` 或其他兼容 TCP 接收端。
+    pub fn connect(address: impl Into<String>, config: ObservationConfig) -> Result<Self, String> {
+        let address = address.into();
+        let writer = TcpFactTransport::new(address.clone());
+        let query = TcpFactTransport::new(address);
+        Self::with_transport(Box::new(writer), Some(Box::new(query)), config)
+    }
+
+    fn spawn_writer(
+        observation: &Observation,
+        store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+        mut transport: Option<Box<dyn FactTransport>>,
+        mut seen: HashSet<FactKey>,
+        receiver: std::sync::mpsc::Receiver<WriterMsg>,
+    ) -> Result<(), String> {
         let weak = Arc::downgrade(&observation.inner);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("fasti-observability-writer".into())
             .spawn(move || {
                 let mut shutdown_ack = None;
@@ -278,7 +357,22 @@ impl Observation {
                         } => {
                             let (facts, persisted_gaps) =
                                 prepare_append(&inner, facts, &source_key, source_seq);
-                            let result = store.lock().expect("观察存储锁中毒").append(&facts);
+                            let result = if let Some(store) = &store {
+                                let mut store = store.lock().expect("观察存储锁中毒");
+                                let result = store.append(&facts);
+                                if result.is_ok() {
+                                    for fact in &facts {
+                                        seen.insert(fact_key(fact));
+                                    }
+                                }
+                                result
+                            } else if let Some(transport) = transport.as_mut() {
+                                let batch = TransportBatch::new(inner.producer_id.clone(), facts);
+                                publish_with_retries(transport.as_mut(), &batch, &inner.config)
+                                    .map(|_| ())
+                            } else {
+                                Err("观察后端不可用".into())
+                            };
                             match result {
                                 Ok(()) => {
                                     recover_append(
@@ -305,14 +399,27 @@ impl Observation {
                             keep_errors_and_gaps,
                             reply,
                         } => {
-                            let result = store
-                                .lock()
-                                .expect("观察存储锁中毒")
-                                .prune(before_ms, keep_errors_and_gaps);
+                            let result = match &store {
+                                Some(store) => store
+                                    .lock()
+                                    .expect("观察存储锁中毒")
+                                    .prune(before_ms, keep_errors_and_gaps),
+                                None => Err("远程观察传输不支持本地保留期清理".into()),
+                            };
                             let _ = reply.send(result);
                         }
                         WriterMsg::Flush(reply) => {
                             let _ = reply.send(());
+                        }
+                        WriterMsg::Ingest { batch, reply } => {
+                            let result = match &store {
+                                Some(store) => ingest_batch(&inner, store, &mut seen, batch),
+                                None => Err("当前观察器没有可接收事实的本地存储".into()),
+                            };
+                            if result.is_ok() {
+                                inner.notify.notify_waiters();
+                            }
+                            let _ = reply.send(result);
                         }
                         WriterMsg::Shutdown(ack) => {
                             shutdown_ack = Some(ack);
@@ -321,19 +428,28 @@ impl Observation {
                     }
                 }
                 drop(store);
+                drop(transport);
                 if let Some(ack) = shutdown_ack {
                     let _ = ack.send(());
                 }
             })
             .map_err(|error| format!("启动观察写线程失败：{error}"))?;
-        if let Some(retention) = observation.inner.config.retention {
-            let now = now_ms();
-            let before = now.saturating_sub(retention.max_age_ms);
-            if let Err(error) = observation.prune_before(before, retention.keep_errors_and_gaps) {
-                *observation.inner.last_error.lock().expect("观察错误锁中毒") = Some(error);
-            }
-        }
-        Ok(observation)
+        *observation.inner.writer.lock().expect("观察写线程锁中毒") = Some(handle);
+        Ok(())
+    }
+
+    /// 接收一个跨进程批次，按生产者来源身份幂等写入。
+    pub fn ingest(&self, batch: TransportBatch) -> Result<PublishAck, String> {
+        let Some(sender) = &self.inner.sender else {
+            return Err("观察接收写线程不可用".into());
+        };
+        let (reply, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(WriterMsg::Ingest { batch, reply })
+            .map_err(|_| "观察接收写线程已停止".to_string())?;
+        receiver
+            .recv()
+            .map_err(|_| "观察接收写线程未返回结果".to_string())?
     }
 
     /// 存储打开失败时的降级句柄：保留健康状态和实时缺口通知，但不伪装成已持久化。
@@ -342,6 +458,8 @@ impl Observation {
         let message = sanitize(&error.into(), 1600);
         let observation = Self::new_inner(
             1,
+            new_operation_id("producer"),
+            None,
             None,
             None,
             gap_tx,
@@ -354,7 +472,9 @@ impl Observation {
 
     fn new_inner(
         next_id: u64,
+        producer_id: String,
         store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+        query_transport: Option<Arc<Mutex<Box<dyn FactQueryTransport>>>>,
         sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
         gap_tx: broadcast::Sender<RecordGap>,
         open_warnings: Vec<InvalidRecord>,
@@ -364,9 +484,12 @@ impl Observation {
             inner: Arc::new(Inner {
                 external_handles: AtomicUsize::new(1),
                 next_id: AtomicU64::new(next_id),
+                producer_id,
                 sources: Mutex::new(HashMap::new()),
                 store,
+                query_transport,
                 sender,
+                writer: Mutex::new(None),
                 pending_gaps: Mutex::new(HashMap::new()),
                 write_failures: AtomicU64::new(0),
                 dropped_facts: AtomicU64::new(0),
@@ -411,17 +534,22 @@ impl Observation {
 
     pub fn query(&self, query: &FactQuery) -> Result<FactPage, String> {
         self.flush()?;
-        let store = self.inner.store.as_ref().ok_or("观察存储不可用")?;
-        store.lock().expect("观察存储锁中毒").query(query)
+        if let Some(store) = &self.inner.store {
+            return store.lock().expect("观察存储锁中毒").query(query);
+        }
+        if let Some(transport) = &self.inner.query_transport {
+            return transport.lock().expect("观察查询传输锁中毒").query(query);
+        }
+        Err("观察查询接口不可用".into())
     }
 
     /// 等待调用前已入队的写入完成；只阻塞查询 / 维护调用者，不阻塞事实生产端。
     pub fn flush(&self) -> Result<(), String> {
         let Some(sender) = &self.inner.sender else {
-            return if self.inner.store.is_some() {
+            return if self.inner.store.is_some() || self.inner.query_transport.is_some() {
                 Ok(())
             } else {
-                Err("观察存储不可用".into())
+                Err("观察后端不可用".into())
             };
         };
         let (reply, receiver) = std::sync::mpsc::channel();
@@ -502,6 +630,7 @@ impl Observation {
         });
         let mut fact = Fact {
             id: 0,
+            producer_id: Some(self.inner.producer_id.clone()),
             run_id: event.run_id,
             operation_id: event.operation_id.unwrap_or_else(|| new_operation_id("op")),
             parent_id: event.parent_id,
@@ -530,7 +659,7 @@ impl Observation {
         let batch = vec![fact];
 
         let Some(sender) = &self.inner.sender else {
-            self.record_failure(source, &source_key, source_seq, "观察存储不可用", true);
+            self.record_failure(source, &source_key, source_seq, "观察后端不可用", true);
             return;
         };
         let message = WriterMsg::Append {
@@ -583,8 +712,118 @@ impl Drop for Observation {
                     let _ = receiver.recv();
                 }
             }
+            // 等线程退出并显式释放后端，保证 drop 返回时存储锁和连接已关闭。
+            let writer = self.inner.writer.lock().expect("观察写线程锁中毒").take();
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            if let Some(inner) = Arc::get_mut(&mut self.inner) {
+                inner.store.take();
+                inner.query_transport.take();
+            }
         }
     }
+}
+
+type FactKey = (String, String, String, u64);
+
+fn fact_key(fact: &Fact) -> FactKey {
+    (
+        fact.producer_id.clone().unwrap_or_default(),
+        fact.module.clone(),
+        fact.instance.clone(),
+        fact.source_seq,
+    )
+}
+
+/// 启动时分页重建幂等索引。查询存储本身即可，不要求自定义存储增加接口。
+fn load_seen(store: &dyn FactStore) -> Result<HashSet<FactKey>, String> {
+    let mut seen = HashSet::new();
+    let mut after_id = 0;
+    loop {
+        let page = store.query(&FactQuery::new().after_id(after_id).limit(1000))?;
+        for fact in &page.facts {
+            seen.insert(fact_key(fact));
+        }
+        if !page.has_more || page.facts.is_empty() {
+            break;
+        }
+        if page.next_after_id <= after_id {
+            return Err("重建观察去重索引时游标没有前进".into());
+        }
+        after_id = page.next_after_id;
+    }
+    Ok(seen)
+}
+
+fn ingest_batch(
+    inner: &Arc<Inner>,
+    store: &Arc<Mutex<Box<dyn FactStore>>>,
+    seen: &mut HashSet<FactKey>,
+    batch: TransportBatch,
+) -> Result<PublishAck, String> {
+    if batch.producer_id.trim().is_empty() {
+        return Err("观察批次缺少 producer_id".into());
+    }
+    let original_count = batch.facts.len();
+    let mut queued = HashSet::new();
+    let mut fresh = Vec::new();
+    for mut fact in batch.facts {
+        fact.producer_id = Some(batch.producer_id.clone());
+        if let Some(error) = fact.error {
+            fact.error = Some(ErrorDetail {
+                code: error.code,
+                message: sanitize(&error.message, inner.config.max_error_chars),
+            });
+        }
+        let key = fact_key(&fact);
+        if seen.contains(&key) || !queued.insert(key) {
+            continue;
+        }
+        fact.id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+        fresh.push(fact);
+    }
+    let accepted = fresh.len();
+    if !fresh.is_empty() {
+        let mut store = store.lock().expect("观察存储锁中毒");
+        if let Err(error) = store.append(&fresh) {
+            // 存储错误不保证整批未写入。重新扫描已确认记录，之后重试只会补缺失项。
+            if let Ok(reloaded) = load_seen(store.as_ref()) {
+                *seen = reloaded;
+            }
+            return Err(error);
+        }
+    }
+    for fact in &fresh {
+        seen.insert(fact_key(fact));
+    }
+    Ok(PublishAck {
+        accepted,
+        duplicates: original_count.saturating_sub(accepted),
+    })
+}
+
+fn publish_with_retries(
+    transport: &mut dyn FactTransport,
+    batch: &TransportBatch,
+    config: &ObservationConfig,
+) -> Result<PublishAck, String> {
+    let attempts = config.transport_attempts.max(1);
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        match transport.publish_batch(batch) {
+            Ok(ack) => return Ok(ack),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < attempts && config.transport_retry_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        config.transport_retry_delay_ms,
+                    ));
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "观察传输失败".into()))
 }
 
 fn prepare_append(
@@ -635,6 +874,7 @@ fn gap_fact(inner: &Arc<Inner>, gap: &RecordGap, template: Option<&Fact>) -> Fac
     let missing_count = gap.missing_count();
     Fact {
         id: 0,
+        producer_id: Some(inner.producer_id.clone()),
         run_id: template.and_then(|fact| fact.run_id.clone()),
         operation_id: format!("observation-gap-{}", gap_seq),
         parent_id: None,
@@ -810,6 +1050,8 @@ impl FactSubscription {
                         Err(broadcast::error::RecvError::Closed) => return Err("观察缺口通道已关闭".into()),
                     }
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)),
+                    if self.observation.inner.query_transport.is_some() => {}
             }
         }
     }

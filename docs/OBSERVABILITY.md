@@ -44,6 +44,37 @@ for fact in page.facts {
 
 `fasti-host` 在设置 `FASTI_OBSERVABILITY_DIR` 时启用 Agent、HTTP Host 和 SQLite 任务存储观察；未设置时不创建观察器。日志固定为该目录下的 `facts.jsonl`。观察目录打开失败时，Host 会打印告警并以降级观察器继续启动：健康状态和进程内缺口仍可见，但不会伪装成已持久化。通用任务执行器和工具目录是否启用，取决于应用是否安装上述装饰器或 sink。
 
+## 独立观察进程
+
+进程内方式仍然是默认兼容路径：`Source` / `AgentObservation` 负责产生事实，`Observation` 的后台写线程负责传输或落盘，`FactStore` 负责存储，`query` / `subscribe` 负责只读访问。跨进程时这些职责拆到两侧：
+
+- 运行域：`Observation::connect(addr, config)` 或 `Observation::with_transport` 把同一批 `Fact` 交给 `FactTransport`；原有 sink、`Source`、`run/turn/step/call` 和 `source_seq` 不变。
+- 观察域：`fasti-observer` 接收 `TransportBatch`，通过 `Observation::ingest` 校验、去重并交给原有 `FactStore`；运行域退出后观察进程和历史日志仍独立存在。
+- 查询：`FactQueryTransport` 与写入传输分离。`fasti-observer query`、`TcpFactTransport::query` 和远程 `Observation::query` 都使用同一套 `FactQuery` / `FactPage` 契约。
+
+启动独立观察进程并查询：
+
+```sh
+fasti-observer serve --dir var/fasti-observability --listen 127.0.0.1:4317 --sync-each
+fasti-observer query --addr 127.0.0.1:4317 --run-id run-1 --limit 200
+```
+
+让 Host 把事实发送到该进程：
+
+```sh
+FASTI_OBSERVABILITY_ADDR=127.0.0.1:4317 fasti-host
+```
+
+`FASTI_OBSERVABILITY_ADDR` 优先于 `FASTI_OBSERVABILITY_DIR`。地址未监听时 Host 仍会启动；事实发送失败进入既有缺口与健康计数，不会回灌 Agent Loop。
+
+线协议版本为 `FACT_TRANSPORT_PROTOCOL = 1`。`ObservationRequest` / `ObservationResponse` 使用带 `type` 标签的 JSON 枚举，TCP 适配在 JSON 外使用 4 字节大端长度帧，单帧上限 64 MiB。TCP 只是首版适配器：自定义传输实现 `FactTransport`，可选查询实现 `FactQueryTransport`，即可替换为 Unix socket 或其他通道，不影响事实信封和存储格式。
+
+接收端忽略发送方填写的 `Fact.id`，由存储侧统一分配稳定游标，并保存 `producer_id`。幂等键是 `(producer_id, module, instance, source_seq)`：同一批在确认丢失后重试、同一来源重复发送以及观察进程重启后的重放都不会重复写入。启动时从仍保留的历史记录重建去重索引；若旧记录已被保留期清理，极旧批次的重启后重放不在去重保证范围内。
+
+远程写入沿用有界队列。`transport_attempts`（默认 3）和 `transport_retry_delay_ms`（默认 100ms）控制单批重试；队列满、重试耗尽或连接断开会丢弃当前发送项并记录来源缺口，重连成功后随下一批写入独立的 `observation.gap`。因此传输故障只表示未确认 / 缺失，不会伪造成功事实。`flush` 和查询会等待此前队列处理完成；正常 `emit` 不在 Agent 线程做网络 I/O，最后一个句柄关闭时的优雅 flush 可能等待有限重试。
+
+远程模式的 `prune_before` 不由运行域执行；请在观察域使用保留期配置。远程 `subscribe` 通过定期查询历史实现续读，进程内 `SubscriptionItem::Gap` 不会作为独立实时消息跨进程转发；持久缺口仍可通过 `observation.gap` 查询。TCP 适配器没有认证和加密，默认只应用于回环或受信网络；不要直接暴露到不可信网络。
+
 ## 身份与因果
 
 `Step` 沿用现有语义：一次模型请求及其工具批次；一个 `Turn` 可包含多个 `Step`。模型重试属于同一逻辑 `request_id` 下的不同 `attempt`。
@@ -52,7 +83,8 @@ for fact in page.facts {
 
 | 字段 | 含义 |
 | --- | --- |
-| `id` | 存储内单调递增的稳定记录编号，用作分页和断线续读游标 |
+| `id` | 存储内单调递增的稳定记录编号，用作分页和断线续读游标；跨进程时由接收端分配 |
+| `producer_id` | 运行进程级生产者身份；同一进程重连保持不变，接收端据此结合来源序号幂等去重 |
 | `run_id` | 一次用户输入到结果交付的驱动运行；独立 Host/任务操作可以没有 run |
 | `operation_id` / `parent_id` | 当前操作及父操作，如 run → turn → step → request/tool |
 | `caused_by` | 外部来源，如 HTTP 请求操作或任务 invocation |
@@ -87,7 +119,7 @@ HTTP 每个连接有独立 connection operation，每个请求另有 `connection
 
 ## JSONL 与保留策略
 
-首版存储每行一个 JSON 对象，使用进程内存储锁和文件排他锁。锁文件为 `facts.jsonl.lock`，**不支持两个写入者同时追加同一文件**。查询会读取并扫描整个文件，适合首版简单部署，不是高吞吐索引或多进程日志服务。
+首版存储每行一个 JSON 对象，使用进程内存储锁和文件排他锁。锁文件为 `facts.jsonl.lock`，**不支持两个观察进程同时追加同一文件**；重开时对短暂锁竞争最多等待 200ms，持续占用仍会明确报错。多个运行进程可以把事实发送给同一个 `fasti-observer`，由该观察进程串行写入。查询会读取并扫描整个文件，适合首版简单部署，不是高吞吐索引或多进程日志服务。
 
 - 启动时恢复最大有效 `id`，并读取独立的 `facts.highwater`；高水位与现存最大 `id` 取最大值。清理前先持久化最高编号，因此清理、重启以及清理过程中的步骤间崩溃不会重用旧游标。
 - 未闭合尾行和坏行保留并报告，下次追加前先补换行，避免粘连。
@@ -116,4 +148,4 @@ HTTP 每个连接有独立 connection operation，每个请求另有 `connection
 | L3 | 任务存储提交、读取失败、事务失败、状态/等待/唤醒/重启摘要；通用执行器装饰器记录 invocation、耗时、Complete/Sleep/Wait 类别及失败。`fasti-host` 实际自动装配的是任务存储装饰器；其 `AgentDrainExecutor` 直接由生命周期驱动，未额外安装 `ObservedTaskExecutor`，因此不能声称 Host 已有独立任务执行耗时事实 |
 | L4 Host | 连接接受/关闭、逐请求接收、响应头写出、输出关闭字节数和连接/请求异常；请求、首次提交、运行链和输出通过显式 operation 关联。`fasti-host` 可通过环境变量启用 |
 
-首版不提供专用前端、分析系统、决策/执行模块或 HTTP 查询 API。真实模型、真实凭证、Windows/macOS 平台差异、跨进程同时写入、崩溃时的内核缓冲丢失和超大规模日志扫描未在本次本地模拟测试中验证。
+首版不提供专用前端、分析系统、决策/执行模块或 HTTP 查询 API。真实模型、真实凭证、Windows/macOS 平台差异、跨主机不可信网络传输、观察进程崩溃时未落盘的 OS 缓冲、掉电 / 系统崩溃和超大规模日志扫描未在本次本地模拟测试中验证。已验证的是本机两个独立进程通过 TCP 发送、接收、落盘和查询，以及观察进程停止 / 重启、运行域退出后的历史查询、断线缺口和确认丢失重试；不把这些结果表述为真实模型或跨主机验证。

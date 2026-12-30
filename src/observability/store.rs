@@ -110,12 +110,26 @@ impl JsonlFactStore {
             .write(true)
             .open(&lock_path)
             .map_err(|error| format!("打开观察锁失败：{error}"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
-            format!(
-                "观察日志已被其他写入者占用（{}）：{error}",
-                lock_path.display()
-            )
-        })?;
+        // 进程退出或上一句柄刚关闭时，锁释放可能与重开短暂交错；只做有限等待，
+        // 真正的存活写入者仍会在超时后被拒绝，不会变成多写入者。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "观察日志已被其他写入者占用（{}）：{error}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
         let file = OpenOptions::new()
             .create(true)
             .read(true)

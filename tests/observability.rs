@@ -16,8 +16,9 @@ use fasthi_loop::contracts::{
     Tool, ToolCall, ToolCtx, ToolOutput,
 };
 use fasthi_loop::observability::{
-    Fact, FactQuery, FactStore, JsonlFactStore, MemoryFactStore, Observation, ObservationConfig,
-    SubscriptionItem,
+    ErrorDetail, Fact, FactEvent, FactQuery, FactQueryTransport, FactStore, FactTransport,
+    JsonlFactStore, MemoryFactStore, Observation, ObservationConfig, PublishAck, SubscriptionItem,
+    TcpFactTransport, TransportBatch,
 };
 use fasthi_loop::session_state::Session;
 use fasthi_loop::{Agent, CancelToken, RunOutcome, ToolExecutionMode};
@@ -30,8 +31,12 @@ struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时间早于 UNIX_EPOCH")
+            .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "fasti-observability-{name}-{}-{}",
+            "fasti-observability-{name}-{}-{}-{nonce}",
             std::process::id(),
             TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -970,6 +975,383 @@ fn disjoint_queue_gaps_do_not_bridge_a_successful_sequence() {
         );
     }
     assert!(obs.health().gaps.is_empty());
+}
+
+struct ObserverProcess {
+    child: std::process::Child,
+    addr: String,
+}
+
+impl ObserverProcess {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ObserverProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_observer(directory: &std::path::Path, addr: Option<&str>) -> ObserverProcess {
+    let binary = env!("CARGO_BIN_EXE_fasti-observer");
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("serve")
+        .arg("--dir")
+        .arg(directory)
+        .arg("--listen")
+        .arg(addr.unwrap_or("127.0.0.1:0"))
+        .arg("--sync-each")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    let mut child = command.spawn().expect("启动 fasti-observer");
+    let stdout = child.stdout.take().expect("观察进程 stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        let _ = tx.send((result, line));
+    });
+    let (result, line) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("等待观察进程监听地址");
+    result.unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("fasti-observer listening ")
+        .unwrap_or_else(|| panic!("意外观察启动输出：{line:?}"))
+        .to_string();
+    ObserverProcess { child, addr }
+}
+
+fn remote_query(addr: &str, module: &str) -> Vec<Fact> {
+    let mut transport = TcpFactTransport::new(addr);
+    transport
+        .query(&FactQuery::new().module(module).limit(1000))
+        .unwrap()
+        .facts
+}
+
+#[test]
+fn independent_observer_process_receives_facts_and_queries_after_runtime_exit() {
+    let temp = TempDir::new("tcp-observer");
+    let mut observer = spawn_observer(temp.path(), None);
+    let addr = observer.addr.clone();
+    let config = ObservationConfig {
+        transport_attempts: 3,
+        transport_retry_delay_ms: 20,
+        ..ObservationConfig::default()
+    };
+    let observation = Observation::connect(&addr, config).unwrap();
+    let source = observation.source("cross-process", "runtime-A");
+
+    let mut started = FactEvent::new("run.started", "ok")
+        .operation("run-1")
+        .parent("http-conn-1")
+        .caused_by("http-request-1")
+        .data("safe_count", 7);
+    started.run_id = Some("run-1".into());
+    started.session_id = Some("session-1".into());
+    started.turn = Some(2);
+    started.step = Some(3);
+    source.emit(started);
+
+    let mut failed = FactEvent::new("model.attempt.ended", "failed").error(ErrorDetail::new(
+        "simulated",
+        "Authorization: Bearer opaque-demo-019283 api_key: demo-token-value",
+    ));
+    failed.run_id = Some("run-1".into());
+    failed.turn = Some(2);
+    failed.step = Some(3);
+    failed.request_id = Some(9);
+    failed.attempt = Some(1);
+    source.emit(failed);
+
+    let mut tool = FactEvent::new("tool.execution.ended", "ok")
+        .operation("tool-call-1")
+        .parent("step-3");
+    tool.run_id = Some("run-1".into());
+    tool.turn = Some(2);
+    tool.step = Some(3);
+    tool.call_id = Some("call-1".into());
+    source.emit(tool);
+    observation.flush().unwrap();
+    drop(observation);
+
+    let facts = remote_query(&addr, "cross-process");
+    assert_eq!(facts.len(), 3);
+    assert_eq!(
+        facts.iter().map(|fact| fact.source_seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let producer_id = facts[0].producer_id.clone().expect("跨进程生产者身份");
+    assert!(facts
+        .iter()
+        .all(|fact| fact.producer_id == Some(producer_id.clone())));
+    assert_eq!(facts[0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(facts[0].caused_by.as_deref(), Some("http-request-1"));
+    assert_eq!(facts[0].turn, Some(2));
+    assert_eq!(facts[0].step, Some(3));
+    assert_eq!(facts[1].request_id, Some(9));
+    assert_eq!(facts[1].attempt, Some(1));
+    assert_eq!(facts[2].call_id.as_deref(), Some("call-1"));
+    let serialized = serde_json::to_string(&facts).unwrap();
+    assert!(!serialized.contains("opaque-demo-019283"));
+    assert!(!serialized.contains("demo-token-value"));
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fasti-observer"))
+        .arg("query")
+        .arg("--addr")
+        .arg(&addr)
+        .arg("--module")
+        .arg("cross-process")
+        .arg("--limit")
+        .arg("100")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "observer query 失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let page: fasthi_loop::observability::FactPage =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page.facts.len(), 3);
+
+    observer.stop();
+    let mut observer = spawn_observer(temp.path(), Some(&addr));
+    let restored = remote_query(&addr, "cross-process");
+    assert_eq!(restored.len(), 3, "观察进程重启后历史仍可查询");
+    assert_eq!(restored[0].id, facts[0].id);
+    observer.stop();
+}
+
+#[tokio::test]
+async fn real_agent_run_keeps_causal_chain_across_processes() {
+    let temp = TempDir::new("tcp-agent-chain");
+    let mut observer = spawn_observer(temp.path(), None);
+    let addr = observer.addr.clone();
+    let observation = Observation::connect(&addr, ObservationConfig::default()).unwrap();
+    let agent_observation = observation.agent("session-remote");
+    let model = ScriptedModel::new(vec![
+        ScriptedResponse::Events(call_reply(vec![call(
+            "remote-c1",
+            "probe",
+            "ARGUMENTS_MUST_NOT_BE_RECORDED",
+        )])),
+        ScriptedResponse::Events(final_reply("MODEL_REPLY_MUST_NOT_BE_RECORDED")),
+    ]);
+    let mut agent = Agent::with_session(Box::new(model), MemorySession::default())
+        .tool(Box::new(FlakyTool {
+            calls: AtomicUsize::new(0),
+        }))
+        .add_loop_sink(agent_observation.into_sink());
+    assert_eq!(
+        agent.run("USER_BODY_MUST_NOT_BE_RECORDED").await,
+        RunOutcome::Completed
+    );
+    observation.flush().unwrap();
+    drop(agent);
+    drop(observation);
+
+    let mut query = TcpFactTransport::new(&addr);
+    let facts = query.query(&FactQuery::new().limit(1000)).unwrap().facts;
+    assert_eq!(count_kind(&facts, "run.started"), 1);
+    assert_eq!(count_kind(&facts, "run.ended"), 1);
+    assert!(facts.iter().any(|fact| fact.kind == "step.started"));
+    assert!(facts
+        .iter()
+        .any(|fact| fact.kind == "model.request.started"));
+    let tool_error = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.execution.ended" && fact.status == "error")
+        .unwrap();
+    assert_eq!(tool_error.call_id.as_deref(), Some("remote-c1"));
+    assert_eq!(
+        tool_error.error.as_ref().unwrap().message,
+        "simulated tool failure"
+    );
+    let run_id = tool_error.run_id.as_ref().unwrap();
+    assert!(facts
+        .iter()
+        .filter(|fact| fact.kind != "turn.settled")
+        .all(|fact| fact.run_id.as_ref() == Some(run_id)));
+    let serialized = serde_json::to_string(&facts).unwrap();
+    assert!(!serialized.contains("USER_BODY_MUST_NOT_BE_RECORDED"));
+    assert!(!serialized.contains("MODEL_REPLY_MUST_NOT_BE_RECORDED"));
+    assert!(!serialized.contains("ARGUMENTS_MUST_NOT_BE_RECORDED"));
+    observer.stop();
+}
+
+#[test]
+fn tcp_disconnect_reconnect_reports_only_the_actual_missing_sequences() {
+    let temp = TempDir::new("tcp-reconnect");
+    let mut observer = spawn_observer(temp.path(), None);
+    let addr = observer.addr.clone();
+    let observation = Observation::connect(
+        &addr,
+        ObservationConfig {
+            queue_capacity: 2,
+            transport_attempts: 1,
+            transport_retry_delay_ms: 0,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let source = observation.source("reconnect", "runtime-A");
+    source.emit(FactEventExt::fact("before"));
+    observation.flush().unwrap();
+
+    observer.stop();
+    source.emit(FactEventExt::fact("dropped-2"));
+    observation.flush().unwrap();
+    source.emit(FactEventExt::fact("dropped-3"));
+    observation.flush().unwrap();
+    assert!(!observation.health().gaps.is_empty());
+
+    let mut observer = spawn_observer(temp.path(), Some(&addr));
+    source.emit(FactEventExt::fact("after-reconnect"));
+    observation.flush().unwrap();
+    assert!(observation.health().gaps.is_empty());
+
+    let facts = remote_query(&addr, "reconnect");
+    let messages: Vec<(u64, &str)> = facts
+        .iter()
+        .map(|fact| {
+            (
+                fact.source_seq,
+                fact.data.get("message").and_then(|v| v.as_str()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(messages, vec![(1, "before"), (4, "after-reconnect")]);
+
+    let gaps = {
+        let mut transport = TcpFactTransport::new(&addr);
+        transport
+            .query(&FactQuery::new().kind("observation.gap").limit(100))
+            .unwrap()
+            .facts
+    };
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].data["from_seq"], 2);
+    assert_eq!(gaps[0].data["to_seq"], 3);
+    assert_eq!(gaps[0].data["missing_count"], 2);
+    observer.stop();
+}
+
+struct BlockingTransport {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    block_next: bool,
+}
+
+impl FactTransport for BlockingTransport {
+    fn publish_batch(&mut self, batch: &TransportBatch) -> Result<PublishAck, String> {
+        if self.block_next {
+            self.block_next = false;
+            self.entered.send(()).unwrap();
+            self.release.recv().unwrap();
+        }
+        Ok(PublishAck {
+            accepted: batch.facts.len(),
+            duplicates: 0,
+        })
+    }
+}
+
+#[test]
+fn stalled_remote_transport_overflows_bounded_queue_without_blocking_producer() {
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let observation = Observation::with_transport(
+        Box::new(BlockingTransport {
+            entered,
+            release: release_rx,
+            block_next: true,
+        }),
+        None,
+        ObservationConfig {
+            queue_capacity: 1,
+            transport_attempts: 1,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let source = observation.source("remote-backpressure", "runtime-A");
+    source.emit(FactEventExt::fact("blocked"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    source.emit(FactEventExt::fact("queued"));
+    let started = std::time::Instant::now();
+    source.emit(FactEventExt::fact("dropped"));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(observation.health().dropped_facts >= 1);
+    release_tx.send(()).unwrap();
+    observation.flush().unwrap();
+}
+
+struct LoseAckOnce {
+    inner: TcpFactTransport,
+    sent: Arc<Mutex<Vec<TransportBatch>>>,
+    lose_next: bool,
+}
+
+impl FactTransport for LoseAckOnce {
+    fn publish_batch(&mut self, batch: &TransportBatch) -> Result<PublishAck, String> {
+        self.sent.lock().unwrap().push(batch.clone());
+        let ack = self.inner.publish_batch(batch)?;
+        if self.lose_next {
+            self.lose_next = false;
+            return Err("simulated lost ack after durable append".into());
+        }
+        Ok(ack)
+    }
+}
+
+#[test]
+fn ambiguous_publish_retry_and_observer_restart_do_not_duplicate_facts() {
+    let temp = TempDir::new("tcp-idempotent");
+    let mut observer = spawn_observer(temp.path(), None);
+    let addr = observer.addr.clone();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let writer = LoseAckOnce {
+        inner: TcpFactTransport::new(&addr),
+        sent: sent.clone(),
+        lose_next: true,
+    };
+    let observation = Observation::with_transport(
+        Box::new(writer),
+        Some(Box::new(TcpFactTransport::new(&addr))),
+        ObservationConfig {
+            transport_attempts: 3,
+            transport_retry_delay_ms: 10,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    observation
+        .source("idempotent", "runtime-A")
+        .emit(FactEventExt::fact("once"));
+    observation.flush().unwrap();
+    assert_eq!(remote_query(&addr, "idempotent").len(), 1);
+    let batches = sent.lock().unwrap().clone();
+    assert_eq!(batches.len(), 2, "ack 丢失后应重试同一批次");
+    assert_eq!(batches[0], batches[1]);
+    let batch = batches[0].clone();
+    drop(observation);
+
+    observer.stop();
+    let mut observer = spawn_observer(temp.path(), Some(&addr));
+    let ack = TcpFactTransport::new(&addr).publish_batch(&batch).unwrap();
+    assert_eq!(ack.accepted, 0);
+    assert_eq!(ack.duplicates, 1);
+    assert_eq!(remote_query(&addr, "idempotent").len(), 1);
+    observer.stop();
 }
 
 #[cfg(feature = "task-runtime")]

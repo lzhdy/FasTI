@@ -77,6 +77,10 @@ required-features = ["host", "llm", "file-tools", "jsonl", "sqlite"]
 name = "fasti-inspect"
 required-features = ["jsonl"]
 
+[[bin]]
+name = "fasti-observer"
+required-features = ["observability"]
+
 [[example]]
 name = "host_http"
 required-features = ["host"]
