@@ -89,6 +89,8 @@ pub(super) fn assemble(
     #[cfg(feature = "observability")]
     let agent = if let Some(observer) = observation {
         catalog.set_lifecycle_sink(Arc::new(observer.clone()));
+        #[cfg(feature = "execution-authority")]
+        catalog.set_execution_observer(Arc::new(observer.clone()));
         agent.add_loop_sink(observer.into_sink())
     } else {
         agent

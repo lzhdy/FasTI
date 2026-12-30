@@ -8,7 +8,7 @@ use crate::decision_authority::{
 
 use crate::authority_contracts::Execution;
 #[cfg(feature = "execution-authority")]
-use crate::execution_authority::{Capability, ExecutionAuthority};
+use crate::execution_authority::{Capability, ExecutionAuthority, ExecutionObserver};
 
 use super::{ToolCatalog, ToolDefinition, CREATE, UPDATE};
 
@@ -24,6 +24,8 @@ pub enum ToolChange {
 #[derive(Clone)]
 pub(super) struct Gate {
     authority: Option<Arc<Authority>>,
+    #[cfg(feature = "execution-authority")]
+    observer: Option<Arc<dyn ExecutionObserver>>,
     scope: String,
     versions: BTreeMap<String, u64>,
     pub(super) sealed: bool,
@@ -33,6 +35,8 @@ impl Gate {
     pub(super) fn new(authority: Option<Arc<Authority>>) -> Self {
         Self {
             authority,
+            #[cfg(feature = "execution-authority")]
+            observer: None,
             scope: decision_authority::new_id("tool-session"),
             versions: BTreeMap::new(),
             sealed: false,
@@ -163,6 +167,14 @@ impl Capability for ToolCapability<'_> {
 }
 
 impl ToolCatalog {
+    /// Install the optional fact sink for managed changes, including step-boundary edits.
+    #[cfg(feature = "execution-authority")]
+    pub fn set_execution_observer(&self, observer: Arc<dyn ExecutionObserver>) {
+        if let Some(gate) = &mut self.state.borrow_mut().gate {
+            gate.observer = Some(observer);
+        }
+    }
+
     pub fn is_managed(&self) -> bool {
         self.state.borrow().gate.is_some()
     }
@@ -192,7 +204,11 @@ impl ToolCatalog {
                 catalog: self,
                 request,
             };
-            ExecutionAuthority::new(gate.authority()?).execute(authorization, &[&capability])
+            let mut execution = ExecutionAuthority::new(gate.authority()?);
+            if let Some(observer) = &gate.observer {
+                execution = execution.with_observer(observer.clone());
+            }
+            execution.execute(authorization, &[&capability])
         }
         #[cfg(not(feature = "execution-authority"))]
         {

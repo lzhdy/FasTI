@@ -9,7 +9,9 @@ use fasthi_loop::decision_authority::{
     Authority, Change, DecisionRecord, DecisionStore, Evaluation, Policy, Principal, Proposal,
     References, SqliteDecisionStore, Status, Target,
 };
-use fasthi_loop::execution_authority::{Capability, ExecutionAuthority};
+use fasthi_loop::execution_authority::{
+    Capability, ExecutionAuthority, ExecutionFact, ExecutionObserver,
+};
 use fasthi_loop::observability::{FactQuery, Observation};
 use fasthi_loop::tool_management::{
     Executable, Executor, Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition,
@@ -141,6 +143,140 @@ impl Capability for TestCapability {
         } else {
             Ok(())
         }
+    }
+}
+
+#[test]
+fn execution_rejections_are_observable_without_spending_the_grant() {
+    struct BadPort;
+    impl DecisionPort for BadPort {
+        fn consume(&self, grant: &Authorization, _: &Change) -> Result<Receipt, String> {
+            // An adapter error may contain credentials. Only a fixed summary may reach facts.
+            if grant.token[0] == 0 {
+                return Err(serde_json::to_string(grant).unwrap());
+            }
+            Ok(Receipt {
+                id: "wrong-decision".into(),
+                token: grant.token,
+            })
+        }
+        fn report(&self, _: ExecutionReport) -> Result<(), String> {
+            panic!("invalid receipt must not be used")
+        }
+    }
+
+    let temp = Scratch::new("execution-rejections");
+    let observation = Observation::open_dir(temp.0.join("facts")).unwrap();
+    let trace = Arc::new(observation.agent("execution"));
+    let service = authority(&temp.0.join("decisions.sqlite"), Duration::from_secs(20))
+        .with_observer(trace.clone());
+    let grant = service.decide(proposal()).unwrap().authorization.unwrap();
+    let execution = ExecutionAuthority::new(&service).with_observer(trace.clone());
+    let mut capability = TestCapability {
+        actual: grant.change.clone(),
+        calls: Cell::new(0),
+        fail: false,
+    };
+    assert!(execution.execute(&grant, &[]).unwrap_err().contains("缺少"));
+    assert!(execution
+        .execute(&grant, &[&capability, &capability])
+        .is_err());
+    capability.actual.target.version = Some(3);
+    assert!(execution.execute(&grant, &[&capability]).is_err());
+    capability.actual = grant.change.clone();
+
+    let broken = ExecutionAuthority::new(&BadPort).with_observer(trace);
+    let mut copy = grant.clone();
+    copy.token[0] = 0;
+    let error = broken.execute(&copy, &[&capability]).unwrap_err();
+    assert_eq!(error, serde_json::to_string(&copy).unwrap());
+    let leaked_token = serde_json::to_string(&copy.token).unwrap();
+    copy.token[0] = 1;
+    assert!(broken.execute(&copy, &[&capability]).is_err());
+
+    assert_eq!(capability.calls.get(), 0);
+    assert_eq!(
+        service.get(&grant.id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    observation.flush().unwrap();
+    let mut facts = observation
+        .query(&FactQuery::new().module("execution"))
+        .unwrap()
+        .facts;
+    facts.sort_by_key(|f| f.source_seq);
+    let expected = [
+        ("select", "缺少匹配的执行能力"),
+        ("select", "执行能力匹配不唯一"),
+        ("inspect", "执行目标、版本、范围或内容与授权不匹配"),
+        ("consume", "授权消费失败"),
+        ("receipt", "消费回执与决策不匹配"),
+    ];
+    assert_eq!(facts.len(), expected.len());
+    for (fact, (stage, summary)) in facts.iter().zip(expected) {
+        assert_eq!(fact.operation_id, grant.id);
+        assert_eq!(fact.data["decision_id"], grant.id);
+        assert_eq!(fact.data["target_kind"], "tool");
+        assert_eq!(fact.data["target"], "scale");
+        assert_eq!(fact.data["version"], 2);
+        assert_eq!(fact.data["stage"], stage);
+        assert_eq!(fact.status, "error");
+        assert_eq!(fact.error.as_ref().unwrap().message, summary);
+        let json = fact.json_value().to_string();
+        assert!(!json.contains("token") && !json.contains(&leaked_token));
+    }
+    execution
+        .execute(&grant, &[&capability])
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(capability.calls.get(), 1);
+}
+
+#[test]
+fn execution_observer_failure_cannot_change_the_outcome() {
+    struct BrokenObserver;
+    impl ExecutionObserver for BrokenObserver {
+        fn record(&self, fact: ExecutionFact<'_>) -> Result<(), String> {
+            if fact.status == "ok" {
+                panic!("observer failed");
+            }
+            Err("observer unavailable".into())
+        }
+    }
+    let temp = Scratch::new("observer-failure");
+    let service = authority(&temp.0.join("decisions.sqlite"), Duration::from_secs(20));
+    let execution = ExecutionAuthority::new(&service).with_observer(Arc::new(BrokenObserver));
+    for fail in [false, true] {
+        let grant = service.decide(proposal()).unwrap().authorization.unwrap();
+        let capability = TestCapability {
+            actual: grant.change.clone(),
+            calls: Cell::new(0),
+            fail,
+        };
+        assert_eq!(
+            execution.execute(&grant, &[]).unwrap_err(),
+            "缺少匹配的执行能力"
+        );
+        let outcome = execution.execute(&grant, &[&capability]).unwrap();
+        assert_eq!(capability.calls.get(), 1);
+        assert_eq!(
+            outcome.result,
+            if fail {
+                Err("执行错误".into())
+            } else {
+                Ok(())
+            }
+        );
+        assert!(outcome.record_error.is_none());
+        assert_eq!(
+            service.get(&grant.id).unwrap().unwrap().status,
+            if fail {
+                Status::Failed
+            } else {
+                Status::Succeeded
+            }
+        );
     }
 }
 
@@ -612,6 +748,7 @@ async fn approved_update_publishes_only_on_success_and_reports_actual_result() {
         );
         let growth = Growth::managed(executors(), Some(service.clone()));
         let catalog = growth.catalog();
+        catalog.set_execution_observer(Arc::new(trace.clone()));
         let mut agent = Agent::new(Box::new(Script {
             update,
             ..Default::default()
@@ -660,6 +797,10 @@ async fn approved_update_publishes_only_on_success_and_reports_actual_result() {
             && f.kind == "decision.execution"
             && f.status == expected
             && f.call_id == record.proposal.references.call_id));
+        assert!(facts.iter().any(|f| f.operation_id == record.id
+            && f.kind == "execution.apply"
+            && f.status == expected
+            && f.error.is_some() == !success));
     }
 }
 
@@ -819,6 +960,10 @@ async fn terminal_write_failure_reports_published_tool_and_pauses_growth() {
         },
     );
     let growth = Growth::managed(executors, Some(service.clone()));
+    let observation = Observation::open_dir(temp.0.join("facts")).unwrap();
+    growth
+        .catalog()
+        .set_execution_observer(Arc::new(observation.agent("terminal")));
     let registry = growth.registry();
     let mut agent = Agent::new(Box::new(Script {
         update: Update::Paused,
@@ -833,6 +978,18 @@ async fn terminal_write_failure_reports_published_tool_and_pauses_growth() {
     let records = service.recent(10).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].status, Status::Consumed);
+    observation.flush().unwrap();
+    let facts = observation
+        .query(&FactQuery::new().module("execution"))
+        .unwrap()
+        .facts;
+    assert_eq!(facts.len(), 2);
+    for (kind, status) in [("execution.apply", "ok"), ("execution.report", "error")] {
+        assert!(facts.iter().any(|f| f.operation_id == records[0].id
+            && f.kind == kind
+            && f.status == status
+            && f.error.is_some() == (status == "error")));
+    }
     drop(agent);
     drop(service);
     assert_eq!(
