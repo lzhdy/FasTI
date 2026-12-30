@@ -45,11 +45,22 @@ $env:FASTI_OBSERVATION_DIR = Join-Path $PWD 'fasti-facts'
 cargo run --locked --no-default-features --features llm,quickjs,decision-authority,execution-authority,observability --example interactive_agent
 ```
 
+## 独立执行进程
+
+默认装配沿用进程内执行。启用 `execution-ipc` 后，应用可以在首次发布目录前调用 `catalog.set_execution_client(Arc::new(ExecutionClient::new(address, key)))`。一经选择，断线时不会切回本地执行。装配示例见[联合测试](../tests/support/execution_process.rs)。
+
+- **执行进程**。单独构建 `fasti-executor`，通过私有标准输入管道交付 32 字节随机密钥，读取标准输出首行的回环监听地址。每次部署使用新密钥，勿通过命令行、日志或模型消息传递。双方以随机挑战和 HKDF-SHA256 派生双向密钥，用 ChaCha20-Poly1305 认证和加密每帧。每个连接只处理一次请求，单帧上限 1 MiB，读写超时 15 秒。
+- **能力与决策**。运行进程通过 `CapabilityRegistry` 注册借用的 `Capability`，只公布当前请求的匹配名称。执行进程选择唯一能力、核验现场并驱动消费、实施和回报。运行端只允许本次请求的顺序回调，复核目标、版本、范围、内容和验收条件。工具目录、QuickJS 和会话始终留在运行端。运行端转接已有 `DecisionService`，执行进程没有提案接口或决策数据库。
+- **观察**。构建执行进程时加上 `observability`，将 `FASTI_EXECUTION_OBSERVER` 设为独立 `fasti-observer` 的本机监听地址。执行进程主动发送 `execution.*` 事实，使用决策 ID 关联，来源会话为 `executor-<PID>`。观察故障不决定变更结果。
+- **恢复**。每个独立暂停的成长域使用一个客户端。传输或认证故障、结果不明时客户端暂停。对话和已有工具仍可用。应用显式调用 `reconnect` 查询中断决策并认证新地址。若状态为 `Ready`，仍有效的授权可由持有者显式重新提交，目录不会自动重放排队的编辑。若状态为 `Consumed` 且没有终态，客户端拒绝恢复，需核对实际效果。已有终态的授权不可复用。若运行端已实施但回报丢失，保留实际结果并独立返回记录异常。
+- **平台**。执行进程和观察进程支持 Windows 与 Unix。现有独立决策进程仍限 Unix 域套接字。Windows 联合测试在运行进程内装配决策权，Unix 联合测试另启决策进程。执行服务只监听回环地址，串行处理请求，进程监督、密钥分发和故障后的人工核对由应用负责。
+
 ## 离线验收
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
-cargo test --locked --no-default-features --features decision-ipc,execution-authority,quickjs,observability --test decision_ipc
+cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
+cargo test --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration
 cargo test --locked --no-default-features --features decision-authority,quickjs --lib tool_management::tests
 cargo test --locked --no-default-features --test minimal_core
 ```
@@ -58,6 +69,6 @@ cargo test --locked --no-default-features --test minimal_core
 
 本轮只迁移工具目录的创建、更新、固化、取消固化和卸载。普通工具调用、可信初始装配和恢复保持原路径。其他成长域尚未接入。
 
-当前提供进程内 `DecisionPort` 和本地 Unix 域套接字适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。Windows 未实现本地 IPC 也未实测。
+当前提供进程内 `DecisionPort` 和本地 Unix 域套接字适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。Windows 仅缺少此独立决策适配器。
 
 工具存储与授权消费分属不同事务。消费后崩溃或终态写入失败可能留下 `Consumed` 记录，需要宿主核实实际状态。没有自动恢复、重试或补偿。本地适配器的客户端在连接异常后保持暂停，直到宿主确认并替换客户端。SQLite 文件权限、套接字所在目录与已授权恢复文件由宿主管理。

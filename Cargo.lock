@@ -799,6 +799,7 @@ dependencies = [
  "httpdate",
  "libc",
  "reqwest",
+ "ring",
  "rquickjs",
  "rusqlite",
  "serde",

@@ -1,26 +1,31 @@
-//! Three-way acceptance: real observer and decision processes, with the runtime using the
-//! existing Agent Loop and ExecutionAuthority. A deterministic model needs no external tokens.
+//! Real Agent Loop and observer process. Unix also runs the decision service.
+//! The execution-ipc cases launch the worker on both Windows and Unix.
 
-#![cfg(unix)]
+#![cfg(any(unix, feature = "execution-ipc"))]
 
 use std::cell::Cell;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::authority_contracts::DecisionService;
+#[cfg(unix)]
 use fasthi_loop::decision_authority::ipc::DecisionClient;
 use fasthi_loop::decision_authority::{Change, Principal, Proposal, References, Status, Target};
-use fasthi_loop::execution_authority::{Capability, ExecutionAuthority};
-use fasthi_loop::observability::{
-    Fact, FactQuery, FactQueryTransport, Observation, ObservationConfig, TcpFactTransport,
-};
-use fasthi_loop::tool_management::{
-    Executors, Growth, JsonToolStore, QuickJs, ToolCatalog, ToolDefinition, ToolStore,
-};
+use fasthi_loop::execution_authority::Capability;
+#[cfg(unix)]
+use fasthi_loop::execution_authority::ExecutionAuthority;
+use fasthi_loop::observability::{Fact, FactQuery, FactQueryTransport, TcpFactTransport};
+#[cfg(unix)]
+use fasthi_loop::observability::{Observation, ObservationConfig};
+use fasthi_loop::tool_management::{Executors, Growth, QuickJs, ToolDefinition};
+#[cfg(unix)]
+use fasthi_loop::tool_management::{JsonToolStore, ToolCatalog, ToolStore};
 use fasthi_loop::{
     Agent, CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream, Msg,
     RunOutcome, ToolCall,
@@ -28,9 +33,13 @@ use fasthi_loop::{
 use futures_util::stream;
 use serde_json::{json, Value};
 
+#[cfg(unix)]
 const CLIENT_ID: &str = "fasthi-runtime";
+#[cfg(unix)]
 const TOKEN: [u8; 32] = [0x5a; 32];
+#[cfg(unix)]
 const TOKEN_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+#[cfg(unix)]
 const PROPOSERS: &str = "model:agent-model,system:tool_catalog,user:test-operator";
 
 struct Scratch(PathBuf);
@@ -46,6 +55,7 @@ impl Scratch {
             std::process::id()
         ));
         std::fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(directory)
     }
@@ -57,11 +67,13 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(unix)]
 struct DecisionProcess {
     dir: Scratch,
     child: Option<Child>,
 }
 
+#[cfg(unix)]
 impl DecisionProcess {
     fn new(name: &str) -> Self {
         Self {
@@ -137,6 +149,7 @@ impl DecisionProcess {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DecisionProcess {
     fn drop(&mut self) {
         self.stop();
@@ -158,8 +171,9 @@ impl ObserverProcess {
             .arg("--listen")
             .arg("127.0.0.1:0")
             .arg("--sync-each")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut child = command.spawn().expect("启动观察进程失败");
         let stdout = child.stdout.take().expect("观察进程 stdout");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -218,6 +232,7 @@ fn executors() -> Executors {
     executors
 }
 
+#[cfg(unix)]
 /// Test adapter around a real ToolCatalog. `available` models an execution capability that is
 /// temporarily absent; the capability itself only applies the exact approved update.
 struct ToolUpdateCapability {
@@ -228,6 +243,7 @@ struct ToolUpdateCapability {
     applied: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl Capability for ToolUpdateCapability {
     fn supports(&self, change: &Change) -> bool {
         self.available.load(Ordering::Acquire) && change == &self.actual
@@ -245,12 +261,14 @@ impl Capability for ToolUpdateCapability {
     }
 }
 
+#[cfg(unix)]
 struct ScaleModel {
     description: &'static str,
     expected: &'static str,
     step: Cell<usize>,
 }
 
+#[cfg(unix)]
 impl Model for ScaleModel {
     fn stream<'a>(
         &'a self,
@@ -336,6 +354,7 @@ fn update_proposal() -> Proposal {
     }
 }
 
+#[cfg(unix)]
 async fn run_scale_agent(
     growth: &Growth,
     description: &'static str,
@@ -350,6 +369,7 @@ async fn run_scale_agent(
     agent.run("调用预置工具").await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn three_power_acceptance_restores_capability_with_same_grant_and_decision_id() {
     let scratch = Scratch::new("workflow");
@@ -541,3 +561,7 @@ async fn three_power_acceptance_restores_capability_with_same_grant_and_decision
     observer.stop();
     decisions.stop();
 }
+
+#[cfg(feature = "execution-ipc")]
+#[path = "support/execution_process.rs"]
+mod execution_process;

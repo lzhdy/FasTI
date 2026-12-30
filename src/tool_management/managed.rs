@@ -10,6 +10,9 @@ use crate::decision_authority::new_id;
 #[cfg(feature = "execution-authority")]
 use crate::execution_authority::{Capability, ExecutionAuthority, ExecutionObserver};
 
+#[cfg(feature = "execution-ipc")]
+use crate::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
+
 use super::{ToolCatalog, ToolDefinition, CREATE, UPDATE};
 
 /// Tool-specific adapter. The decision API itself accepts open operation and target names.
@@ -26,6 +29,8 @@ pub(super) struct Gate {
     authority: Option<Arc<dyn DecisionService>>,
     #[cfg(feature = "execution-authority")]
     observer: Option<Arc<dyn ExecutionObserver>>,
+    #[cfg(feature = "execution-ipc")]
+    worker: Option<Arc<ExecutionClient>>,
     scope: String,
     versions: BTreeMap<String, u64>,
     pub(super) sealed: bool,
@@ -37,6 +42,8 @@ impl Gate {
             authority,
             #[cfg(feature = "execution-authority")]
             observer: None,
+            #[cfg(feature = "execution-ipc")]
+            worker: None,
             scope: new_id("tool-session"),
             versions: BTreeMap::new(),
             sealed: false,
@@ -75,6 +82,14 @@ impl Gate {
     ) -> Result<Authorization, String> {
         if !cfg!(feature = "execution-authority") {
             return Err("执行权未启用，工具变更已暂停".into());
+        }
+        #[cfg(feature = "execution-ipc")]
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|client| client.is_paused())
+        {
+            return Err("执行服务异常，相关成长已暂停".into());
         }
         let decision = self.authority()?.decide(Proposal {
             proposer,
@@ -167,6 +182,19 @@ impl Capability for ToolCapability<'_> {
 }
 
 impl ToolCatalog {
+    /// Choose isolated dispatch once during trusted assembly. Never fall back
+    /// to in-process execution on a network, authentication or worker error.
+    #[cfg(feature = "execution-ipc")]
+    pub fn set_execution_client(&self, client: Arc<ExecutionClient>) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        let gate = state.gate.as_mut().ok_or("需要受管理目录")?;
+        if gate.sealed || gate.worker.is_some() {
+            return Err("仅在初始装配时选择执行服务".into());
+        }
+        gate.worker = Some(client);
+        Ok(())
+    }
+
     /// Install the optional fact sink for managed changes, including step-boundary edits.
     #[cfg(feature = "execution-authority")]
     pub fn set_execution_observer(&self, observer: Arc<dyn ExecutionObserver>) {
@@ -204,6 +232,12 @@ impl ToolCatalog {
                 catalog: self,
                 request,
             };
+            #[cfg(feature = "execution-ipc")]
+            if let Some(client) = &gate.worker {
+                let mut registry = CapabilityRegistry::default();
+                registry.register("tool_catalog", &capability)?;
+                return client.execute(authorization, gate.authority()?, &registry);
+            }
             let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
             let mut execution = ExecutionAuthority::new(decisions);
             if let Some(observer) = &gate.observer {

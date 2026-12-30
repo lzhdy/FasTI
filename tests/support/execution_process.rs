@@ -1,0 +1,424 @@
+//! Exercise the actual worker and observer on Windows and Unix. On Unix use
+//! the existing separate decision service as well.
+use super::*;
+use fasthi_loop::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+
+struct Worker {
+    process: RefCell<Child>,
+    addr: SocketAddr,
+    key: [u8; 32],
+}
+
+impl Worker {
+    fn start(observer: &ObserverProcess) -> Self {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-executor"));
+        command.env_clear();
+        // Winsock loads its local service provider relative to SystemRoot.
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        let mut child = command
+            .env("FASTI_EXECUTION_OBSERVER", &observer.addr)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&key).unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line
+            .trim()
+            .strip_prefix("fasti-executor listening ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self {
+            process: RefCell::new(child),
+            addr,
+            key,
+        }
+    }
+
+    fn client(&self) -> ExecutionClient {
+        ExecutionClient::new(self.addr, self.key)
+    }
+
+    fn stop(&self) {
+        let mut child = self.process.borrow_mut();
+        let _ = child.kill();
+        child.wait().unwrap();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Services {
+    #[cfg(unix)]
+    _decision: DecisionProcess,
+    decisions: Arc<dyn DecisionService>,
+    observer: ObserverProcess,
+    _dir: Scratch,
+}
+
+impl Services {
+    fn start() -> Self {
+        let dir = Scratch::new("isolation");
+        let observer = ObserverProcess::spawn(&dir.0.join("facts"));
+        #[cfg(unix)]
+        let mut process = DecisionProcess::new("exec");
+        #[cfg(unix)]
+        process.start();
+        #[cfg(unix)]
+        let decisions = Arc::new(process.client());
+        #[cfg(not(unix))]
+        let decisions = {
+            use fasthi_loop::decision_authority::{
+                Authority, Evaluation, Policy, SqliteDecisionStore,
+            };
+            struct ScriptPolicy;
+            impl Policy for ScriptPolicy {
+                fn version(&self) -> &str {
+                    "isolation-test"
+                }
+                fn decider(&self) -> Principal {
+                    Principal::new("policy", "test")
+                }
+                fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
+                    Ok(Evaluation {
+                        approved: proposal.proposer == Principal::new("model", "agent-model")
+                            && proposal.change.target.id == "scale"
+                            && matches!(
+                                proposal.change.operation.as_str(),
+                                "create_tool" | "update_tool"
+                            ),
+                        reason: "test".into(),
+                    })
+                }
+            }
+            Arc::new(Authority::new(
+                SqliteDecisionStore::open(dir.0.join("decisions.sqlite")).unwrap(),
+                ScriptPolicy,
+                Duration::from_secs(60),
+            ))
+        };
+        Self {
+            decisions,
+            observer,
+            _dir: dir,
+            #[cfg(unix)]
+            _decision: process,
+        }
+    }
+
+    fn execution_fact(&self, id: &str, kind: &str) -> Fact {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(f) = remote_facts(&self.observer.addr, "execution")
+                .into_iter()
+                .find(|f| f.operation_id == id && f.kind == kind)
+            {
+                return f;
+            }
+            assert!(Instant::now() < deadline, "missing {kind}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct EditModel(Cell<usize>);
+
+impl Model for EditModel {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        let step = self.0.get();
+        self.0.set(step + 1);
+        let output = |i: usize| {
+            request
+                .messages
+                .iter()
+                .find_map(|m| match m {
+                    Msg::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                    } if *call_id == format!("isolated-{i}") => {
+                        assert!(!*is_error, "{content}");
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let action = match step {
+            0 => Some(("create_tool", serde_json::to_value(definition(2)).unwrap())),
+            1 => {
+                assert!(output(0).contains("已批准"));
+                Some(("scale", json!({"n":7})))
+            }
+            2 => {
+                assert_eq!(output(1), "14");
+                Some(("update_tool", serde_json::to_value(definition(3)).unwrap()))
+            }
+            3 => {
+                assert!(output(2).contains("已批准"));
+                Some(("scale", json!({"n":8})))
+            }
+            4 => {
+                assert_eq!(output(3), "24");
+                None
+            }
+            5 => Some(("update_tool", serde_json::to_value(definition(4)).unwrap())),
+            6 => {
+                assert!(request
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, Msg::Context(s) if s.contains("暂停"))));
+                Some(("scale", json!({"n":9})))
+            }
+            7 => {
+                assert_eq!(output(6), "27");
+                None
+            }
+            _ => panic!("unexpected model request"),
+        };
+        let mut events = vec![ModelEvent::Start];
+        let reason = if let Some((name, arguments)) = action {
+            let call = ToolCall {
+                id: format!("isolated-{step}"),
+                name: name.into(),
+                arguments: arguments.to_string(),
+                thought_signature: None,
+            };
+            events.push(ModelEvent::ToolCallStart {
+                index: 0,
+                id: Some(call.id.clone()),
+                name: Some(call.name.clone()),
+            });
+            events.push(ModelEvent::ToolCallEnd { index: 0, call });
+            DoneReason::ToolUse
+        } else {
+            events.push(ModelEvent::TextEnd {
+                index: 0,
+                content: "done".into(),
+            });
+            DoneReason::Stop
+        };
+        events.push(ModelEvent::Done {
+            reason,
+            usage: None,
+            replay: vec![],
+        });
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn managed_agent_uses_worker_and_keeps_tools_after_it_stops() {
+    let services = Services::start();
+    let worker = Worker::start(&services.observer);
+    let client = Arc::new(worker.client());
+    let growth = Growth::managed(executors(), Some(services.decisions.clone()));
+    let catalog = growth.catalog();
+    catalog.set_execution_client(client.clone()).unwrap();
+    let mut agent = Agent::new(Box::new(EditModel(Cell::new(0))))
+        .tools(growth.registry())
+        .turn_hooks(Box::new(growth));
+    assert_eq!(
+        agent.run("创建、调用、更新和调用").await,
+        RunOutcome::Completed
+    );
+    let records = services.decisions.recent(10).unwrap();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(record.status, Status::Succeeded);
+        let fact = services.execution_fact(&record.id, "execution.apply");
+        assert_eq!(fact.status, "ok");
+        assert_eq!(
+            fact.session_id,
+            Some(format!("executor-{}", worker.process.borrow().id()))
+        );
+        assert_eq!(fact.data["target"], "scale");
+        assert!(!fact.json_value().to_string().contains("token"));
+    }
+    worker.stop();
+    assert_eq!(
+        agent.run("更新失败后照常调用旧工具").await,
+        RunOutcome::Completed
+    );
+    assert!(client.is_paused());
+    assert_eq!(catalog.definition("scale"), Some(definition(3)));
+    assert!(catalog.pin("scale").unwrap_err().contains("暂停"));
+    let records = services.decisions.recent(10).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].status, Status::Ready);
+    let restarted = Worker::start(&services.observer);
+    assert_eq!(
+        client
+            .reconnect(restarted.addr, restarted.key, services.decisions.as_ref())
+            .unwrap(),
+        Status::Ready
+    );
+    assert_eq!(catalog.definition("scale"), Some(definition(3)));
+    assert_eq!(
+        services
+            .decisions
+            .get(&records[0].id)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Ready
+    );
+    // Recovery permits a fresh request, never an implicit replay of the pending edit.
+    catalog
+        .request_change(
+            fasthi_loop::tool_management::ToolChange::Update(definition(5)),
+            Principal::new("model", "agent-model"),
+        )
+        .unwrap();
+    assert_eq!(catalog.definition("scale"), Some(definition(5)));
+    assert_eq!(
+        services
+            .decisions
+            .get(&records[0].id)
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Ready
+    );
+}
+
+struct Probe<'a> {
+    applies: Cell<u32>,
+    stop_after_apply: Option<&'a Worker>,
+}
+
+impl Capability for Probe<'_> {
+    fn supports(&self, change: &Change) -> bool {
+        change.target.id == "scale"
+    }
+    fn current(&self, _: &Change) -> Result<Change, String> {
+        Ok(update_proposal().change)
+    }
+    fn apply(&self, change: &Change, acceptance: &Value) -> Result<(), String> {
+        assert_eq!(change, &update_proposal().change);
+        assert_eq!(acceptance, &json!({"status":"applied"}));
+        self.applies.set(self.applies.get() + 1);
+        if let Some(worker) = self.stop_after_apply {
+            worker.stop();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn authenticated_discovery_and_explicit_ready_recovery() {
+    let services = Services::start();
+    let worker = Worker::start(&services.observer);
+    let decisions = services.decisions.as_ref();
+    let grant = decisions
+        .decide(update_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
+    let probe = Probe {
+        applies: Cell::new(0),
+        stop_after_apply: None,
+    };
+    let mut registry = CapabilityRegistry::default();
+    let client = ExecutionClient::new(worker.addr, [0; 32]);
+    assert!(client.execute(&grant, decisions, &registry).is_err());
+    assert!(client.is_paused());
+    assert_eq!(
+        client
+            .reconnect(worker.addr, worker.key, decisions)
+            .unwrap(),
+        Status::Ready
+    );
+    assert!(client
+        .execute(&grant, decisions, &registry)
+        .unwrap_err()
+        .contains("缺少"));
+    assert_eq!(
+        services
+            .execution_fact(&grant.id, "execution.select")
+            .status,
+        "error"
+    );
+    registry.register("probe", &probe).unwrap();
+    let mut wrong_target = grant.clone();
+    wrong_target.change.target.id = "other".into();
+    let mut stale = grant.clone();
+    stale.change.target.version = Some(9);
+    let mut wrong_scope = grant.clone();
+    wrong_scope.change.scope = "another-session".into();
+    let mut substituted = grant.clone();
+    substituted.change.payload = serde_json::to_value(definition(4)).unwrap();
+    for invalid in [&wrong_target, &stale, &wrong_scope, &substituted] {
+        assert!(client.execute(invalid, decisions, &registry).is_err());
+    }
+    let mut tampered = grant.clone();
+    tampered.acceptance = json!({"generation":7});
+    assert!(client.execute(&tampered, decisions, &registry).is_err());
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert_eq!(probe.applies.get(), 0);
+    client
+        .execute(&grant, decisions, &registry)
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(client.execute(&grant, decisions, &registry).is_err());
+    assert_eq!(probe.applies.get(), 1);
+}
+
+#[test]
+fn lost_worker_after_apply_preserves_effect_and_blocks_replay() {
+    let services = Services::start();
+    let worker = Worker::start(&services.observer);
+    let client = worker.client();
+    let decisions = services.decisions.as_ref();
+    let grant = decisions
+        .decide(update_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
+    let probe = Probe {
+        applies: Cell::new(0),
+        stop_after_apply: Some(&worker),
+    };
+    let mut registry = CapabilityRegistry::default();
+    registry.register("probe", &probe).unwrap();
+    let outcome = client.execute(&grant, decisions, &registry).unwrap();
+    assert!(outcome.result.is_ok());
+    assert!(outcome.record_error.is_some());
+    assert!(client.is_paused());
+    let restarted = Worker::start(&services.observer);
+    assert!(client
+        .reconnect(restarted.addr, restarted.key, decisions)
+        .is_err());
+    assert!(client.execute(&grant, decisions, &registry).is_err());
+    assert!(restarted
+        .client()
+        .execute(&grant, decisions, &registry)
+        .is_err());
+    assert_eq!(probe.applies.get(), 1);
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+}
