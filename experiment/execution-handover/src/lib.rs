@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,29 @@ pub struct HandoverState {
 pub trait HandoverStore: Send + Sync {
     fn load(&self) -> Result<HandoverState, String>;
     fn save(&self, state: &HandoverState) -> Result<(), String>;
+
+    fn load_existing(&self) -> Result<Option<HandoverState>, String> {
+        self.load().map(Some)
+    }
+
+    fn initialize(&self, state: &HandoverState) -> Result<(), String> {
+        if self.load_existing()?.is_some() {
+            return Err("交接域已存在持久记录，拒绝启动".into());
+        }
+        self.save(state)
+    }
+
+    fn save_if_unchanged(
+        &self,
+        expected: &HandoverState,
+        next: &HandoverState,
+    ) -> Result<(), String> {
+        let current = self.load()?;
+        if &current != expected {
+            return Err("交接域持久记录已被其他实例更新".into());
+        }
+        self.save(next)
+    }
 }
 
 pub struct FileHandoverStore {
@@ -68,6 +92,22 @@ impl FileHandoverStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    fn temporary_path(&self, label: &str) -> PathBuf {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.path.with_extension(format!(
+            "{label}-{}-{sequence}",
+            std::process::id()
+        ))
+    }
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = File::create(path).map_err(|e| format!("创建交接记录失败：{e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("写入交接记录失败：{e}"))
 }
 
 impl HandoverStore for FileHandoverStore {
@@ -76,20 +116,53 @@ impl HandoverStore for FileHandoverStore {
         serde_json::from_slice(&bytes).map_err(|e| format!("交接记录 JSON 无效：{e}"))
     }
 
+    fn load_existing(&self) -> Result<Option<HandoverState>, String> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("交接记录 JSON 无效：{e}")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("读取交接记录失败：{error}")),
+        }
+    }
+
+    fn initialize(&self, state: &HandoverState) -> Result<(), String> {
+        let directory = self
+            .path
+            .parent()
+            .ok_or_else(|| "交接记录缺少目录".to_string())?;
+        fs::create_dir_all(directory).map_err(|e| format!("创建交接记录目录失败：{e}"))?;
+        let temporary = self.temporary_path("init");
+        let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            write_synced(&temporary, &bytes)?;
+            match fs::hard_link(&temporary, &self.path) {
+                Ok(()) => {
+                    if let Ok(directory) = File::open(directory) {
+                        let _ = directory.sync_all();
+                    }
+                    Ok(())
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    Err("交接域已存在持久记录，拒绝启动".into())
+                }
+                Err(error) => Err(format!("创建交接记录失败：{error}")),
+            }
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+
     fn save(&self, state: &HandoverState) -> Result<(), String> {
         let directory = self
             .path
             .parent()
             .ok_or_else(|| "交接记录缺少目录".to_string())?;
         fs::create_dir_all(directory).map_err(|e| format!("创建交接记录目录失败：{e}"))?;
-        let temporary = self.path.with_extension(format!("tmp-{}", std::process::id()));
+        let temporary = self.temporary_path("tmp");
         let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
         let result = (|| -> Result<(), String> {
-            let mut file = File::create(&temporary).map_err(|e| format!("创建交接记录失败：{e}"))?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("写入交接记录失败：{e}"))?;
-            drop(file);
+            write_synced(&temporary, &bytes)?;
             fs::rename(&temporary, &self.path).map_err(|e| format!("替换交接记录失败：{e}"))?;
             if let Ok(directory) = File::open(directory) {
                 let _ = directory.sync_all();
@@ -347,12 +420,43 @@ impl Shared {
             .clone()
     }
 
-    fn is_effective(&self, generation: u64, version: &str) -> bool {
+    fn authoritative(&self) -> Result<HandoverState, String> {
+        self.store
+            .load()
+            .map_err(|error| format!("读取权威交接记录失败：{error}"))
+    }
+
+    fn is_effective(&self, generation: u64, version: &str, pid: u32) -> bool {
+        let local = self
+            .mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state
+            .clone();
+        if local.generation != generation
+            || local.active_version != version
+            || local.active_pid != pid
+        {
+            return false;
+        }
+        matches!(
+            self.authoritative(),
+            Ok(authoritative)
+                if authoritative.generation == generation
+                    && authoritative.active_version == version
+                    && authoritative.active_pid == pid
+        )
+    }
+
+    fn owns_active(&self, authoritative: &HandoverState) -> bool {
         let mutable = self
             .mutable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        mutable.state.generation == generation && mutable.state.active_version == version
+        mutable.state == *authoritative
+            && mutable.active_handle.generation == authoritative.generation
+            && mutable.active_handle.version == authoritative.active_version
+            && mutable.active_handle.pid == authoritative.active_pid
     }
 
     fn emit(
@@ -387,6 +491,12 @@ impl HandoverController {
         observation: Observation,
         observer_address: Option<String>,
     ) -> Result<Self, String> {
+        if let Some(existing) = store.load_existing()? {
+            return Err(format!(
+                "交接域已存在持久记录（generation={}, active_version={}），拒绝启动",
+                existing.generation, existing.active_version
+            ));
+        }
         let program = programs
             .get(initial_version)
             .cloned()
@@ -408,7 +518,7 @@ impl HandoverController {
             handover_decision_id: None,
             rollback_scope: Vec::new(),
         };
-        if let Err(error) = store.save(&state) {
+        if let Err(error) = store.initialize(&state) {
             let _ = process.kill();
             return Err(error);
         }
@@ -537,10 +647,14 @@ impl HandoverController {
         if mutable.paused {
             return Err("执行实例交接中，已暂停新增变更".into());
         }
-        if mutable.state.generation != handle.generation
-            || mutable.state.active_version != handle.version
-        {
-            let current = mutable.state.clone();
+        let authoritative = self.shared.authoritative()?;
+        let local_effective = mutable.state.generation == handle.generation
+            && mutable.state.active_version == handle.version
+            && mutable.state.active_pid == handle.pid;
+        let authoritative_effective = authoritative.generation == handle.generation
+            && authoritative.active_version == handle.version
+            && authoritative.active_pid == handle.pid;
+        if !local_effective || !authoritative_effective {
             drop(mutable);
             self.shared.emit(
                 "handover.stale_rejected",
@@ -549,8 +663,10 @@ impl HandoverController {
                 vec![
                     ("instance_version", json!(handle.version)),
                     ("instance_generation", json!(handle.generation)),
-                    ("active_version", json!(current.active_version)),
-                    ("active_generation", json!(current.generation)),
+                    ("instance_pid", json!(handle.pid)),
+                    ("active_version", json!(authoritative.active_version)),
+                    ("active_generation", json!(authoritative.generation)),
+                    ("active_pid", json!(authoritative.active_pid)),
                 ],
             );
             return Err("执行实例已失效".into());
@@ -568,6 +684,7 @@ impl HandoverController {
             shared: &self.shared,
             version: handle.version.clone(),
             generation: handle.generation,
+            pid: handle.pid,
         };
         let mut registry = CapabilityRegistry::default();
         registry.register("change", &guarded)?;
@@ -605,22 +722,31 @@ struct EffectiveCapability<'a> {
     shared: &'a Shared,
     version: String,
     generation: u64,
+    pid: u32,
 }
 
 impl Capability for EffectiveCapability<'_> {
     fn supports(&self, change: &Change) -> bool {
-        self.shared.is_effective(self.generation, &self.version) && self.inner.supports(change)
+        self.shared
+            .is_effective(self.generation, &self.version, self.pid)
+            && self.inner.supports(change)
     }
 
     fn current(&self, change: &Change) -> Result<Change, String> {
-        if !self.shared.is_effective(self.generation, &self.version) {
+        if !self
+            .shared
+            .is_effective(self.generation, &self.version, self.pid)
+        {
             return Err("执行实例已失效".into());
         }
         self.inner.current(change)
     }
 
     fn apply(&self, change: &Change, acceptance: &Value) -> Result<(), String> {
-        if !self.shared.is_effective(self.generation, &self.version) {
+        if !self
+            .shared
+            .is_effective(self.generation, &self.version, self.pid)
+        {
             self.shared.emit(
                 "handover.stale_rejected",
                 "error",
@@ -628,6 +754,7 @@ impl Capability for EffectiveCapability<'_> {
                 vec![
                     ("instance_version", json!(self.version)),
                     ("instance_generation", json!(self.generation)),
+                    ("instance_pid", json!(self.pid)),
                     ("stage", json!("apply")),
                 ],
             );
@@ -652,8 +779,11 @@ impl Capability for HandoverCapability<'_> {
 
     fn current(&self, change: &Change) -> Result<Change, String> {
         let plan = Plan::parse(change)?;
-        let state = self.shared.state();
+        let state = self.shared.authoritative()?;
         plan.matches(&state, change.target.version)?;
+        if !self.shared.owns_active(&state) {
+            return Err("执行实例已失效，禁止交接".into());
+        }
         Ok(change.clone())
     }
 
@@ -668,8 +798,19 @@ impl Capability for HandoverCapability<'_> {
             .control
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = self.shared.state();
+        let state = match self.shared.authoritative() {
+            Ok(state) => state,
+            Err(reason) => {
+                self.fail(action, "inspect", &reason);
+                return Err(reason);
+            }
+        };
         if let Err(reason) = plan.matches(&state, actual.target.version) {
+            self.fail(action, "inspect", &reason);
+            return Err(reason);
+        }
+        if !self.shared.owns_active(&state) {
+            let reason = "执行实例已失效，禁止交接".to_string();
             self.fail(action, "inspect", &reason);
             return Err(reason);
         }
@@ -815,7 +956,7 @@ impl Capability for HandoverCapability<'_> {
             .mutable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.shared.store.save(&next).is_err() {
+        if self.shared.store.save_if_unchanged(&state, &next).is_err() {
             mutable.paused = false;
             self.shared.drained.notify_all();
             drop(mutable);

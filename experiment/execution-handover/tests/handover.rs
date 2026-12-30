@@ -339,6 +339,14 @@ impl HandoverStore for FailingStore {
         self.inner.load()
     }
 
+    fn load_existing(&self) -> Result<Option<HandoverState>, String> {
+        self.inner.load_existing()
+    }
+
+    fn initialize(&self, state: &HandoverState) -> Result<(), String> {
+        self.inner.initialize(state)
+    }
+
     fn save(&self, state: &HandoverState) -> Result<(), String> {
         if self.fail.load(Ordering::Acquire) {
             Err("注入交接记录写入失败".into())
@@ -1267,5 +1275,180 @@ async fn v2_crash_after_handover_and_authorized_rollback_uses_new_generation() {
         apply.session_id,
         Some(format!("executor-v1-{}", new_v1_handle.pid))
     );
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_with_persisted_generation_rejects_instead_of_resetting() {
+    let scratch = Scratch::new("restart");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    let state_path = scratch.0.join("state.json");
+    let worker_programs = programs(PathBuf::from(env!("CARGO_BIN_EXE_worker_v2")));
+    let controller = HandoverController::start(
+        Arc::new(FileHandoverStore::new(&state_path)),
+        worker_programs.clone(),
+        "v1",
+        connect_observation(&observer.addr),
+        Some(observer.addr.clone()),
+    )
+    .unwrap();
+    let (handover_id, handover_grant) =
+        decide_grant(&decisions, controller.handover_proposal(handover_plan()));
+    let outcome = controller
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let persisted = FileHandoverStore::new(&state_path).load().unwrap();
+    assert_eq!(persisted.generation, 2);
+    assert_eq!(persisted.active_version, "v2");
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    drop(controller);
+
+    let restart = HandoverController::start(
+        Arc::new(FileHandoverStore::new(&state_path)),
+        worker_programs,
+        "v1",
+        connect_observation(&observer.addr),
+        Some(observer.addr.clone()),
+    );
+    let error = match restart {
+        Ok(_) => panic!("已有持久记录时必须恢复或拒绝启动，不能重新初始化代次 1"),
+        Err(error) => error,
+    };
+    assert!(error.contains("持久记录"), "{error}");
+    assert!(error.contains("拒绝启动"), "{error}");
+    let after = FileHandoverStore::new(&state_path).load().unwrap();
+    assert_eq!(after, persisted);
+    assert_eq!(after.generation, 2);
+    assert_eq!(after.active_version, "v2");
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn second_controller_in_same_domain_rejected_and_authoritative_record_gates_changes() {
+    let scratch = Scratch::new("domain");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    let state_path = scratch.0.join("state.json");
+    let worker_programs = programs(PathBuf::from(env!("CARGO_BIN_EXE_worker_v2")));
+    let controller = HandoverController::start(
+        Arc::new(FileHandoverStore::new(&state_path)),
+        worker_programs.clone(),
+        "v1",
+        connect_observation(&observer.addr),
+        Some(observer.addr.clone()),
+    )
+    .unwrap();
+    let (handover_id, handover_grant) =
+        decide_grant(&decisions, controller.handover_proposal(handover_plan()));
+    let outcome = controller
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let state = controller.state();
+    assert_eq!(state.generation, 2);
+    assert_eq!(state.active_version, "v2");
+    let v2_handle = controller.active();
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+
+    let second = HandoverController::start(
+        Arc::new(FileHandoverStore::new(&state_path)),
+        worker_programs,
+        "v1",
+        connect_observation(&observer.addr),
+        Some(observer.addr.clone()),
+    );
+    let error = match second {
+        Ok(_) => panic!("同一交接域不应允许第二个控制器启动并覆盖有效实例"),
+        Err(error) => error,
+    };
+    assert!(error.contains("持久记录"), "{error}");
+    assert!(error.contains("拒绝启动"), "{error}");
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+
+    let growth = prepare_growth(&scratch.0);
+    let catalog = growth.catalog();
+    let (first_id, first_grant) = tool_grant(&decisions, 1, 3);
+    let first_applies = Arc::new(AtomicUsize::new(0));
+    let first_capability = ToolUpdateCapability {
+        catalog: catalog.clone(),
+        definition: definition(3),
+        actual: first_grant.change.clone(),
+        applies: first_applies.clone(),
+        gate: None,
+    };
+    let outcome = controller
+        .execute_change(
+            &v2_handle,
+            &first_grant,
+            decisions.as_ref(),
+            &first_capability,
+        )
+        .unwrap();
+    outcome.result.unwrap();
+    assert_eq!(first_applies.load(Ordering::Relaxed), 1);
+    assert_eq!(catalog.get("scale").unwrap().version, Some(2));
+    assert_eq!(catalog.definition("scale").unwrap().description, "乘以 3");
+    assert_eq!(
+        decisions.get(&first_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+
+    let overwritten = HandoverState {
+        generation: 1,
+        active_version: "v1".into(),
+        active_pid: std::process::id(),
+        previous_version: None,
+        handover_decision_id: None,
+        rollback_scope: Vec::new(),
+    };
+    FileHandoverStore::new(&state_path)
+        .save(&overwritten)
+        .unwrap();
+    let (blocked_id, blocked_grant) = tool_grant(&decisions, 2, 4);
+    let blocked_applies = Arc::new(AtomicUsize::new(0));
+    let blocked_capability = ToolUpdateCapability {
+        catalog: catalog.clone(),
+        definition: definition(4),
+        actual: blocked_grant.change.clone(),
+        applies: blocked_applies.clone(),
+        gate: None,
+    };
+    let stale_error = controller
+        .execute_change(
+            &v2_handle,
+            &blocked_grant,
+            decisions.as_ref(),
+            &blocked_capability,
+        )
+        .unwrap_err();
+    assert!(stale_error.contains("失效"), "{stale_error}");
+    assert_eq!(blocked_applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&blocked_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert_eq!(catalog.get("scale").unwrap().version, Some(2));
+    assert_eq!(catalog.definition("scale").unwrap().description, "乘以 3");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        overwritten
+    );
+
+    controller.flush_observation().unwrap();
+    let stale_fact = wait_fact(&observer.addr, "handover", |fact| {
+        fact.operation_id == blocked_id && fact.kind == "handover.stale_rejected"
+    });
+    assert_eq!(stale_fact.status, "error");
+    assert_eq!(stale_fact.data["active_version"], json!("v1"));
+    assert_eq!(stale_fact.data["active_generation"], json!(1));
     assert_no_credentials(&observer.addr);
 }
