@@ -868,6 +868,110 @@ fn stalled_io_does_not_block_producer_and_queue_overflow_is_a_visible_gap() {
     assert!(health.last_error.is_some());
 }
 
+struct TwoGateStore {
+    inner: MemoryFactStore,
+    entered: std::sync::mpsc::Sender<u64>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl FactStore for TwoGateStore {
+    fn latest_id(&self) -> Result<u64, String> {
+        self.inner.latest_id()
+    }
+
+    fn append(&mut self, facts: &[Fact]) -> Result<(), String> {
+        let seq = facts
+            .iter()
+            .find(|fact| fact.kind == "test.fact")
+            .map(|fact| fact.source_seq);
+        if matches!(seq, Some(1) | Some(2)) {
+            self.entered.send(seq.unwrap()).unwrap();
+            self.release.recv().unwrap();
+        }
+        self.inner.append(facts)
+    }
+
+    fn query(&self, query: &FactQuery) -> Result<fasthi_loop::observability::FactPage, String> {
+        self.inner.query(query)
+    }
+
+    fn prune(&mut self, before: u64, keep: bool) -> Result<usize, String> {
+        self.inner.prune(before, keep)
+    }
+}
+
+#[test]
+fn disjoint_queue_gaps_do_not_bridge_a_successful_sequence() {
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let obs = Observation::with_store(
+        Box::new(TwoGateStore {
+            inner: MemoryFactStore::new(),
+            entered,
+            release: release_rx,
+        }),
+        ObservationConfig {
+            queue_capacity: 2,
+            ..ObservationConfig::default()
+        },
+    )
+    .unwrap();
+    let source = obs.source("test", "disjoint-gaps");
+
+    source.emit(FactEventExt::fact("one"));
+    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    source.emit(FactEventExt::fact("two"));
+    source.emit(FactEventExt::fact("three"));
+    source.emit(FactEventExt::fact("four-dropped"));
+
+    release_tx.send(()).unwrap();
+    assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    // 此时 three 已在队列中，five 可以入队，six 因队列满丢失。
+    source.emit(FactEventExt::fact("five"));
+    source.emit(FactEventExt::fact("six-dropped"));
+
+    let health = obs.health();
+    let ranges: Vec<(u64, u64)> = health
+        .gaps
+        .iter()
+        .filter(|gap| gap.source_module == "test")
+        .map(|gap| (gap.from_seq, gap.to_seq))
+        .collect();
+    assert_eq!(ranges, vec![(4, 4), (6, 6)]);
+    assert!(ranges.iter().all(|(from, to)| !(*from <= 5 && 5 <= *to)));
+
+    release_tx.send(()).unwrap();
+    let facts = all_facts(&obs);
+    let mut gap_ranges: Vec<(u64, u64)> = facts
+        .iter()
+        .filter(|fact| fact.kind == "observation.gap")
+        .map(|fact| {
+            (
+                fact.data["from_seq"].as_u64().unwrap(),
+                fact.data["to_seq"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    gap_ranges.sort_unstable();
+    assert_eq!(gap_ranges, vec![(4, 4), (6, 6)]);
+
+    let successful: Vec<u64> = facts
+        .iter()
+        .filter(|fact| fact.kind == "test.fact")
+        .map(|fact| fact.source_seq)
+        .collect();
+    assert_eq!(successful, vec![1, 2, 3, 5]);
+    for gap in facts.iter().filter(|fact| fact.kind == "observation.gap") {
+        let from = gap.data["from_seq"].as_u64().unwrap();
+        let to = gap.data["to_seq"].as_u64().unwrap();
+        assert!(
+            !successful.iter().any(|seq| from <= *seq && *seq <= to),
+            "缺口 [{from}, {to}] 包含了成功写入的事实"
+        );
+    }
+    assert!(obs.health().gaps.is_empty());
+}
+
 #[cfg(feature = "task-runtime")]
 #[tokio::test]
 async fn observed_task_store_and_executor_record_lifecycle_without_task_bodies() {
