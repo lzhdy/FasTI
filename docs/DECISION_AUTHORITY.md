@@ -18,7 +18,7 @@
 - `Authority` 通过 `DecisionService::execution_instance` 读取持久化的当前执行实例 `ExecutionInstance { identity, version, generation }`。SQLite 存储使用单行 `execution_instance` 表保存该记录，重启不会重置单调递增的 `generation`。
 - 执行实例切换必须提交受治理的 `ExecutionActivation { identity, version, expected_generation }` 变更决策（目标 `execution_domain` / `executor`，操作 `activate_instance`，目标版本等于 `expected_generation`）。经策略批准后，调用 `DecisionService::activate_execution_instance`（进程内为 `Authority::activate_execution_instance`）原子地标记决策 `Succeeded` 并按 `expected_generation` 比较更新实例记录，新代次严格加一。代次不匹配、授权重复或并发冲突时拒绝且不覆盖当前实例；多个并发切换只有一个成功。
 - 批准的授权与决策记录绑定签发时的有效实例。`consume` 核对授权绑定与当前持久实例：实例失效或绑定不符时返回明确错误，不消费授权、不调用能力也不自动重放；即使回滚到相同的身份和版本，新代次也拒绝旧代次签发的凭据。切换决策只能通过激活入口实施，不能走普通变更消费。
-- 没有执行实例记录的存储或旧决策记录保持原有未绑定行为，现有独立执行和普通 Agent 流程兼容。本轮不实现进程启动、更替编排或自动恢复。
+- 没有执行实例记录的存储或旧决策记录保持原有未绑定行为，现有独立执行和普通 Agent 流程兼容。进程启动、更替编排、接管核对与获批回滚由 `execution_authority::handover` 提供，见下文。
 
 ## 本地进程间适配器
 
@@ -62,6 +62,9 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 - **观察**。构建执行进程时加上 `observability`，将 `FASTI_EXECUTION_OBSERVER` 设为独立 `fasti-observer` 的本机监听地址。执行进程主动发送 `execution.*` 事实，使用决策 ID 关联，来源会话为 `executor-<PID>`。观察故障不决定变更结果。运行端可通过 `ExecutionClient::with_observer` 或 `ToolCatalog::set_execution_observer` 安装同一观察出口；后者会把出口传给已装配或随后装配的 IPC 客户端。仅在 IPC 中断时，运行端补充 `execution.delivery` / `execution.unknown`：未确认消费时为 `status=not_executed`，已消费或实施结果无法确认时为 `status=unknown`，已有真实结果时保留原结果并记 `status=interrupted`，若 apply 回复未送出则补一条真实的 `execution.apply`。正常执行路径不重复记录 apply，所有新增诊断均为固定文本，不包含授权、回执、凭据或原始传输错误。
 - **恢复**。每个独立暂停的成长域使用一个客户端。传输或认证故障、结果不明时客户端暂停。对话和已有工具仍可用。应用显式调用 `reconnect` 查询中断决策并认证新地址。若状态为 `Ready`，仍有效的授权可由持有者显式重新提交，目录不会自动重放排队的编辑。若状态为 `Consumed` 且没有终态，客户端拒绝恢复，需核对实际效果。已有终态的授权不可复用。若运行端已实施但回报丢失，保留实际结果并独立返回记录异常。
 - **平台**。执行进程和观察进程支持 Windows 与 Unix。现有独立决策进程仍限 Unix 域套接字。Windows 联合测试在运行进程内装配决策权，Unix 联合测试另启决策进程。执行服务只监听回环地址，串行处理请求，进程监督、密钥分发和故障后的人工核对由应用负责。
+- **自我更替与回滚**。`execution_authority::handover::HandoverController` 由当前有效实例驱动获批的 `HandoverPlan`：校验决策记录与计划匹配；启动并认证目标代次执行进程；暂停新增变更并按配置超时排空在途变更；先持久化下一交接记录，再调用 `DecisionService::activate_execution_instance` 原子切换有效实例。切换后总是查询决策端持久记录确认实际代次：激活回应丢失但目标代次已生效时按实际记录对账继续；仅当旧实例仍生效时才恢复记录并保持旧实例。入口切换到新绑定进程并再次确认可用后才回收旧进程；接管失败保留失败代次、暂停域并等待获批回滚。旧句柄、旧代次授权和暂停域均被实际入口拒绝，不退回进程内执行。
+- **获批回滚**。`RollbackPlan` 必须匹配原更替决策 ID，且目标版本位于原计划批准的 `rollback_scope` 内，并作为新代次重新激活；回滚授权绑定当前实际实例。回滚失败时恢复原持久记录并保持既有暂停状态，禁止通过重放旧授权绕过。
+- **观察与边界**。`handover.*`（含暂停、排空、激活、对账、切换、完成、阻塞、失败与 `handover.rollback.*`）写入独立观察系统，不含授权、回执或凭据。只支持当前执行域的受控代次更替，不实现通用软件升级平台或其他模块更新，不引入常驻宿主。持久记录写入半途、无法确认实际代次或结果未知时保持暂停并禁止自动重放；进程配置、密钥分发与故障后的人工核对仍由应用负责，不提供重启后的后台自动恢复。
 
 ## 离线验收
 
@@ -70,6 +73,7 @@ cargo test --locked --no-default-features --features decision-authority,executio
 cargo test --locked --no-default-features --features decision-authority,execution-authority --test execution_instance
 cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
 cargo test --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration
+cargo test --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover
 cargo test --locked --no-default-features --features decision-authority,quickjs --lib tool_management::tests
 cargo test --locked --no-default-features --test minimal_core
 ```

@@ -4,9 +4,23 @@ mod channel;
 mod client;
 pub use client::{CapabilityRegistry, ExecutionClient};
 
+/// Runtime entry for dispatching an authorized change through an execution domain.
+/// Once installed, failures or pauses never fall back to in-process execution.
+pub trait ExecutionEntry: Send + Sync {
+    fn execute(
+        &self,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+        registry: &CapabilityRegistry<'_>,
+    ) -> Result<Execution, String>;
+    fn is_paused(&self) -> bool;
+    fn set_observer(&self, observer: Arc<dyn ExecutionObserver>);
+}
+
 use super::{Capability, ExecutionAuthority, ExecutionObserver};
 use crate::authority_contracts::{
-    Authorization, Change, DecisionPort, ExecutionInstance, ExecutionReport, Receipt,
+    Authorization, Change, DecisionPort, DecisionService, Execution, ExecutionInstance,
+    ExecutionReport, Receipt,
 };
 use channel::Channel;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

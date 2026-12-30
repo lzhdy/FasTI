@@ -23,18 +23,24 @@ impl Policy for FixturePolicy {
 
     fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
         let change = &proposal.change;
-        let approved = change.target.kind == "tool"
-            && match proposal.proposer.kind.as_str() {
-                "model" => {
-                    matches!(change.operation.as_str(), "create_tool" | "update_tool")
-                        && change.target.id == "scale"
-                }
-                "system" => {
-                    change.operation == "create_tool" && change.target.id == "scale"
-                }
-                "user" => matches!(change.operation.as_str(), "pin" | "unpin" | "unload"),
-                _ => false,
-            };
+        let execution_switch = proposal.proposer
+            == Principal::new("system", "execution_authority")
+            && change.target.kind == "execution_domain"
+            && change.target.id == "executor"
+            && change.operation == "activate_instance";
+        let approved = execution_switch
+            || (change.target.kind == "tool"
+                && match proposal.proposer.kind.as_str() {
+                    "model" => {
+                        matches!(change.operation.as_str(), "create_tool" | "update_tool")
+                            && change.target.id == "scale"
+                    }
+                    "system" => {
+                        change.operation == "create_tool" && change.target.id == "scale"
+                    }
+                    "user" => matches!(change.operation.as_str(), "pin" | "unpin" | "unload"),
+                    _ => false,
+                });
         Ok(Evaluation {
             approved,
             reason: if approved {

@@ -1,5 +1,7 @@
 //! Optional, domain-independent dispatch of authorized changes.
 #[cfg(feature = "execution-ipc")]
+pub mod handover;
+#[cfg(feature = "execution-ipc")]
 pub mod ipc;
 
 use crate::authority_contracts::{

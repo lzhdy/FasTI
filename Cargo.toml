@@ -158,3 +158,7 @@ required-features = ["decision-ipc", "execution-authority", "quickjs", "observab
 [[test]]
 name = "governance_integration"
 required-features = ["decision-ipc", "execution-authority", "quickjs", "observability"]
+
+[[test]]
+name = "execution_handover"
+required-features = ["decision-ipc", "execution-ipc", "quickjs", "observability"]

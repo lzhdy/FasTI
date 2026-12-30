@@ -117,6 +117,17 @@ impl ExecutionClient {
         self.0.try_lock().map_or(true, |e| e.interrupted.is_some())
     }
 
+    /// Authenticate the configured worker and verify its bound execution instance
+    /// without submitting any work or consuming an authorization.
+    pub fn authenticate(&self) -> Result<(), String> {
+        let endpoint = self.0.try_lock().map_err(|_| PAUSED)?;
+        if endpoint.interrupted.is_some() {
+            return Err(PAUSED.into());
+        }
+        drop(endpoint.connect()?);
+        Ok(())
+    }
+
     /// Explicitly reconcile the interrupted decision before changing endpoints.
     /// Ready permits another explicit dispatch. Consumed without a terminal
     /// record needs operator reconciliation and cannot resume here.
@@ -356,5 +367,24 @@ impl Session {
                 _ => return Err(INVALID.into()),
             }
         }
+    }
+}
+
+impl super::ExecutionEntry for ExecutionClient {
+    fn execute(
+        &self,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+        registry: &CapabilityRegistry<'_>,
+    ) -> Result<Execution, String> {
+        ExecutionClient::execute(self, grant, decisions, registry)
+    }
+
+    fn is_paused(&self) -> bool {
+        ExecutionClient::is_paused(self)
+    }
+
+    fn set_observer(&self, observer: Arc<dyn ExecutionObserver>) {
+        ExecutionClient::set_observer(self, observer);
     }
 }
