@@ -8,6 +8,9 @@ use serde_json::{Map, Value};
 pub struct Fact {
     /// 存储内单调递增的记录编号；分页与断线续读的排他游标。
     pub id: u64,
+    /// 产生这批事实的运行进程身份；跨进程接收端用于幂等去重。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_id: Option<String>,
     /// 一次驱动 / 任务 / 宿主操作的运行身份。独立操作可以没有 run。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -100,7 +103,8 @@ impl RecordGap {
 }
 
 /// 历史查询条件。所有时间均为 Unix 毫秒，边界包含。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FactQuery {
     /// 排他记录游标；0 表示从头开始。
     pub after_id: u64,
@@ -237,7 +241,8 @@ pub struct InvalidRecord {
     pub incomplete_tail: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FactPage {
     pub facts: Vec<Fact>,
     pub has_more: bool,

@@ -13,8 +13,11 @@
 //!   `fasthi.agent-drain` task 驱动同一个 Agent。未设置时保留直接排空的旧路径。
 //!   已由 Host 唤醒与最早 Sleep 到期定时器驱动，尚无跨进程定时选举 / 全局扫描、
 //!   HTTP task 管理或跨进程 abort watch。
-//! - `FASTI_OBSERVABILITY_DIR`：可选观察日志目录；设置后追加写入 `facts.jsonl`，
-//!   记录运行因果骨架、状态、消耗与错误摘要，不记录会话正文。未设置时完全不启用观察器。
+//! - `FASTI_OBSERVABILITY_ADDR`：可选独立观察进程地址（如 `127.0.0.1:4317`）；
+//!   设置后通过 TCP 传输事实，观察进程暂不可达不会阻止 Host 启动。与 DIR 同时设置时优先。
+//! - `FASTI_OBSERVABILITY_DIR`：可选本地观察日志目录；未设置 ADDR 时追加写入
+//!   `facts.jsonl`，记录运行因果骨架、状态、消耗与错误摘要，不记录会话正文。
+//!   两者都未设置时完全不启用观察器。
 //! - `FASTI_CONTEXT_WINDOW_TOKENS`：可选正整数；显式声明输入上下文窗口后，启用请求前
 //!   投影估算阈值压缩，并按响应 usage 识别静默超长 / 零输出 length 截断、触发一次压缩重试。
 //!   自定义兼容端点的模型 id 不足以可靠推断窗口，因此未设置时关闭这些窗口相关判定。
@@ -242,17 +245,34 @@ async fn run() -> Result<(), String> {
     let compactor = ModelCompactor::new(compactor_model)
         .with_threshold(config.context_window, DEFAULT_COMPACTION_RESERVE_TOKENS);
     #[cfg(feature = "observability")]
-    let observation = match optional_nonempty("FASTI_OBSERVABILITY_DIR")? {
-        Some(directory) => match fasthi_loop::observability::Observation::open_dir(&directory) {
+    let observation = if let Some(address) = optional_nonempty("FASTI_OBSERVABILITY_ADDR")? {
+        match fasthi_loop::observability::Observation::connect(
+            &address,
+            fasthi_loop::observability::ObservationConfig::default(),
+        ) {
             Ok(observation) => Some(observation),
             Err(error) => {
-                eprintln!("fasti-host: 观察日志不可用，继续启动并保留进程内缺口：{error}");
-                Some(fasthi_loop::observability::Observation::unavailable(format!(
-                    "打开观察日志失败：{error}"
-                )))
+                eprintln!("fasti-host: 远程观察不可用，继续启动并保留进程内缺口：{error}");
+                Some(fasthi_loop::observability::Observation::unavailable(
+                    format!("连接观察进程失败：{error}"),
+                ))
             }
-        },
-        None => None,
+        }
+    } else {
+        match optional_nonempty("FASTI_OBSERVABILITY_DIR")? {
+            Some(directory) => {
+                match fasthi_loop::observability::Observation::open_dir(&directory) {
+                    Ok(observation) => Some(observation),
+                    Err(error) => {
+                        eprintln!("fasti-host: 观察日志不可用，继续启动并保留进程内缺口：{error}");
+                        Some(fasthi_loop::observability::Observation::unavailable(
+                            format!("打开观察日志失败：{error}"),
+                        ))
+                    }
+                }
+            }
+            None => None,
+        }
     };
     let mut agent = Agent::new(model)
         .compactor(Box::new(compactor))
