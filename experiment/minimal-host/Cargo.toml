@@ -1,0 +1,44 @@
+[package]
+name = "minimal-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "minimal_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minimal-host"
+path = "src/bin/minimal_host.rs"
+
+[[bin]]
+name = "host-v1"
+path = "src/bin/host_v1.rs"
+
+[[bin]]
+name = "host-v2"
+path = "src/bin/host_v2.rs"
+
+[[bin]]
+name = "host-bad"
+path = "src/bin/host_bad.rs"
+
+[[bin]]
+name = "worker-v1"
+path = "src/bin/worker_v1.rs"
+
+[[bin]]
+name = "worker-v2"
+path = "src/bin/worker_v2.rs"
+
+[[bin]]
+name = "worker-bad"
+path = "src/bin/worker_bad.rs"
+
+[[bin]]
+name = "handoff"
+path = "src/bin/handoff.rs"
+
+[profile.release]
+strip = true

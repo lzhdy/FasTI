@@ -1,0 +1,19 @@
+root=/tmp/fasti-mh-measure-gez_0520
+startup_to_ready_ms=10.4
+host_v1_pid=3339 rss_kb=1052
+worker_alpha_pid=3340 rss_kb=1048
+worker_beta_pid=3341 rss_kb=1052
+facts_after_startup_lines=5 bytes=1209
+prepare_version_v2_ms=28.7 prepared_program_bytes=383960
+switch_version_v2_ms=79.0 old_pid=3340 new_pid=3351 version=2.0.0
+worker_alpha_v2_pid=3351 rss_kb=1048
+prepare_host_v2_ms=28.9 prepared_host_program_bytes=625400
+handoff_ctl_ms=53.9 handoff_total_to_ready_ms=53.9 old_host_pid=3339 new_host_pid=3358 host_rss_kb=1052
+alpha_pid_after_handoff=3351 adopted=true beta_pid_after_handoff=3341 beta_adopted=true
+facts_valid_json_lines=23 kinds={"host.handoff.completed": 1, "host.handoff.launched": 1, "host.handoff.launching": 1, "host.handoff.old_lock_released": 1, "host.handoff.process_started": 1, "host.handoff.requested": 1, "host.started": 2, "host.stopped": 1, "host.stopping": 1, "host.version.prepared": 1, "instance.adopted": 2, "instance.ready": 3, "instance.starting": 3, "instance.stopped": 1, "instance.version.prepared": 1, "instance.version.switch.completed": 1, "instance.version.switch.requested": 1}
+root_disk_breakdown_bytes={"config": 552, "facts.jsonl": 5877, "facts.lock": 0, "handoff": 391, "host": 242, "host-versions": 625566, "host.lock": 0, "logs": 0, "run": 126, "state": 322, "versions": 384128}
+root_total_bytes=1017204 facts_bytes=5877 facts_lines=23
+shutdown_ctl_ms=104.2
+workers_alive_after_shutdown=[]
+procs_before_cleanup: host_v1=False old_worker_alpha=False
+measurement_cleanup=ok
