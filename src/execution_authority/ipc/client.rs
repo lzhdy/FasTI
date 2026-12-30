@@ -1,4 +1,6 @@
-use super::{Call, Channel, Job};
+use super::{
+    Call, Channel, ControlCall, ControlReply, ExecutionGate, Job, Request, CONTROL_TIMEOUT,
+};
 use crate::authority_contracts::{
     millis, Authorization, Change, DecisionService, Execution, ExecutionInstance, Receipt, Status,
 };
@@ -35,15 +37,16 @@ impl<'a> CapabilityRegistry<'a> {
     }
 }
 
-struct Endpoint {
+#[derive(Clone)]
+struct Config {
     address: SocketAddr,
     key: [u8; 32],
     instance: Option<ExecutionInstance>,
-    interrupted: Option<String>,
-    observer: Option<Arc<dyn ExecutionObserver>>,
+    pid: Option<u32>,
+    gate: Option<Arc<dyn ExecutionGate>>,
 }
 
-impl Endpoint {
+impl Config {
     fn connect(&self) -> Result<Channel, String> {
         if !self.address.ip().is_loopback() {
             return Err("执行服务只允许本机回环地址".into());
@@ -54,51 +57,118 @@ impl Endpoint {
     }
 }
 
+struct State {
+    interrupted: Option<String>,
+    observer: Option<Arc<dyn ExecutionObserver>>,
+}
+
+struct GateGuard {
+    gate: Option<Arc<dyn ExecutionGate>>,
+    pid: u32,
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.leave(self.pid);
+        }
+    }
+}
+
 /// Use one client per independently paused growth domain. A failed session
 /// cannot be retried implicitly, including after the worker is restarted.
-pub struct ExecutionClient(Mutex<Endpoint>);
+pub struct ExecutionClient {
+    config: Mutex<Config>,
+    state: Mutex<State>,
+    session: Mutex<()>,
+}
+
+/// Runtime side of an active execution process' handover control session.
+pub(crate) struct ControlLink {
+    channel: Channel,
+}
+
+impl ControlLink {
+    pub(crate) fn next(&mut self) -> Result<ControlCall, String> {
+        self.channel.recv()
+    }
+
+    pub(crate) fn reply(&mut self, reply: &ControlReply) -> Result<(), String> {
+        self.channel.send(reply)
+    }
+}
 
 impl ExecutionClient {
     pub fn new(address: SocketAddr, key: [u8; 32]) -> Self {
-        Self(Mutex::new(Endpoint {
-            address,
-            key,
-            instance: None,
-            interrupted: None,
-            observer: None,
-        }))
+        Self {
+            config: Mutex::new(Config {
+                address,
+                key,
+                instance: None,
+                pid: None,
+                gate: None,
+            }),
+            state: Mutex::new(State {
+                interrupted: None,
+                observer: None,
+            }),
+            session: Mutex::new(()),
+        }
     }
 
     /// Bind this client to the execution instance it expects the authenticated worker to have.
     /// Unconfigured clients keep the legacy unbound behavior.
-    pub fn with_instance(mut self, instance: ExecutionInstance) -> Self {
-        self.0.get_mut().expect("执行客户端锁中毒").instance = Some(instance);
+    pub fn with_instance(self, instance: ExecutionInstance) -> Self {
+        self.config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .instance = Some(instance);
+        self
+    }
+
+    /// Record the process identity owning this client for admission accounting.
+    pub fn with_pid(self, pid: u32) -> Self {
+        self.config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pid = Some(pid);
         self
     }
 
     /// Runtime-side facts for delivery failures. Normal select/apply/report
     /// facts remain owned by the worker and are not duplicated here.
-    pub fn with_observer(mut self, observer: Arc<dyn ExecutionObserver>) -> Self {
-        self.0.get_mut().expect("执行客户端锁中毒").observer = Some(observer);
+    pub fn with_observer(self, observer: Arc<dyn ExecutionObserver>) -> Self {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observer = Some(observer);
         self
     }
 
     pub fn set_observer(&self, observer: Arc<dyn ExecutionObserver>) {
-        let mut endpoint = self
-            .0
+        self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        endpoint.observer = Some(observer);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observer = Some(observer);
+    }
+
+    /// Attach the execution domain's admission gate to this client. Every
+    /// execution attempt, including direct client use, passes through it.
+    pub fn set_gate(&self, gate: Arc<dyn ExecutionGate>) {
+        self.config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .gate = Some(gate);
     }
 
     fn emit(
-        endpoint: &Endpoint,
+        observer: Option<&Arc<dyn ExecutionObserver>>,
         grant: &Authorization,
         stage: &'static str,
         status: &'static str,
         error: Option<&'static str>,
     ) {
-        let Some(observer) = &endpoint.observer else {
+        let Some(observer) = observer else {
             return;
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -113,8 +183,37 @@ impl ExecutionClient {
         }));
     }
 
+    /// Whether the delivery state is interrupted or a session is in progress.
     pub fn is_paused(&self) -> bool {
-        self.0.try_lock().map_or(true, |e| e.interrupted.is_some())
+        if self.session.try_lock().is_err() {
+            return true;
+        }
+        self.is_interrupted()
+    }
+
+    /// Only the durable delivery interruption flag, excluding an active session.
+    pub fn is_interrupted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .interrupted
+            .is_some()
+    }
+
+    /// Authenticate the configured worker and verify its bound execution instance
+    /// without submitting any work or consuming an authorization.
+    pub fn authenticate(&self) -> Result<(), String> {
+        let _session = self.session.try_lock().map_err(|_| PAUSED)?;
+        if self.is_interrupted() {
+            return Err(PAUSED.into());
+        }
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        drop(config.connect()?);
+        Ok(())
     }
 
     /// Explicitly reconcile the interrupted decision before changing endpoints.
@@ -126,23 +225,51 @@ impl ExecutionClient {
         key: [u8; 32],
         decisions: &dyn DecisionService,
     ) -> Result<Status, String> {
-        let mut endpoint = self.0.try_lock().map_err(|_| PAUSED)?;
-        let id = endpoint.interrupted.as_deref().ok_or("没有待核实的执行")?;
-        let record = decisions.get(id)?.ok_or("找不到中断的决策")?;
+        let _session = self.session.try_lock().map_err(|_| PAUSED)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = state
+            .interrupted
+            .as_deref()
+            .ok_or("没有待核实的执行")?
+            .to_string();
+        let record = decisions.get(&id)?.ok_or("找不到中断的决策")?;
         if record.id != id || record.status == Status::Consumed {
             return Err("授权已消费或状态不明，须核实实际结果，禁止重放".into());
         }
-        let next = Endpoint {
+        let mut config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = Config {
             address,
             key,
-            instance: endpoint.instance.clone(),
-            interrupted: None,
-            observer: endpoint.observer.clone(),
+            ..config.clone()
         };
         // Authenticate without submitting any work.
         next.connect()?;
-        *endpoint = next;
+        *config = next;
+        state.interrupted = None;
         Ok(record.status)
+    }
+
+    /// Open a control connection to the active execution process. The process
+    /// drives the handover sequence; the runtime only answers its requests.
+    pub(crate) fn connect_control(&self, grant: Authorization) -> Result<ControlLink, String> {
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if grant.execution_instance.as_ref() != config.instance.as_ref() {
+            return Err("执行实例与授权不匹配".into());
+        }
+        let mut channel = config.connect()?;
+        channel.set_timeout(Some(CONTROL_TIMEOUT))?;
+        channel.send(&Request::Control { grant })?;
+        Ok(ControlLink { channel })
     }
 
     pub fn execute(
@@ -151,13 +278,25 @@ impl ExecutionClient {
         decisions: &dyn DecisionService,
         registry: &CapabilityRegistry<'_>,
     ) -> Result<Execution, String> {
-        let mut endpoint = self.0.try_lock().map_err(|_| PAUSED)?;
-        if endpoint.interrupted.is_some() {
-            return Err(PAUSED.into());
-        }
-        if grant.execution_instance.as_ref() != endpoint.instance.as_ref() {
+        let _session = self.session.try_lock().map_err(|_| PAUSED)?;
+        let observer = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.interrupted.is_some() {
+                return Err(PAUSED.into());
+            }
+            state.observer.clone()
+        };
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if grant.execution_instance.as_ref() != config.instance.as_ref() {
             Self::emit(
-                &endpoint,
+                observer.as_ref(),
                 grant,
                 "instance",
                 "error",
@@ -165,15 +304,26 @@ impl ExecutionClient {
             );
             return Err("执行实例与授权不匹配".into());
         }
+        let pid = config.pid.unwrap_or(0);
+        if let Some(gate) = &config.gate {
+            gate.enter(pid, grant, decisions)?;
+        }
+        let _leave = GateGuard {
+            gate: config.gate.clone(),
+            pid,
+        };
         let mut state = Session::default();
-        let wire = endpoint
+        let wire = config
             .connect()
             .and_then(|mut channel| state.exchange(&mut channel, grant, decisions, registry));
         if wire.is_err() {
-            Self::observe_interruption(&endpoint, grant, &state);
+            Self::observe_interruption(observer.as_ref(), grant, &state);
         }
         if wire.is_err() || state.record_error.is_some() || state.uncertain {
-            endpoint.interrupted = Some(grant.id.clone());
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .interrupted = Some(grant.id.clone());
         }
         match (wire, state.actual) {
             // Even if the last acknowledgment was lost, the runtime knows the
@@ -192,11 +342,15 @@ impl ExecutionClient {
         }
     }
 
-    fn observe_interruption(endpoint: &Endpoint, grant: &Authorization, state: &Session) {
+    fn observe_interruption(
+        observer: Option<&Arc<dyn ExecutionObserver>>,
+        grant: &Authorization,
+        state: &Session,
+    ) {
         if let Some(result) = &state.actual {
             if !state.apply_started {
                 Self::emit(
-                    endpoint,
+                    observer,
                     grant,
                     "delivery",
                     "not_executed",
@@ -208,7 +362,7 @@ impl ExecutionClient {
             // fact already exists. Otherwise preserve the real local outcome here.
             if !state.apply_reply_sent {
                 Self::emit(
-                    endpoint,
+                    observer,
                     grant,
                     "apply",
                     if result.is_ok() { "ok" } else { "error" },
@@ -216,7 +370,7 @@ impl ExecutionClient {
                 );
             }
             Self::emit(
-                endpoint,
+                observer,
                 grant,
                 "delivery",
                 "interrupted",
@@ -224,7 +378,7 @@ impl ExecutionClient {
             );
         } else if state.consumed || state.uncertain {
             Self::emit(
-                endpoint,
+                observer,
                 grant,
                 "unknown",
                 "unknown",
@@ -232,7 +386,7 @@ impl ExecutionClient {
             );
         } else {
             Self::emit(
-                endpoint,
+                observer,
                 grant,
                 "delivery",
                 "not_executed",
@@ -267,10 +421,10 @@ impl Session {
             [name] => Some((name.clone(), registry.0[name])),
             _ => None,
         };
-        channel.send(&Job {
+        channel.send(&Request::Job(Job {
             grant: grant.clone(),
             matches,
-        })?;
+        }))?;
         let mut inspected = false;
         let mut receipt: Option<Receipt> = None;
         let mut reported = false;
@@ -297,7 +451,11 @@ impl Session {
                 Call::Consume(change)
                     if inspected && receipt.is_none() && change == grant.change =>
                 {
-                    let consumed = decisions.consume(grant, &change);
+                    let consumed = if grant.execution_instance.is_some() {
+                        decisions.consume_for_instance(grant, &change)
+                    } else {
+                        decisions.consume(grant, &change)
+                    };
                     rejected = consumed.is_err();
                     if rejected {
                         self.uncertain = !matches!(decisions.get(&grant.id),
@@ -318,8 +476,8 @@ impl Session {
                         && acceptance == grant.acceptance =>
                 {
                     let instance_valid = decisions
-                        .execution_instance()
-                        .is_ok_and(|current| current == grant.execution_instance);
+                        .confirm_execution_instance(grant.execution_instance.as_ref())
+                        .is_ok();
                     let outcome = if millis() >= grant.expires_at_ms {
                         Err("授权已过期，未执行变更".into())
                     } else if !instance_valid {
@@ -356,5 +514,24 @@ impl Session {
                 _ => return Err(INVALID.into()),
             }
         }
+    }
+}
+
+impl super::ExecutionEntry for ExecutionClient {
+    fn execute(
+        &self,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+        registry: &CapabilityRegistry<'_>,
+    ) -> Result<Execution, String> {
+        ExecutionClient::execute(self, grant, decisions, registry)
+    }
+
+    fn is_paused(&self) -> bool {
+        ExecutionClient::is_paused(self)
+    }
+
+    fn set_observer(&self, observer: Arc<dyn ExecutionObserver>) {
+        ExecutionClient::set_observer(self, observer);
     }
 }

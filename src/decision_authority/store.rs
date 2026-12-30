@@ -1,4 +1,7 @@
-use super::{DecisionRecord, DecisionStore, ExecutionInstance, Status};
+use super::{
+    AdmissionBinding, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord, DecisionStore,
+    ExecutionInstance, ResumeAdmissionOutcome, Status,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     path::Path,
@@ -29,9 +32,43 @@ impl SqliteDecisionStore {
                slot INTEGER PRIMARY KEY CHECK (slot = 1),
                identity TEXT NOT NULL, version TEXT NOT NULL,
                generation INTEGER NOT NULL CHECK (generation >= 1)
+             );
+             CREATE TABLE IF NOT EXISTS execution_admission (
+               slot INTEGER PRIMARY KEY CHECK (slot = 1),
+               paused INTEGER NOT NULL CHECK (paused IN (0, 1)),
+               decision_id TEXT,
+               expected_identity TEXT,
+               expected_version TEXT,
+               expected_generation INTEGER
              );",
             )
             .map_err(|e| e.to_string())?;
+        let mut columns = Vec::new();
+        {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(execution_admission)")
+                .map_err(|e| e.to_string())?;
+            let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let name: String = row.get(1).map_err(|e| e.to_string())?;
+                columns.push(name);
+            }
+        }
+        for (name, kind) in [
+            ("decision_id", "TEXT"),
+            ("expected_identity", "TEXT"),
+            ("expected_version", "TEXT"),
+            ("expected_generation", "INTEGER"),
+        ] {
+            if !columns.iter().any(|column| column == name) {
+                connection
+                    .execute(
+                        &format!("ALTER TABLE execution_admission ADD COLUMN {name} {kind}"),
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(Self(Mutex::new(connection)))
     }
 
@@ -51,6 +88,137 @@ fn decode(row: Row) -> Result<DecisionRecord, String> {
 
 fn row_values(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn read_instance(connection: &Connection) -> Result<Option<ExecutionInstance>, String> {
+    let row: Option<(String, String, i64)> = connection
+        .query_row(
+            "SELECT identity, version, generation FROM execution_instance WHERE slot = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    row.map(|(identity, version, generation)| {
+        let generation =
+            u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
+        Ok(ExecutionInstance {
+            identity,
+            version,
+            generation,
+        })
+    })
+    .transpose()
+}
+
+struct Admission {
+    paused: bool,
+    binding: Option<AdmissionBinding>,
+}
+
+fn read_admission(connection: &Connection) -> Result<Option<Admission>, String> {
+    let row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<i64>)> =
+        connection
+            .query_row(
+                "SELECT paused, decision_id, expected_identity, expected_version,
+                        expected_generation FROM execution_admission WHERE slot = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+    let Some((paused, decision_id, identity, version, generation)) = row else {
+        return Ok(None);
+    };
+    let binding = match (decision_id, identity, version, generation) {
+        (None, None, None, None) => None,
+        (Some(decision_id), Some(identity), Some(version), Some(generation)) => {
+            let generation =
+                u64::try_from(generation).map_err(|_| "执行准入绑定代次无效".to_string())?;
+            Some(AdmissionBinding {
+                decision_id,
+                expected: ExecutionInstance {
+                    identity,
+                    version,
+                    generation,
+                },
+            })
+        }
+        _ => return Err("执行准入绑定无效".into()),
+    };
+    Ok(Some(Admission {
+        paused: paused != 0,
+        binding,
+    }))
+}
+
+fn write_binding(
+    connection: &Connection,
+    paused: bool,
+    binding: Option<&AdmissionBinding>,
+) -> Result<(), String> {
+    let (decision_id, identity, version, generation) = match binding {
+        Some(binding) => (
+            Some(binding.decision_id.as_str()),
+            Some(binding.expected.identity.as_str()),
+            Some(binding.expected.version.as_str()),
+            Some(
+                i64::try_from(binding.expected.generation)
+                    .map_err(|_| "执行实例代次超限".to_string())?,
+            ),
+        ),
+        None => (None, None, None, None),
+    };
+    connection
+        .execute(
+            "INSERT INTO execution_admission
+               (slot, paused, decision_id, expected_identity, expected_version, expected_generation)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(slot) DO UPDATE SET
+               paused=excluded.paused,
+               decision_id=excluded.decision_id,
+               expected_identity=excluded.expected_identity,
+               expected_version=excluded.expected_version,
+               expected_generation=excluded.expected_generation",
+            params![
+                if paused { 1 } else { 0 },
+                decision_id,
+                identity,
+                version,
+                generation
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn consumed_execution(
+    connection: &Connection,
+    instance: &ExecutionInstance,
+) -> Result<bool, String> {
+    let consumed = serde_json::to_string(&Status::Consumed).map_err(|e| e.to_string())?;
+    let mut statement = connection
+        .prepare("SELECT record FROM decisions WHERE status=?1")
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query(params![consumed])
+        .map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let encoded: String = row.get(0).map_err(|e| e.to_string())?;
+        let record: DecisionRecord = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+        if record.execution_instance.as_ref() == Some(instance) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl DecisionStore for SqliteDecisionStore {
@@ -110,25 +278,8 @@ impl DecisionStore for SqliteDecisionStore {
     }
 
     fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
-        let row: Option<(String, String, i64)> = self
-            .connection()?
-            .query_row(
-                "SELECT identity, version, generation FROM execution_instance WHERE slot = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        row.map(|(identity, version, generation)| {
-            let generation =
-                u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
-            Ok(ExecutionInstance {
-                identity,
-                version,
-                generation,
-            })
-        })
-        .transpose()
+        let connection = self.connection()?;
+        read_instance(&connection)
     }
 
     fn activate_execution_instance(
@@ -137,14 +288,34 @@ impl DecisionStore for SqliteDecisionStore {
         expected_current: Option<&ExecutionInstance>,
         next: &ExecutionInstance,
     ) -> Result<bool, String> {
-        let next_generation = i64::try_from(next.generation).map_err(|_| "执行实例代次超限".to_string())?;
+        let next_generation =
+            i64::try_from(next.generation).map_err(|_| "执行实例代次超限".to_string())?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         let ready = serde_json::to_string(&Status::Ready).map_err(|e| e.to_string())?;
-        let succeeded =
-            serde_json::to_string(&Status::Succeeded).map_err(|e| e.to_string())?;
+        let succeeded = serde_json::to_string(&Status::Succeeded).map_err(|e| e.to_string())?;
+        let record: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT record, status FROM decisions WHERE id=?1",
+                [decision_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((encoded, status)) = record else {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        };
+        let decoded: DecisionRecord = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+        if status != ready
+            || !decoded.evaluation.approved
+            || decoded.execution_instance.as_ref() != expected_current
+        {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
         let updated = transaction
             .execute(
                 "UPDATE decisions SET status=?1 WHERE id=?2 AND status=?3",
@@ -155,23 +326,15 @@ impl DecisionStore for SqliteDecisionStore {
             transaction.rollback().map_err(|e| e.to_string())?;
             return Ok(false);
         }
-        let current: Option<(String, String, i64)> = transaction
-            .query_row(
-                "SELECT identity, version, generation FROM execution_instance WHERE slot = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let current = read_instance(&transaction)?;
         let matches = match (expected_current, current) {
             (None, None) => next.generation == 1,
-            (Some(expected), Some((identity, version, generation))) => {
-                let generation =
-                    u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
-                expected.identity == identity
-                    && expected.version == version
-                    && expected.generation == generation
-                    && generation
+            (Some(expected), Some(current)) => {
+                expected.identity == current.identity
+                    && expected.version == current.version
+                    && expected.generation == current.generation
+                    && current
+                        .generation
                         .checked_add(1)
                         .is_some_and(|following| following == next.generation)
             }
@@ -180,6 +343,19 @@ impl DecisionStore for SqliteDecisionStore {
         if !matches {
             transaction.rollback().map_err(|e| e.to_string())?;
             return Ok(false);
+        }
+        if let Some(expected) = expected_current {
+            let admission = read_admission(&transaction)?;
+            let bound = admission.as_ref().is_some_and(|admission| {
+                admission.paused
+                    && admission.binding.as_ref().is_some_and(|binding| {
+                        binding.decision_id == decision_id && binding.expected == *expected
+                    })
+            });
+            if !bound || consumed_execution(&transaction, expected)? {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
         }
         transaction
             .execute(
@@ -192,6 +368,212 @@ impl DecisionStore for SqliteDecisionStore {
                 params![next.identity, next.version, next_generation],
             )
             .map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        let connection = self.connection()?;
+        Ok(read_admission(&connection)?.is_some_and(|admission| admission.paused))
+    }
+
+    fn set_execution_admission_paused(&self, paused: bool) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if paused {
+            let binding = read_admission(&transaction)?.and_then(|admission| admission.binding);
+            write_binding(&transaction, true, binding.as_ref())?;
+        } else {
+            if read_admission(&transaction)?
+                .is_some_and(|admission| admission.binding.is_some())
+            {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Err("执行准入已绑定获批交接，禁止直接恢复".into());
+            }
+            write_binding(&transaction, false, None)?;
+        }
+        transaction.commit().map_err(|e| e.to_string())
+    }
+
+    fn has_consumed_execution(&self, instance: &ExecutionInstance) -> Result<bool, String> {
+        let connection = self.connection()?;
+        consumed_execution(&connection, instance)
+    }
+
+    fn consume_ready(
+        &self,
+        decision_id: &str,
+        expected_instance: Option<&ExecutionInstance>,
+        independent: bool,
+    ) -> Result<ConsumeOutcome, String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ready = serde_json::to_string(&Status::Ready).map_err(|e| e.to_string())?;
+        let consumed = serde_json::to_string(&Status::Consumed).map_err(|e| e.to_string())?;
+        let status: Option<String> = transaction
+            .query_row(
+                "SELECT status FROM decisions WHERE id=?1",
+                [decision_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if status.as_deref() != Some(ready.as_str()) {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ConsumeOutcome::NotReady);
+        }
+        let current = read_instance(&transaction)?;
+        if current.as_ref() != expected_instance {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ConsumeOutcome::InstanceChanged);
+        }
+        if independent {
+            if expected_instance.is_none() {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(ConsumeOutcome::InstanceUnbound);
+            }
+            if read_admission(&transaction)?.is_some_and(|admission| admission.paused) {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(ConsumeOutcome::AdmissionPaused);
+            }
+        }
+        let updated = transaction
+            .execute(
+                "UPDATE decisions SET status=?1 WHERE id=?2 AND status=?3",
+                params![consumed, decision_id, ready],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated != 1 {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ConsumeOutcome::NotReady);
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(ConsumeOutcome::Consumed)
+    }
+
+    fn bind_handover_admission(
+        &self,
+        decision_id: &str,
+        expected: &ExecutionInstance,
+    ) -> Result<BindAdmissionOutcome, String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ready = serde_json::to_string(&Status::Ready).map_err(|e| e.to_string())?;
+        let record: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT record, status FROM decisions WHERE id=?1",
+                [decision_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((encoded, status)) = record else {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(BindAdmissionOutcome::DecisionUnavailable);
+        };
+        let decoded: DecisionRecord = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+        if status != ready
+            || !decoded.evaluation.approved
+            || decoded.execution_instance.as_ref() != Some(expected)
+        {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(BindAdmissionOutcome::DecisionUnavailable);
+        }
+        if read_instance(&transaction)?.as_ref() != Some(expected) {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(BindAdmissionOutcome::InstanceChanged);
+        }
+        if let Some(binding) = read_admission(&transaction)?.and_then(|admission| admission.binding)
+        {
+            if binding.expected == *expected && binding.decision_id != decision_id {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(BindAdmissionOutcome::Conflict);
+            }
+        }
+        let binding = AdmissionBinding {
+            decision_id: decision_id.to_string(),
+            expected: expected.clone(),
+        };
+        write_binding(&transaction, true, Some(&binding))?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(BindAdmissionOutcome::Bound)
+    }
+
+    fn resume_handover_admission(
+        &self,
+        decision_id: &str,
+        expected: &ExecutionInstance,
+        target: &ExecutionInstance,
+    ) -> Result<ResumeAdmissionOutcome, String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let admission = read_admission(&transaction)?;
+        let binding = match admission {
+            Some(admission) if admission.paused => admission.binding,
+            _ => None,
+        };
+        let Some(binding) = binding else {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ResumeAdmissionOutcome::BindingMismatch);
+        };
+        if binding.decision_id != decision_id || binding.expected != *expected {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ResumeAdmissionOutcome::BindingMismatch);
+        }
+        let ready = serde_json::to_string(&Status::Ready).map_err(|e| e.to_string())?;
+        let succeeded = serde_json::to_string(&Status::Succeeded).map_err(|e| e.to_string())?;
+        let status: Option<String> = transaction
+            .query_row(
+                "SELECT status FROM decisions WHERE id=?1",
+                [decision_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(current) = read_instance(&transaction)? else {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ResumeAdmissionOutcome::InstanceChanged);
+        };
+        let allowed = match status.as_deref() {
+            Some(value) if value == ready => current == *expected,
+            Some(value) if value == succeeded => current == *target,
+            _ => {
+                transaction.rollback().map_err(|e| e.to_string())?;
+                return Ok(ResumeAdmissionOutcome::DecisionUnavailable);
+            }
+        };
+        if !allowed {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(ResumeAdmissionOutcome::InstanceChanged);
+        }
+        write_binding(&transaction, false, None)?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(ResumeAdmissionOutcome::Resumed)
+    }
+
+    fn execution_admission_binding(&self) -> Result<Option<AdmissionBinding>, String> {
+        let connection = self.connection()?;
+        Ok(read_admission(&connection)?.and_then(|admission| admission.binding))
+    }
+
+    fn clear_generic_execution_admission(&self) -> Result<bool, String> {
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if read_admission(&transaction)?.is_some_and(|admission| admission.binding.is_some()) {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        write_binding(&transaction, false, None)?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok(true)
     }

@@ -84,6 +84,16 @@ impl Channel {
         Ok(channel)
     }
 
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<(), String> {
+        self.stream
+            .set_read_timeout(timeout)
+            .map_err(|_| IO)?;
+        self.stream
+            .set_write_timeout(timeout)
+            .map_err(|_| IO)?;
+        Ok(())
+    }
+
     pub fn send<T: Serialize>(&mut self, value: &T) -> Result<(), String> {
         let mut frame = serde_json::to_vec(value).map_err(|_| FRAME)?;
         if frame.len() + aead::MAX_TAG_LEN > LIMIT {

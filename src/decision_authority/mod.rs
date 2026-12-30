@@ -35,6 +35,39 @@ pub trait Policy: Send + Sync {
     }
 }
 
+/// Result of atomically verifying and claiming a Ready decision for one exact instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumeOutcome {
+    Consumed,
+    NotReady,
+    InstanceChanged,
+    InstanceUnbound,
+    AdmissionPaused,
+}
+
+/// Durable binding between a paused admission gate and one approved handover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionBinding {
+    pub decision_id: String,
+    pub expected: ExecutionInstance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindAdmissionOutcome {
+    Bound,
+    InstanceChanged,
+    Conflict,
+    DecisionUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeAdmissionOutcome {
+    Resumed,
+    BindingMismatch,
+    InstanceChanged,
+    DecisionUnavailable,
+}
+
 /// insert and successful transitions must be durable before returning. transition performs
 /// a compare-and-set. Proposal and evaluation fields are immutable after insertion.
 pub trait DecisionStore: Send + Sync {
@@ -63,6 +96,81 @@ pub trait DecisionStore: Send + Sync {
         _next: &ExecutionInstance,
     ) -> Result<bool, String> {
         Err("决策存储不支持执行实例激活".into())
+    }
+
+    /// Durable admission gate for new independent execution consumption.
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn set_execution_admission_paused(&self, _paused: bool) -> Result<(), String> {
+        Err("决策存储不支持执行准入暂停".into())
+    }
+
+    /// Whether an independent execution consumed a bound grant for this instance without a
+    /// terminal result yet.
+    fn has_consumed_execution(&self, _instance: &ExecutionInstance) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Atomically verify Ready status, effective instance and admission state, then mark the
+    /// decision Consumed in one transaction. Stores without instance records keep the legacy
+    /// compare-and-set fallback.
+    fn consume_ready(
+        &self,
+        decision_id: &str,
+        expected_instance: Option<&ExecutionInstance>,
+        independent: bool,
+    ) -> Result<ConsumeOutcome, String> {
+        if self.execution_instance()?.as_ref() != expected_instance {
+            return Ok(ConsumeOutcome::InstanceChanged);
+        }
+        if independent {
+            if expected_instance.is_none() {
+                return Ok(ConsumeOutcome::InstanceUnbound);
+            }
+            if self.execution_admission_paused()? {
+                return Ok(ConsumeOutcome::AdmissionPaused);
+            }
+        }
+        Ok(
+            if self.transition(decision_id, Status::Ready, Status::Consumed, None)? {
+                ConsumeOutcome::Consumed
+            } else {
+                ConsumeOutcome::NotReady
+            },
+        )
+    }
+
+    /// Atomically verify the approved switch decision and current instance, then bind the
+    /// paused admission gate to that decision and expected generation.
+    fn bind_handover_admission(
+        &self,
+        _decision_id: &str,
+        _expected: &ExecutionInstance,
+    ) -> Result<BindAdmissionOutcome, String> {
+        Err("决策存储不支持交接准入绑定".into())
+    }
+
+    /// Atomically release a bound pause only when the decision is still Ready at the expected
+    /// generation or Succeeded at the exact target generation.
+    fn resume_handover_admission(
+        &self,
+        _decision_id: &str,
+        _expected: &ExecutionInstance,
+        _target: &ExecutionInstance,
+    ) -> Result<ResumeAdmissionOutcome, String> {
+        Err("决策存储不支持交接准入恢复".into())
+    }
+
+    fn execution_admission_binding(&self) -> Result<Option<AdmissionBinding>, String> {
+        Ok(None)
+    }
+
+    /// Clear an unbound generic pause. Returns false when the pause is bound to a handover.
+    fn clear_generic_execution_admission(&self) -> Result<bool, String> {
+        self.set_execution_admission_paused(false)?;
+        Ok(true)
     }
 }
 
@@ -166,6 +274,119 @@ impl Authority {
 
     pub fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
         self.durable(self.store.execution_instance())
+    }
+
+    pub fn pause_execution_admission(&self) -> Result<(), String> {
+        self.check_available()?;
+        self.durable(self.store.set_execution_admission_paused(true))
+    }
+
+    pub fn resume_execution_admission(&self) -> Result<(), String> {
+        self.check_available()?;
+        if !self.durable(self.store.clear_generic_execution_admission())? {
+            return Err("执行准入已绑定获批交接，禁止直接恢复".into());
+        }
+        Ok(())
+    }
+
+    fn admission_grant_plan(
+        &self,
+        grant: &Authorization,
+        allow_succeeded: bool,
+    ) -> Result<(String, ExecutionInstance, ExecutionInstance), String> {
+        let id = grant.decision_id();
+        let record = self.get(id)?.ok_or("找不到授权的决策记录")?;
+        if record.id != grant.id {
+            return Err("执行目标、版本、范围、内容或条件与授权不匹配".into());
+        }
+        let usable = record.status == Status::Ready
+            || (allow_succeeded && record.status == Status::Succeeded);
+        if !usable || !record.evaluation.approved {
+            return Err("授权已消费或未获准".into());
+        }
+        if grant.change != record.proposal.change
+            || grant.acceptance != record.acceptance
+            || Some(grant.expires_at_ms) != record.expires_at_ms
+        {
+            return Err("执行目标、版本、范围、内容或条件与授权不匹配".into());
+        }
+        let expected = record
+            .execution_instance
+            .clone()
+            .ok_or("授权执行实例绑定不匹配")?;
+        if grant.execution_instance.as_ref() != Some(&expected) {
+            return Err("授权执行实例绑定不匹配".into());
+        }
+        let (token, deadline) = self
+            .tickets
+            .lock()
+            .map_err(|_| "授权服务不可用")?
+            .ready
+            .get(id)
+            .copied()
+            .ok_or("授权无效或已过期")?;
+        if grant.token != token {
+            return Err("授权凭据不匹配".into());
+        }
+        if Instant::now() >= deadline || millis() >= grant.expires_at_ms {
+            return Err("授权已过期".into());
+        }
+        let activation = ExecutionActivation::parse(&record.proposal.change)?;
+        if activation.expected_generation != expected.generation {
+            return Err("执行实例代次不匹配".into());
+        }
+        let generation = expected
+            .generation
+            .checked_add(1)
+            .ok_or("执行实例代次已耗尽")?;
+        let target = ExecutionInstance {
+            identity: activation.identity,
+            version: activation.version,
+            generation,
+        };
+        Ok((id.to_string(), expected, target))
+    }
+
+    pub fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.check_available()?;
+        let (id, expected, _) = self.admission_grant_plan(grant, false)?;
+        match self.durable(self.store.bind_handover_admission(&id, &expected))? {
+            BindAdmissionOutcome::Bound => Ok(()),
+            BindAdmissionOutcome::InstanceChanged => Err("执行实例已失效".into()),
+            BindAdmissionOutcome::Conflict => {
+                Err("执行准入已绑定其他获批交接，禁止替换".into())
+            }
+            BindAdmissionOutcome::DecisionUnavailable => Err("授权已消费或未获准".into()),
+        }
+    }
+
+    pub fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.check_available()?;
+        let (id, expected, target) = self.admission_grant_plan(grant, true)?;
+        match self.durable(
+            self.store
+                .resume_handover_admission(&id, &expected, &target),
+        )? {
+            ResumeAdmissionOutcome::Resumed => Ok(()),
+            ResumeAdmissionOutcome::BindingMismatch => {
+                Err("执行准入未绑定当前获批交接，禁止恢复".into())
+            }
+            ResumeAdmissionOutcome::InstanceChanged => Err("执行实例已失效".into()),
+            ResumeAdmissionOutcome::DecisionUnavailable => Err("授权已消费或未获准".into()),
+        }
+    }
+
+    pub fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.check_available()?;
+        self.durable(self.store.execution_admission_paused())
+    }
+
+    pub fn execution_in_flight(&self) -> Result<bool, String> {
+        self.check_available()?;
+        match self.durable(self.store.execution_instance())? {
+            Some(instance) => self.durable(self.store.has_consumed_execution(&instance)),
+            None => Ok(false),
+        }
     }
 
     pub fn decide(&self, proposal: Proposal) -> Result<Decision, String> {
@@ -314,6 +535,22 @@ impl Authority {
             if activation.expected_generation != current_generation {
                 return Err("执行实例代次不匹配".into());
             }
+            if let Some(current) = &current {
+                if !self.durable(self.store.execution_admission_paused())? {
+                    return Err("执行准入尚未暂停，禁止激活执行实例".into());
+                }
+                let bound = matches!(
+                    self.durable(self.store.execution_admission_binding())?,
+                    Some(binding)
+                        if binding.decision_id == id && binding.expected == *current
+                );
+                if !bound {
+                    return Err("执行准入未绑定当前获批交接，禁止激活执行实例".into());
+                }
+                if self.durable(self.store.has_consumed_execution(current))? {
+                    return Err("执行实例仍有未完成的变更，禁止激活执行实例".into());
+                }
+            }
             let generation = activation
                 .expected_generation
                 .checked_add(1)
@@ -337,17 +574,20 @@ impl Authority {
             self.emit(id, &record.proposal, "execution", "rejected");
             error
         })?;
-        {
-            let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
-            tickets.ready.remove(id);
-        }
+        // Keep the pending credential until expiry so the same approved grant can authorize
+        // releasing its bound admission pause after activation succeeded.
         self.emit(id, &record.proposal, "execution", "ok");
         Ok(next)
     }
 }
 
-impl DecisionPort for Authority {
-    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+impl Authority {
+    fn consume_inner(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+        independent: bool,
+    ) -> Result<Receipt, String> {
         self.check_available()?;
         let id = grant.decision_id();
         let record = self.get(id)?.ok_or("找不到授权的决策记录")?;
@@ -393,11 +633,28 @@ impl DecisionPort for Authority {
             if effective != record.execution_instance {
                 return Err("执行实例已失效".into());
             }
-            if !self.durable(
-                self.store
-                    .transition(id, Status::Ready, Status::Consumed, None),
-            )? {
-                return Err("授权已消费".into());
+            if independent {
+                if record.execution_instance.is_none() {
+                    return Err("执行实例未绑定，禁止独立执行消费".into());
+                }
+            } else if grant.execution_instance.is_some() || record.execution_instance.is_some()
+            {
+                return Err("绑定执行实例的授权只能通过独立执行实例消费".into());
+            }
+            match self.durable(self.store.consume_ready(
+                id,
+                record.execution_instance.as_ref(),
+                independent,
+            ))? {
+                ConsumeOutcome::Consumed => {}
+                ConsumeOutcome::NotReady => return Err("授权已消费".into()),
+                ConsumeOutcome::InstanceChanged => return Err("执行实例已失效".into()),
+                ConsumeOutcome::InstanceUnbound => {
+                    return Err("执行实例未绑定，禁止独立执行消费".into());
+                }
+                ConsumeOutcome::AdmissionPaused => {
+                    return Err("执行实例交接中，已暂停新增变更".into());
+                }
             }
             Ok((receipt, deadline))
         };
@@ -428,6 +685,20 @@ impl DecisionPort for Authority {
             return Err(error);
         }
         Ok(receipt)
+    }
+}
+
+impl DecisionPort for Authority {
+    fn consume(&self, grant: &Authorization, actual: &Change) -> Result<Receipt, String> {
+        self.consume_inner(grant, actual, false)
+    }
+
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        self.consume_inner(grant, actual, true)
     }
 
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
@@ -501,6 +772,30 @@ impl DecisionService for Authority {
         grant: &Authorization,
     ) -> Result<ExecutionInstance, String> {
         self.activate_execution_instance(grant)
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        self.pause_execution_admission()
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        self.resume_execution_admission()
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.pause_execution_admission_for(grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.resume_execution_admission_for(grant)
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.execution_admission_paused()
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        self.execution_in_flight()
     }
 }
 

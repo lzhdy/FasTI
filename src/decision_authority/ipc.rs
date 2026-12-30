@@ -68,9 +68,16 @@ enum Request {
     Get { id: String },
     Recent { limit: usize },
     Consume { grant: Authorization, actual: Change },
+    ConsumeForInstance { grant: Authorization, actual: Change },
     Report { report: ExecutionReport },
     Instance,
     Activate { grant: Authorization },
+    PauseAdmission,
+    ResumeAdmission,
+    PauseAdmissionFor { grant: Authorization },
+    ResumeAdmissionFor { grant: Authorization },
+    AdmissionPaused,
+    InFlight,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +89,8 @@ enum Response {
     Receipt { receipt: Receipt },
     Instance { instance: Option<ExecutionInstance> },
     Activated { instance: ExecutionInstance },
+    Admission { paused: bool },
+    InFlight { in_flight: bool },
     Done,
     Error { message: String },
 }
@@ -212,6 +221,22 @@ impl DecisionPort for DecisionClient {
         }
     }
 
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        match self.call(Request::ConsumeForInstance {
+            grant: grant.clone(),
+            actual: actual.clone(),
+        }) {
+            Ok(Response::Receipt { receipt }) => Ok(receipt),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
         match self.call(Request::Report { report }) {
             Ok(Response::Done) => Ok(()),
@@ -279,6 +304,64 @@ impl DecisionService for DecisionClient {
             grant: grant.clone(),
         }) {
             Ok(Response::Activated { instance }) => Ok(instance),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        match self.call(Request::PauseAdmission) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        match self.call(Request::ResumeAdmission) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        match self.call(Request::PauseAdmissionFor {
+            grant: grant.clone(),
+        }) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        match self.call(Request::ResumeAdmissionFor {
+            grant: grant.clone(),
+        }) {
+            Ok(Response::Done) => Ok(()),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        match self.call(Request::AdmissionPaused) {
+            Ok(Response::Admission { paused }) => Ok(paused),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        match self.call(Request::InFlight) {
+            Ok(Response::InFlight { in_flight }) => Ok(in_flight),
             Ok(Response::Error { message }) => Err(message),
             Ok(_) => self.protocol_error(),
             Err(message) => Err(message),
@@ -521,6 +604,12 @@ fn handle_connection(
             Ok(receipt) => Response::Receipt { receipt },
             Err(message) => Response::Error { message },
         },
+        Request::ConsumeForInstance { grant, actual } => {
+            match authority.consume_for_instance(&grant, &actual) {
+                Ok(receipt) => Response::Receipt { receipt },
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::Report { report } => match authority.report(report) {
             Ok(()) => Response::Done,
             Err(message) => Response::Error { message },
@@ -531,6 +620,34 @@ fn handle_connection(
         },
         Request::Activate { grant } => match authority.activate_execution_instance(&grant) {
             Ok(instance) => Response::Activated { instance },
+            Err(message) => Response::Error { message },
+        },
+        Request::PauseAdmission => match authority.pause_execution_admission() {
+            Ok(()) => Response::Done,
+            Err(message) => Response::Error { message },
+        },
+        Request::ResumeAdmission => match authority.resume_execution_admission() {
+            Ok(()) => Response::Done,
+            Err(message) => Response::Error { message },
+        },
+        Request::PauseAdmissionFor { grant } => {
+            match authority.pause_execution_admission_for(&grant) {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ResumeAdmissionFor { grant } => {
+            match authority.resume_execution_admission_for(&grant) {
+                Ok(()) => Response::Done,
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::AdmissionPaused => match authority.execution_admission_paused() {
+            Ok(paused) => Response::Admission { paused },
+            Err(message) => Response::Error { message },
+        },
+        Request::InFlight => match authority.execution_in_flight() {
+            Ok(in_flight) => Response::InFlight { in_flight },
             Err(message) => Response::Error { message },
         },
     };
