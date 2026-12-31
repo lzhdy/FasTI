@@ -7,15 +7,18 @@ use ring::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::TcpStream,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const IO: &str = "执行 IPC 连接中断";
 const AUTH: &str = "执行 IPC 认证失败";
 const FRAME: &str = "执行 IPC 帧无效";
 const LIMIT: usize = 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+// Windows socket timeouts use milliseconds in a DWORD. Keep the wait finite.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64 - 1);
 
 struct Direction {
     key: aead::LessSafeKey,
@@ -54,7 +57,7 @@ impl Channel {
         server: bool,
         instance: Option<&ExecutionInstance>,
     ) -> Result<Self, String> {
-        let timeout = Some(Duration::from_secs(15));
+        let timeout = Some(IO_TIMEOUT);
         stream.set_read_timeout(timeout).map_err(|_| IO)?;
         stream.set_write_timeout(timeout).map_err(|_| IO)?;
         stream.set_nodelay(true).map_err(|_| IO)?;
@@ -107,14 +110,48 @@ impl Channel {
     }
 
     pub fn recv<T: DeserializeOwned>(&mut self) -> Result<T, String> {
+        self.recv_frame(|stream, buf| stream.read_exact(buf).map_err(|_| IO))
+    }
+
+    pub fn recv_apply_reply<T: DeserializeOwned>(&mut self, budget: Duration) -> Result<T, String> {
+        // Allow the execution budget plus the usual IPC time for callback
+        // checks and result delivery. Both frame reads share one deadline.
+        let wait = budget.saturating_add(IO_TIMEOUT).min(MAX_SOCKET_TIMEOUT);
+        let deadline = Instant::now() + wait;
+        let reply = self.recv_frame(|stream, mut buf| {
+            while !buf.is_empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(IO);
+                }
+                stream.set_read_timeout(Some(remaining)).map_err(|_| IO)?;
+                match stream.read(buf) {
+                    Ok(0) => return Err(IO),
+                    Ok(n) => buf = &mut buf[n..],
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(IO),
+                }
+            }
+            Ok(())
+        })?;
+        self.stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|_| IO)?;
+        Ok(reply)
+    }
+
+    fn recv_frame<T: DeserializeOwned>(
+        &mut self,
+        mut read_exact: impl FnMut(&mut TcpStream, &mut [u8]) -> Result<(), &'static str>,
+    ) -> Result<T, String> {
         let mut len = [0; 4];
-        self.stream.read_exact(&mut len).map_err(|_| IO)?;
+        read_exact(&mut self.stream, &mut len)?;
         let n = u32::from_be_bytes(len) as usize;
         if n == 0 || n > LIMIT {
             return Err(FRAME.into());
         }
         let mut frame = vec![0; n];
-        self.stream.read_exact(&mut frame).map_err(|_| IO)?;
+        read_exact(&mut self.stream, &mut frame)?;
         let nonce = self.rx.next()?;
         let plain = self
             .rx

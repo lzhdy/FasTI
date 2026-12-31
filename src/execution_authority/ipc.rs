@@ -49,6 +49,8 @@ use std::{
 struct Job {
     grant: Authorization,
     matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apply_budget: Option<Duration>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,14 +147,19 @@ enum Call {
 struct Runtime {
     channel: RefCell<Channel>,
     lost: Cell<bool>,
+    apply_budget: Option<Duration>,
 }
 
 impl Runtime {
     fn call<T: DeserializeOwned>(&self, call: Call) -> Result<T, String> {
         let mut channel = self.channel.borrow_mut();
-        let reply = channel
-            .send(&call)
-            .and_then(|()| channel.recv::<Result<T, String>>());
+        let reply = channel.send(&call).and_then(|()| match &call {
+            Call::Apply(..) => match self.apply_budget {
+                Some(budget) => channel.recv_apply_reply(budget),
+                None => channel.recv(),
+            },
+            _ => channel.recv(),
+        });
         reply.inspect_err(|_| self.lost.set(true))?
     }
 }
@@ -248,12 +255,12 @@ fn handle(
     let mut channel = Channel::open(stream, key, true, instance)?;
     let request: Request = channel.recv()?;
     match request {
-        Request::Job(Job { grant, matches }) => {
-            if grant.execution_instance.as_ref() != instance {
+        Request::Job(job) => {
+            if job.grant.execution_instance.as_ref() != instance {
                 channel.send(&Call::Finish(Err("执行实例与授权不匹配".into())))?;
                 return Ok(());
             }
-            serve_job(channel, grant, matches, observer)
+            serve_job(channel, job, observer)
         }
         Request::Control { grant } => {
             if grant.execution_instance.as_ref() != instance {
@@ -273,13 +280,18 @@ fn handle(
 
 fn serve_job(
     channel: Channel,
-    grant: Authorization,
-    matches: Vec<String>,
+    job: Job,
     observer: Option<Arc<dyn ExecutionObserver>>,
 ) -> Result<(), String> {
+    let Job {
+        grant,
+        matches,
+        apply_budget,
+    } = job;
     let runtime = Runtime {
         channel: RefCell::new(channel),
         lost: Cell::new(false),
+        apply_budget,
     };
     let candidates: Vec<_> = matches
         .into_iter()

@@ -372,10 +372,17 @@ struct TrialCapability<'a> {
     outcome: Arc<Mutex<Option<TrialOutcome>>>,
     context: TrialContext,
     observer: Arc<dyn TrialObserver>,
+    #[cfg(feature = "execution-ipc")]
+    apply_budget: Option<std::time::Duration>,
 }
 
 #[cfg(feature = "execution-authority")]
 impl crate::execution_authority::Capability for TrialCapability<'_> {
+    #[cfg(feature = "execution-ipc")]
+    fn apply_budget(&self) -> Option<std::time::Duration> {
+        self.apply_budget
+    }
+
     fn supports(&self, change: &Change) -> bool {
         change.target.kind == "tool" && change.operation == "trial_tool"
     }
@@ -510,6 +517,8 @@ impl ToolCatalog {
             outcome: outcome.clone(),
             context,
             observer,
+            #[cfg(feature = "execution-ipc")]
+            apply_budget: revision.executable.execution_budget(),
         };
         let execution = self.execute_capability(&authorization, "tool_trial", &capability)?;
         if let Err(error) = execution.result {

@@ -433,6 +433,7 @@ impl Session {
         channel.send(&Request::Job(Job {
             grant: grant.clone(),
             matches,
+            apply_budget: unique.as_ref().and_then(|(_, cap)| cap.apply_budget()),
         }))?;
         let mut inspected = false;
         let mut receipt: Option<Receipt> = None;

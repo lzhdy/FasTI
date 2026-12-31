@@ -91,6 +91,12 @@ pub trait Executor: Send + Sync {
 pub trait Executable: Send + Sync {
     fn run(&self, input: &Value) -> Result<Value, String>;
 
+    /// Effective execution limit of the assembled implementation.
+    #[cfg(feature = "execution-ipc")]
+    fn execution_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Run one call with the tool context, allowing structured error and
     /// outcome-unknown reporting while keeping `run` compatible.
     fn run_with_context(&self, input: &Value, _ctx: &ToolCtx) -> Result<ToolOutput, String> {

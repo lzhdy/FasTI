@@ -131,28 +131,18 @@ pub trait ScriptLanguage: Send + Sync + 'static {
 pub struct PowerShell;
 
 const WINDOWS_WRAPPER: &str = concat!(
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-start'); ",
     "$stdin = [Console]::OpenStandardInput(); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-stdin'); ",
     "$reader = [System.IO.StreamReader]::new($stdin, [System.Text.UTF8Encoding]::new($false), $false, 4096, $true); ",
-    "if ($reader.ReadLine() -ne 'run') { [Console]::Error.WriteLine('pw-handshake-bad'); exit 1 }; ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-handshake-ok'); ",
+    "if ($reader.ReadLine() -ne 'run') { exit 1 }; ",
     "$json = $reader.ReadToEnd(); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-json-' + $json.Length); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-setin-before'); ",
     "[Console]::SetIn([System.IO.StringReader]::new($json)); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-setin-after'); ",
     "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-utf8'); ",
     "[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8; ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-encoding'); ",
-    "$path = $env:FASTI_SCRIPT_SNAPSHOT; ",
+    // Read and clear process state directly, without initializing the Env: provider.
+    "$path = [Environment]::GetEnvironmentVariable('FASTI_SCRIPT_SNAPSHOT'); ",
     "[Environment]::SetEnvironmentVariable('FASTI_SCRIPT_SNAPSHOT', $null); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-path-' + $path); ",
     "$source = [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-source-' + $source.Length); ",
     "& ([ScriptBlock]::Create($source)); ",
-    "[Console]::Error.WriteLine([DateTime]::UtcNow.ToString('HH:mm:ss.fff') + ' pw-script-done'); ",
     "$ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 }"
 );
 
@@ -600,6 +590,11 @@ fn truncate_diagnostic(text: &str) -> String {
 }
 
 impl Executable for ScriptProgram {
+    #[cfg(feature = "execution-ipc")]
+    fn execution_budget(&self) -> Option<Duration> {
+        Some(self.timeout)
+    }
+
     fn run(&self, input: &Value) -> Result<Value, String> {
         let ctx = ToolCtx::new(
             "script".into(),

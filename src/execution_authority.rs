@@ -32,6 +32,12 @@ pub trait Capability {
     fn supports(&self, change: &Change) -> bool;
     fn current(&self, change: &Change) -> Result<Change, String>;
     fn apply(&self, change: &Change, acceptance: &Value) -> Result<(), String>;
+
+    /// Host execution limit for this capability, if it needs longer IPC waits.
+    #[cfg(feature = "execution-ipc")]
+    fn apply_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 pub struct ExecutionAuthority<'a> {
