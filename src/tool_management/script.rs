@@ -131,16 +131,22 @@ pub trait ScriptLanguage: Send + Sync + 'static {
 pub struct PowerShell;
 
 const WINDOWS_WRAPPER: &str = concat!(
+    "[Console]::Error.WriteLine('pw-start'); ",
     "$stdin = [Console]::OpenStandardInput(); ",
+    "[Console]::Error.WriteLine('pw-stdin'); ",
     "$reader = [System.IO.StreamReader]::new($stdin, [System.Text.UTF8Encoding]::new($false), $false, 4096, $true); ",
-    "if ($reader.ReadLine() -ne 'run') { exit 1 }; ",
+    "if ($reader.ReadLine() -ne 'run') { [Console]::Error.WriteLine('pw-handshake-bad'); exit 1 }; ",
+    "[Console]::Error.WriteLine('pw-handshake-ok'); ",
     "$json = $reader.ReadToEnd(); ",
+    "[Console]::Error.WriteLine('pw-json-' + $json.Length); ",
     "[Console]::SetIn([System.IO.StringReader]::new($json)); ",
     "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
     "[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8; ",
     "$path = $env:FASTI_SCRIPT_SNAPSHOT; Remove-Item Env:FASTI_SCRIPT_SNAPSHOT -ErrorAction SilentlyContinue; ",
     "$source = [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)); ",
+    "[Console]::Error.WriteLine('pw-source-' + $source.Length); ",
     "& ([ScriptBlock]::Create($source)); ",
+    "[Console]::Error.WriteLine('pw-script-done'); ",
     "$ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 }"
 );
 
