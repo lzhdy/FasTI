@@ -115,6 +115,15 @@ fn run() -> Result<(), String> {
     let mut authority =
         Authority::new(store, policy, Duration::from_secs(ttl)).with_growth_screening(screening);
 
+    #[cfg(feature = "model-growth-review")]
+    if fasthi_loop::decision_authority::model_review::enabled_from_env()? {
+        authority = authority.with_model_growth_review(model_growth_review()?);
+    }
+    #[cfg(not(feature = "model-growth-review"))]
+    if std::env::var_os("FASTI_MODEL_GROWTH_REVIEW").is_some_and(|value| value != "0") {
+        return Err("模型成长评审需要 model-growth-review 特性".into());
+    }
+
     #[cfg(feature = "observability")]
     let _observation = {
         if let Ok(address) = std::env::var("FASTI_DECISION_OBSERVER") {
@@ -164,4 +173,49 @@ fn run() -> Result<(), String> {
     }
     println!("fasti-decision listening {}", endpoint.display());
     server.serve()
+}
+
+#[cfg(feature = "model-growth-review")]
+fn model_growth_review(
+) -> Result<fasthi_loop::decision_authority::model_review::ModelReview, String> {
+    use fasthi_loop::decision_authority::model_review::{ModelReview, ModelReviewer};
+    use fasthi_loop::llm::{build_static, Protocol, ProviderInfo, ReqwestTransport, StaticBuild};
+    use fasthi_loop::observability::TcpFactTransport;
+
+    fn nonempty(name: &str) -> Result<String, String> {
+        let value = required(name)?;
+        if value.trim().is_empty() {
+            return Err(format!("{name} 不能为空"));
+        }
+        Ok(value)
+    }
+
+    let session = nonempty("FASTI_GROWTH_REVIEW_SESSION")?;
+    let model = nonempty("FASTI_GROWTH_REVIEW_MODEL")?;
+    let key = nonempty("FASTI_GROWTH_REVIEW_API_KEY")?;
+    let provider = ProviderInfo {
+        id: "growth-review-openai-compat".into(),
+        name: None,
+        base_url: Some(nonempty("FASTI_GROWTH_REVIEW_BASE_URL")?),
+        env: Vec::new(),
+        api: Some("openAICompletions".into()),
+        apis: Vec::new(),
+        auth_kind: "env_api_key".into(),
+        source: "trusted-decision-host".into(),
+    };
+    let reviewer = ModelReviewer::new(move || {
+        let transport = ReqwestTransport::new().map_err(|_| "无法创建评审模型传输")?;
+        build_static(
+            StaticBuild::new(&provider, &model)
+                .api_key(key.clone())
+                .protocol(Protocol::OpenAiCompletions),
+            transport,
+        )
+        .map_err(|_| "无法装配评审模型".into())
+    });
+    Ok(ModelReview::new(
+        session,
+        reviewer,
+        TcpFactTransport::new(nonempty("FASTI_DECISION_OBSERVER")?),
+    ))
 }

@@ -106,3 +106,5 @@ jobs:
         with:
           name: governed-output-${{ matrix.os }}
           path: governed-output.txt
+      - name: Exercise isolated model growth review and authorized trials
+        run: python -B tests/model_growth_review.py target/debug

@@ -35,6 +35,17 @@ impl PendingEdit {
 
 type Pending = Arc<Mutex<BTreeMap<String, PendingEdit>>>;
 
+#[cfg(feature = "model-growth-review")]
+type ReviewRequests = Arc<Mutex<BTreeMap<String, String>>>;
+#[cfg(feature = "model-growth-review")]
+type ReviewHandler = Box<dyn FnMut(&ToolCatalog, &str) -> Result<String, String>>;
+
+#[cfg(feature = "model-growth-review")]
+struct PendingReviews {
+    requests: ReviewRequests,
+    handle: ReviewHandler,
+}
+
 struct EditTool {
     name: &'static str,
     sources: Arc<BTreeMap<String, ToolSource>>,
@@ -142,6 +153,8 @@ impl Tool for EditTool {
 pub struct Growth {
     catalog: ToolCatalog,
     pending: Pending,
+    #[cfg(feature = "model-growth-review")]
+    reviews: Option<PendingReviews>,
 }
 
 impl Growth {
@@ -149,6 +162,8 @@ impl Growth {
         Self {
             catalog: ToolCatalog::new(executors),
             pending: Pending::default(),
+            #[cfg(feature = "model-growth-review")]
+            reviews: None,
         }
     }
 
@@ -183,6 +198,19 @@ impl Growth {
             gate.growth_applicant = applicant;
             gate.growth_session_id = session_id;
         }
+        self
+    }
+
+    /// Arrange approved review and publication at the normal tool step boundary.
+    #[cfg(feature = "model-growth-review")]
+    pub fn with_model_review(
+        mut self,
+        handle: impl FnMut(&ToolCatalog, &str) -> Result<String, String> + 'static,
+    ) -> Self {
+        self.reviews = Some(PendingReviews {
+            requests: ReviewRequests::default(),
+            handle: Box::new(handle),
+        });
         self
     }
 
@@ -244,6 +272,8 @@ impl Growth {
                     StaticTool::Growth(kind) => Box::new(GrowthTool {
                         kind: *kind,
                         gate: state.gate.clone().expect("成长工具只能出现在受管理目录"),
+                        #[cfg(feature = "model-growth-review")]
+                        reviews: self.reviews.as_ref().map(|review| review.requests.clone()),
                     }),
                     #[cfg(feature = "codemode")]
                     StaticTool::CodeMode(limits) => {
@@ -395,6 +425,8 @@ struct CandidatesArguments {
 struct GrowthTool {
     kind: GrowthToolKind,
     gate: super::managed::Gate,
+    #[cfg(feature = "model-growth-review")]
+    reviews: Option<ReviewRequests>,
 }
 
 #[cfg(feature = "decision-authority")]
@@ -432,18 +464,35 @@ impl GrowthTool {
         let authority = self.gate.authority_arc()?;
         let receipt = authority.submit_growth_application(fields.into_application(change))?;
         if receipt.status == ApplicationStatus::PendingReview {
-            let application_id = receipt.application_id.clone();
-            let reviewer = authority.clone();
-            let _ = std::thread::Builder::new()
-                .name("growth-review".into())
-                .spawn(move || {
-                    let _ = reviewer.review_growth_application(&application_id);
-                    let _ = reviewer.deliver_pending_growth_feedback();
-                });
+            self.schedule_review(authority, ctx.call_id(), &receipt.application_id)?;
         }
         serde_json::to_string(&receipt)
             .map(ToolOutput::ok)
             .map_err(|error| format!("成长申请回执无法序列化：{error}"))
+    }
+
+    fn schedule_review(
+        &self,
+        authority: Arc<dyn crate::authority_contracts::DecisionService>,
+        _call_id: &str,
+        application_id: &str,
+    ) -> Result<(), String> {
+        #[cfg(feature = "model-growth-review")]
+        if let Some(queue) = &self.reviews {
+            queue
+                .lock()
+                .map_err(|_| "成长评审队列不可用")?
+                .insert(_call_id.into(), application_id.into());
+            return Ok(());
+        }
+        let application_id = application_id.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("growth-review".into())
+            .spawn(move || {
+                let _ = authority.review_growth_application(&application_id);
+                let _ = authority.deliver_pending_growth_feedback();
+            });
+        Ok(())
     }
 
     fn candidates(&self, arguments: &str) -> Result<ToolOutput, String> {
@@ -467,6 +516,10 @@ impl Tool for GrowthTool {
     fn description(&self) -> &str {
         match self.kind {
             GrowthToolKind::Submit => {
+                #[cfg(feature = "model-growth-review")]
+                if self.reviews.is_some() {
+                    return "提交工具成长申请。宿主注入发起者与会话身份。初筛通过后在步边界评审，需要时通过授权试用。批准后发布到当前会话，固化须单独授权。";
+                }
                 "提交工具成长申请。宿主注入发起者与会话身份；初筛通过后异步评审，不阻塞当前步骤，评审结果通过会话反馈回传。"
             }
             GrowthToolKind::Candidates => {
@@ -559,6 +612,10 @@ impl TurnHooks for Growth {
     async fn prepare_request(&mut self, _info: &crate::RequestInfo) -> Option<HookUpdate> {
         // Discard an interrupted batch that never made it to after_step.
         self.pending.lock().expect("growth pending").clear();
+        #[cfg(feature = "model-growth-review")]
+        if let Some(review) = &self.reviews {
+            review.requests.lock().expect("growth reviews").clear();
+        }
         self.refresh()
     }
 
@@ -569,6 +626,18 @@ impl TurnHooks for Growth {
             if !is_error {
                 if let Some(edit) = pending.remove(id) {
                     self.publish_edit(edit, &mut notes);
+                }
+            }
+        }
+        #[cfg(feature = "model-growth-review")]
+        if let Some(review) = &mut self.reviews {
+            let mut requests =
+                std::mem::take(&mut *review.requests.lock().expect("growth reviews"));
+            for (call_id, is_error, _) in &info.tool_results {
+                if let Some(id) = requests.remove(call_id).filter(|_| !is_error) {
+                    let note = (review.handle)(&self.catalog, &id)
+                        .unwrap_or_else(|error| format!("成长申请 {id} 未发布：{error}"));
+                    notes.push(note);
                 }
             }
         }

@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "model-growth-review")]
+use super::model_review::{ReviewProgress, ReviewTrialReply};
 #[cfg(feature = "observability")]
 use super::{
     evidence::{self, Check, EvidenceChecks},
@@ -126,6 +128,11 @@ enum Request {
     ReviewGrowthApplication {
         application_id: String,
     },
+    #[cfg(feature = "model-growth-review")]
+    AdvanceModelGrowthReview {
+        application_id: String,
+        trial: Option<ReviewTrialReply>,
+    },
     ReviewNextGrowthApplication,
     ReviewPendingGrowthApplications {
         limit: usize,
@@ -196,6 +203,10 @@ enum Response {
     GrowthReviewed {
         decision: Decision,
     },
+    #[cfg(feature = "model-growth-review")]
+    ModelGrowthReviewAdvanced {
+        progress: ReviewProgress,
+    },
     GrowthReviewNext {
         decision: Option<Decision>,
     },
@@ -259,6 +270,22 @@ impl DecisionClient {
             .growth_delivery
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(delivery);
+    }
+
+    #[cfg(feature = "model-growth-review")]
+    pub fn advance_model_growth_review(
+        &self,
+        application_id: &str,
+        trial: Option<ReviewTrialReply>,
+    ) -> Result<ReviewProgress, String> {
+        match self.call(Request::AdvanceModelGrowthReview {
+            application_id: application_id.into(),
+            trial,
+        }) {
+            Ok(Response::ModelGrowthReviewAdvanced { progress }) => Ok(progress),
+            Ok(Response::Error { message }) | Err(message) => Err(message),
+            Ok(_) => self.protocol_error(),
+        }
     }
 
     #[cfg(feature = "observability")]
@@ -334,6 +361,13 @@ impl DecisionClient {
             return Err("决策服务认证失败，相关成长已暂停".into());
         }
         write_frame(&mut stream, request)?;
+        #[cfg(all(unix, feature = "model-growth-review"))]
+        if matches!(request, Request::AdvanceModelGrowthReview { .. }) {
+            let wait = super::model_review::MODEL_TIMEOUT + std::time::Duration::from_secs(15);
+            stream
+                .set_read_timeout(Some(wait))
+                .map_err(|_| "无法设置评审 IPC 等待时限")?;
+        }
         read_frame(&mut stream)
     }
 }
@@ -1102,7 +1136,11 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
             }
         }
         Request::Decide { proposal } => {
-            if credential.proposers.contains(&proposal.proposer) {
+            #[cfg(feature = "model-growth-review")]
+            let internal = proposal.proposer == super::model_review::trial_proposer();
+            #[cfg(not(feature = "model-growth-review"))]
+            let internal = false;
+            if !internal && credential.proposers.contains(&proposal.proposer) {
                 match authority.decide(proposal) {
                     Ok(decision) => Response::Decided { decision },
                     Err(message) => Response::Error { message },
@@ -1230,6 +1268,27 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
                 Err(message) => Response::Error { message },
             }
         }
+        #[cfg(feature = "model-growth-review")]
+        Request::AdvanceModelGrowthReview {
+            application_id,
+            trial,
+        } => {
+            let result = authority
+                .get_growth_application(&application_id)
+                .and_then(|record| {
+                    if !record
+                        .as_ref()
+                        .is_some_and(|record| growth_record_trusted(record, &credential.proposers))
+                    {
+                        return Err("成长申请发起者身份不受信任或申请不存在".into());
+                    }
+                    authority.advance_model_growth_review(&application_id, trial)
+                });
+            match result {
+                Ok(progress) => Response::ModelGrowthReviewAdvanced { progress },
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::ReviewNextGrowthApplication => {
             let result = review_pending_trusted(authority, &credential.proposers, 1)
                 .map(|decisions| decisions.into_iter().next());
@@ -1282,6 +1341,10 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
 #[cfg(any(unix, windows))]
 fn trusted_growth_applicant(proposers: &[Principal], applicant: &Principal) -> bool {
     let evidence = Principal::new("system", "evidence_growth");
+    #[cfg(feature = "model-growth-review")]
+    if applicant == &super::model_review::trial_proposer() {
+        return false;
+    }
     !applicant.kind.trim().is_empty()
         && !applicant.id.trim().is_empty()
         && applicant != &evidence

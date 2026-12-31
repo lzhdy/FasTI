@@ -1,17 +1,21 @@
 #[cfg(feature = "execution-authority")]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "execution-authority")]
+#[cfg(any(feature = "execution-authority", feature = "model-growth-review"))]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "execution-authority")]
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(any(feature = "execution-authority", feature = "model-growth-review"))]
+use serde_json::Value;
 
+#[cfg(any(feature = "execution-authority", feature = "model-growth-review"))]
+use crate::authority_contracts::Change;
 use crate::authority_contracts::{
     ApplicationReceipt, ApplicationStatus, Execution, GrowthApplication, GrowthApplicationFields,
     GrowthApplicationRecord, GrowthCandidate, GrowthFeedback, ScreeningIssue,
 };
 #[cfg(feature = "execution-authority")]
-use crate::authority_contracts::{Change, DecisionService, Principal};
+use crate::authority_contracts::{Authorization, DecisionService, Principal};
 use crate::decision_authority::{GrowthApplicationValidator, GrowthScreening};
 
 use super::{ToolCatalog, ToolChange, ToolDefinition, CREATE, UPDATE};
@@ -319,7 +323,7 @@ pub trait TrialObserver: Send + Sync {
     fn on_trial_event(&self, context: &TrialContext, event: TrialEvent);
 }
 
-#[cfg(feature = "execution-authority")]
+#[cfg(any(feature = "execution-authority", feature = "model-growth-review"))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrialPayload {
@@ -335,8 +339,11 @@ struct TrialOutcome {
     outcome_unknown: bool,
 }
 
-#[cfg(feature = "execution-authority")]
-fn trial_change(record: &GrowthApplicationRecord, input: &Value) -> Result<Change, String> {
+#[cfg(any(feature = "execution-authority", feature = "model-growth-review"))]
+pub(crate) fn trial_change(
+    record: &GrowthApplicationRecord,
+    input: &Value,
+) -> Result<Change, String> {
     if record.status == ApplicationStatus::ScreeningRejected {
         return Err("成长候选未通过初筛，禁止试用".into());
     }
@@ -372,6 +379,8 @@ struct TrialCapability<'a> {
     outcome: Arc<Mutex<Option<TrialOutcome>>>,
     context: TrialContext,
     observer: Arc<dyn TrialObserver>,
+    #[cfg(feature = "model-growth-review")]
+    model_review: bool,
     #[cfg(feature = "execution-ipc")]
     apply_budget: Option<std::time::Duration>,
 }
@@ -452,6 +461,24 @@ impl crate::execution_authority::Capability for TrialCapability<'_> {
             observe,
         );
         let outcome_unknown = result.status == crate::contracts::ToolStatus::Unknown;
+        #[cfg(feature = "model-growth-review")]
+        if self.model_review {
+            let status = if outcome_unknown {
+                "unknown"
+            } else if result.output.is_error {
+                "error"
+            } else {
+                "ok"
+            };
+            ctx.report_fact(
+                crate::contracts::ToolFact::new("tool.trial.result", status).data(
+                    "output_digest",
+                    crate::decision_authority::model_review::digest(
+                        result.output.content.as_bytes(),
+                    ),
+                ),
+            );
+        }
         *self.outcome.lock().map_err(|_| "试用结果锁不可用")? = Some(TrialOutcome {
             output: result.output,
             outcome_unknown,
@@ -471,6 +498,31 @@ impl ToolCatalog {
         input: Value,
         proposer: Principal,
     ) -> Result<GrowthTrial, String> {
+        self.run_growth_trial(application_id, input, proposer, None)
+    }
+
+    #[cfg(feature = "model-growth-review")]
+    pub fn run_authorized_growth_review_trial(
+        &self,
+        grant: Authorization,
+    ) -> Result<GrowthTrial, String> {
+        let payload: TrialPayload = serde_json::from_value(grant.change.payload.clone())
+            .map_err(|_| "评审试用授权载荷无效")?;
+        self.run_growth_trial(
+            &payload.application_id,
+            payload.input,
+            Principal::new("system", "growth_review"),
+            Some(grant),
+        )
+    }
+
+    fn run_growth_trial(
+        &self,
+        application_id: &str,
+        input: Value,
+        proposer: Principal,
+        authorization: Option<Authorization>,
+    ) -> Result<GrowthTrial, String> {
         let gate = self.gate().ok_or("需要受管理目录")?;
         let authority = gate.authority_arc()?;
         let record = authority
@@ -487,6 +539,16 @@ impl ToolCatalog {
             .get("digest")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        #[cfg(feature = "model-growth-review")]
+        let digest = if authorization.is_some() {
+            Some(
+                crate::decision_authority::model_review::implementation_digest(
+                    &application.change.payload,
+                ),
+            )
+        } else {
+            digest
+        };
         let target_version = change.target.version;
         let tool_name = application.change.target.id.clone();
         let revision = super::Revision::assemble(payload.definition, &self.executors)?;
@@ -497,7 +559,13 @@ impl ToolCatalog {
             .trial_observer
             .clone()
             .ok_or("未配置候选试用观察出口，禁止运行候选试用")?;
-        let authorization = gate.authorize(change, proposer, None)?;
+        #[cfg(feature = "model-growth-review")]
+        let model_review = authorization.is_some();
+        let authorization = match authorization {
+            Some(grant) if grant.change == change => grant,
+            Some(_) => return Err("评审试用授权与精确候选不匹配".into()),
+            None => gate.authorize(change, proposer, None)?,
+        };
         let decision_id = authorization.decision_id().to_owned();
         let context = TrialContext {
             application_id: application_id.to_owned(),
@@ -517,6 +585,8 @@ impl ToolCatalog {
             outcome: outcome.clone(),
             context,
             observer,
+            #[cfg(feature = "model-growth-review")]
+            model_review,
             #[cfg(feature = "execution-ipc")]
             apply_budget: revision.executable.execution_budget(),
         };

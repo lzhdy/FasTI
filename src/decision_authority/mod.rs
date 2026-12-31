@@ -18,6 +18,9 @@ pub mod ipc;
 #[cfg(feature = "observability")]
 pub mod evidence;
 
+#[cfg(feature = "model-growth-review")]
+pub mod model_review;
+
 use crate::authority_contracts::{millis, DecisionPort, DecisionService, ExecutionReport, Receipt};
 pub use crate::authority_contracts::{
     ApplicationReceipt, ApplicationRelation, ApplicationRelationKind, ApplicationStatus,
@@ -304,6 +307,8 @@ pub struct Authority {
     tickets: Mutex<Tickets>,
     growth: Mutex<GrowthRuntime>,
     review_lock: Mutex<()>,
+    #[cfg(feature = "model-growth-review")]
+    model_review: Option<model_review::ModelReview>,
     ttl: Duration,
     paused: AtomicBool,
 }
@@ -321,6 +326,8 @@ impl Authority {
             tickets: Mutex::default(),
             growth: Mutex::new(GrowthRuntime::default()),
             review_lock: Mutex::default(),
+            #[cfg(feature = "model-growth-review")]
+            model_review: None,
             ttl,
             paused: AtomicBool::new(false),
         }
@@ -545,7 +552,22 @@ impl Authority {
         let execution_instance = self.durable(self.store.execution_instance())?;
         // Scope and policy administration is an out-of-band host operation. A submitted
         // proposal can never change this authority's policy or enlarge its own grant.
-        let evaluation = if proposal.change.target.kind == "decision_authority" {
+        #[cfg(feature = "model-growth-review")]
+        let requires_review = self.model_review.is_some()
+            && proposal.proposer.kind == "model"
+            && proposal.change.target.kind == "tool"
+            && matches!(
+                proposal.change.operation.as_str(),
+                "create_tool" | "update_tool"
+            );
+        #[cfg(not(feature = "model-growth-review"))]
+        let requires_review = false;
+        let evaluation = if requires_review {
+            Evaluation {
+                approved: false,
+                reason: "模型创建或更新工具须提交成长申请并通过评审".into(),
+            }
+        } else if proposal.change.target.kind == "decision_authority" {
             Evaluation {
                 approved: false,
                 reason: "决策权限只能由可信宿主配置".into(),
@@ -922,19 +944,51 @@ impl Authority {
     /// submission path. Approved candidates keep an in-memory one-time grant;
     /// restart invalidation matches the existing authorization model.
     pub fn review_growth_application(&self, application_id: &str) -> Result<Decision, String> {
+        #[cfg(feature = "model-growth-review")]
+        if self.model_review.is_some() {
+            return Err("该决策进程要求通过模型评审流程处理成长申请".into());
+        }
         self.check_available()?;
         let _serial = self.review_lock.lock().map_err(|_| "成长申请评审不可用")?;
+        let record = self.pending_growth_application(application_id)?;
+        let application = record.application.as_ref().ok_or("成长申请缺少契约内容")?;
+        let evaluation = self
+            .policy
+            .evaluate_growth_application(application)
+            .unwrap_or_else(|error| Evaluation {
+                approved: false,
+                reason: format!("决策策略不可用：{error}"),
+            });
+        let evidence_ids = application.references.evidence_ids.clone();
+        self.commit_growth_evaluation(record, evaluation, evidence_ids)
+    }
+
+    fn pending_growth_application(
+        &self,
+        application_id: &str,
+    ) -> Result<GrowthApplicationRecord, String> {
         let record = self
             .durable(self.store.get_growth_application(application_id))?
             .ok_or_else(|| format!("找不到成长申请 {application_id}"))?;
         if record.status != ApplicationStatus::PendingReview {
             return Err(format!("成长申请 {application_id} 不在待评审状态"));
         }
+        Ok(record)
+    }
+
+    fn commit_growth_evaluation(
+        &self,
+        record: GrowthApplicationRecord,
+        evaluation: Evaluation,
+        evidence_ids: Vec<String>,
+    ) -> Result<Decision, String> {
+        let application_id = record.id.clone();
         let application = record.application.clone().ok_or("成长申请缺少契约内容")?;
         let execution_instance = self.durable(self.store.execution_instance())?;
         let id = new_id("decision");
         let proposal = application.proposal();
         let mut recorded = proposal.clone();
+        recorded.references.evidence_ids.clone_from(&evidence_ids);
         if let Some(observer) = &self.observer {
             let references = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 observer.references(proposal.references.call_id.as_deref())
@@ -945,13 +999,6 @@ impl Authority {
                 recorded.references.operation_id.or(references.operation_id);
         }
         self.emit(&id, &recorded, "proposed", "ok");
-        let evaluation = self
-            .policy
-            .evaluate_growth_application(&application)
-            .unwrap_or_else(|error| Evaluation {
-                approved: false,
-                reason: format!("决策策略不可用：{error}"),
-            });
         let acceptance = if evaluation.approved {
             self.policy.acceptance_growth_application(&application)
         } else {
@@ -977,7 +1024,7 @@ impl Authority {
             approved,
             decision_id: decision.record.id.clone(),
             reason: decision.record.evaluation.reason.clone(),
-            evidence_ids: application.references.evidence_ids.clone(),
+            evidence_ids,
             decided_at_ms: now,
         };
         let mut updated = record;
@@ -991,7 +1038,7 @@ impl Authority {
         updated.decided_at_ms = Some(now);
         let feedback = GrowthFeedback {
             id: new_id("growth-feedback"),
-            application_id: application_id.to_string(),
+            application_id: application_id.clone(),
             session_id: application.session_id.clone(),
             decision_id: decision.record.id.clone(),
             approved,
@@ -1026,7 +1073,7 @@ impl Authority {
         if let Some(grant) = authorization {
             let mut growth = self.growth.lock().map_err(|_| "成长申请服务不可用")?;
             self.register_decision_ticket(Some(&grant), deadline)?;
-            growth.grants.insert(application_id.to_string(), grant);
+            growth.grants.insert(application_id, grant);
         }
         let delivery = self
             .growth

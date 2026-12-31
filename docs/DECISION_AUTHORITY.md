@@ -124,7 +124,23 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 异步评审调用 `review_growth_application` 或批量入口时生成既有 `DecisionRecord` 与一次性 `Authorization`，并由存储层在单次原子提交中同时写入决策记录、申请终态（`review` / `decision_id`）和待投递 `GrowthFeedback`。申请状态条件更新失败或任一写入出错时三者统一回滚；中断后重启不会重复审批或丢失待投递反馈。一次性授权票据与内存授权仅在原子提交成功后生效，反馈投递也在提交之后执行。`rejected` 候选保留原实现与退回证据并可被新任务发现后重新提交；`approved` 的授权仅保存在内存中，重启后与旧授权一样失效，不写入记录或消息。工具目录通过 `tool_growth_screening()` 注册 `ToolApplicationContract`（仅允许 `create_tool`/`update_tool`、目标版本与操作匹配、payload 为合法 `ToolDefinition`）；`ToolCatalog::submit_growth_application` 快照当前范围、目标代数与实现后提交，`load_approved_growth_candidate` 仅对已批准候选取出授权并走既有执行边界复核目标、版本、范围、内容与验收条件后消费。未获准、被退回、已消费、版本变化或缺少授权的候选始终不能加载，也不进入目录或模型工具表。
 
-受管理目录向模型提供两个实际可调用的入口：`submit_growth_application`（仅接受 `create_tool`/`update_tool`、完整工具定义、目标、实现版本、证据与验收条件，拒绝未知字段）和 `growth_candidates`（查询已持久化候选，包含待评审、已退回及退回证据、已获准但未加载）。模型参数不能提交或覆盖 `applicant` 与 `session_id`，二者由宿主通过 `Growth::with_growth_context` 注入；非受管理目录不暴露这两个工具。提交在初筛通过后立即返回 `pending_review` 回执，并在后台线程执行确定性评审与反馈投递，不阻塞当前 Loop；批准也不会自动把候选加入目录或工具表。模型仅能通过 `growth_candidates` 发现候选，加载仍须显式走宿主入口 `load_approved_growth_candidate` / `load_approved_growth_candidate_by_tool` 或交互命令 `/growth-load <申请 ID 或工具名>`，并经过既有执行边界。交互示例启动治理客户端时装配 `SessionFeedbackRouter`，先执行 `review_pending_growth_applications` 与 `deliver_pending_growth_feedback` 恢复遗留待评审与待投递反馈；重启不会重复评审已终态申请，未消费的内存授权失效，已批准候选不能直接加载，需按现有授权模型重新申请。`SessionFeedbackRouter` 实现 `GrowthFeedbackDelivery`：在评审完成时若关联会话仍活跃，通过该会话已有的 `SteerHandle::send(Turn::steer().request_id(...))` 投递固定反馈文本；若会话已结束或未绑定，反馈保持 `pending`，`deliver_pending_growth_feedback` 仅在会话重新活跃时显式投递。路由只入队消息，不调用 `Agent::run` / `run_pending`，不会自动重启对话或唤醒模型。决策反馈沿用既有消息/插队与幂等键机制；申请内容不可调用、不可加载，不经由自动发现或真实大模型评审。
+在默认确定性模式下，受管理目录向模型提供两个实际可调用的入口：`submit_growth_application`（仅接受 `create_tool`/`update_tool`、完整工具定义、目标、实现版本、证据与验收条件，拒绝未知字段）和 `growth_candidates`（查询已持久化候选，包含待评审、已退回及退回证据、已获准但未加载）。模型参数不能提交或覆盖 `applicant` 与 `session_id`，二者由宿主通过 `Growth::with_growth_context` 注入；非受管理目录不暴露这两个工具。提交在初筛通过后立即返回 `pending_review` 回执，并在后台线程执行确定性评审与反馈投递，不阻塞当前 Loop；批准也不会自动把候选加入目录或工具表。模型仅能通过 `growth_candidates` 发现候选，加载仍须显式走宿主入口 `load_approved_growth_candidate` / `load_approved_growth_candidate_by_tool` 或交互命令 `/growth-load <申请 ID 或工具名>`，并经过既有执行边界。交互示例启动治理客户端时装配 `SessionFeedbackRouter`，先执行 `review_pending_growth_applications` 与 `deliver_pending_growth_feedback` 恢复遗留待评审与待投递反馈；重启不会重复评审已终态申请，未消费的内存授权失效，已批准候选不能直接加载，需按现有授权模型重新申请。`SessionFeedbackRouter` 实现 `GrowthFeedbackDelivery`：在评审完成时若关联会话仍活跃，通过该会话已有的 `SteerHandle::send(Turn::steer().request_id(...))` 投递固定反馈文本；若会话已结束或未绑定，反馈保持 `pending`，`deliver_pending_growth_feedback` 仅在会话重新活跃时显式投递。路由只入队消息，不调用 `Agent::run` / `run_pending`，不会自动重启对话或唤醒模型。决策反馈沿用既有消息/插队与幂等键机制；候选发现不自动发布工具。
+
+## 可选模型成长评审
+
+`governed-runtime` 含可选的 `model-growth-review` 装配。默认继续使用原有确定性评审。可信宿主设置 `FASTI_MODEL_GROWTH_REVIEW=1`，并提供独立评审端点 `FASTI_GROWTH_REVIEW_BASE_URL`、模型 `FASTI_GROWTH_REVIEW_MODEL` 和进程环境凭据 `FASTI_GROWTH_REVIEW_API_KEY`。交互宿主只把这些参数转交给决策进程，同时绑定当前观察会话。独立启动决策服务时还须提供该会话的 `FASTI_GROWTH_REVIEW_SESSION` 和 `FASTI_DECISION_OBSERVER`。
+
+- 每次评审请求只携带当前申请、实现快照与摘要、核验过的观察事实，以及已有试用结果。申请、脚本和试用输出均作为数据。评审请求没有工具声明，试用和最终发布仍要消费独立的授权。
+- 应用的固定策略须允许申请人对该工具执行 `create_tool` 或 `update_tool`。试用还须有授予 `system:growth_review` 的 `trial_tool` 规则，外部脚本须写明 `executor`。该身份由决策进程内部使用。应用可按工具名收窄范围。
+- 每份申请最多安排一次评审试用。执行权运行确切快照，观察事实关联申请 ID、实现摘要、试用决策 ID 与输出摘要。决策进程核对执行决策和观察事实后，将已确认的输出交给评审模型。裁决理由和核验过的引用与申请终态、反馈一起原子写入。申请可用 `fact:<id>` 引用当前观察会话中的相关真实事实。
+- 交互宿主在步边界用获批申请的版本授权自动发布，下一次模型请求即可调用。固化继续单独授权。退回与补证要求保留在候选和反馈中，可修正后重新申请。反馈只投递到原会话，关闭会话后不会新开对话或重放试用。
+
+独立三权和离线模拟评审可在 Windows 与 Linux 使用同一组命令复验。
+
+```sh
+cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --example interactive_agent
+python -B tests/model_growth_review.py target/debug
+```
 
 ## 可选脚本执行器
 
@@ -165,7 +181,7 @@ cargo test --locked --no-default-features --test minimal_core
 
 ## 当前范围
 
-当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、模型工具异步提交与反馈、活跃会话插队反馈、结束会话待处理反馈、独立决策进程 IPC 与重启恢复，以及审批后经既有执行边界加载。可选 `script-executor` 已提供默认禁用的 PowerShell 外部解释器执行器、可信配置、JSON 协议、快照绑定、结构化错误、观察事实与受授权隔离试用；其他脚本语言通过扩展接口接入。未实现真实大模型评审、自动候选发现或自动固化策略，也未提供上网工具；普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
+当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、模型工具异步提交与反馈、活跃会话插队反馈、结束会话待处理反馈、独立决策进程 IPC 与重启恢复，以及审批后经既有执行边界加载。可选 `script-executor` 已提供默认禁用的 PowerShell 外部解释器执行器、可信配置、JSON 协议、快照绑定、结构化错误、观察事实与受授权隔离试用；其他脚本语言通过扩展接口接入。可选模型评审已接入独立决策进程，可在现有执行授权下安排候选试用并公布已批准版本。普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
 
 当前提供进程内 `DecisionPort`、Unix 域套接字和 Windows 命名管道适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。其他平台没有本地 IPC 传输。
 
