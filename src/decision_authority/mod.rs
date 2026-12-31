@@ -9,6 +9,9 @@ pub use policy::ConfiguredPolicy;
 #[cfg(feature = "decision-ipc")]
 pub mod ipc;
 
+#[cfg(feature = "observability")]
+pub mod evidence;
+
 use crate::authority_contracts::{millis, DecisionPort, DecisionService, ExecutionReport, Receipt};
 pub use crate::authority_contracts::{
     Authorization, Change, Decision, DecisionRecord, Evaluation, ExecutionActivation,

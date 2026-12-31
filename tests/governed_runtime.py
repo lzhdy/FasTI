@@ -202,6 +202,108 @@ def chat(program, env, state, script, steps, inputs):
     return details
 
 
+def evidence_run(program, env, state, policy, allow_repair):
+    # Both paths use the real decision process and the same original failure.
+    state.mkdir()
+    rule_path = REPO / "examples/interactive_agent/evidence-rule.example.json"
+    rule = json.loads(rule_path.read_text(encoding="utf-8"))
+    policy = json.loads(json.dumps(policy))
+    policy["rules"].append({
+        "proposer": {"kind": "model", "id": "agent-model"}, "target_kind": "tool",
+        "target_id": "sum_values", "operations": ["create_tool"],
+    })
+    if allow_repair:
+        policy["rules"].append({
+            "proposer": {"kind": "system", "id": "evidence_growth"}, "target_kind": "tool",
+            "target_id": "sum_values", "operations": ["update_tool"],
+        })
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    current = {
+        "name": "sum_values", "description": "Sum integer values",
+        "input_schema": {"type": "object", "required": ["values"],
+                         "properties": {"values": {"type": "array"}}},
+        "executor": rule["executor"], "implementation": rule["before"],
+    }
+
+    valid = {"values": [4, 5]}
+    mixed = {"values": [2, None, 5]}
+
+    def script(step, request, state):
+        if step == 0:
+            return call("create_tool", "sum-create", current)
+        assert "sum_values" in tools(request)
+        if step == 1:
+            return call("sum_values", "sum-integers", valid)
+        if step == 2:
+            assert reply(request, "sum-integers") == "9"
+            return answer("Integer sum works.")
+        if step == 3:
+            assert len(records(state)) == 2  # /check without a failure made no proposal
+            return call("sum_values", "sum-failed", mixed)
+        if step == 4:
+            assert "sum: null item" in reply(request, "sum-failed")
+            return answer("Null was rejected.")
+        if step == 5:
+            return call("sum_values", "sum-retry", mixed)
+        if step == 6:
+            value = reply(request, "sum-retry")
+            if allow_repair:
+                assert value == "7", value
+            else:
+                assert "sum: null item" in value, value
+            return call("sum_values", "sum-integers-again", valid)
+        assert step == 7
+        assert reply(request, "sum-integers-again") == "9"
+        return answer("Still talking normally.")
+
+    out = chat(program, {
+        **env, "FASTI_GOVERNED_DIR": str(state), "FASTI_DECISION_POLICY": str(policy_path),
+        "FASTI_EVIDENCE_RULE": str(rule_path),
+    }, state, script, 8,
+        "Create and test sum.\n/check sum_values\nTry null.\n/check sum_values\n"
+        "/check sum_values\nTry the same values again, then check integers.\n/exit\n")
+    assert out.count("没有可用的失败证据") == 2, out
+    assert "Still talking normally." in out
+    assert ("已更新至 v2" if allow_repair else "证据提案被拒绝") in out
+    repairs = [(id_, record, status) for id_, (record, status) in records(state).items()
+               if record["proposal"]["proposer"]["id"] == "evidence_growth"]
+    assert len(repairs) == 1, repairs
+    decision_id, decision, status = repairs[0]
+    assert status == ("Succeeded" if allow_repair else "Denied")
+    change = decision["proposal"]["change"]
+    assert change["target"] == {"kind": "tool", "id": "sum_values", "version": 1}
+    assert change["payload"] == {**current, "implementation": rule["after"]}
+    facts = read_facts(state)
+    refs = decision["proposal"]["references"]
+    facts_by_id = {fact["id"]: fact for fact in facts}
+    cited = [facts_by_id[int(id_.split(":")[1])] for id_ in refs["evidence_ids"]]
+    failure, tool, model = cited
+    assert failure["kind"] == "tool.execution.ended" and failure["status"] == "error"
+    assert "sum: null item" in failure["error"]["message"]
+    assert failure["call_id"] == tool["call_id"] == refs["call_id"] == "sum-failed"
+    assert failure["run_id"] == tool["run_id"] == model["run_id"] == refs["run_id"]
+    assert failure["operation_id"] == tool["operation_id"] == refs["operation_id"]
+    assert tool["data"]["name"] == "sum_values" and tool["data"]["version"] == "1"
+    assert model["data"]["model"] == "fixture"
+
+    retry = next(f for f in facts if f["kind"] == "tool.execution.started"
+                 and f["call_id"] == "sum-retry")
+    assert retry["data"]["version"] == ("2" if allow_repair else "1")
+    applied = [f for f in facts if f["kind"] == "execution.apply"
+               and f["operation_id"] == decision_id]
+    if allow_repair:
+        assert applied and applied[0]["status"] == "ok"
+        assert applied[0]["session_id"].startswith("executor-")
+        update = next(f for f in facts if f["kind"] == "runtime.evidence.updated"
+                      and f["operation_id"] == decision_id)
+        assert update["data"]["evidence_ids"] == refs["evidence_ids"]
+        assert (update["data"]["from_version"], update["data"]["to_version"]) == (1, 2)
+        assert update["session_id"] == retry["session_id"]
+        assert update["id"] < retry["id"]
+    else:
+        assert not applied
+
 def main():
     bin_dir = Path(sys.argv[1]).resolve()
     program = bin_dir / "examples" / ("interactive_agent.exe" if os.name == "nt" else "interactive_agent")
@@ -270,6 +372,9 @@ def main():
                    and f["call_id"] == "still-scale" for f in facts), facts
         for path in (state / "facts" / "facts.jsonl", state / "session.jsonl", state / "decisions.sqlite"):
             assert API_KEY.encode() not in path.read_bytes()
+        evidence_run(program, env, state / "repair", policy, allow_repair=True)
+        evidence_run(program, env, state / "denial", policy, allow_repair=False)
+    print("Evidence repair: genuine failure, approval, retry, duplicate rejection and policy denial passed.")
     print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")
 
 

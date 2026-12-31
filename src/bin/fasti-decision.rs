@@ -123,6 +123,23 @@ fn run() -> Result<(), String> {
             proposers,
         }],
     )?;
+    #[cfg(all(any(unix, windows), feature = "observability"))]
+    let server = if let Some(path) = std::env::var_os("FASTI_EVIDENCE_RULE") {
+        use fasthi_loop::decision_authority::evidence::{EvidenceChecks, ReplacementRule};
+        use fasthi_loop::observability::TcpFactTransport;
+
+        let session = required("FASTI_EVIDENCE_SESSION")?;
+        if session.trim().is_empty() {
+            return Err("FASTI_EVIDENCE_SESSION 不能为空".into());
+        }
+        server.with_evidence(EvidenceChecks::new(
+            session,
+            TcpFactTransport::new(required("FASTI_DECISION_OBSERVER")?),
+            ReplacementRule::load(path)?,
+        ))
+    } else {
+        server
+    };
     if let Ok(ready) = std::env::var("FASTI_DECISION_READY_FILE") {
         std::fs::write(&ready, b"ready").map_err(|error| format!("写入就绪标记失败：{error}"))?;
     }

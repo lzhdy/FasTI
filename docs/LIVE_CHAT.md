@@ -182,3 +182,28 @@ Linux 使用同一构建命令，导出同名环境变量并运行 `target/debug
 ```sh
 python tests/governed_runtime.py target/debug
 ```
+
+### 显式证据检查
+
+在独立三权模式下设置 `FASTI_EVIDENCE_RULE` 为[参考规则](../examples/interactive_agent/evidence-rule.example.json)的路径。将以下两条规则加入用户决策策略的 `rules`。第一条允许模型创建参考工具，第二条允许决策进程依据证据提出的更新。
+
+```json
+[
+  {
+    "proposer": {"kind": "model", "id": "agent-model"},
+    "target_kind": "tool",
+    "target_id": "sum_values",
+    "operations": ["create_tool"]
+  },
+  {
+    "proposer": {"kind": "system", "id": "evidence_growth"},
+    "target_kind": "tool",
+    "target_id": "sum_values",
+    "operations": ["update_tool"]
+  }
+]
+```
+
+创建名称为 `sum_values` 的 QuickJS 工具，将 `implementation` 设为参考规则的 `before`，参数为含 `values` 数组的 JSON 对象。让模型调用 `{"values":[2,null,5]}`，收到失败结果后输入 `/check sum_values`。获准更新后，用同一参数再调用会得到 `7`。离线端到端测试自动执行这些步骤，并核对合法整数输入和拒绝路径。
+
+每次检查只处理当前运行实例中过去五分钟内的真实失败，要求工具发布版本、当前实现和错误摘要匹配。决策服务每条事实最多生成一次提案，拒绝也记为已处理。重启后的检查使用新观察会话。观察继续记录事实，实际更新沿用决策授权与独立执行，未固化的新版定义按原工具恢复规则处理。

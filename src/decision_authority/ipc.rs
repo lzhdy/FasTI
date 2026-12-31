@@ -11,6 +11,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::Authority;
+#[cfg(feature = "observability")]
+use super::{
+    evidence::{self, Check, EvidenceChecks},
+    ProposalSource,
+};
 use crate::authority_contracts::{
     Authorization, Change, Decision, DecisionPort, DecisionRecord, DecisionService,
     ExecutionInstance, ExecutionReport, Principal, Proposal, Receipt,
@@ -64,6 +69,10 @@ struct Ready {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    #[cfg(feature = "observability")]
+    CheckEvidence {
+        check: Check,
+    },
     Decide {
         proposal: Proposal,
     },
@@ -103,16 +112,38 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Response {
-    Decided { decision: Decision },
-    Record { record: Option<DecisionRecord> },
-    Records { records: Vec<DecisionRecord> },
-    Receipt { receipt: Receipt },
-    Instance { instance: Option<ExecutionInstance> },
-    Activated { instance: ExecutionInstance },
-    Admission { paused: bool },
-    InFlight { in_flight: bool },
+    #[cfg(feature = "observability")]
+    EvidenceChecked {
+        decision: Option<Decision>,
+    },
+    Decided {
+        decision: Decision,
+    },
+    Record {
+        record: Option<DecisionRecord>,
+    },
+    Records {
+        records: Vec<DecisionRecord>,
+    },
+    Receipt {
+        receipt: Receipt,
+    },
+    Instance {
+        instance: Option<ExecutionInstance>,
+    },
+    Activated {
+        instance: ExecutionInstance,
+    },
+    Admission {
+        paused: bool,
+    },
+    InFlight {
+        in_flight: bool,
+    },
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Client side of the local decision adapter. Bearer credentials stay in request frames over
@@ -147,6 +178,16 @@ impl DecisionClient {
             Self {
                 paused: AtomicBool::new(false),
             }
+        }
+    }
+
+    #[cfg(feature = "observability")]
+    pub fn check_evidence(&self, check: Check) -> Result<Option<Decision>, String> {
+        match self.call(Request::CheckEvidence { check }) {
+            Ok(Response::EvidenceChecked { decision }) => Ok(decision),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
         }
     }
 
@@ -389,6 +430,8 @@ pub struct DecisionServer {
     authority: Arc<Authority>,
     #[cfg(any(unix, windows))]
     credentials: Arc<Vec<ServerCredential>>,
+    #[cfg(all(any(unix, windows), feature = "observability"))]
+    evidence: Option<Arc<EvidenceChecks>>,
 }
 
 impl DecisionServer {
@@ -428,6 +471,8 @@ impl DecisionServer {
                 listener,
                 authority: Arc::new(authority),
                 credentials: Arc::new(credentials),
+                #[cfg(feature = "observability")]
+                evidence: None,
             })
         }
         #[cfg(windows)]
@@ -437,6 +482,8 @@ impl DecisionServer {
                 listener,
                 authority: Arc::new(authority),
                 credentials: Arc::new(credentials),
+                #[cfg(feature = "observability")]
+                evidence: None,
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -444,6 +491,12 @@ impl DecisionServer {
             let _ = (path.as_ref(), authority, credentials);
             Err("当前平台没有可用的本地决策 IPC 传输".into())
         }
+    }
+
+    #[cfg(all(any(unix, windows), feature = "observability"))]
+    pub fn with_evidence(mut self, checks: EvidenceChecks) -> Self {
+        self.evidence = Some(Arc::new(checks));
+        self
     }
 
     #[cfg(any(unix, windows))]
@@ -455,8 +508,16 @@ impl DecisionServer {
             set_io_timeouts(&mut stream);
             let authority = self.authority.clone();
             let credentials = self.credentials.clone();
+            #[cfg(feature = "observability")]
+            let checks = self.evidence.clone();
             std::thread::spawn(move || {
-                let _ = handle_connection(stream, &authority, &credentials);
+                let _ = handle_connection(
+                    stream,
+                    &authority,
+                    &credentials,
+                    #[cfg(feature = "observability")]
+                    checks.as_deref(),
+                );
             });
         }
     }
@@ -747,6 +808,7 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
     mut stream: S,
     authority: &Authority,
     credentials: &[ServerCredential],
+    #[cfg(feature = "observability")] checks: Option<&EvidenceChecks>,
 ) -> Result<(), String> {
     let hello: Hello = read_frame(&mut stream)?;
     if hello.protocol != PROTOCOL {
@@ -784,6 +846,32 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
     )?;
     let request: Request = read_frame(&mut stream)?;
     let response = match request {
+        #[cfg(feature = "observability")]
+        Request::CheckEvidence { check } => {
+            let result = if credential.proposers.contains(&evidence::proposer()) {
+                checks
+                    .ok_or_else(|| "未配置证据检查".to_string())
+                    .and_then(|checks| {
+                        checks
+                            .source(check)
+                            .next_proposal()?
+                            .map(|proposal| authority.decide(proposal))
+                            .transpose()
+                    })
+            } else {
+                Err("客户端未获准触发证据检查".into())
+            };
+            match result {
+                Ok(decision) => Response::EvidenceChecked { decision },
+                Err(message) => Response::Error { message },
+            }
+        }
+        #[cfg(feature = "observability")]
+        Request::Decide { proposal } if proposal.proposer == evidence::proposer() => {
+            Response::Error {
+                message: "证据提案由决策服务生成".into(),
+            }
+        }
         Request::Decide { proposal } => {
             if credential.proposers.contains(&proposal.proposer) {
                 match authority.decide(proposal) {

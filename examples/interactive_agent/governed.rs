@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fasthi_loop::authority_contracts::{DecisionService, ExecutionActivation, Principal, Proposal};
-use fasthi_loop::decision_authority::{ipc::DecisionClient, DecisionObserver};
+use fasthi_loop::decision_authority::{evidence::Check, ipc::DecisionClient, DecisionObserver};
 use fasthi_loop::execution_authority::handover::{
     FileHandoverStore, HandoverConfig, HandoverController, HandoverStore, ObservationHandover,
     WorkerProgram,
 };
 use fasthi_loop::observability::{ErrorDetail, FactEvent, Observation};
-use fasthi_loop::tool_management::{Executors, Growth, JsonToolStore, QuickJs};
+use fasthi_loop::tool_management::{Executors, Growth, JsonToolStore, QuickJs, ToolCatalog};
 use fasthi_loop::{Agent, Tool};
 
 const CLIENT: &str = "interactive-runtime";
@@ -162,7 +162,7 @@ struct Decisions {
 }
 
 impl Decisions {
-    fn start(dir: &Path, bin_dir: &Path, address: &str) -> Result<Self, String> {
+    fn start(dir: &Path, bin_dir: &Path, observed: &ObservedRuntime) -> Result<Self, String> {
         let policy =
             std::env::var_os("FASTI_DECISION_POLICY").ok_or("请设置 FASTI_DECISION_POLICY")?;
         fasthi_loop::decision_authority::ConfiguredPolicy::load(&policy)?;
@@ -170,17 +170,22 @@ impl Decisions {
         let endpoint = Endpoint::new(dir)?;
         let key = random_key()?;
         let mut decision = service_command(bin_dir, "fasti-decision");
+        let mut proposers =
+            "model:agent-model,user:local_cli,system:execution_authority".to_owned();
+        if let Some(rule) = std::env::var_os("FASTI_EVIDENCE_RULE") {
+            decision
+                .env("FASTI_EVIDENCE_RULE", rule)
+                .env("FASTI_EVIDENCE_SESSION", &observed.instance);
+            proposers.push_str(",system:evidence_growth");
+        }
         decision
             .env("FASTI_DECISION_DB", dir.join("decisions.sqlite"))
             .env("FASTI_DECISION_SOCKET", &endpoint.0)
             .env("FASTI_DECISION_CLIENT_ID", CLIENT)
             .env("FASTI_DECISION_TOKEN", hex(&key))
             .env("FASTI_DECISION_POLICY", policy)
-            .env("FASTI_DECISION_OBSERVER", address)
-            .env(
-                "FASTI_DECISION_PROPOSERS",
-                "model:agent-model,user:local_cli,system:execution_authority",
-            );
+            .env("FASTI_DECISION_OBSERVER", &observed.address)
+            .env("FASTI_DECISION_PROPOSERS", proposers);
         let (decision, _) = Service::start(decision, "fasti-decision listening ")?;
         let decisions = Arc::new(DecisionClient::new(&endpoint.0, CLIENT, key));
         Ok(Self {
@@ -198,7 +203,7 @@ struct Governance {
 
 impl Governance {
     fn start(dir: &Path, bin_dir: &Path, observed: &ObservedRuntime) -> Result<Self, String> {
-        let decisions = Decisions::start(dir, bin_dir, &observed.address).inspect_err(|_| {
+        let decisions = Decisions::start(dir, bin_dir, observed).inspect_err(|_| {
             observed.startup_failed("fasti-decision", "无法启动决策服务");
         })?;
         let controller = Self::start_execution(dir, bin_dir, observed, decisions.client.as_ref())
@@ -273,6 +278,74 @@ fn service_bin_dir() -> Result<PathBuf, String> {
         .map_err(|error| format!("服务目录不可用：{error}"))
 }
 
+fn check_evidence(
+    line: &str,
+    catalog: &ToolCatalog,
+    observed: Option<&ObservedRuntime>,
+    governance: Option<&Governance>,
+) -> Option<Result<String, String>> {
+    let mut args = line.split_whitespace();
+    if args.next()? != "/check" {
+        return None;
+    }
+    Some((|| {
+        let name = args
+            .next()
+            .filter(|_| args.next().is_none())
+            .ok_or("用法：/check <工具名>")?;
+        if std::env::var_os("FASTI_EVIDENCE_RULE").is_none() {
+            return Err("未配置 FASTI_EVIDENCE_RULE".into());
+        }
+        let observed = observed.ok_or("观察不可用，证据检查已暂停")?;
+        let services = governance.ok_or("治理不可用，工具变更已暂停")?;
+        if services.controller.is_paused() {
+            return Err("执行已暂停".into());
+        }
+        let (current, published_version) = catalog.current_update(name)?;
+        observed.observation.flush()?;
+        let Some(decision) = services.decisions.client.check_evidence(Check {
+            current,
+            published_version,
+        })?
+        else {
+            return Ok("没有可用的失败证据".into());
+        };
+        let grant = decision.authorization.ok_or_else(|| {
+            format!(
+                "证据提案被拒绝：{}（{}）",
+                decision.record.evaluation.reason, decision.record.id,
+            )
+        })?;
+        let outcome = catalog.apply_approved_update(&grant)?;
+        outcome.result?;
+        let (_, updated_version) = catalog.current_update(name)?;
+        let mut fact = FactEvent::new("runtime.evidence.updated", "ok")
+            .operation(grant.decision_id())
+            .data("decision_id", grant.decision_id())
+            .data("tool", name)
+            .data("from_version", published_version)
+            .data("to_version", updated_version)
+            .data(
+                "evidence_ids",
+                serde_json::json!(decision.record.proposal.references.evidence_ids),
+            );
+        fact.session_id = Some(observed.instance.clone());
+        observed
+            .observation
+            .source("runtime", &observed.instance)
+            .emit(fact);
+        Ok(match outcome.record_error {
+            Some(error) => {
+                format!("工具 {name} 已更新至 v{updated_version}，决策回报异常：{error}")
+            }
+            None => format!(
+                "工具 {name} 已更新至 v{updated_version}（{}）",
+                grant.decision_id()
+            ),
+        })
+    })())
+}
+
 pub(super) async fn run(
     dir: PathBuf,
     tools: Vec<Arc<dyn Tool>>,
@@ -334,7 +407,7 @@ pub(super) async fn run(
         catalog.set_execution_entry(services.controller.execution_entry())?;
     }
     if let Some(observed) = &observed {
-        let trace = observed.observation.agent("interactive-agent");
+        let trace = observed.observation.agent(&observed.instance);
         catalog.set_lifecycle_sink(Arc::new(trace.clone()));
         catalog.set_execution_observer(Arc::new(trace.clone()));
         let correlation = trace.clone();
@@ -352,7 +425,10 @@ pub(super) async fn run(
             codemode,
             growth,
         )?;
-        super::run_cli(agent, &catalog).await
+        super::run_cli(agent, &catalog, |line| {
+            check_evidence(line, &catalog, observed.as_ref(), governance.as_ref())
+        })
+        .await
     };
     drop(governance);
     if let Some(observed) = &observed {

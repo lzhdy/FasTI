@@ -261,6 +261,32 @@ impl ToolCatalog {
             .map(|()| true)
     }
 
+    /// Snapshot a live definition and the exact scope and generation of its update.
+    #[cfg(feature = "execution-ipc")]
+    pub fn current_update(&self, name: &str) -> Result<(Change, u64), String> {
+        let gate = self.gate().ok_or("需要受管理目录")?;
+        let info = self.get(name).ok_or("找不到工具")?;
+        let definition = info.definition.ok_or("工具没有已发布定义")?;
+        let version = info.version.ok_or("工具没有已发布版本")?;
+        Ok((
+            self.intent(&ToolChange::Update(definition), &gate)?,
+            version,
+        ))
+    }
+
+    /// Deliver an externally approved update through the existing execution boundary.
+    #[cfg(feature = "execution-ipc")]
+    pub fn apply_approved_update(&self, grant: &Authorization) -> Result<Execution, String> {
+        if grant.change.operation != UPDATE
+            || !self.gate().is_some_and(|gate| gate.worker.is_some())
+        {
+            return Err("外部更新须通过已配置的独立执行入口".into());
+        }
+        let definition = serde_json::from_value(grant.change.payload.clone())
+            .map_err(|_| "获准更新的工具定义无效")?;
+        self.execute_authorized(ToolChange::Update(definition), grant)
+    }
+
     pub(super) fn execute_authorized(
         &self,
         request: ToolChange,

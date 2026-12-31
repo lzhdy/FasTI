@@ -11,7 +11,9 @@ mod tests;
 #[path = "../support/tool_prompt.rs"]
 mod tool_prompt;
 
-use std::io::{self, BufRead, Write};
+use std::io;
+#[cfg(test)]
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -113,61 +115,63 @@ fn host_tools(
     Ok(tools)
 }
 
+#[cfg(test)]
 async fn run_interactive(
     agent: &mut Agent,
     catalog: &ToolCatalog,
     input: impl BufRead,
     output: impl Write,
 ) -> io::Result<()> {
-    chat::run_chat(agent, input, output, |line| {
-        let mut args = line.split_whitespace();
-        let command @ ("/pin" | "/unpin" | "/unload") = args.next()? else {
-            return None;
-        };
-        let Some(name) = args.next().filter(|_| args.next().is_none()) else {
-            return Some(Err(format!("用法：{command} <工具名>")));
-        };
-        Some((|| {
-            #[cfg(feature = "decision-authority")]
-            if catalog.is_managed() {
-                use fasthi_loop::decision_authority::Principal;
-                use fasthi_loop::tool_management::ToolChange;
-                let change = match command {
-                    "/pin" => ToolChange::Pin(name.into()),
-                    "/unpin" => ToolChange::Unpin(name.into()),
-                    _ => ToolChange::Unload(name.into()),
-                };
-                catalog.request_change(change, Principal::new("user", "local_cli"))?;
-                return Ok(match command {
-                    "/pin" => format!("已固化工具 {name}"),
-                    "/unpin" => format!("已取消固化工具 {name}"),
-                    _ => format!("已从当前会话卸载工具 {name}"),
-                });
-            }
-            if command == "/unload" {
-                return if catalog.unload(name) {
-                    Ok(format!("已从当前会话卸载工具 {name}"))
-                } else {
-                    Err(format!("找不到可卸载的会话工具 {name}"))
-                };
-            }
+    chat::run_chat(agent, input, output, |line| tool_command(catalog, line)).await
+}
 
-            if !catalog.has_store() {
-                return Err("请设置 FASTI_TOOL_STORE 启用工具固化".into());
-            }
-            if command == "/unpin" {
-                return if catalog.unpin(name)? {
-                    Ok(format!("已取消固化工具 {name}"))
-                } else {
-                    Err(format!("找不到已固化的工具 {name}"))
-                };
-            }
+fn tool_command(catalog: &ToolCatalog, line: &str) -> Option<Result<String, String>> {
+    let mut args = line.split_whitespace();
+    let command @ ("/pin" | "/unpin" | "/unload") = args.next()? else {
+        return None;
+    };
+    let Some(name) = args.next().filter(|_| args.next().is_none()) else {
+        return Some(Err(format!("用法：{command} <工具名>")));
+    };
+    Some((|| {
+        #[cfg(feature = "decision-authority")]
+        if catalog.is_managed() {
+            use fasthi_loop::decision_authority::Principal;
+            use fasthi_loop::tool_management::ToolChange;
+            let change = match command {
+                "/pin" => ToolChange::Pin(name.into()),
+                "/unpin" => ToolChange::Unpin(name.into()),
+                _ => ToolChange::Unload(name.into()),
+            };
+            catalog.request_change(change, Principal::new("user", "local_cli"))?;
+            return Ok(match command {
+                "/pin" => format!("已固化工具 {name}"),
+                "/unpin" => format!("已取消固化工具 {name}"),
+                _ => format!("已从当前会话卸载工具 {name}"),
+            });
+        }
+        if command == "/unload" {
+            return if catalog.unload(name) {
+                Ok(format!("已从当前会话卸载工具 {name}"))
+            } else {
+                Err(format!("找不到可卸载的会话工具 {name}"))
+            };
+        }
 
-            catalog.pin(name)?;
-            Ok(format!("已固化工具 {name}"))
-        })())
-    })
-    .await
+        if !catalog.has_store() {
+            return Err("请设置 FASTI_TOOL_STORE 启用工具固化".into());
+        }
+        if command == "/unpin" {
+            return if catalog.unpin(name)? {
+                Ok(format!("已取消固化工具 {name}"))
+            } else {
+                Err(format!("找不到已固化的工具 {name}"))
+            };
+        }
+
+        catalog.pin(name)?;
+        Ok(format!("已固化工具 {name}"))
+    })())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -220,14 +224,20 @@ async fn main() -> Result<(), String> {
         tools,
         codemode,
     )?;
-    run_cli(agent, &catalog).await
+    run_cli(agent, &catalog, |_| None).await
 }
 
-async fn run_cli(agent: Agent, catalog: &ToolCatalog) -> Result<(), String> {
+async fn run_cli(
+    agent: Agent,
+    catalog: &ToolCatalog,
+    mut command: impl FnMut(&str) -> Option<Result<String, String>>,
+) -> Result<(), String> {
     let mut agent = agent
         .event_sink(Box::new(chat::PrintModelEvents))
         .add_loop_sink(Box::new(chat::PrintToolResults));
-    run_interactive(&mut agent, catalog, io::stdin().lock(), io::stdout())
-        .await
-        .map_err(|e| e.to_string())
+    chat::run_chat(&mut agent, io::stdin().lock(), io::stdout(), |line| {
+        command(line).or_else(|| tool_command(catalog, line))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }

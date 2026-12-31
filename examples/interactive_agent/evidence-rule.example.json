@@ -1,0 +1,11 @@
+{
+  "tool": "sum_values",
+  "executor": "quickjs",
+  "error": "QuickJS 调用失败：JavaScript 抛出的字符串：sum: null item",
+  "before": {
+    "source": "({values}) => { if (values.includes(null)) throw \"sum: null item\"; if (!values.every(Number.isInteger)) throw \"sum: expected integers\"; return values.reduce((a, n) => a + n, 0); }"
+  },
+  "after": {
+    "source": "({values}) => { if (!values.every(n => n === null || Number.isInteger(n))) throw \"sum: expected integers or null\"; return values.reduce((a, n) => a + (n ?? 0), 0); }"
+  }
+}
