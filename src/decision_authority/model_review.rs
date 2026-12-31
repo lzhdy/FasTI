@@ -303,7 +303,8 @@ impl Authority {
         let digest = implementation_digest(&application.change.payload);
         let mut evidence = review.application_evidence(application)?;
         let mut trial = Value::Null;
-        let mut trial_passed = true;
+        let mut trial_passed = false;
+        let mut verified_trial_citations = Vec::new();
         let had_trial = reply.is_some();
         if let Some(reply) = reply {
             let pending = review
@@ -337,6 +338,16 @@ impl Authority {
                     .iter()
                     .any(|fact| fact.kind == "tool.trial.ended" && fact.status == expected);
             trial_passed = verified && !reply.is_error && !reply.outcome_unknown;
+            if trial_passed {
+                verified_trial_citations = observed
+                    .iter()
+                    .filter(|fact| {
+                        matches!(fact.kind.as_str(), "tool.trial.ended" | "tool.trial.fact")
+                            && fact.status == "ok"
+                    })
+                    .map(citation)
+                    .collect();
+            }
             evidence.extend(observed);
             trial = json!({
                 "decision_id": reply.decision_id,
@@ -445,10 +456,15 @@ impl Authority {
         {
             return self.reject_model_review(record, "评审理由无效或引用了未核实的证据", available);
         }
-        if approved && !trial_passed {
+        if approved
+            && (!trial_passed
+                || !citations
+                    .iter()
+                    .any(|id| verified_trial_citations.contains(id)))
+        {
             return self.reject_model_review(
                 record,
-                "候选试用失败或未得到观察确认，不能发布候选",
+                "本次实现缺少已核实的成功试用证据，不能发布候选",
                 available,
             );
         }

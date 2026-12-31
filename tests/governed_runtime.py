@@ -267,7 +267,7 @@ def unavailable(step, request, _state):
     return answer("Existing tools still work.")
 
 
-def chat(program, env, state, script, steps, inputs):
+def chat(program, env, state, script, steps, inputs, exact_steps=True):
     errors = []
     seen = []
 
@@ -315,7 +315,9 @@ def chat(program, env, state, script, steps, inputs):
     details = output.stdout + output.stderr
     assert API_KEY not in details
     assert not errors, "\n".join(errors) + details
-    assert output.returncode == 0 and len(seen) == steps, details
+    assert output.returncode == 0 and (
+        len(seen) == steps if exact_steps else 1 <= len(seen) <= steps
+    ), details
     return details
 
 

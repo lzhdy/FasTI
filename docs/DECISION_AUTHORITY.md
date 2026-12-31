@@ -132,15 +132,19 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 - 每次评审请求只携带当前申请、实现快照与摘要、核验过的观察事实，以及已有试用结果。申请、脚本和试用输出均作为数据。评审请求没有工具声明，试用和最终发布仍要消费独立的授权。
 - 应用的固定策略须允许申请人对该工具执行 `create_tool` 或 `update_tool`。试用还须有授予 `system:growth_review` 的 `trial_tool` 规则，外部脚本须写明 `executor`。该身份由决策进程内部使用。应用可按工具名收窄范围。
-- 每份申请最多安排一次评审试用。执行权运行确切快照，观察事实关联申请 ID、实现摘要、试用决策 ID 与输出摘要。决策进程核对执行决策和观察事实后，将已确认的输出交给评审模型。裁决理由和核验过的引用与申请终态、反馈一起原子写入。申请可用 `fact:<id>` 引用当前观察会话中的相关真实事实。
-- 交互宿主在步边界用获批申请的版本授权自动发布，下一次模型请求即可调用。固化继续单独授权。退回与补证要求保留在候选和反馈中，可修正后重新申请。反馈只投递到原会话，关闭会话后不会新开对话或重放试用。
+- 每份申请最多安排一次评审试用。执行权运行确切快照，观察事实关联申请 ID、实现摘要、试用决策 ID 与输出摘要。决策进程核对执行决策和观察事实后，将已确认的输出交给评审模型。批准必须引用本次申请、本次实现摘要和本次试用决策对应的已核实成功事实；旧版本或同一工具的历史成功记录不能替代当前实现的实际试用。裁决理由和核验过的引用与申请终态、反馈一起原子写入。申请可用 `fact:<id>` 引用当前观察会话中的相关真实事实。
+- 模型 HTTP 评审与候选试用在独立评审工作线程执行，不在 `after_step` 等待慢模型或试用结果，因此不会阻塞同一 Agent 的后续普通模型请求和其他任务；需要裁决结果的调用方可通过候选与反馈显式等待。工作线程只做评审和试用，不直接修改工具目录。
+- 交互宿主在下一次 `prepare_request` 或步边界取出已完成裁决，并通过原有执行边界发布已批准申请，随后刷新模型工具表。固化继续单独授权。退回与补证要求保留在候选和反馈中，可修正后重新申请。反馈只投递到原会话，活跃会话以 steer 插队，结束会话保持待投递，不会新开对话、唤醒模型或重放试用。
 
 独立三权和离线模拟评审可在 Windows 与 Linux 使用同一组命令复验。
 
 ```sh
 cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --example interactive_agent
 python -B tests/model_growth_review.py target/debug
+python -B tests/model_growth_review_script.py target/debug
 ```
+
+第二个脚本在 Windows 使用真实 Windows PowerShell，在 Linux 使用 `fasti-script-fixture` 走相同执行协议；覆盖成功试用、试用失败、授权拒绝、未获准候选不可加载和批准后的模型调用。
 
 ## 可选脚本执行器
 

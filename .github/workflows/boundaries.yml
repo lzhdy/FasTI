@@ -108,3 +108,5 @@ jobs:
           path: governed-output.txt
       - name: Exercise isolated model growth review and authorized trials
         run: python -B tests/model_growth_review.py target/debug
+      - name: Exercise model-reviewed PowerShell candidates
+        run: python -B tests/model_growth_review_script.py target/debug

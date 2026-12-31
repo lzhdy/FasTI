@@ -371,8 +371,8 @@ pub(crate) fn trial_change(
 }
 
 #[cfg(feature = "execution-authority")]
-struct TrialCapability<'a> {
-    catalog: &'a ToolCatalog,
+struct TrialCapability {
+    executors: Arc<super::Executors>,
     authority: Arc<dyn DecisionService>,
     application_id: String,
     input: Value,
@@ -386,7 +386,7 @@ struct TrialCapability<'a> {
 }
 
 #[cfg(feature = "execution-authority")]
-impl crate::execution_authority::Capability for TrialCapability<'_> {
+impl crate::execution_authority::Capability for TrialCapability {
     #[cfg(feature = "execution-ipc")]
     fn apply_budget(&self) -> Option<std::time::Duration> {
         self.apply_budget
@@ -416,7 +416,7 @@ impl crate::execution_authority::Capability for TrialCapability<'_> {
         if payload.application_id != self.application_id {
             return Err("成长候选试用载荷与申请不匹配".into());
         }
-        let revision = super::Revision::assemble(payload.definition, &self.catalog.executors)?;
+        let revision = super::Revision::assemble(payload.definition, &self.executors)?;
         let arguments = serde_json::to_string(&payload.input).map_err(|e| e.to_string())?;
         revision.parse_arguments(&arguments)?;
         let call = crate::contracts::ToolCall {
@@ -523,7 +523,25 @@ impl ToolCatalog {
         proposer: Principal,
         authorization: Option<Authorization>,
     ) -> Result<GrowthTrial, String> {
-        let gate = self.gate().ok_or("需要受管理目录")?;
+        let gate = self.gate().ok_or("需要受管理目录")?.clone();
+        Self::run_growth_trial_with_gate(
+            &self.executors,
+            &gate,
+            application_id,
+            input,
+            proposer,
+            authorization,
+        )
+    }
+
+    fn run_growth_trial_with_gate(
+        executors: &Arc<super::Executors>,
+        gate: &super::managed::Gate,
+        application_id: &str,
+        input: Value,
+        proposer: Principal,
+        authorization: Option<Authorization>,
+    ) -> Result<GrowthTrial, String> {
         let authority = gate.authority_arc()?;
         let record = authority
             .get_growth_application(application_id)?
@@ -551,7 +569,7 @@ impl ToolCatalog {
         };
         let target_version = change.target.version;
         let tool_name = application.change.target.id.clone();
-        let revision = super::Revision::assemble(payload.definition, &self.executors)?;
+        let revision = super::Revision::assemble(payload.definition, executors)?;
         let arguments = serde_json::to_string(&payload.input).map_err(|e| e.to_string())?;
         revision.parse_arguments(&arguments)?;
 
@@ -578,7 +596,7 @@ impl ToolCatalog {
         };
         let outcome = Arc::new(Mutex::new(None));
         let capability = TrialCapability {
-            catalog: self,
+            executors: executors.clone(),
             authority: authority.clone(),
             application_id: application_id.to_owned(),
             input,
@@ -590,7 +608,12 @@ impl ToolCatalog {
             #[cfg(feature = "execution-ipc")]
             apply_budget: revision.executable.execution_budget(),
         };
-        let execution = self.execute_capability(&authorization, "tool_trial", &capability)?;
+        let execution = ToolCatalog::execute_capability_with_gate(
+            gate,
+            &authorization,
+            "tool_trial",
+            &capability,
+        )?;
         if let Err(error) = execution.result {
             return Err(format!("成长候选试用执行失败：{error}"));
         }
@@ -607,6 +630,53 @@ impl ToolCatalog {
             outcome_unknown: captured.outcome_unknown,
             record_error: execution.record_error,
         })
+    }
+}
+
+#[cfg(feature = "model-growth-review")]
+#[derive(Clone)]
+pub struct ReviewTrialRuntime {
+    #[cfg(feature = "execution-authority")]
+    executors: Arc<super::Executors>,
+    #[cfg(feature = "execution-authority")]
+    gate: super::managed::Gate,
+}
+
+#[cfg(feature = "model-growth-review")]
+impl ReviewTrialRuntime {
+    #[cfg(feature = "execution-authority")]
+    pub fn run_authorized_growth_review_trial(
+        &self,
+        grant: Authorization,
+    ) -> Result<GrowthTrial, String> {
+        let payload: TrialPayload = serde_json::from_value(grant.change.payload.clone())
+            .map_err(|_| "评审试用授权载荷无效")?;
+        ToolCatalog::run_growth_trial_with_gate(
+            &self.executors,
+            &self.gate,
+            &payload.application_id,
+            payload.input,
+            Principal::new("system", "growth_review"),
+            Some(grant),
+        )
+    }
+}
+
+#[cfg(feature = "model-growth-review")]
+impl ToolCatalog {
+    #[cfg(feature = "execution-authority")]
+    pub fn review_trial_runtime(&self) -> Result<ReviewTrialRuntime, String> {
+        let gate = self.gate().ok_or("需要受管理目录")?.clone();
+        Ok(ReviewTrialRuntime {
+            executors: self.executors.clone(),
+            gate,
+        })
+    }
+
+    #[cfg(not(feature = "execution-authority"))]
+    pub fn review_trial_runtime(&self) -> Result<ReviewTrialRuntime, String> {
+        self.gate().ok_or("需要受管理目录")?;
+        Ok(ReviewTrialRuntime {})
     }
 }
 

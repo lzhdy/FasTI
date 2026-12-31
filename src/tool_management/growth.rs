@@ -38,12 +38,20 @@ type Pending = Arc<Mutex<BTreeMap<String, PendingEdit>>>;
 #[cfg(feature = "model-growth-review")]
 type ReviewRequests = Arc<Mutex<BTreeMap<String, String>>>;
 #[cfg(feature = "model-growth-review")]
-type ReviewHandler = Box<dyn FnMut(&ToolCatalog, &str) -> Result<String, String>>;
+type ReviewHandler =
+    Box<dyn FnMut(Arc<super::ReviewTrialRuntime>, &str) -> Result<bool, String> + Send>;
+
+#[cfg(feature = "model-growth-review")]
+struct ReviewResult {
+    application_id: String,
+    outcome: Result<bool, String>,
+}
 
 #[cfg(feature = "model-growth-review")]
 struct PendingReviews {
     requests: ReviewRequests,
-    handle: ReviewHandler,
+    sender: std::sync::mpsc::Sender<String>,
+    completed: Arc<Mutex<Vec<ReviewResult>>>,
 }
 
 struct EditTool {
@@ -201,15 +209,41 @@ impl Growth {
         self
     }
 
-    /// Arrange approved review and publication at the normal tool step boundary.
+    /// Arrange review off the Agent loop. Completed approvals are published at
+    /// the next request/step boundary, never from the reviewer thread.
     #[cfg(feature = "model-growth-review")]
     pub fn with_model_review(
         mut self,
-        handle: impl FnMut(&ToolCatalog, &str) -> Result<String, String> + 'static,
+        handle: impl FnMut(Arc<super::ReviewTrialRuntime>, &str) -> Result<bool, String>
+            + Send
+            + 'static,
     ) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        let completed = Arc::new(Mutex::new(Vec::<ReviewResult>::new()));
+        let worker_completed = completed.clone();
+        let runtime = self.catalog.review_trial_runtime().map(Arc::new);
+        let mut handle: ReviewHandler = Box::new(handle);
+        std::thread::Builder::new()
+            .name("fasti-growth-review".into())
+            .spawn(move || {
+                for application_id in receiver {
+                    let outcome = match &runtime {
+                        Ok(runtime) => handle(runtime.clone(), &application_id),
+                        Err(error) => Err(error.clone()),
+                    };
+                    if let Ok(mut results) = worker_completed.lock() {
+                        results.push(ReviewResult {
+                            application_id,
+                            outcome,
+                        });
+                    }
+                }
+            })
+            .expect("spawn growth review worker");
         self.reviews = Some(PendingReviews {
             requests: ReviewRequests::default(),
-            handle: Box::new(handle),
+            sender,
+            completed,
         });
         self
     }
@@ -330,6 +364,33 @@ impl Growth {
         };
         if let Err(error) = result {
             notes.push(format!("工具 {name} 的发布失败：{error}"));
+        }
+    }
+
+    #[cfg(feature = "model-growth-review")]
+    fn poll_model_reviews(&self, notes: &mut Vec<String>) {
+        let Some(review) = &self.reviews else {
+            return;
+        };
+        let results = std::mem::take(&mut *review.completed.lock().expect("growth reviews"));
+        for result in results {
+            let id = result.application_id;
+            match result.outcome {
+                Err(error) => notes.push(format!("成长申请 {id} 评审未完成：{error}")),
+                Ok(false) => notes.push(format!("成长申请 {id} 已退回，详见成长评审反馈")),
+                Ok(true) => {
+                    let published = self
+                        .catalog
+                        .load_approved_growth_candidate(&id)
+                        .and_then(|execution| execution.result);
+                    match published {
+                        Ok(()) => notes.push(format!("成长申请 {id} 已批准并发布到当前会话")),
+                        Err(error) => {
+                            notes.push(format!("成长申请 {id} 已批准，但在步边界发布失败：{error}"))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -610,13 +671,23 @@ impl Tool for HostTool {
 #[async_trait::async_trait(?Send)]
 impl TurnHooks for Growth {
     async fn prepare_request(&mut self, _info: &crate::RequestInfo) -> Option<HookUpdate> {
+        #[cfg(not(feature = "model-growth-review"))]
+        let notes = Vec::<String>::new();
+        #[cfg(feature = "model-growth-review")]
+        let mut notes = Vec::<String>::new();
+        #[cfg(feature = "model-growth-review")]
+        self.poll_model_reviews(&mut notes);
         // Discard an interrupted batch that never made it to after_step.
         self.pending.lock().expect("growth pending").clear();
         #[cfg(feature = "model-growth-review")]
         if let Some(review) = &self.reviews {
             review.requests.lock().expect("growth reviews").clear();
         }
-        self.refresh()
+        let mut update = self.refresh();
+        if !notes.is_empty() {
+            update.get_or_insert_with(HookUpdate::default).notes = notes;
+        }
+        update
     }
 
     async fn after_step(&mut self, info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
@@ -630,17 +701,19 @@ impl TurnHooks for Growth {
             }
         }
         #[cfg(feature = "model-growth-review")]
-        if let Some(review) = &mut self.reviews {
+        if let Some(review) = &self.reviews {
             let mut requests =
                 std::mem::take(&mut *review.requests.lock().expect("growth reviews"));
             for (call_id, is_error, _) in &info.tool_results {
                 if let Some(id) = requests.remove(call_id).filter(|_| !is_error) {
-                    let note = (review.handle)(&self.catalog, &id)
-                        .unwrap_or_else(|error| format!("成长申请 {id} 未发布：{error}"));
-                    notes.push(note);
+                    if review.sender.send(id.clone()).is_err() {
+                        notes.push(format!("成长申请 {id} 评审工作线程不可用，尚未裁决"));
+                    }
                 }
             }
         }
+        #[cfg(feature = "model-growth-review")]
+        self.poll_model_reviews(&mut notes);
         let mut update = self.refresh();
         if !notes.is_empty() {
             update.get_or_insert_with(HookUpdate::default).notes = notes;
