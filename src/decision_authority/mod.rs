@@ -6,6 +6,12 @@ pub use store::SqliteDecisionStore;
 mod policy;
 pub use policy::ConfiguredPolicy;
 
+mod growth_application;
+pub use growth_application::{
+    candidate_is_loadable, parse_growth_application, GrowthApplicationValidator,
+    GrowthFeedbackDelivery, GrowthScreening, SessionFeedbackRouter,
+};
+
 #[cfg(feature = "decision-ipc")]
 pub mod ipc;
 
@@ -14,8 +20,12 @@ pub mod evidence;
 
 use crate::authority_contracts::{millis, DecisionPort, DecisionService, ExecutionReport, Receipt};
 pub use crate::authority_contracts::{
+    ApplicationReceipt, ApplicationRelation, ApplicationRelationKind, ApplicationStatus,
     Authorization, Change, Decision, DecisionRecord, Evaluation, ExecutionActivation,
-    ExecutionInstance, Principal, Proposal, References, Status, Target,
+    ExecutionInstance, GrowthApplication, GrowthApplicationFields, GrowthApplicationRecord,
+    GrowthCandidate, GrowthDependency, GrowthFeedback, GrowthFeedbackStatus, GrowthPermission,
+    Principal, Proposal, References, ReviewResult, ScreeningIssue, ScreeningIssueCode, Status,
+    Target, GROWTH_APPLICATION_SCHEMA_VERSION,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -36,6 +46,21 @@ pub trait Policy: Send + Sync {
     /// Conditions are chosen by the policy. Capabilities must reject unknown conditions.
     fn acceptance(&self, _proposal: &Proposal) -> Value {
         serde_json::json!({"status":"applied"})
+    }
+
+    /// Growth review policy sees the full unified application (goal, evidence,
+    /// dependencies, permissions, acceptance and extension) in addition to the
+    /// exact change. Policies that do not override this keep evaluating the
+    /// proposal projection.
+    fn evaluate_growth_application(
+        &self,
+        application: &GrowthApplication,
+    ) -> Result<Evaluation, String> {
+        self.evaluate(&application.proposal())
+    }
+
+    fn acceptance_growth_application(&self, application: &GrowthApplication) -> Value {
+        self.acceptance(&application.proposal())
     }
 }
 
@@ -176,6 +201,62 @@ pub trait DecisionStore: Send + Sync {
         self.set_execution_admission_paused(false)?;
         Ok(true)
     }
+
+    /// Durable growth applications, candidates and pending feedback share the
+    /// existing decision store. Stores without these records keep the legacy
+    /// decision-only behavior.
+    fn insert_growth_application(&self, _record: &GrowthApplicationRecord) -> Result<(), String> {
+        Err("决策存储不支持成长申请".into())
+    }
+
+    fn update_growth_application(
+        &self,
+        _record: &GrowthApplicationRecord,
+        _expected: ApplicationStatus,
+    ) -> Result<bool, String> {
+        Err("决策存储不支持成长申请".into())
+    }
+
+    fn get_growth_application(&self, _id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
+        Err("决策存储不支持成长申请".into())
+    }
+
+    fn list_growth_applications(
+        &self,
+        _limit: usize,
+    ) -> Result<Vec<GrowthApplicationRecord>, String> {
+        Err("决策存储不支持成长申请".into())
+    }
+
+    fn insert_growth_feedback(&self, _feedback: &GrowthFeedback) -> Result<(), String> {
+        Err("决策存储不支持成长反馈".into())
+    }
+
+    fn update_growth_feedback(
+        &self,
+        _feedback: &GrowthFeedback,
+        _expected: GrowthFeedbackStatus,
+    ) -> Result<bool, String> {
+        Err("决策存储不支持成长反馈".into())
+    }
+
+    fn list_growth_feedback(&self, _limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        Err("决策存储不支持成长反馈".into())
+    }
+
+    /// Atomically persist the review decision, the application terminal state
+    /// and the pending feedback in one durable commit. Returns false without
+    /// changing any of the three when the expected application status no longer
+    /// matches.
+    fn commit_growth_review(
+        &self,
+        _decision: &DecisionRecord,
+        _application: &GrowthApplicationRecord,
+        _expected: ApplicationStatus,
+        _feedback: &GrowthFeedback,
+    ) -> Result<bool, String> {
+        Err("决策存储不支持成长申请原子评审提交".into())
+    }
 }
 
 /// Observation contains identifiers and status only. It has no grant or store access.
@@ -209,11 +290,20 @@ fn secret() -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
+#[derive(Default)]
+struct GrowthRuntime {
+    screening: GrowthScreening,
+    delivery: Option<Arc<dyn GrowthFeedbackDelivery>>,
+    grants: HashMap<String, Authorization>,
+}
+
 pub struct Authority {
     store: Box<dyn DecisionStore>,
     policy: Box<dyn Policy>,
     observer: Option<Arc<dyn DecisionObserver>>,
     tickets: Mutex<Tickets>,
+    growth: Mutex<GrowthRuntime>,
+    review_lock: Mutex<()>,
     ttl: Duration,
     paused: AtomicBool,
 }
@@ -229,6 +319,8 @@ impl Authority {
             policy: Box::new(policy),
             observer: None,
             tickets: Mutex::default(),
+            growth: Mutex::new(GrowthRuntime::default()),
+            review_lock: Mutex::default(),
             ttl,
             paused: AtomicBool::new(false),
         }
@@ -237,6 +329,30 @@ impl Authority {
     pub fn with_observer(mut self, observer: Arc<dyn DecisionObserver>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    pub fn with_growth_screening(mut self, screening: GrowthScreening) -> Self {
+        self.growth.get_mut().expect("成长状态锁中毒").screening = screening;
+        self
+    }
+
+    pub fn with_growth_feedback_delivery(
+        mut self,
+        delivery: Arc<dyn GrowthFeedbackDelivery>,
+    ) -> Self {
+        self.growth.get_mut().expect("成长状态锁中毒").delivery = Some(delivery);
+        self
+    }
+
+    pub fn set_growth_feedback_delivery(
+        &self,
+        delivery: Arc<dyn GrowthFeedbackDelivery>,
+    ) -> Result<(), String> {
+        self.growth
+            .lock()
+            .map_err(|_| "成长申请服务不可用")?
+            .delivery = Some(delivery);
+        Ok(())
     }
 
     fn durable<T>(&self, result: Result<T, String>) -> Result<T, String> {
@@ -447,6 +563,17 @@ impl Authority {
         } else {
             Value::Null
         };
+        self.finish_decision(id, recorded, evaluation, acceptance, execution_instance)
+    }
+
+    fn prepare_decision(
+        &self,
+        id: &str,
+        recorded: &Proposal,
+        evaluation: Evaluation,
+        acceptance: Value,
+        execution_instance: Option<ExecutionInstance>,
+    ) -> Result<(Decision, Instant), String> {
         let deadline = Instant::now()
             .checked_add(self.ttl)
             .ok_or("授权有效期超限")?;
@@ -481,17 +608,44 @@ impl Authority {
             }),
             None => None,
         };
-        self.durable(self.store.insert(&record))?;
-        if let Some(grant) = &authorization {
+        Ok((
+            Decision {
+                record,
+                authorization,
+            },
+            deadline,
+        ))
+    }
+
+    fn register_decision_ticket(
+        &self,
+        authorization: Option<&Authorization>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        if let Some(grant) = authorization {
             let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
             let now = Instant::now();
             tickets.ready.retain(|_, (_, end)| *end > now);
-            tickets.ready.insert(id.into(), (grant.token, deadline));
+            tickets
+                .ready
+                .insert(grant.id.clone(), (grant.token, deadline));
         }
-        Ok(Decision {
-            record,
-            authorization,
-        })
+        Ok(())
+    }
+
+    fn finish_decision(
+        &self,
+        id: &str,
+        recorded: &Proposal,
+        evaluation: Evaluation,
+        acceptance: Value,
+        execution_instance: Option<ExecutionInstance>,
+    ) -> Result<Decision, String> {
+        let (decision, deadline) =
+            self.prepare_decision(id, recorded, evaluation, acceptance, execution_instance)?;
+        self.durable(self.store.insert(&decision.record))?;
+        self.register_decision_ticket(decision.authorization.as_ref(), deadline)?;
+        Ok(decision)
     }
 
     pub fn activate_execution_instance(
@@ -580,6 +734,384 @@ impl Authority {
         // releasing its bound admission pause after activation succeeded.
         self.emit(id, &record.proposal, "execution", "ok");
         Ok(next)
+    }
+}
+
+impl Authority {
+    fn screen_growth_application(
+        &self,
+        application: &GrowthApplication,
+    ) -> Result<Vec<ScreeningIssue>, String> {
+        let mut issues = {
+            let growth = self.growth.lock().map_err(|_| "成长申请服务不可用")?;
+            growth.screening.validate(application)
+        };
+        if let Some(relation) = &application.relation {
+            if !relation.application_id.trim().is_empty()
+                && self
+                    .durable(self.store.get_growth_application(&relation.application_id))?
+                    .is_none()
+            {
+                issues.push(ScreeningIssue::invalid_relation(
+                    "relation.application_id",
+                    format!("找不到关联原申请 {}", relation.application_id),
+                ));
+            }
+        }
+        Ok(issues)
+    }
+
+    fn store_growth_application(
+        &self,
+        application: Option<GrowthApplication>,
+        document: Value,
+        status: ApplicationStatus,
+        screening_issues: Vec<ScreeningIssue>,
+    ) -> Result<ApplicationReceipt, String> {
+        let id = new_id("growth-app");
+        let record = GrowthApplicationRecord {
+            id: id.clone(),
+            status,
+            application,
+            document,
+            screening_issues: screening_issues.clone(),
+            review: None,
+            decision_id: None,
+            submitted_at_ms: millis(),
+            decided_at_ms: None,
+        };
+        self.durable(self.store.insert_growth_application(&record))?;
+        Ok(ApplicationReceipt {
+            application_id: id,
+            status,
+            screening_issues,
+        })
+    }
+
+    /// Submit a typed application. Screening failures are durable audit records
+    /// with structured reasons; passing screening only queues asynchronous review.
+    pub fn submit_growth_application(
+        &self,
+        application: GrowthApplication,
+    ) -> Result<ApplicationReceipt, String> {
+        self.check_available()?;
+        let document =
+            serde_json::to_value(&application).map_err(|e| format!("成长申请无法序列化：{e}"))?;
+        let issues = self.screen_growth_application(&application)?;
+        let status = if issues.is_empty() {
+            ApplicationStatus::PendingReview
+        } else {
+            ApplicationStatus::ScreeningRejected
+        };
+        self.store_growth_application(Some(application), document, status, issues)
+    }
+
+    /// Submit a raw JSON document. Missing fields and contract errors are
+    /// reported structurally and never reach asynchronous policy review.
+    pub fn submit_growth_application_document(
+        &self,
+        document: Value,
+    ) -> Result<ApplicationReceipt, String> {
+        self.check_available()?;
+        match parse_growth_application(&document) {
+            Ok(application) => {
+                let issues = self.screen_growth_application(&application)?;
+                let status = if issues.is_empty() {
+                    ApplicationStatus::PendingReview
+                } else {
+                    ApplicationStatus::ScreeningRejected
+                };
+                self.store_growth_application(Some(application), document, status, issues)
+            }
+            Err(issues) => self.store_growth_application(
+                None,
+                document,
+                ApplicationStatus::ScreeningRejected,
+                issues,
+            ),
+        }
+    }
+
+    pub fn get_growth_application(
+        &self,
+        id: &str,
+    ) -> Result<Option<GrowthApplicationRecord>, String> {
+        self.durable(self.store.get_growth_application(id))
+    }
+
+    pub fn growth_applications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GrowthApplicationRecord>, String> {
+        self.durable(self.store.list_growth_applications(limit))
+    }
+
+    /// Discoverable persisted candidates, including rejected ones with their
+    /// rejection evidence. Screening failures never become candidates.
+    pub fn growth_candidates(&self, limit: usize) -> Result<Vec<GrowthCandidate>, String> {
+        let records = self.durable(self.store.list_growth_applications(10_000))?;
+        Ok(records
+            .into_iter()
+            .filter_map(|record| record.candidate())
+            .take(limit)
+            .collect())
+    }
+
+    pub fn growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        self.durable(self.store.list_growth_feedback(limit))
+    }
+
+    pub fn pending_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        let feedback = self.durable(self.store.list_growth_feedback(10_000))?;
+        Ok(feedback
+            .into_iter()
+            .filter(|feedback| feedback.status == GrowthFeedbackStatus::Pending)
+            .take(limit)
+            .collect())
+    }
+
+    pub fn mark_growth_feedback_delivered(&self, id: &str) -> Result<bool, String> {
+        self.check_available()?;
+        let pending = self.pending_growth_feedback(10_000)?;
+        let Some(mut feedback) = pending.into_iter().find(|feedback| feedback.id == id) else {
+            return Ok(false);
+        };
+        feedback.status = GrowthFeedbackStatus::Delivered;
+        feedback.delivered_at_ms = Some(millis());
+        self.durable(
+            self.store
+                .update_growth_feedback(&feedback, GrowthFeedbackStatus::Pending),
+        )
+    }
+
+    pub fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
+        self.check_available()?;
+        let pending = self.pending_growth_feedback(10_000)?;
+        let delivery = self
+            .growth
+            .lock()
+            .map_err(|_| "成长申请服务不可用")?
+            .delivery
+            .clone();
+        let Some(delivery) = delivery else {
+            return Ok(Vec::new());
+        };
+        let mut delivered = Vec::new();
+        for feedback in pending {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                delivery.deliver(&feedback)
+            }))
+            .unwrap_or(false);
+            if !sent {
+                continue;
+            }
+            let mut updated = feedback;
+            updated.status = GrowthFeedbackStatus::Delivered;
+            updated.delivered_at_ms = Some(millis());
+            if self.durable(
+                self.store
+                    .update_growth_feedback(&updated, GrowthFeedbackStatus::Pending),
+            )? {
+                delivered.push(updated);
+            }
+        }
+        Ok(delivered)
+    }
+
+    /// Run deterministic or model-backed policy review asynchronously from the
+    /// submission path. Approved candidates keep an in-memory one-time grant;
+    /// restart invalidation matches the existing authorization model.
+    pub fn review_growth_application(&self, application_id: &str) -> Result<Decision, String> {
+        self.check_available()?;
+        let _serial = self.review_lock.lock().map_err(|_| "成长申请评审不可用")?;
+        let record = self
+            .durable(self.store.get_growth_application(application_id))?
+            .ok_or_else(|| format!("找不到成长申请 {application_id}"))?;
+        if record.status != ApplicationStatus::PendingReview {
+            return Err(format!("成长申请 {application_id} 不在待评审状态"));
+        }
+        let application = record.application.clone().ok_or("成长申请缺少契约内容")?;
+        let execution_instance = self.durable(self.store.execution_instance())?;
+        let id = new_id("decision");
+        let proposal = application.proposal();
+        let mut recorded = proposal.clone();
+        if let Some(observer) = &self.observer {
+            let references = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.references(proposal.references.call_id.as_deref())
+            }))
+            .unwrap_or_default();
+            recorded.references.run_id = recorded.references.run_id.or(references.run_id);
+            recorded.references.operation_id =
+                recorded.references.operation_id.or(references.operation_id);
+        }
+        self.emit(&id, &recorded, "proposed", "ok");
+        let evaluation = self
+            .policy
+            .evaluate_growth_application(&application)
+            .unwrap_or_else(|error| Evaluation {
+                approved: false,
+                reason: format!("决策策略不可用：{error}"),
+            });
+        let acceptance = if evaluation.approved {
+            self.policy.acceptance_growth_application(&application)
+        } else {
+            Value::Null
+        };
+        let (decision, deadline) =
+            match self.prepare_decision(&id, &recorded, evaluation, acceptance, execution_instance)
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.emit(&id, &recorded, "decided", "unavailable");
+                    return Err(error);
+                }
+            };
+        let approved = decision.record.evaluation.approved;
+        let authorization = decision.authorization.clone();
+        if approved && authorization.is_none() {
+            self.emit(&id, &recorded, "decided", "unavailable");
+            return Err("批准决策缺少授权凭据".into());
+        }
+        let now = millis();
+        let review = ReviewResult {
+            approved,
+            decision_id: decision.record.id.clone(),
+            reason: decision.record.evaluation.reason.clone(),
+            evidence_ids: application.references.evidence_ids.clone(),
+            decided_at_ms: now,
+        };
+        let mut updated = record;
+        updated.status = if approved {
+            ApplicationStatus::Approved
+        } else {
+            ApplicationStatus::Rejected
+        };
+        updated.review = Some(review.clone());
+        updated.decision_id = Some(decision.record.id.clone());
+        updated.decided_at_ms = Some(now);
+        let feedback = GrowthFeedback {
+            id: new_id("growth-feedback"),
+            application_id: application_id.to_string(),
+            session_id: application.session_id.clone(),
+            decision_id: decision.record.id.clone(),
+            approved,
+            reason: review.reason.clone(),
+            evidence_ids: review.evidence_ids.clone(),
+            status: GrowthFeedbackStatus::Pending,
+            created_at_ms: now,
+            delivered_at_ms: None,
+        };
+        let committed = match self.durable(self.store.commit_growth_review(
+            &decision.record,
+            &updated,
+            ApplicationStatus::PendingReview,
+            &feedback,
+        )) {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.emit(&id, &recorded, "decided", "unavailable");
+                return Err(error);
+            }
+        };
+        if !committed {
+            self.emit(&id, &recorded, "decided", "unavailable");
+            return Err("成长申请状态已变化，评审结果未写入".into());
+        }
+        self.emit(
+            &id,
+            &recorded,
+            "decided",
+            if approved { "approved" } else { "denied" },
+        );
+        if let Some(grant) = authorization {
+            let mut growth = self.growth.lock().map_err(|_| "成长申请服务不可用")?;
+            self.register_decision_ticket(Some(&grant), deadline)?;
+            growth.grants.insert(application_id.to_string(), grant);
+        }
+        let delivery = self
+            .growth
+            .lock()
+            .map_err(|_| "成长申请服务不可用")?
+            .delivery
+            .clone();
+        if let Some(delivery) = delivery {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                delivery.deliver(&feedback)
+            }))
+            .unwrap_or(false);
+            if sent {
+                let mut updated = feedback;
+                updated.status = GrowthFeedbackStatus::Delivered;
+                updated.delivered_at_ms = Some(millis());
+                self.durable(
+                    self.store
+                        .update_growth_feedback(&updated, GrowthFeedbackStatus::Pending),
+                )?;
+            }
+        }
+        Ok(decision)
+    }
+
+    pub fn review_next_growth_application(&self) -> Result<Option<Decision>, String> {
+        let records = self.growth_applications(10_000)?;
+        for record in records {
+            if record.status == ApplicationStatus::PendingReview {
+                return self.review_growth_application(&record.id).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn review_pending_growth_applications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<Decision>, String> {
+        let mut decisions = Vec::new();
+        while decisions.len() < limit {
+            match self.review_next_growth_application()? {
+                Some(decision) => decisions.push(decision),
+                None => break,
+            }
+        }
+        Ok(decisions)
+    }
+
+    pub fn growth_application_grant(
+        &self,
+        application_id: &str,
+    ) -> Result<Option<Authorization>, String> {
+        self.check_available()?;
+        let Some(record) = self.durable(self.store.get_growth_application(application_id))? else {
+            return Ok(None);
+        };
+        if record.status != ApplicationStatus::Approved {
+            return Ok(None);
+        }
+        let application = record.application.as_ref().ok_or("成长申请缺少契约内容")?;
+        let grant = self
+            .growth
+            .lock()
+            .map_err(|_| "成长申请服务不可用")?
+            .grants
+            .get(application_id)
+            .cloned();
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        if record.decision_id.as_deref() != Some(grant.id.as_str())
+            || grant.change != application.change
+        {
+            return Err("成长候选授权与申请不匹配".into());
+        }
+        let decision = self.durable(self.store.get(&grant.id))?;
+        let usable = decision.is_some_and(|decision| {
+            decision.status == Status::Ready
+                && decision.evaluation.approved
+                && decision.proposal.change == grant.change
+                && decision.acceptance == grant.acceptance
+                && Some(grant.expires_at_ms) == decision.expires_at_ms
+        });
+        Ok(usable.then_some(grant))
     }
 }
 
@@ -797,6 +1329,67 @@ impl DecisionService for Authority {
 
     fn execution_in_flight(&self) -> Result<bool, String> {
         self.execution_in_flight()
+    }
+
+    fn submit_growth_application(
+        &self,
+        application: GrowthApplication,
+    ) -> Result<ApplicationReceipt, String> {
+        self.submit_growth_application(application)
+    }
+
+    fn submit_growth_application_document(
+        &self,
+        document: Value,
+    ) -> Result<ApplicationReceipt, String> {
+        self.submit_growth_application_document(document)
+    }
+
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
+        self.get_growth_application(id)
+    }
+
+    fn growth_applications(&self, limit: usize) -> Result<Vec<GrowthApplicationRecord>, String> {
+        self.growth_applications(limit)
+    }
+
+    fn growth_candidates(&self, limit: usize) -> Result<Vec<GrowthCandidate>, String> {
+        self.growth_candidates(limit)
+    }
+
+    fn review_growth_application(&self, application_id: &str) -> Result<Decision, String> {
+        self.review_growth_application(application_id)
+    }
+
+    fn review_next_growth_application(&self) -> Result<Option<Decision>, String> {
+        self.review_next_growth_application()
+    }
+
+    fn review_pending_growth_applications(&self, limit: usize) -> Result<Vec<Decision>, String> {
+        self.review_pending_growth_applications(limit)
+    }
+
+    fn growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        self.growth_feedback(limit)
+    }
+
+    fn pending_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        self.pending_growth_feedback(limit)
+    }
+
+    fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
+        self.deliver_pending_growth_feedback()
+    }
+
+    fn mark_growth_feedback_delivered(&self, id: &str) -> Result<bool, String> {
+        self.mark_growth_feedback_delivered(id)
+    }
+
+    fn growth_application_grant(
+        &self,
+        application_id: &str,
+    ) -> Result<Option<Authorization>, String> {
+        self.growth_application_grant(application_id)
     }
 }
 

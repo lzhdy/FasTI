@@ -3,6 +3,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::catalog::{prepare, Entry, StaticTool};
 use super::{Executors, Revision, ToolCatalog, ToolDefinition, ToolSource, ToolStore, CREATE};
+#[cfg(feature = "decision-authority")]
+use crate::authority_contracts::{
+    ApplicationRelation, ApplicationStatus, GrowthApplicationFields, GrowthDependency,
+    GrowthPermission, Principal,
+};
 use crate::{
     HookUpdate, Registry, StepDecision, StepInfo, Tool, ToolCtx, ToolExecutionMode, ToolOutput,
     ToolOutputLimits, TurnHooks,
@@ -153,8 +158,32 @@ impl Growth {
         authority: Option<Arc<dyn crate::authority_contracts::DecisionService>>,
     ) -> Self {
         let growth = Self::new(executors);
-        growth.catalog.state.borrow_mut().gate = Some(super::managed::Gate::new(authority));
+        {
+            let mut state = growth.catalog.state.borrow_mut();
+            state.gate = Some(super::managed::Gate::new(authority));
+            for kind in [GrowthToolKind::Submit, GrowthToolKind::Candidates] {
+                let name = kind.name().to_owned();
+                state.entries.insert(
+                    name,
+                    Entry::Static {
+                        tool: StaticTool::Growth(kind),
+                        active: true,
+                    },
+                );
+            }
+        }
         growth
+    }
+
+    /// Host-supplied applicant and session injected into model growth
+    /// applications. Model tool arguments cannot override either value.
+    #[cfg(feature = "decision-authority")]
+    pub fn with_growth_context(self, applicant: Principal, session_id: Option<String>) -> Self {
+        if let Some(gate) = &mut self.catalog.state.borrow_mut().gate {
+            gate.growth_applicant = applicant;
+            gate.growth_session_id = session_id;
+        }
+        self
     }
 
     #[cfg(feature = "codemode")]
@@ -210,6 +239,11 @@ impl Growth {
                         schema: schema.clone(),
                         #[cfg(feature = "decision-authority")]
                         gate: state.gate.clone(),
+                    }),
+                    #[cfg(feature = "decision-authority")]
+                    StaticTool::Growth(kind) => Box::new(GrowthTool {
+                        kind: *kind,
+                        gate: state.gate.clone().expect("成长工具只能出现在受管理目录"),
                     }),
                     #[cfg(feature = "codemode")]
                     StaticTool::CodeMode(limits) => {
@@ -275,6 +309,200 @@ impl Growth {
             tools: Some(self.registry()),
             ..HookUpdate::default()
         })
+    }
+}
+
+#[cfg(feature = "decision-authority")]
+#[derive(Clone, Copy)]
+pub(super) enum GrowthToolKind {
+    Submit,
+    Candidates,
+}
+
+#[cfg(feature = "decision-authority")]
+impl GrowthToolKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Submit => super::GROWTH_SUBMIT,
+            Self::Candidates => super::GROWTH_CANDIDATES,
+        }
+    }
+}
+
+#[cfg(feature = "decision-authority")]
+const SUBMIT_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "operation": {"type": "string", "enum": ["create_tool", "update_tool"]},
+    "definition": {"type": "object", "description": "完整工具定义：name、description、input_schema、executor、implementation"},
+    "goal": {"type": "string", "description": "期望达成的成长目标"},
+    "implementation_version": {"type": "string", "description": "待评审的实现版本标识"},
+    "evidence_ids": {"type": "array", "items": {"type": "string"}, "description": "观察证据引用"},
+    "acceptance": {"description": "非空验收条件 JSON"},
+    "dependencies": {"type": "array", "items": {"type": "object"}},
+    "permissions": {"type": "array", "items": {"type": "object"}},
+    "extension": {"type": "object", "description": "成长对象专属扩展"},
+    "relation": {"type": "object", "description": "关联原申请：application_id 与 kind"}
+  },
+  "required": ["operation", "definition", "goal", "implementation_version", "evidence_ids", "acceptance"]
+}"#;
+
+#[cfg(feature = "decision-authority")]
+const CANDIDATES_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "返回候选数量上限，默认 20"}
+  }
+}"#;
+
+#[cfg(feature = "decision-authority")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitGrowthArguments {
+    operation: String,
+    definition: ToolDefinition,
+    goal: String,
+    implementation_version: String,
+    #[serde(default)]
+    evidence_ids: Vec<String>,
+    acceptance: serde_json::Value,
+    #[serde(default)]
+    dependencies: Vec<GrowthDependency>,
+    #[serde(default)]
+    permissions: Vec<GrowthPermission>,
+    #[serde(default = "empty_object")]
+    extension: serde_json::Value,
+    #[serde(default)]
+    relation: Option<ApplicationRelation>,
+}
+
+#[cfg(feature = "decision-authority")]
+fn empty_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[cfg(feature = "decision-authority")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidatesArguments {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[cfg(feature = "decision-authority")]
+struct GrowthTool {
+    kind: GrowthToolKind,
+    gate: super::managed::Gate,
+}
+
+#[cfg(feature = "decision-authority")]
+impl GrowthTool {
+    fn submit(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        if arguments.len() > 16 * 1024 {
+            return Err("成长申请参数超过 16 KiB".into());
+        }
+        if ctx.is_cancelled() {
+            return Err("成长申请已取消".into());
+        }
+        let args: SubmitGrowthArguments = serde_json::from_str(arguments)
+            .map_err(|error| format!("无效的成长申请参数：{error}"))?;
+        let operation = match args.operation.as_str() {
+            super::CREATE => super::CREATE,
+            super::UPDATE => super::UPDATE,
+            _ => return Err("operation 仅支持 create_tool 或 update_tool".into()),
+        };
+        let payload = super::managed::definition_payload(&args.definition)?;
+        let change = self.gate.change(&args.definition.name, operation, payload);
+        let mut references = self.gate.references(Some(ctx.call_id()));
+        references.evidence_ids = args.evidence_ids;
+        let fields = GrowthApplicationFields {
+            applicant: self.gate.growth_applicant.clone(),
+            goal: args.goal,
+            implementation_version: args.implementation_version,
+            references,
+            dependencies: args.dependencies,
+            permissions: args.permissions,
+            acceptance: args.acceptance,
+            extension: args.extension,
+            session_id: self.gate.growth_session_id.clone(),
+            relation: args.relation,
+        };
+        let authority = self.gate.authority_arc()?;
+        let receipt = authority.submit_growth_application(fields.into_application(change))?;
+        if receipt.status == ApplicationStatus::PendingReview {
+            let application_id = receipt.application_id.clone();
+            let reviewer = authority.clone();
+            let _ = std::thread::Builder::new()
+                .name("growth-review".into())
+                .spawn(move || {
+                    let _ = reviewer.review_growth_application(&application_id);
+                    let _ = reviewer.deliver_pending_growth_feedback();
+                });
+        }
+        serde_json::to_string(&receipt)
+            .map(ToolOutput::ok)
+            .map_err(|error| format!("成长申请回执无法序列化：{error}"))
+    }
+
+    fn candidates(&self, arguments: &str) -> Result<ToolOutput, String> {
+        let args: CandidatesArguments = serde_json::from_str(arguments)
+            .map_err(|error| format!("无效的候选查询参数：{error}"))?;
+        let limit = args.limit.unwrap_or(20).min(100);
+        let authority = self.gate.authority_arc()?;
+        let candidates = authority.growth_candidates(limit)?;
+        serde_json::to_string(&candidates)
+            .map(ToolOutput::ok)
+            .map_err(|error| format!("成长候选无法序列化：{error}"))
+    }
+}
+
+#[cfg(feature = "decision-authority")]
+impl Tool for GrowthTool {
+    fn name(&self) -> &str {
+        self.kind.name()
+    }
+
+    fn description(&self) -> &str {
+        match self.kind {
+            GrowthToolKind::Submit => {
+                "提交工具成长申请。宿主注入发起者与会话身份；初筛通过后异步评审，不阻塞当前步骤，评审结果通过会话反馈回传。"
+            }
+            GrowthToolKind::Candidates => {
+                "查询已持久化的成长候选，包括待评审、已退回（含退回证据）与已获准但尚未加载的候选。"
+            }
+        }
+    }
+
+    fn json_schema(&self) -> &str {
+        match self.kind {
+            GrowthToolKind::Submit => SUBMIT_SCHEMA,
+            GrowthToolKind::Candidates => CANDIDATES_SCHEMA,
+        }
+    }
+
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        match self.kind {
+            GrowthToolKind::Submit => {
+                if arguments.len() > 16 * 1024 {
+                    return Err("成长申请参数超过 16 KiB".into());
+                }
+                serde_json::from_str::<SubmitGrowthArguments>(arguments)
+                    .map(|_| ())
+                    .map_err(|error| format!("无效的成长申请参数：{error}"))
+            }
+            GrowthToolKind::Candidates => serde_json::from_str::<CandidatesArguments>(arguments)
+                .map(|_| ())
+                .map_err(|error| format!("无效的候选查询参数：{error}")),
+        }
+    }
+
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        match self.kind {
+            GrowthToolKind::Submit => self.submit(arguments, ctx),
+            GrowthToolKind::Candidates => self.candidates(arguments),
+        }
     }
 }
 

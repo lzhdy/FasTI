@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use fasthi_loop::decision_authority::ipc::{DecisionServer, ServerCredential};
 use fasthi_loop::decision_authority::{
-    AdmissionBinding, Authority, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord,
-    DecisionStore, Evaluation, Policy, Principal, Proposal, ResumeAdmissionOutcome,
-    SqliteDecisionStore, Status,
+    AdmissionBinding, ApplicationStatus, Authority, BindAdmissionOutcome, ConsumeOutcome,
+    DecisionRecord, DecisionStore, Evaluation, GrowthApplication, GrowthApplicationRecord,
+    GrowthFeedback, GrowthFeedbackStatus, GrowthPermission, Policy, Principal, Proposal,
+    ResumeAdmissionOutcome, SqliteDecisionStore, Status,
 };
 
 struct FixturePolicy;
@@ -49,28 +50,60 @@ impl Policy for FixturePolicy {
             .into(),
         })
     }
+
+    fn evaluate_growth_application(
+        &self,
+        application: &GrowthApplication,
+    ) -> Result<Evaluation, String> {
+        let approved = application.implementation_version == "approve"
+            && application.change.target.kind == "tool"
+            && application.change.target.id == "scale";
+        Ok(Evaluation {
+            approved,
+            reason: if approved {
+                "fixture growth approved"
+            } else {
+                "fixture growth rejected"
+            }
+            .into(),
+        })
+    }
+
+    fn acceptance_growth_application(&self, application: &GrowthApplication) -> serde_json::Value {
+        let next = application.change.target.version.unwrap_or(0) + 1;
+        serde_json::json!({"generation": next})
+    }
 }
 
-/// 测试用故障注入：在 Ready->Consumed 持久化成功后立即退出进程，模拟结果不明。
-struct CrashAfterConsume(SqliteDecisionStore);
+#[derive(Clone, Copy)]
+enum CrashMode {
+    Consume,
+    GrowthReview,
+}
 
-impl DecisionStore for CrashAfterConsume {
+/// 测试用故障注入：在指定的持久化提交成功后立即退出进程，模拟结果不明。
+struct CrashStore {
+    inner: SqliteDecisionStore,
+    mode: CrashMode,
+}
+
+impl DecisionStore for CrashStore {
     fn insert(&self, record: &DecisionRecord) -> Result<(), String> {
-        self.0.insert(record)
+        self.inner.insert(record)
     }
 
     fn get(&self, id: &str) -> Result<Option<DecisionRecord>, String> {
-        self.0.get(id)
+        self.inner.get(id)
     }
 
     fn recent(&self, limit: usize) -> Result<Vec<DecisionRecord>, String> {
-        self.0.recent(limit)
+        self.inner.recent(limit)
     }
 
     fn execution_instance(
         &self,
     ) -> Result<Option<fasthi_loop::authority_contracts::ExecutionInstance>, String> {
-        self.0.execution_instance()
+        self.inner.execution_instance()
     }
 
     fn activate_execution_instance(
@@ -79,23 +112,23 @@ impl DecisionStore for CrashAfterConsume {
         expected_current: Option<&fasthi_loop::authority_contracts::ExecutionInstance>,
         next: &fasthi_loop::authority_contracts::ExecutionInstance,
     ) -> Result<bool, String> {
-        self.0
+        self.inner
             .activate_execution_instance(decision_id, expected_current, next)
     }
 
     fn execution_admission_paused(&self) -> Result<bool, String> {
-        self.0.execution_admission_paused()
+        self.inner.execution_admission_paused()
     }
 
     fn set_execution_admission_paused(&self, paused: bool) -> Result<(), String> {
-        self.0.set_execution_admission_paused(paused)
+        self.inner.set_execution_admission_paused(paused)
     }
 
     fn has_consumed_execution(
         &self,
         instance: &fasthi_loop::authority_contracts::ExecutionInstance,
     ) -> Result<bool, String> {
-        self.0.has_consumed_execution(instance)
+        self.inner.has_consumed_execution(instance)
     }
 
     fn consume_ready(
@@ -105,9 +138,9 @@ impl DecisionStore for CrashAfterConsume {
         independent: bool,
     ) -> Result<ConsumeOutcome, String> {
         let outcome = self
-            .0
+            .inner
             .consume_ready(decision_id, expected_instance, independent)?;
-        if outcome == ConsumeOutcome::Consumed {
+        if outcome == ConsumeOutcome::Consumed && matches!(self.mode, CrashMode::Consume) {
             std::process::exit(23);
         }
         Ok(outcome)
@@ -118,7 +151,7 @@ impl DecisionStore for CrashAfterConsume {
         decision_id: &str,
         expected: &fasthi_loop::authority_contracts::ExecutionInstance,
     ) -> Result<BindAdmissionOutcome, String> {
-        self.0.bind_handover_admission(decision_id, expected)
+        self.inner.bind_handover_admission(decision_id, expected)
     }
 
     fn resume_handover_admission(
@@ -127,16 +160,16 @@ impl DecisionStore for CrashAfterConsume {
         expected: &fasthi_loop::authority_contracts::ExecutionInstance,
         target: &fasthi_loop::authority_contracts::ExecutionInstance,
     ) -> Result<ResumeAdmissionOutcome, String> {
-        self.0
+        self.inner
             .resume_handover_admission(decision_id, expected, target)
     }
 
     fn execution_admission_binding(&self) -> Result<Option<AdmissionBinding>, String> {
-        self.0.execution_admission_binding()
+        self.inner.execution_admission_binding()
     }
 
     fn clear_generic_execution_admission(&self) -> Result<bool, String> {
-        self.0.clear_generic_execution_admission()
+        self.inner.clear_generic_execution_admission()
     }
 
     fn transition(
@@ -146,11 +179,68 @@ impl DecisionStore for CrashAfterConsume {
         to: Status,
         error: Option<&str>,
     ) -> Result<bool, String> {
-        let changed = self.0.transition(id, from, to, error)?;
+        let changed = self.inner.transition(id, from, to, error)?;
         if changed && from == Status::Ready && to == Status::Consumed {
-            std::process::exit(23);
+            if matches!(self.mode, CrashMode::Consume) {
+                std::process::exit(23);
+            }
         }
         Ok(changed)
+    }
+
+    fn insert_growth_application(&self, record: &GrowthApplicationRecord) -> Result<(), String> {
+        self.inner.insert_growth_application(record)
+    }
+
+    fn update_growth_application(
+        &self,
+        record: &GrowthApplicationRecord,
+        expected: ApplicationStatus,
+    ) -> Result<bool, String> {
+        self.inner.update_growth_application(record, expected)
+    }
+
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
+        self.inner.get_growth_application(id)
+    }
+
+    fn list_growth_applications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GrowthApplicationRecord>, String> {
+        self.inner.list_growth_applications(limit)
+    }
+
+    fn insert_growth_feedback(&self, feedback: &GrowthFeedback) -> Result<(), String> {
+        self.inner.insert_growth_feedback(feedback)
+    }
+
+    fn update_growth_feedback(
+        &self,
+        feedback: &GrowthFeedback,
+        expected: GrowthFeedbackStatus,
+    ) -> Result<bool, String> {
+        self.inner.update_growth_feedback(feedback, expected)
+    }
+
+    fn list_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        self.inner.list_growth_feedback(limit)
+    }
+
+    fn commit_growth_review(
+        &self,
+        decision: &DecisionRecord,
+        application: &GrowthApplicationRecord,
+        expected: ApplicationStatus,
+        feedback: &GrowthFeedback,
+    ) -> Result<bool, String> {
+        let committed =
+            self.inner
+                .commit_growth_review(decision, application, expected, feedback)?;
+        if committed && matches!(self.mode, CrashMode::GrowthReview) {
+            std::process::exit(23);
+        }
+        Ok(committed)
     }
 }
 
@@ -213,21 +303,27 @@ fn run() -> Result<(), String> {
             .map_err(|_| "FASTI_DECISION_TTL_SECS 格式无效".to_string())?,
         Err(_) => 30,
     };
-    let crash_after = std::env::var("FASTI_DECISION_CRASH_AFTER").ok();
-    if crash_after.as_deref().is_some_and(|mode| mode != "consume") {
-        return Err("FASTI_DECISION_CRASH_AFTER 只支持 consume".into());
-    }
+    let crash_after = match std::env::var("FASTI_DECISION_CRASH_AFTER") {
+        Ok(mode) if mode == "consume" => Some(CrashMode::Consume),
+        Ok(mode) if mode == "growth-review" => Some(CrashMode::GrowthReview),
+        Ok(_) => return Err("FASTI_DECISION_CRASH_AFTER 只支持 consume 或 growth-review".into()),
+        Err(_) => None,
+    };
     let store = SqliteDecisionStore::open(&database)
         .map_err(|error| format!("打开决策数据库失败：{error}"))?;
-    let authority = if crash_after.is_some() {
+    let screening = fasthi_loop::tool_management::tool_growth_screening()
+        .with_permission(GrowthPermission::new("tool", "create"))
+        .with_permission(GrowthPermission::new("tool", "update"));
+    let authority = if let Some(mode) = crash_after {
         Authority::new(
-            CrashAfterConsume(store),
+            CrashStore { inner: store, mode },
             FixturePolicy,
             Duration::from_secs(ttl),
         )
     } else {
         Authority::new(store, FixturePolicy, Duration::from_secs(ttl))
-    };
+    }
+    .with_growth_screening(screening);
     let server = DecisionServer::bind(
         &socket,
         authority,

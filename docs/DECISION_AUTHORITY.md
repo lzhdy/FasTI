@@ -30,6 +30,8 @@
 - 每个 `ServerCredential` 绑定客户端标识、32 字节通信凭据和允许提交的发起者列表。连接时双方用随机挑战和 HMAC-SHA256 相互认证，不在传输中发送通信凭据原文。服务端在处理提案前核对提案发起者属于该客户端允许的列表；伪造发起者在写入决策记录前被拒绝。
 - 客户端在连接、认证、协议或 IO 异常时将自身置为暂停并返回不含凭据的固定错误。暂停状态保持到宿主替换客户端为止，不自动重连、重试、重放消费或报告。服务端正常返回的策略拒绝和存储错误不改变连接状态；存储错误仍由决策权暂停后续变更。
 - 客户端通过 `DecisionService` 与 `DecisionPort` 接入执行权和工具管理。决策权仍只在服务端签发授权、保存一次性凭据并核验消费。独立决策进程可持有并查询记录，不依赖运行域生命周期。
+- 成长申请走同一 IPC 与身份边界，协议版本仍为 `2`，成长请求/响应为兼容新增操作。`SubmitGrowthApplication` 与 `SubmitGrowthApplicationDocument` 在落库前核对申请发起者（文档提交先提取 `applicant.kind/id`）必须属于该客户端 `ServerCredential.proposers`，且拒绝空身份与 `system:evidence_growth`；不可信提交返回固定错误且不产生记录。评审、待评审扫描与授权取用按记录中的申请发起者执行同一校验，伪造记录不能触发评审或签发授权；其余成长查询与标记操作同样要求已认证连接。
+- 客户端可调用 `set_growth_feedback_delivery` 配置本地活跃会话路由。`DecisionClient::deliver_pending_growth_feedback` 通过 IPC 读取待处理反馈，先在本地经 `SessionFeedbackRouter` 投递到仍活跃的会话，再调用 `MarkGrowthFeedbackDelivered` 由服务端以 `Pending -> Delivered` 条件写入幂等确认；未投递或会话已结束的反馈保持待处理。进程内 `Authority` 直接投递时同样以条件写入确认。反馈状态、投递时间与决定记录持久化，重复投递不会重复确认或唤醒模型。
 
 `tests/fixtures/decision_service.rs` 是仅用于离线验证的进程夹具，不是产品入口。集成测试通过真实子进程验证工具创建、更新、拒绝、执行结果回传、运行域退出后的只读查询、重启、断开与结果不明、伪造凭据与重复消费。
 
@@ -55,6 +57,8 @@
 
 必填环境变量：`FASTI_DECISION_DB`、`FASTI_DECISION_SOCKET`、`FASTI_DECISION_CLIENT_ID`、`FASTI_DECISION_PROPOSERS`、`FASTI_DECISION_POLICY`，以及 `FASTI_DECISION_TOKEN_FILE` 或 `FASTI_DECISION_TOKEN`。令牌为 32 字节的 64 位十六进制；推荐使用仅当前用户可读的令牌文件，避免出现在命令行。`FASTI_DECISION_PROPOSERS` 使用逗号分隔的 `kind:id` 白名单。可选 `FASTI_DECISION_TTL_SECS`（默认 30）、`FASTI_DECISION_READY_FILE` 和 `FASTI_DECISION_OBSERVER`；观察地址指向独立 `fasti-observer` 的监听地址，故障不会阻断决策服务。
 
+`fasti-decision` 启动时注册 `tool_growth_screening()` 并允许申请 `tool:create` 与 `tool:update` 权限。策略规则可带 `implementation_version` 字段限定成长申请评审：带该字段的规则只匹配同实现版本的成长申请，普通提案匹配会跳过这类规则；未匹配的成长申请按拒绝记录。可用不同实现版本分别绑定批准或拒绝的显式规则，从而保持评审为确定性模拟策略，不引入真实大模型评审。`FASTI_DECISION_PROPOSERS` 须包含实际成长申请发起者（如 `model:agent-model`）；`system:evidence_growth` 即使列入白名单也不能作为成长申请发起者。
+
 启用失败证据提案时还必须设置 `FASTI_EVIDENCE_RULE`、`FASTI_EVIDENCE_SESSION` 和 `FASTI_DECISION_OBSERVER`，并把 `system:evidence_growth` 加入发起者白名单。交互运行时会自动传递这些值；手工启动独立服务时需自行配置。
 
 ```powershell
@@ -64,7 +68,7 @@ $env:FASTI_DECISION_CLIENT_ID = 'fasthi-runtime'
 $env:FASTI_DECISION_PROPOSERS = 'model:agent-model,system:tool_catalog,user:test-operator'
 $env:FASTI_DECISION_POLICY = 'D:\fasti\decision-policy.json'
 $env:FASTI_DECISION_TOKEN_FILE = 'D:\fasti\decision-token.hex'
-cargo run --locked --no-default-features --features decision-ipc,observability --bin fasti-decision
+cargo run --locked --no-default-features --features decision-ipc,tool-management,observability --bin fasti-decision
 ```
 
 Unix 将 `FASTI_DECISION_SOCKET` 设为 `0600` 权限的域套接字路径；Windows 使用完整的 `\\.\pipe\...` 名称。当前正式入口配置一个客户端凭据；`DecisionServer` 本身仍支持多个 `ServerCredential`。
@@ -104,10 +108,27 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 - **获批回滚**。`RollbackPlan` 必须匹配原更替决策 ID，且目标版本位于原计划批准的 `rollback_scope` 内，并作为新代次重新激活；回滚授权绑定当前实际实例。当前执行进程仍可用时拒绝恢复入口；故障后无法由已死亡的活跃实例驱动时，只能通过显式 `execute_recovery` 恢复入口执行获批回滚，事件标明 `driver: "recovery"`，不伪装成已死亡实例仍在驱动。恢复入口只接受获批回滚。回滚失败时恢复原持久记录并保持既有暂停状态，禁止通过重放旧授权绕过。
 - **观察与边界**。`handover.*`（含暂停、排空、激活、对账、切换、完成、阻塞、失败、恢复与 `handover.rollback.*`）写入独立观察系统，不含授权、回执或凭据。只支持当前执行域的受控代次更替，不实现通用软件升级平台或其他模块更新，不引入常驻宿主。持久记录写入半途、无法确认实际代次或结果未知时保持暂停并禁止自动重放；进程配置、密钥分发与故障后的人工核对仍由应用负责，不提供后台常驻的自动恢复；跨重启恢复需宿主显式调用 `HandoverController::start`。
 
+## 成长申请与异步评审
+
+成长申请复用现有 `Proposal`、`Change`、`References`、决策记录与执行边界，不引入第四权柄或独立工具管理系统。统一契约位于 [authority_contracts](../src/authority_contracts.rs)：
+
+- `GrowthApplication` 固定通用字段：契约版本 `schema_version`（当前为 `1`）、申请来源与身份 `applicant`、成长目标 `goal`、变更对象与当前版本 `change.target`、操作与影响范围/具体实现 `change.operation/scope/payload`、实现版本 `implementation_version`、观察证据引用 `references.evidence_ids`、依赖 `dependencies`、所需权限 `permissions`、验收条件 `acceptance`，以及可选 `session_id` 与关联原申请的 `relation`。成长对象专属内容统一放入 JSON 对象 `extension`，由宿主注册的 `GrowthApplicationValidator` 校验。`GrowthApplication::proposal()` 直接投影为既有 `Proposal`。
+- `ScreeningIssue { code, field, message }` 使用稳定字段路径，代码为 `missing_field`、`invalid_contract`、`permission_not_requestable`、`invalid_relation`、`unsupported_schema`。`ApplicationReceipt { application_id, status, screening_issues }` 为提交返回。`ApplicationStatus` 为 `screening_rejected`、`pending_review`、`rejected`、`approved`。
+- `GrowthApplicationRecord` 持久化原始提交文档、可解析契约、筛查问题、评审结果与决策 ID；`GrowthCandidate` 由已通过初筛的记录派生，筛查失败不会成为候选。`ReviewResult` 记录批准/退回、决策 ID、理由、退回证据与时间。`GrowthFeedback` 记录关联申请、会话、决策、批准状态、理由、证据与 `pending/delivered` 状态，消息文本不含凭据。
+
+`Authority` 新增与 `DecisionService` 同名的异步成长申请入口：`submit_growth_application`、`submit_growth_application_document`、`get_growth_application`、`growth_applications`、`growth_candidates`、`review_growth_application`、`review_next_growth_application`、`review_pending_growth_applications`、`growth_feedback`、`pending_growth_feedback`、`deliver_pending_growth_feedback`、`growth_application_grant`。默认策略方法 `evaluate_growth_application` / `acceptance_growth_application` 回退到既有 `evaluate` / `acceptance`，不覆盖时保持兼容。SQLite 决策库在同一文件新增 `growth_applications` 与 `growth_feedback` 表；未实现这些方法的旧存储或 IPC 客户端保持原有拒绝行为。
+
+提交阶段程序初筛由 `GrowthScreening` 执行：公共必填字段、契约版本、JSON 对象形态、证据引用、验收条件、权限 allowlist（`with_permission` 注册可申请权限）、关联原申请是否存在，以及按 `change.target.kind` 注册的目标校验器。未注册目标契约与 `decision_authority` 目标直接退回。初筛不通过时同步持久化 `screening_rejected` 审计记录并返回结构化原因，不进入评审；通过只表示受理为 `pending_review`，不产生决策记录也不表示批准。修正或申诉通过 `relation { application_id, kind: correction|appeal }` 关联原申请。
+
+异步评审调用 `review_growth_application` 或批量入口时生成既有 `DecisionRecord` 与一次性 `Authorization`，并由存储层在单次原子提交中同时写入决策记录、申请终态（`review` / `decision_id`）和待投递 `GrowthFeedback`。申请状态条件更新失败或任一写入出错时三者统一回滚；中断后重启不会重复审批或丢失待投递反馈。一次性授权票据与内存授权仅在原子提交成功后生效，反馈投递也在提交之后执行。`rejected` 候选保留原实现与退回证据并可被新任务发现后重新提交；`approved` 的授权仅保存在内存中，重启后与旧授权一样失效，不写入记录或消息。工具目录通过 `tool_growth_screening()` 注册 `ToolApplicationContract`（仅允许 `create_tool`/`update_tool`、目标版本与操作匹配、payload 为合法 `ToolDefinition`）；`ToolCatalog::submit_growth_application` 快照当前范围、目标代数与实现后提交，`load_approved_growth_candidate` 仅对已批准候选取出授权并走既有执行边界复核目标、版本、范围、内容与验收条件后消费。未获准、被退回、已消费、版本变化或缺少授权的候选始终不能加载，也不进入目录或模型工具表。
+
+受管理目录向模型提供两个实际可调用的入口：`submit_growth_application`（仅接受 `create_tool`/`update_tool`、完整工具定义、目标、实现版本、证据与验收条件，拒绝未知字段）和 `growth_candidates`（查询已持久化候选，包含待评审、已退回及退回证据、已获准但未加载）。模型参数不能提交或覆盖 `applicant` 与 `session_id`，二者由宿主通过 `Growth::with_growth_context` 注入；非受管理目录不暴露这两个工具。提交在初筛通过后立即返回 `pending_review` 回执，并在后台线程执行确定性评审与反馈投递，不阻塞当前 Loop；批准也不会自动把候选加入目录或工具表。模型仅能通过 `growth_candidates` 发现候选，加载仍须显式走宿主入口 `load_approved_growth_candidate` / `load_approved_growth_candidate_by_tool` 或交互命令 `/growth-load <申请 ID 或工具名>`，并经过既有执行边界。交互示例启动治理客户端时装配 `SessionFeedbackRouter`，先执行 `review_pending_growth_applications` 与 `deliver_pending_growth_feedback` 恢复遗留待评审与待投递反馈；重启不会重复评审已终态申请，未消费的内存授权失效，已批准候选不能直接加载，需按现有授权模型重新申请。`SessionFeedbackRouter` 实现 `GrowthFeedbackDelivery`：在评审完成时若关联会话仍活跃，通过该会话已有的 `SteerHandle::send(Turn::steer().request_id(...))` 投递固定反馈文本；若会话已结束或未绑定，反馈保持 `pending`，`deliver_pending_growth_feedback` 仅在会话重新活跃时显式投递。路由只入队消息，不调用 `Agent::run` / `run_pending`，不会自动重启对话或唤醒模型。决策反馈沿用既有消息/插队与幂等键机制；申请内容不可调用、不可加载，不经由自动发现或真实大模型评审。
+
 ## 离线验收
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
+cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test growth_application
 cargo test --locked --no-default-features --features decision-authority,execution-authority --test execution_instance
 cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
 cargo test --locked --no-default-features --features decision-ipc,observability --test decision_windows
@@ -119,7 +140,7 @@ cargo test --locked --no-default-features --test minimal_core
 
 ## 当前范围
 
-当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
+当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、模型工具异步提交与反馈、活跃会话插队反馈、结束会话待处理反馈、独立决策进程 IPC 与重启恢复，以及审批后经既有执行边界加载。未实现真实大模型评审、自动候选发现、脚本执行器或自动固化策略；普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
 
 当前提供进程内 `DecisionPort`、Unix 域套接字和 Windows 命名管道适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。其他平台没有本地 IPC 传输。
 

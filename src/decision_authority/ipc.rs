@@ -4,21 +4,22 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-#[cfg(any(unix, windows))]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::Authority;
 #[cfg(feature = "observability")]
 use super::{
     evidence::{self, Check, EvidenceChecks},
     ProposalSource,
 };
+use super::{Authority, GrowthFeedbackDelivery};
 use crate::authority_contracts::{
-    Authorization, Change, Decision, DecisionPort, DecisionRecord, DecisionService,
-    ExecutionInstance, ExecutionReport, Principal, Proposal, Receipt,
+    millis, ApplicationReceipt, ApplicationStatus, Authorization, Change, Decision, DecisionPort,
+    DecisionRecord, DecisionService, ExecutionInstance, ExecutionReport, GrowthApplication,
+    GrowthApplicationRecord, GrowthCandidate, GrowthFeedback, GrowthFeedbackStatus, Principal,
+    Proposal, Receipt,
 };
 
 #[cfg(any(unix, windows))]
@@ -107,6 +108,40 @@ enum Request {
     },
     AdmissionPaused,
     InFlight,
+    SubmitGrowthApplication {
+        application: GrowthApplication,
+    },
+    SubmitGrowthApplicationDocument {
+        document: Value,
+    },
+    GetGrowthApplication {
+        id: String,
+    },
+    GrowthApplications {
+        limit: usize,
+    },
+    GrowthCandidates {
+        limit: usize,
+    },
+    ReviewGrowthApplication {
+        application_id: String,
+    },
+    ReviewNextGrowthApplication,
+    ReviewPendingGrowthApplications {
+        limit: usize,
+    },
+    GrowthFeedback {
+        limit: usize,
+    },
+    PendingGrowthFeedback {
+        limit: usize,
+    },
+    MarkGrowthFeedbackDelivered {
+        id: String,
+    },
+    GrowthApplicationGrant {
+        application_id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +175,39 @@ enum Response {
     InFlight {
         in_flight: bool,
     },
+    ApplicationSubmitted {
+        receipt: ApplicationReceipt,
+    },
+    GrowthRecord {
+        record: Option<GrowthApplicationRecord>,
+    },
+    GrowthRecords {
+        records: Vec<GrowthApplicationRecord>,
+    },
+    CandidateList {
+        candidates: Vec<GrowthCandidate>,
+    },
+    FeedbackList {
+        feedback: Vec<GrowthFeedback>,
+    },
+    PendingFeedbackList {
+        feedback: Vec<GrowthFeedback>,
+    },
+    GrowthReviewed {
+        decision: Decision,
+    },
+    GrowthReviewNext {
+        decision: Option<Decision>,
+    },
+    GrowthReviewsPending {
+        decisions: Vec<Decision>,
+    },
+    GrowthGrant {
+        grant: Option<Authorization>,
+    },
+    GrowthFeedbackMarked {
+        updated: bool,
+    },
     Done,
     Error {
         message: String,
@@ -157,6 +225,7 @@ pub struct DecisionClient {
     #[cfg(any(unix, windows))]
     token: [u8; 32],
     paused: AtomicBool,
+    growth_delivery: Mutex<Option<Arc<dyn GrowthFeedbackDelivery>>>,
 }
 
 impl DecisionClient {
@@ -168,6 +237,7 @@ impl DecisionClient {
                 client_id: client_id.into(),
                 token,
                 paused: AtomicBool::new(false),
+                growth_delivery: Mutex::new(None),
             }
         }
         #[cfg(not(any(unix, windows)))]
@@ -177,8 +247,18 @@ impl DecisionClient {
             let _ = token;
             Self {
                 paused: AtomicBool::new(false),
+                growth_delivery: Mutex::new(None),
             }
         }
+    }
+
+    /// Attach the local session router used when this client delivers pending
+    /// growth feedback to an active session and acknowledges the durable record.
+    pub fn set_growth_feedback_delivery(&self, delivery: Arc<dyn GrowthFeedbackDelivery>) {
+        *self
+            .growth_delivery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(delivery);
     }
 
     #[cfg(feature = "observability")]
@@ -412,6 +492,155 @@ impl DecisionService for DecisionClient {
     fn execution_in_flight(&self) -> Result<bool, String> {
         match self.call(Request::InFlight) {
             Ok(Response::InFlight { in_flight }) => Ok(in_flight),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn submit_growth_application(
+        &self,
+        application: GrowthApplication,
+    ) -> Result<ApplicationReceipt, String> {
+        match self.call(Request::SubmitGrowthApplication { application }) {
+            Ok(Response::ApplicationSubmitted { receipt }) => Ok(receipt),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn submit_growth_application_document(
+        &self,
+        document: Value,
+    ) -> Result<ApplicationReceipt, String> {
+        match self.call(Request::SubmitGrowthApplicationDocument { document }) {
+            Ok(Response::ApplicationSubmitted { receipt }) => Ok(receipt),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
+        match self.call(Request::GetGrowthApplication { id: id.to_owned() }) {
+            Ok(Response::GrowthRecord { record }) => Ok(record),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn growth_applications(&self, limit: usize) -> Result<Vec<GrowthApplicationRecord>, String> {
+        match self.call(Request::GrowthApplications { limit }) {
+            Ok(Response::GrowthRecords { records }) => Ok(records),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn growth_candidates(&self, limit: usize) -> Result<Vec<GrowthCandidate>, String> {
+        match self.call(Request::GrowthCandidates { limit }) {
+            Ok(Response::CandidateList { candidates }) => Ok(candidates),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn review_growth_application(&self, application_id: &str) -> Result<Decision, String> {
+        match self.call(Request::ReviewGrowthApplication {
+            application_id: application_id.to_owned(),
+        }) {
+            Ok(Response::GrowthReviewed { decision }) => Ok(decision),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn review_next_growth_application(&self) -> Result<Option<Decision>, String> {
+        match self.call(Request::ReviewNextGrowthApplication) {
+            Ok(Response::GrowthReviewNext { decision }) => Ok(decision),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn review_pending_growth_applications(&self, limit: usize) -> Result<Vec<Decision>, String> {
+        match self.call(Request::ReviewPendingGrowthApplications { limit }) {
+            Ok(Response::GrowthReviewsPending { decisions }) => Ok(decisions),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        match self.call(Request::GrowthFeedback { limit }) {
+            Ok(Response::FeedbackList { feedback }) => Ok(feedback),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn pending_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        match self.call(Request::PendingGrowthFeedback { limit }) {
+            Ok(Response::PendingFeedbackList { feedback }) => Ok(feedback),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
+        let pending = <Self as DecisionService>::pending_growth_feedback(self, 10_000)?;
+        let delivery = self
+            .growth_delivery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(delivery) = delivery else {
+            return Ok(Vec::new());
+        };
+        let mut delivered = Vec::new();
+        for mut feedback in pending {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                delivery.deliver(&feedback)
+            }))
+            .unwrap_or(false);
+            if !sent {
+                continue;
+            }
+            if <Self as DecisionService>::mark_growth_feedback_delivered(self, &feedback.id)? {
+                feedback.status = GrowthFeedbackStatus::Delivered;
+                feedback.delivered_at_ms = Some(millis());
+                delivered.push(feedback);
+            }
+        }
+        Ok(delivered)
+    }
+
+    fn mark_growth_feedback_delivered(&self, id: &str) -> Result<bool, String> {
+        match self.call(Request::MarkGrowthFeedbackDelivered { id: id.to_owned() }) {
+            Ok(Response::GrowthFeedbackMarked { updated }) => Ok(updated),
+            Ok(Response::Error { message }) => Err(message),
+            Ok(_) => self.protocol_error(),
+            Err(message) => Err(message),
+        }
+    }
+
+    fn growth_application_grant(
+        &self,
+        application_id: &str,
+    ) -> Result<Option<Authorization>, String> {
+        match self.call(Request::GrowthApplicationGrant {
+            application_id: application_id.to_owned(),
+        }) {
+            Ok(Response::GrowthGrant { grant }) => Ok(grant),
             Ok(Response::Error { message }) => Err(message),
             Ok(_) => self.protocol_error(),
             Err(message) => Err(message),
@@ -942,6 +1171,167 @@ fn handle_connection<S: std::io::Read + std::io::Write>(
             Ok(in_flight) => Response::InFlight { in_flight },
             Err(message) => Response::Error { message },
         },
+        Request::SubmitGrowthApplication { application } => {
+            if trusted_growth_applicant(&credential.proposers, &application.applicant) {
+                match authority.submit_growth_application(application) {
+                    Ok(receipt) => Response::ApplicationSubmitted { receipt },
+                    Err(message) => Response::Error { message },
+                }
+            } else {
+                Response::Error {
+                    message: "成长申请发起者身份不受信任".into(),
+                }
+            }
+        }
+        Request::SubmitGrowthApplicationDocument { document } => {
+            let trusted = document_applicant(&document).is_some_and(|applicant| {
+                trusted_growth_applicant(&credential.proposers, &applicant)
+            });
+            if trusted {
+                match authority.submit_growth_application_document(document) {
+                    Ok(receipt) => Response::ApplicationSubmitted { receipt },
+                    Err(message) => Response::Error { message },
+                }
+            } else {
+                Response::Error {
+                    message: "成长申请发起者身份不受信任".into(),
+                }
+            }
+        }
+        Request::GetGrowthApplication { id } => match authority.get_growth_application(&id) {
+            Ok(record) => Response::GrowthRecord { record },
+            Err(message) => Response::Error { message },
+        },
+        Request::GrowthApplications { limit } => match authority.growth_applications(limit) {
+            Ok(records) => Response::GrowthRecords { records },
+            Err(message) => Response::Error { message },
+        },
+        Request::GrowthCandidates { limit } => match authority.growth_candidates(limit) {
+            Ok(candidates) => Response::CandidateList { candidates },
+            Err(message) => Response::Error { message },
+        },
+        Request::ReviewGrowthApplication { application_id } => {
+            match authority.get_growth_application(&application_id) {
+                Ok(Some(record)) => {
+                    if growth_record_trusted(&record, &credential.proposers) {
+                        match authority.review_growth_application(&application_id) {
+                            Ok(decision) => Response::GrowthReviewed { decision },
+                            Err(message) => Response::Error { message },
+                        }
+                    } else {
+                        Response::Error {
+                            message: "成长申请发起者身份不受信任".into(),
+                        }
+                    }
+                }
+                Ok(None) => Response::Error {
+                    message: format!("找不到成长申请 {application_id}"),
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ReviewNextGrowthApplication => {
+            let result = review_pending_trusted(authority, &credential.proposers, 1)
+                .map(|decisions| decisions.into_iter().next());
+            match result {
+                Ok(decision) => Response::GrowthReviewNext { decision },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ReviewPendingGrowthApplications { limit } => {
+            match review_pending_trusted(authority, &credential.proposers, limit) {
+                Ok(decisions) => Response::GrowthReviewsPending { decisions },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::GrowthFeedback { limit } => match authority.growth_feedback(limit) {
+            Ok(feedback) => Response::FeedbackList { feedback },
+            Err(message) => Response::Error { message },
+        },
+        Request::PendingGrowthFeedback { limit } => {
+            match authority.pending_growth_feedback(limit) {
+                Ok(feedback) => Response::PendingFeedbackList { feedback },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::MarkGrowthFeedbackDelivered { id } => {
+            match authority.mark_growth_feedback_delivered(&id) {
+                Ok(updated) => Response::GrowthFeedbackMarked { updated },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::GrowthApplicationGrant { application_id } => {
+            let result = (|| -> Result<Option<Authorization>, String> {
+                let Some(record) = authority.get_growth_application(&application_id)? else {
+                    return Ok(None);
+                };
+                if !growth_record_trusted(&record, &credential.proposers) {
+                    return Err("成长申请发起者身份不受信任".into());
+                }
+                authority.growth_application_grant(&application_id)
+            })();
+            match result {
+                Ok(grant) => Response::GrowthGrant { grant },
+                Err(message) => Response::Error { message },
+            }
+        }
     };
     write_frame(&mut stream, &response)
+}
+
+#[cfg(any(unix, windows))]
+fn trusted_growth_applicant(proposers: &[Principal], applicant: &Principal) -> bool {
+    let evidence = Principal::new("system", "evidence_growth");
+    !applicant.kind.trim().is_empty()
+        && !applicant.id.trim().is_empty()
+        && applicant != &evidence
+        && proposers.contains(applicant)
+}
+
+#[cfg(any(unix, windows))]
+fn document_applicant(document: &Value) -> Option<Principal> {
+    let applicant = document.get("applicant")?.as_object()?;
+    let kind = applicant.get("kind")?.as_str()?;
+    let id = applicant.get("id")?.as_str()?;
+    if kind.trim().is_empty() || id.trim().is_empty() {
+        return None;
+    }
+    Some(Principal::new(kind, id))
+}
+
+#[cfg(any(unix, windows))]
+fn growth_record_trusted(record: &GrowthApplicationRecord, proposers: &[Principal]) -> bool {
+    record
+        .application
+        .as_ref()
+        .is_some_and(|application| trusted_growth_applicant(proposers, &application.applicant))
+}
+
+#[cfg(any(unix, windows))]
+fn review_pending_trusted(
+    authority: &Authority,
+    proposers: &[Principal],
+    limit: usize,
+) -> Result<Vec<Decision>, String> {
+    let mut decisions = Vec::new();
+    if limit == 0 {
+        return Ok(decisions);
+    }
+    let records = authority.growth_applications(10_000)?;
+    for record in records {
+        if decisions.len() >= limit {
+            break;
+        }
+        if record.status != ApplicationStatus::PendingReview
+            || !growth_record_trusted(&record, proposers)
+        {
+            continue;
+        }
+        match authority.review_growth_application(&record.id) {
+            Ok(decision) => decisions.push(decision),
+            Err(error) if error.contains("不在待评审状态") => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(decisions)
 }

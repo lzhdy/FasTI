@@ -62,6 +62,47 @@ def records(state):
                 for r, status in db.execute("SELECT record,status FROM decisions")}
 
 
+def growth_state(state):
+    with closing(sqlite3.connect(state / "decisions.sqlite", timeout=5)) as db:
+        applications = []
+        for record, status in db.execute(
+                "SELECT record,status FROM growth_applications ORDER BY rowid ASC"):
+            item = json.loads(record)
+            item["status"] = json.loads(status)
+            applications.append(item)
+        feedback = []
+        for record, status in db.execute(
+                "SELECT record,status FROM growth_feedback ORDER BY rowid ASC"):
+            item = json.loads(record)
+            item["status"] = json.loads(status)
+            feedback.append(item)
+    return applications, feedback
+
+
+def wait_growth(state, predicate, label):
+    until = time.monotonic() + 10
+    last = None
+    while time.monotonic() < until:
+        try:
+            state_now = growth_state(state)
+        except sqlite3.OperationalError as error:
+            last = error
+            time.sleep(0.03)
+            continue
+        last = state_now
+        if predicate(*state_now):
+            return state_now
+        time.sleep(0.03)
+    raise AssertionError(f"growth state did not reach {label}: {last}")
+
+
+def message_with(request, *needles):
+    return any(
+        all(needle in str(message.get("content") or "") for needle in needles)
+        for message in request["messages"] if message.get("role") != "tool"
+    )
+
+
 def read_facts(state):
     journal = state / "facts" / "facts.jsonl"
     if not journal.exists():
@@ -423,6 +464,174 @@ def recovery_replacement(program, env, state, policy, approve):
     assert rerun[0]["data"]["action"] == "retry"
     assert any(f["kind"] == "model.retry_scheduled" and f["run_id"] == rerun[0]["run_id"] for f in facts)
 
+
+def growth_first(step, request, state):
+    if step == 0:
+        assert "grown" not in tools(request)
+        assert "submit_growth_application" in tools(request)
+        return call("submit_growth_application", "reject-submit", {
+            "operation": "create_tool",
+            "definition": definition(7, "grown"),
+            "goal": "Grow a governed tool",
+            "implementation_version": "reject",
+            "evidence_ids": ["ev:grown-reject"],
+            "acceptance": {"status": "applied"},
+            "permissions": [{"resource": "tool", "action": "create"}],
+            "extension": {"tool_contract": "v1"},
+        })
+    if step == 1:
+        receipt = json.loads(reply(request, "reject-submit"))
+        assert receipt["status"] == "pending_review", receipt
+        assert receipt["screening_issues"] == [], receipt
+        wait_growth(state, lambda apps, feedback: (
+            len(apps) == 1 and apps[0]["status"] == "rejected"
+            and len(feedback) == 1 and feedback[0]["status"] == "delivered"
+            and feedback[0]["application_id"] == receipt["application_id"]
+            and feedback[0]["approved"] is False
+        ), "rejected feedback")
+        assert "grown" not in tools(request)
+        return call("growth_candidates", "reject-candidates", {})
+    if step == 2:
+        applications, _ = growth_state(state)
+        rejected = next(record for record in applications if record["status"] == "rejected")
+        assert message_with(request, rejected["id"], "被退回"), request["messages"]
+        candidates = json.loads(reply(request, "reject-candidates"))
+        assert len(candidates) == 1, candidates
+        assert candidates[0]["application_id"] == rejected["id"]
+        assert candidates[0]["status"] == "rejected"
+        assert candidates[0]["review"]["approved"] is False
+        assert candidates[0]["review"]["evidence_ids"] == ["ev:grown-reject"]
+        assert "grown" not in tools(request)
+        return answer("Growth rejected.")
+    if step == 3:
+        applications, _ = growth_state(state)
+        rejected = next(record for record in applications if record["status"] == "rejected")
+        assert "grown" not in tools(request)
+        return call("submit_growth_application", "appeal-submit", {
+            "operation": "create_tool",
+            "definition": definition(7, "grown"),
+            "goal": "Appeal the governed tool",
+            "implementation_version": "approve",
+            "evidence_ids": ["ev:grown-reject", "ev:grown-appeal"],
+            "acceptance": {"status": "applied"},
+            "permissions": [{"resource": "tool", "action": "create"}],
+            "extension": {"tool_contract": "v1"},
+            "relation": {"application_id": rejected["id"], "kind": "appeal"},
+        })
+    if step == 4:
+        receipt = json.loads(reply(request, "appeal-submit"))
+        assert receipt["status"] == "pending_review", receipt
+        assert receipt["screening_issues"] == [], receipt
+        wait_growth(state, lambda apps, feedback: (
+            len(apps) == 2
+            and sorted(app["status"] for app in apps) == ["approved", "rejected"]
+            and len(feedback) == 2
+            and all(item["status"] == "delivered" for item in feedback)
+            and any(item["application_id"] == receipt["application_id"] and item["approved"]
+                    for item in feedback)
+        ), "approved feedback")
+        return call("growth_candidates", "appeal-candidates", {})
+    if step == 5:
+        applications, _ = growth_state(state)
+        approved = next(record for record in applications if record["status"] == "approved")
+        rejected = next(record for record in applications if record["status"] == "rejected")
+        assert message_with(request, approved["id"], "已获批准"), request["messages"]
+        assert "grown" not in tools(request)
+        candidates = json.loads(reply(request, "appeal-candidates"))
+        assert len(candidates) == 2, candidates
+        by_id = {candidate["application_id"]: candidate for candidate in candidates}
+        assert by_id[approved["id"]]["status"] == "approved"
+        assert by_id[approved["id"]]["review"]["approved"] is True
+        assert by_id[approved["id"]]["review"]["evidence_ids"] == [
+            "ev:grown-reject", "ev:grown-appeal"]
+        assert by_id[approved["id"]]["application"]["relation"] == {
+            "application_id": rejected["id"], "kind": "appeal"}
+        assert by_id[rejected["id"]]["status"] == "rejected"
+        assert by_id[rejected["id"]]["review"]["approved"] is False
+        return answer("Growth approved.")
+    if step == 6:
+        assert "grown" in tools(request)
+        return call("grown", "grown-call", {"n": 11})
+    assert step == 7
+    assert reply(request, "grown-call") == "77"
+    return answer("Grown works.")
+
+
+def growth_restored(step, request, _state):
+    if step == 0:
+        assert "grown" in tools(request)
+        return call("grown", "restored-grown", {"n": 5})
+    assert step == 1
+    assert reply(request, "restored-grown") == "35"
+    return answer("Restored grown works.")
+
+
+def growth_flow(program, env, state, policy):
+    state.mkdir()
+    policy = json.loads(json.dumps(policy))
+    policy["rules"].extend([
+        {
+            "proposer": {"kind": "model", "id": "agent-model"},
+            "target_kind": "tool", "target_id": "grown",
+            "operations": ["create_tool"],
+            "implementation_version": "approve",
+            "reason": "grown implementation approved",
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "grown",
+            "operations": ["pin", "unpin", "unload"],
+        },
+    ])
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    env = {**env, "FASTI_GOVERNED_DIR": str(state), "FASTI_DECISION_POLICY": str(policy_path)}
+
+    out = chat(
+        program, env, state, growth_first, 8,
+        "Submit a rejected growth.\n/growth-load grown\nSubmit an approved appeal.\n"
+        "/growth-load grown\nUse grown.\n/pin grown\n/exit\n",
+    )
+    for expected in ("Growth rejected.", "Growth approved.", "Grown works.",
+                     "已加载获准成长候选 grown", "已固化工具 grown"):
+        assert expected in out, out
+    assert "[命令错误] 找不到工具 grown 已获准的成长候选" in out, out
+    saved = json.loads((state / "tools.json").read_text(encoding="utf-8"))
+    assert saved == [definition(7, "grown")], saved
+
+    before_records = records(state)
+    assert len(before_records) == 4, before_records
+    created = [(id_, record, status) for id_, (record, status) in before_records.items()
+               if record["proposal"]["change"]["operation"] == "create_tool"
+               and record["proposal"]["change"]["target"]["id"] == "grown"]
+    assert len(created) == 2, created
+    assert sorted(status for _, _, status in created) == ["Denied", "Succeeded"], created
+    pins = [(id_, record, status) for id_, (record, status) in before_records.items()
+            if record["proposal"]["change"]["operation"] == "pin"
+            and record["proposal"]["change"]["target"]["id"] == "grown"]
+    assert len(pins) == 1 and pins[0][2] == "Succeeded", pins
+
+    before_growth = growth_state(state)
+    applications, feedback = before_growth
+    assert len(applications) == 2, applications
+    assert sorted(app["status"] for app in applications) == ["approved", "rejected"]
+    assert len(feedback) == 2, feedback
+    assert all(item["status"] == "delivered" and item["delivered_at_ms"] is not None
+               for item in feedback)
+    rejected = next(app for app in applications if app["status"] == "rejected")
+    approved = next(app for app in applications if app["status"] == "approved")
+    assert approved["application"]["relation"] == {
+        "application_id": rejected["id"], "kind": "appeal"}
+    assert approved["review"]["evidence_ids"] == ["ev:grown-reject", "ev:grown-appeal"]
+
+    out = chat(program, env, state, growth_restored, 2,
+               "/growth-load grown\nUse pinned grown.\n/exit\n")
+    assert "[命令错误]" in out and "授权无效" in out, out
+    assert "已加载获准成长候选" not in out, out
+    assert "Restored grown works." in out, out
+    assert before_records == records(state)
+    assert before_growth == growth_state(state)
+
 def main():
     bin_dir = Path(sys.argv[1]).resolve()
     program = bin_dir / "examples" / ("interactive_agent.exe" if os.name == "nt" else "interactive_agent")
@@ -495,9 +704,11 @@ def main():
         evidence_run(program, env, state / "denial", policy, allow_repair=False)
         recovery_replacement(program, env, state / "module-allowed", policy, approve=True)
         recovery_replacement(program, env, state / "module-denied", policy, approve=False)
+        growth_flow(program, env, state / "growth", policy)
     print("Governed recovery: retry counts, approval, denial, observations and restart passed.")
     print("Evidence repair: genuine failure, approval, retry, duplicate rejection and policy denial passed.")
     print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")
+    print("Growth applications: rejection, appeal, approval, loading, restart and feedback passed.")
 
 
 if __name__ == "__main__":

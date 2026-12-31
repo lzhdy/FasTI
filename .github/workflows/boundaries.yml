@@ -42,8 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
-      - name: Standalone decision process and named-pipe IPC
-        run: cargo test --offline --locked --no-default-features --features decision-ipc,observability --test decision_windows
+      - name: Standalone decision process, named-pipe IPC and growth applications
+        run: cargo test --offline --locked --no-default-features --features decision-ipc,tool-management,execution-authority,quickjs,observability --test decision_windows --test growth_application
 
   handover-recovery-windows:
     runs-on: windows-latest
@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
-      - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration --test execution_handover --test execution_instance
+      - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test growth_application --test governance_integration --test execution_handover --test execution_instance
 
   governed-runtime:
     strategy:

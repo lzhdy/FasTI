@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fasthi_loop::authority_contracts::{DecisionService, ExecutionActivation, Principal, Proposal};
-use fasthi_loop::decision_authority::{evidence::Check, ipc::DecisionClient, DecisionObserver};
+use fasthi_loop::decision_authority::{
+    evidence::Check, ipc::DecisionClient, DecisionObserver, SessionFeedbackRouter,
+};
 use fasthi_loop::execution_authority::handover::{
     FileHandoverStore, HandoverConfig, HandoverController, HandoverStore, ObservationHandover,
     WorkerProgram,
@@ -396,11 +398,37 @@ pub(super) async fn run(
     };
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
+    let feedback = Arc::new(SessionFeedbackRouter::new());
+    if let Some(observed) = &observed {
+        feedback.attach(observed.instance.clone(), agent.steer_handle());
+    }
+    if let Some(services) = &governance {
+        services
+            .decisions
+            .client
+            .set_growth_feedback_delivery(feedback.clone());
+        match services
+            .decisions
+            .client
+            .review_pending_growth_applications(100)
+            .and_then(|_| services.decisions.client.deliver_pending_growth_feedback())
+        {
+            Ok(delivered) if !delivered.is_empty() => {
+                eprintln!("恢复成长反馈 {} 条", delivered.len());
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("成长评审恢复失败：{error}"),
+        }
+    }
     let growth = Growth::managed(
         executors,
         governance
             .as_ref()
             .map(|g| -> Arc<dyn DecisionService> { g.decisions.client.clone() }),
+    )
+    .with_growth_context(
+        Principal::new("model", "agent-model"),
+        observed.as_ref().map(|observed| observed.instance.clone()),
     );
     let catalog = growth.catalog();
     if let Some(services) = &governance {
@@ -434,7 +462,7 @@ pub(super) async fn run(
     }
 
     drop(catalog);
-    eprintln!("会话工具命令：/pin <工具名>、/unpin <工具名>、/unload <工具名>");
+    eprintln!("会话工具命令：/pin <工具名>、/unpin <工具名>、/unload <工具名>、/growth-load <申请 ID 或工具名>");
     let result = {
         let (agent, catalog) = super::assemble_with_agent(
             agent,
@@ -461,6 +489,9 @@ pub(super) async fn run(
         })
         .await
     };
+    if let Some(observed) = &observed {
+        feedback.detach(&observed.instance);
+    }
     drop(governance);
     if let Some(observed) = &observed {
         if let Err(error) = observed.observation.flush() {

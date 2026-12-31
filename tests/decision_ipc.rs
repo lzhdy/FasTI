@@ -5,18 +5,22 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::authority_contracts::{
-    Change, DecisionPort, DecisionService, ExecutionReport, Receipt,
+    ApplicationRelation, ApplicationRelationKind, ApplicationStatus, Change, DecisionPort,
+    DecisionService, ExecutionReport, GrowthApplication, GrowthApplicationFields,
+    GrowthFeedbackStatus, GrowthPermission, Receipt, ScreeningIssueCode,
 };
 use fasthi_loop::decision_authority::ipc::DecisionClient;
-use fasthi_loop::decision_authority::{Principal, Proposal, References, Status, Target};
+use fasthi_loop::decision_authority::{
+    Principal, Proposal, References, SessionFeedbackRouter, Status, Target,
+};
 use fasthi_loop::execution_authority::{Capability, ExecutionAuthority};
 use fasthi_loop::observability::{FactQuery, Observation};
 use fasthi_loop::tool_management::{
-    Executors, Growth, JsonToolStore, QuickJs, ToolDefinition, ToolStore,
+    Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition, ToolStore,
 };
 use fasthi_loop::{
     Agent, CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream, Msg,
@@ -58,6 +62,7 @@ struct Fixture {
     dir: Scratch,
     child: Option<Child>,
     crash_after: Option<&'static str>,
+    proposers: Option<&'static str>,
 }
 
 impl Fixture {
@@ -66,6 +71,7 @@ impl Fixture {
             dir: Scratch::new(name),
             child: None,
             crash_after: None,
+            proposers: None,
         }
     }
 
@@ -95,7 +101,10 @@ impl Fixture {
         command.env("FASTI_DECISION_SOCKET", self.socket());
         command.env("FASTI_DECISION_CLIENT_ID", CLIENT_ID);
         command.env("FASTI_DECISION_TOKEN", TOKEN_HEX);
-        command.env("FASTI_DECISION_PROPOSERS", PROPOSERS);
+        command.env(
+            "FASTI_DECISION_PROPOSERS",
+            self.proposers.unwrap_or(PROPOSERS),
+        );
         command.env("FASTI_DECISION_TTL_SECS", "20");
         command.env("FASTI_DECISION_READY_FILE", self.ready());
         if let Some(mode) = self.crash_after {
@@ -228,6 +237,87 @@ fn result(request: &ModelRequest, id: &str, error: bool) -> String {
             _ => None,
         })
         .expect("缺少真实工具回灌")
+}
+
+fn growth_fields(
+    version: &str,
+    session: Option<&str>,
+    evidence: &[&str],
+    permissions: Vec<GrowthPermission>,
+    relation: Option<ApplicationRelation>,
+) -> GrowthApplicationFields {
+    GrowthApplicationFields {
+        applicant: Principal::new("model", "agent-model"),
+        goal: "通过独立决策进程申请工具成长".into(),
+        implementation_version: version.into(),
+        references: References {
+            evidence_ids: evidence.iter().map(|item| item.to_string()).collect(),
+            run_id: None,
+            operation_id: None,
+            call_id: None,
+        },
+        dependencies: Vec::new(),
+        permissions,
+        acceptance: json!({"status": "applied"}),
+        extension: json!({"tool_contract": "v1"}),
+        session_id: session.map(str::to_string),
+        relation,
+    }
+}
+
+fn growth_application_with(
+    version: &str,
+    session: Option<&str>,
+    evidence: &[&str],
+    permissions: Vec<GrowthPermission>,
+    relation: Option<ApplicationRelation>,
+) -> GrowthApplication {
+    growth_fields(version, session, evidence, permissions, relation).into_application(Change {
+        scope: "session".into(),
+        operation: "create_tool".into(),
+        target: Target {
+            kind: "tool".into(),
+            id: "scale".into(),
+            version: None,
+        },
+        payload: serde_json::to_value(definition(2)).unwrap(),
+    })
+}
+
+fn growth_application(version: &str, evidence: &[&str]) -> GrowthApplication {
+    growth_application_with(
+        version,
+        Some("session-ipc"),
+        evidence,
+        vec![GrowthPermission::new("tool", "create")],
+        None,
+    )
+}
+
+struct FeedbackModel {
+    requests: Arc<Mutex<Vec<Vec<Msg>>>>,
+}
+
+impl Model for FeedbackModel {
+    fn stream<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _: &'a CancelToken,
+    ) -> Result<ModelStream<'a>, ModelError> {
+        self.requests.lock().unwrap().push(request.messages.clone());
+        Ok(Box::pin(stream::iter(vec![
+            ModelEvent::Start,
+            ModelEvent::TextEnd {
+                index: 0,
+                content: "已处理成长反馈".into(),
+            },
+            ModelEvent::Done {
+                reason: DoneReason::Stop,
+                usage: None,
+                replay: vec![],
+            },
+        ])))
+    }
 }
 
 /// 创建、调用、拒绝、更新成功、执行失败并继续对话的一次完整模型脚本。
@@ -741,4 +831,474 @@ fn lost_consume_reply_pauses_without_replay_and_persists_consumed() {
     assert!(execution.execute(&grant, &[&probe]).is_err());
     assert_eq!(probe.calls.get(), 0);
     assert_eq!(query.get(&id).unwrap().unwrap().status, Status::Consumed);
+}
+
+#[tokio::test]
+async fn growth_application_ipc_full_flow_survives_restart_and_delivers_feedback() {
+    let mut fixture = Fixture::new("growth");
+    fixture.proposers =
+        Some("model:agent-model,system:tool_catalog,user:test-operator,system:evidence_growth");
+    fixture.start();
+    let client = Arc::new(fixture.client());
+    let mut growth = Growth::managed(
+        executors(),
+        Some(client.clone() as Arc<dyn DecisionService>),
+    );
+    growth
+        .restore(Box::new(JsonToolStore(fixture.dir.0.join("tools.json"))))
+        .unwrap();
+    let catalog = growth.catalog();
+
+    // 1. The IPC service enforces the proposer boundary for typed and raw documents.
+    let mut forged = growth_application_with(
+        "approve",
+        Some("session-ipc"),
+        &["ev:forged"],
+        vec![GrowthPermission::new("tool", "create")],
+        None,
+    );
+    forged.applicant = Principal::new("user", "mallory");
+    let error = client
+        .submit_growth_application(forged)
+        .err()
+        .expect("伪造发起者应被拒绝");
+    assert!(error.contains("不受信任"), "{error}");
+    let mut evidence = growth_application_with(
+        "approve",
+        Some("session-ipc"),
+        &["ev:evidence"],
+        vec![GrowthPermission::new("tool", "create")],
+        None,
+    );
+    evidence.applicant = Principal::new("system", "evidence_growth");
+    let error = client
+        .submit_growth_application(evidence)
+        .err()
+        .expect("证据系统不得作为发起者");
+    assert!(error.contains("不受信任"), "{error}");
+    for document in [
+        json!({"applicant": {"kind": "user", "id": "mallory"}}),
+        json!({"applicant": {"kind": "system", "id": "evidence_growth"}}),
+        json!({"applicant": {"kind": "", "id": "agent-model"}}),
+        json!({"goal": "缺少发起者"}),
+    ] {
+        let error = client
+            .submit_growth_application_document(document)
+            .err()
+            .expect("不可信文档应被拒绝");
+        assert!(error.contains("不受信任"), "{error}");
+    }
+    assert!(client.growth_applications(10).unwrap().is_empty());
+    assert!(client.growth_feedback(10).unwrap().is_empty());
+    assert!(client.recent(10).unwrap().is_empty());
+
+    // 2. Trusted screening failures are durable but never become candidates.
+    let missing_goal = json!({
+        "schema_version": 1,
+        "applicant": {"kind": "model", "id": "agent-model"},
+        "change": {
+            "target": {"kind": "tool", "id": "scale", "version": null},
+            "operation": "create_tool",
+            "scope": "scope",
+            "payload": serde_json::to_value(definition(2)).unwrap()
+        },
+        "implementation_version": "reject",
+        "references": {"evidence_ids": ["ev:document"]},
+        "dependencies": [],
+        "permissions": [{"resource": "tool", "action": "create"}],
+        "acceptance": {"status": "applied"},
+        "extension": {}
+    });
+    let illegal = client
+        .submit_growth_application_document(missing_goal)
+        .unwrap();
+    assert_eq!(illegal.status, ApplicationStatus::ScreeningRejected);
+    assert!(illegal
+        .screening_issues
+        .iter()
+        .any(|issue| { issue.code == ScreeningIssueCode::MissingField && issue.field == "goal" }));
+    let stored = client
+        .get_growth_application(&illegal.application_id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.application.is_none());
+    assert_eq!(stored.document["applicant"]["kind"], "model");
+
+    let permission = client
+        .submit_growth_application(growth_application_with(
+            "reject",
+            Some("session-ipc"),
+            &["ev:permission"],
+            vec![GrowthPermission::new("shell", "exec")],
+            None,
+        ))
+        .unwrap();
+    assert_eq!(permission.status, ApplicationStatus::ScreeningRejected);
+    assert!(permission.screening_issues.iter().any(|issue| {
+        issue.code == ScreeningIssueCode::PermissionNotRequestable
+            && issue.field == "permissions[0]"
+    }));
+
+    let rejected = client
+        .submit_growth_application(growth_application("reject", &["ev:reject"]))
+        .unwrap();
+    assert_eq!(rejected.status, ApplicationStatus::PendingReview);
+    assert!(rejected.screening_issues.is_empty());
+    let reject_id = rejected.application_id.clone();
+    let candidates = client.growth_candidates(10).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].application_id, reject_id);
+    assert_eq!(candidates[0].status, ApplicationStatus::PendingReview);
+    assert!(catalog.get("scale").is_none());
+    let unauthorized = catalog
+        .load_approved_growth_candidate(&reject_id)
+        .unwrap_err();
+    assert!(unauthorized.contains("尚未获准"), "{unauthorized}");
+
+    // 3. Asynchronous review rejects with durable feedback but does not block or load.
+    let denied = client.review_growth_application(&reject_id).unwrap();
+    assert!(!denied.record.evaluation.approved);
+    assert!(denied.authorization.is_none());
+    assert_eq!(denied.record.status, Status::Denied);
+    let denied_id = denied.record.id.clone();
+    let stored = client.get_growth_application(&reject_id).unwrap().unwrap();
+    assert_eq!(stored.status, ApplicationStatus::Rejected);
+    let review = stored.review.as_ref().unwrap();
+    assert_eq!(review.decision_id, denied_id);
+    assert_eq!(review.evidence_ids, ["ev:reject"]);
+    let duplicate = client
+        .review_growth_application(&reject_id)
+        .err()
+        .expect("重复评审应失败");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    let pending = client.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].application_id, reject_id);
+    assert_eq!(pending[0].session_id.as_deref(), Some("session-ipc"));
+    assert_eq!(pending[0].status, GrowthFeedbackStatus::Pending);
+    let feedback_id = pending[0].id.clone();
+
+    // 4. Restart preserves records, decisions and undelivered feedback.
+    fixture.stop();
+    fixture.start();
+    let reloaded = Arc::new(fixture.client());
+    let records = reloaded.growth_applications(10).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.status == ApplicationStatus::ScreeningRejected)
+            .count(),
+        2
+    );
+    let stored = reloaded
+        .get_growth_application(&reject_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ApplicationStatus::Rejected);
+    assert_eq!(stored.review.as_ref().unwrap().decision_id, denied_id);
+    assert_eq!(
+        reloaded.get(&denied_id).unwrap().unwrap().status,
+        Status::Denied
+    );
+    let pending = reloaded.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, feedback_id);
+
+    // 5. Feedback reaches an active session's existing steer path without waking a model.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let router = Arc::new(SessionFeedbackRouter::new());
+    let mut agent = Agent::new(Box::new(FeedbackModel {
+        requests: requests.clone(),
+    }));
+    router.attach("session-ipc", agent.steer_handle());
+    reloaded.set_growth_feedback_delivery(router.clone());
+    let delivered = reloaded.deliver_pending_growth_feedback().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].id, feedback_id);
+    assert_eq!(delivered[0].status, GrowthFeedbackStatus::Delivered);
+    assert!(delivered[0].delivered_at_ms.is_some());
+    assert!(reloaded.pending_growth_feedback(10).unwrap().is_empty());
+    assert!(!reloaded
+        .mark_growth_feedback_delivered(&feedback_id)
+        .unwrap());
+    assert!(reloaded
+        .deliver_pending_growth_feedback()
+        .unwrap()
+        .is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].iter().any(|message| matches!(
+                message,
+                Msg::User(text) | Msg::Context(text)
+                    if text.contains(&reject_id) && text.contains("被退回")
+            )),
+            "{:?}",
+            requests[0]
+        );
+    }
+
+    // 6. An appeal is reviewed asynchronously and loads only through the existing boundary.
+    let appeal = catalog
+        .submit_growth_application(
+            ToolChange::Create(definition(2)),
+            growth_fields(
+                "approve",
+                Some("session-ipc"),
+                &["ev:reject", "ev:appeal"],
+                vec![GrowthPermission::new("tool", "create")],
+                Some(ApplicationRelation {
+                    application_id: reject_id.clone(),
+                    kind: ApplicationRelationKind::Appeal,
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(appeal.status, ApplicationStatus::PendingReview);
+    assert!(appeal.screening_issues.is_empty());
+    let appeal_id = appeal.application_id.clone();
+    let approved = reloaded.review_growth_application(&appeal_id).unwrap();
+    assert!(approved.record.evaluation.approved);
+    assert!(approved.authorization.is_some());
+    assert_eq!(approved.record.status, Status::Ready);
+    assert_eq!(approved.record.acceptance, json!({"generation": 1}));
+    let approved_id = approved.record.id.clone();
+    let stored = reloaded
+        .get_growth_application(&appeal_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, ApplicationStatus::Approved);
+    assert_eq!(
+        stored.review.as_ref().unwrap().evidence_ids,
+        ["ev:reject", "ev:appeal"]
+    );
+    let delivered = reloaded.deliver_pending_growth_feedback().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].application_id, appeal_id);
+    assert!(delivered[0].approved);
+    assert_eq!(delivered[0].status, GrowthFeedbackStatus::Delivered);
+    assert!(reloaded.pending_growth_feedback(10).unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(agent.run_pending().await, RunOutcome::Completed);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].iter().any(|message| matches!(
+                message,
+                Msg::User(text) | Msg::Context(text)
+                    if text.contains(&appeal_id) && text.contains("已获批准")
+            )),
+            "{:?}",
+            requests[1]
+        );
+    }
+
+    let execution = catalog.load_approved_growth_candidate(&appeal_id).unwrap();
+    assert!(execution.result.is_ok(), "{:?}", execution.result);
+    assert!(execution.record_error.is_none());
+    let info = catalog.get("scale").unwrap();
+    assert_eq!(info.version, Some(1));
+    assert_eq!(info.definition, Some(definition(2)));
+    let registry = growth.registry();
+    let ctx = ToolCtx::new("call".into(), CancelToken::default(), Arc::new(|_| {}));
+    let output = registry
+        .get("scale")
+        .unwrap()
+        .run(r#"{"n":7}"#, &ctx)
+        .unwrap();
+    assert_eq!(output.content, "14");
+    assert_eq!(
+        reloaded.get(&approved_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert!(catalog.load_approved_growth_candidate(&appeal_id).is_err());
+    let duplicate = reloaded
+        .review_growth_application(&appeal_id)
+        .err()
+        .expect("重复评审应失败");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    assert_eq!(reloaded.recent(10).unwrap().len(), 2);
+
+    // 7. A second restart keeps records and feedback but invalidates the approval grant.
+    fixture.stop();
+    fixture.start();
+    let fresh = Arc::new(fixture.client());
+    let records = fresh.growth_applications(10).unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(
+        records
+            .iter()
+            .find(|record| record.id == appeal_id)
+            .unwrap()
+            .status,
+        ApplicationStatus::Approved
+    );
+    assert_eq!(
+        records
+            .iter()
+            .find(|record| record.id == reject_id)
+            .unwrap()
+            .status,
+        ApplicationStatus::Rejected
+    );
+    let feedback = fresh.growth_feedback(10).unwrap();
+    assert_eq!(feedback.len(), 2);
+    assert!(feedback.iter().all(|feedback| {
+        feedback.status == GrowthFeedbackStatus::Delivered && feedback.delivered_at_ms.is_some()
+    }));
+    assert!(fresh.pending_growth_feedback(10).unwrap().is_empty());
+    let decisions = fresh.recent(10).unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions
+        .iter()
+        .any(|record| record.id == approved_id && record.status == Status::Succeeded));
+    assert!(decisions
+        .iter()
+        .any(|record| record.id == denied_id && record.status == Status::Denied));
+
+    let restored = Growth::managed(executors(), Some(fresh.clone() as Arc<dyn DecisionService>));
+    let restored_catalog = restored.catalog();
+    let error = restored_catalog
+        .load_approved_growth_candidate(&appeal_id)
+        .unwrap_err();
+    assert!(
+        error.contains("授权") || error.contains("未签发") || error.contains("过期"),
+        "{error}"
+    );
+    assert!(restored_catalog.get("scale").is_none());
+    let duplicate = fresh
+        .review_growth_application(&appeal_id)
+        .err()
+        .expect("重复评审应失败");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    assert_eq!(fresh.recent(10).unwrap().len(), 2);
+
+    // 8. Feedback without an active session stays pending until marked explicitly.
+    let third = fresh
+        .submit_growth_application(growth_application_with(
+            "reject",
+            None,
+            &["ev:third"],
+            vec![GrowthPermission::new("tool", "create")],
+            Some(ApplicationRelation {
+                application_id: reject_id.clone(),
+                kind: ApplicationRelationKind::Appeal,
+            }),
+        ))
+        .unwrap();
+    assert_eq!(third.status, ApplicationStatus::PendingReview);
+    let denied = fresh
+        .review_growth_application(&third.application_id)
+        .unwrap();
+    assert!(!denied.record.evaluation.approved);
+    let pending = fresh.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].application_id, third.application_id);
+    assert_eq!(pending[0].session_id, None);
+    let third_feedback = pending[0].id.clone();
+    assert!(fresh
+        .mark_growth_feedback_delivered(&third_feedback)
+        .unwrap());
+    assert!(!fresh
+        .mark_growth_feedback_delivered(&third_feedback)
+        .unwrap());
+    assert!(fresh.pending_growth_feedback(10).unwrap().is_empty());
+    assert_eq!(fresh.recent(10).unwrap().len(), 3);
+
+    fixture.stop();
+    fixture.start();
+    let final_client = fixture.client();
+    assert_eq!(final_client.recent(10).unwrap().len(), 3);
+    assert_eq!(final_client.growth_applications(10).unwrap().len(), 5);
+    let feedback = final_client.growth_feedback(10).unwrap();
+    assert_eq!(feedback.len(), 3);
+    assert!(feedback
+        .iter()
+        .all(|feedback| feedback.status == GrowthFeedbackStatus::Delivered));
+}
+
+#[test]
+fn growth_review_crash_after_commit_keeps_atomic_state_without_duplicate_or_lost_feedback() {
+    let mut fixture = Fixture::new("growth-crash");
+    fixture.crash_after = Some("growth-review");
+    fixture.start();
+    let client = fixture.client();
+    let submitted = client
+        .submit_growth_application(growth_application("approve", &["ev:crash"]))
+        .unwrap();
+    assert_eq!(submitted.status, ApplicationStatus::PendingReview);
+    let application_id = submitted.application_id;
+    let error = client
+        .review_growth_application(&application_id)
+        .err()
+        .expect("提交后中断不应返回评审结果");
+    assert!(client.is_paused(), "{error}");
+
+    fixture.crash_after = None;
+    fixture.stop();
+    fixture.start();
+    let recovered = fixture.client();
+    let records = recovered.growth_applications(10).unwrap();
+    assert_eq!(records.len(), 1);
+    let record = records
+        .iter()
+        .find(|record| record.id == application_id)
+        .unwrap();
+    assert_eq!(record.status, ApplicationStatus::Approved);
+    let review = record.review.as_ref().unwrap();
+    assert!(review.approved);
+    let decision_id = review.decision_id.clone();
+    assert_eq!(record.decision_id.as_deref(), Some(decision_id.as_str()));
+    assert_eq!(review.evidence_ids, ["ev:crash"]);
+
+    let decisions = recovered.recent(10).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].id, decision_id);
+    assert_eq!(decisions[0].status, Status::Ready);
+    assert!(decisions[0].evaluation.approved);
+    assert!(recovered
+        .growth_application_grant(&application_id)
+        .unwrap()
+        .is_none());
+
+    let pending = recovered.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    let feedback_id = pending[0].id.clone();
+    assert_eq!(pending[0].application_id, application_id);
+    assert_eq!(pending[0].decision_id, decision_id);
+    assert!(pending[0].approved);
+    assert_eq!(pending[0].status, GrowthFeedbackStatus::Pending);
+
+    let duplicate = recovered
+        .review_growth_application(&application_id)
+        .err()
+        .expect("终态申请不得重复审批");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    assert_eq!(recovered.recent(10).unwrap().len(), 1);
+    assert_eq!(recovered.growth_applications(10).unwrap().len(), 1);
+    assert_eq!(recovered.pending_growth_feedback(10).unwrap().len(), 1);
+
+    assert!(recovered
+        .mark_growth_feedback_delivered(&feedback_id)
+        .unwrap());
+    assert!(recovered.pending_growth_feedback(10).unwrap().is_empty());
+    assert!(!recovered
+        .mark_growth_feedback_delivered(&feedback_id)
+        .unwrap());
+
+    fixture.stop();
+    fixture.start();
+    let final_client = fixture.client();
+    assert_eq!(final_client.recent(10).unwrap().len(), 1);
+    assert_eq!(final_client.growth_applications(10).unwrap().len(), 1);
+    let feedback = final_client.growth_feedback(10).unwrap();
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].id, feedback_id);
+    assert_eq!(feedback[0].status, GrowthFeedbackStatus::Delivered);
+    assert!(feedback[0].delivered_at_ms.is_some());
 }

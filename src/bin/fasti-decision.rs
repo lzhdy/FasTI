@@ -94,7 +94,15 @@ fn run() -> Result<(), String> {
 
     let store = SqliteDecisionStore::open(&database)
         .map_err(|error| format!("打开决策数据库失败：{error}"))?;
-    let mut authority = Authority::new(store, policy, Duration::from_secs(ttl));
+    let screening = fasthi_loop::tool_management::tool_growth_screening()
+        .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
+            "tool", "create",
+        ))
+        .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
+            "tool", "update",
+        ));
+    let mut authority =
+        Authority::new(store, policy, Duration::from_secs(ttl)).with_growth_screening(screening);
 
     #[cfg(feature = "observability")]
     let _observation = {
