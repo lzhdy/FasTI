@@ -53,13 +53,15 @@ jobs:
       - name: Concurrent stale handover recovery race
         shell: pwsh
         run: |
-          $output = & cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover concurrent_processes_racing_stale_recovery_only_one_succeeds -- --exact --nocapture 2>&1 | Out-String
-          Write-Output $output
-          if ($LASTEXITCODE -ne 0) {
-            $lines = $output -split '\r?\n' | Select-Object -Last 60
+          cmd /c "cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover concurrent_processes_racing_stale_recovery_only_one_succeeds -- --exact --nocapture > handover-test-output.txt 2>&1"
+      - name: Publish failure output
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path handover-test-output.txt) {
+            $lines = Get-Content handover-test-output.txt | Select-Object -Last 80
             $message = ($lines -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Output "::error title=windows-test-failure::$message"
-            exit 1
           }
 
   governance:
