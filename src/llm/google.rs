@@ -122,24 +122,21 @@ pub fn build_request_body(model: &str, request: &ModelRequest, compat: &GoogleCo
         }
     }
 
-    // call_id -> 函数名：Google 的 functionResponse 必须带 name，而内核 Tool 消息只存 call_id，
-    // 从同一请求的 assistant 工具调用里反查（投影保证 id 对应）。
-    let mut call_names: BTreeMap<&str, &str> = BTreeMap::new();
     for msg in &request.messages {
-        if let Msg::Assistant { calls, .. } = msg {
-            for c in calls {
-                call_names.insert(c.id.as_str(), c.name.as_str());
-            }
-            // 摘要 / 上下文也并入系统指令，不进 contents。
-        } else if let Msg::Summary(t) | Msg::Context(t) = msg {
+        if let Msg::Summary(t) | Msg::Context(t) = msg {
             if !t.trim().is_empty() {
                 system_parts.push(t);
             }
         }
     }
 
+    // functionResponse names belong to the immediately preceding tool batch.
+    let mut call_names: BTreeMap<&str, &str> = BTreeMap::new();
     let mut contents: Vec<Value> = Vec::new();
     for msg in &request.messages {
+        if !matches!(msg, Msg::Tool { .. }) {
+            call_names.clear();
+        }
         match msg {
             Msg::User(text) => contents.push(json!({"role": "user", "parts": crate::llm::multimodal::google_parts(text, &[])})),
             Msg::UserParts { text, images } => contents.push(json!({"role": "user", "parts": crate::llm::multimodal::google_parts(text, images)})),
@@ -161,6 +158,7 @@ pub fn build_request_body(model: &str, request: &ModelRequest, compat: &GoogleCo
                     }
                 }
                 for c in calls {
+                    call_names.insert(c.id.as_str(), c.name.as_str());
                     let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| {
                         // 残参不应进入重放投影；解析失败退空对象，与 Anthropic 翻译一致。
                         json!({})
@@ -1109,6 +1107,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn reused_id_is_resolved_against_its_own_assistant_batch() {
+        let mut messages = vec![Msg::User("run tools".into())];
+        for name in ["first", "second"] {
+            messages.push(Msg::Assistant {
+                text: None,
+                calls: vec![ToolCall {
+                    id: "same".into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                }],
+                reasoning: vec![],
+            });
+            messages.push(Msg::Tool {
+                call_id: "same".into(),
+                is_error: false,
+                content: name.into(),
+            });
+        }
+        let request = ModelRequest {
+            system: None,
+            messages,
+            tools: vec![],
+            options: Default::default(),
+        };
+        let body = build_request_body("gemini", &request, &GoogleCompat::default());
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "first"
+        );
+        assert_eq!(
+            body["contents"][4]["parts"][0]["functionResponse"]["name"],
+            "second"
+        );
     }
 
     #[test]

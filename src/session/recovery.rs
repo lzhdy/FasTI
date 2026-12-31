@@ -1,10 +1,12 @@
 //! 从已校验的会话事实推导恢复事件。这里不调用模型、工具或存储。
+use super::tool_calls::CallIds;
 #[cfg(feature = "sqlite")]
 use super::{Phase, RunState};
 #[cfg(feature = "sqlite")]
 use crate::contracts::StepCheckpointPhase;
 use crate::contracts::{
-    Event, InboxEvent, Record, RunRecovery, RunStateEvent, SettleOutcome, Stop, TurnEnd,
+    Event, InboxEvent, Record, RunRecovery, RunStateEvent, SettleOutcome, Stop, ToolIdentity,
+    ToolOutput, ToolResult, ToolStage, ToolStatus, TurnEnd,
 };
 use crate::inbox_flow::{InboxFlow, UnsettledKind};
 use std::collections::HashSet;
@@ -72,6 +74,8 @@ pub(crate) fn close_open_calls(
 ) -> (u64, Vec<Event>) {
     let mut events = Vec::new();
     let mut order = Vec::new();
+    let mut ids = CallIds::default();
+    let mut explicit_steps = false;
     let mut started = HashSet::new();
     let mut answered = HashSet::new();
     let mut open_turn: Option<u64> = None;
@@ -82,35 +86,47 @@ pub(crate) fn close_open_calls(
         match &record.event {
             // 流出中断的残片调用从未派发，不补闭合结果；
             // 只有进入工具批次或已开始执行的调用才需要恢复。
-            Event::Assistant { calls, stop, .. } if *stop != Stop::Aborted => {
-                for call in calls {
-                    if !order.contains(&call.id) {
-                        order.push(call.id.clone());
-                    }
+            Event::Assistant { calls, stop, .. } => {
+                if !explicit_steps {
+                    order.clear();
+                    ids.clear();
+                    started.clear();
+                    answered.clear();
+                }
+                if *stop != Stop::Aborted {
+                    ids.add(calls);
+                    order.extend(calls);
                 }
             }
-            Event::ToolStarted { call_id } if order.contains(call_id) => {
-                started.insert(call_id.clone());
+            Event::ToolStarted { call_id } if ids.declares_once(call_id) => {
+                started.insert(call_id.as_str());
             }
-            Event::ToolResult { call_id, .. } if order.contains(call_id) => {
-                answered.insert(call_id.clone());
+            Event::ToolResult { call_id, .. } if ids.declares_once(call_id) => {
+                answered.insert(call_id.as_str());
             }
             Event::TurnStarted { turn } => {
                 max_turn = max_turn.max(*turn);
                 open_turn = Some(*turn);
                 open_step = None;
                 order.clear();
+                ids.clear();
                 started.clear();
                 answered.clear();
             }
             Event::StepStarted { turn, step } if open_turn == Some(*turn) => {
+                explicit_steps = true;
                 open_step = Some((*turn, *step));
+                order.clear();
+                ids.clear();
+                started.clear();
+                answered.clear();
             }
             Event::StepEnded { turn, step } if open_step == Some((*turn, *step)) => {
                 open_step = None;
                 // 已闭合 step 的调用不再参与尾部恢复；否则跨 step 复用的
                 // call_id 会让 answered 集合误吞当前未闭合调用。
                 order.clear();
+                ids.clear();
                 started.clear();
                 answered.clear();
             }
@@ -119,6 +135,7 @@ pub(crate) fn close_open_calls(
                 open_turn = None;
                 open_step = None;
                 order.clear();
+                ids.clear();
                 started.clear();
                 answered.clear();
             }
@@ -126,22 +143,18 @@ pub(crate) fn close_open_calls(
         }
     }
 
-    for call_id in order {
-        if answered.contains(&call_id) {
+    let rejected = ids.issue().is_some();
+    for call in order {
+        let id = call.id.as_str();
+        let was_started = started.contains(id);
+        if ids.issue_for(id).is_some() || answered.contains(id) || (rejected && !was_started) {
             continue;
         }
-        let (code, message) = if started.contains(&call_id) {
-            (
-                "TOOL_OUTCOME_UNKNOWN",
-                "工具可能已执行，但结果在中断中丢失；不自动重放，交由模型或用户确认",
-            )
-        } else {
-            ("TOOL_NOT_STARTED", "工具未启动即中断，可安全重试")
-        };
+        let result = interrupted_tool_result(call, was_started);
         events.push(Event::ToolResult {
-            call_id,
+            call_id: call.id.clone(),
             is_error: true,
-            content: format!("[{code}] {message}"),
+            content: result.model_content(),
         });
     }
 
@@ -161,6 +174,35 @@ pub(crate) fn close_open_calls(
     }
 
     (max_turn, events)
+}
+
+/// Same result envelope used by the executor. These are recovery facts, not
+/// newly executed tools. A start recorded without a result forbids replay.
+pub(super) fn interrupted_tool_result(
+    call: &crate::contracts::ToolCall,
+    started: bool,
+) -> ToolResult {
+    let (code, status, message) = if started {
+        (
+            "TOOL_OUTCOME_UNKNOWN",
+            ToolStatus::Unknown,
+            "工具可能已执行，但结果在中断中丢失；不自动重放，交由模型或用户确认",
+        )
+    } else {
+        (
+            "TOOL_NOT_STARTED",
+            ToolStatus::Skipped,
+            "工具未启动即中断，可使用有效 call_id 重新发起",
+        )
+    };
+    ToolResult::failed(
+        ToolIdentity::new(call, None, None),
+        call,
+        ToolStage::Execution,
+        code,
+        status,
+        ToolOutput::error(message),
+    )
 }
 
 /// 未开步的认领按原序退回，已开步的只做保守结算，不能重复外部副作用。

@@ -1,4 +1,5 @@
 //! 按提交顺序校验事件边界、引用关系及收件箱状态。无存储操作。
+use super::tool_calls::CallIds;
 use crate::contracts::{Event, InboxEvent, Record, Stop};
 use crate::inbox_flow::{FlowError, InboxFlow};
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ pub(crate) fn fold_records<'a>(
     // 工具事件本身没有 turn/step 字段，只能跟随最近的 Assistant 与步骤边界。
     // 声明计数保留重复 id：正式 Agent 会持久化重复调用的 Assistant 作为失败证据，
     // 但不会执行其中任何一个；因此一旦出现对应工具事件就必须拒绝。
-    let mut declared_calls: HashMap<String, usize> = HashMap::new();
+    let mut declared_calls = CallIds::default();
     let mut started_calls = HashSet::new();
     let mut answered_calls = HashSet::new();
     let mut tool_scope_closed = false;
@@ -126,15 +127,15 @@ pub(crate) fn fold_records<'a>(
                     )));
                 }
                 Some(_) => {
-                    // 正常 Agent 会在 StepEnded 前为每个合法声明写入结果，包括未知工具、
-                    // 步前拒绝、取消和残参。空 id 与同批重复 id 是拒绝执行整批的故障证据，
-                    // 本来就没有可唯一闭合的结果，继续豁免。
+                    // Rejected batches may still contain unique valid IDs. Any call
+                    // that actually started still needs a result before the step closes.
+                    let rejected = declared_calls.issue().is_some();
                     let missing = declared_calls
-                        .iter()
-                        .filter(|(id, count)| {
-                            **count == 1 && !id.trim().is_empty() && !answered_calls.contains(*id)
+                        .usable_ids()
+                        .filter(|id| {
+                            !answered_calls.contains(*id)
+                                && (!rejected || started_calls.contains(*id))
                         })
-                        .map(|(id, _)| id.as_str())
                         .min();
                     if let Some(call_id) = missing {
                         return Err(FlowError::ToolBoundary(format!(
@@ -156,10 +157,14 @@ pub(crate) fn fold_records<'a>(
                         record.seq
                     )));
                 }
+                if !step_lifecycle_seen {
+                    declared_calls.clear();
+                    started_calls.clear();
+                    answered_calls.clear();
+                    tool_scope_closed = false;
+                }
                 if *stop != Stop::Aborted {
-                    for call in calls {
-                        *declared_calls.entry(call.id.clone()).or_insert(0) += 1;
-                    }
+                    declared_calls.add(calls);
                 }
             }
             Event::RuntimeContext { turn, .. } => {
@@ -263,7 +268,7 @@ pub(crate) fn fold_records<'a>(
                         record.seq
                     )));
                 }
-                if declared_calls.get(call_id) != Some(&1) {
+                if !declared_calls.declares_once(call_id) {
                     return Err(FlowError::ToolBoundary(format!(
                         "序号 {} 的工具事件引用了当前步骤未唯一声明的 call_id {call_id}",
                         record.seq

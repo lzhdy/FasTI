@@ -1494,3 +1494,256 @@ fn guard_preflight_reads_legacy_snapshot_without_creating_missing_task_table() {
         .unwrap();
     assert_eq!(store.task_records().unwrap(), [first]);
 }
+fn verify_tool_pairs(messages: &[Msg]) {
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        match message {
+            Msg::Assistant { calls, .. } => {
+                assert!(pending.is_empty(), "前一组调用未闭合");
+                for call in calls {
+                    assert!(!call.id.trim().is_empty());
+                    assert!(pending.insert(call.id.as_str()), "同一组调用 ID 重复");
+                }
+            }
+            Msg::Tool { call_id, .. } => {
+                assert!(pending.remove(call_id.as_str()), "孤立结果 {call_id}")
+            }
+            _ => assert!(pending.is_empty(), "工具调用与结果之间有无关消息"),
+        }
+    }
+    assert!(pending.is_empty(), "请求末尾有孤立调用");
+}
+
+#[tokio::test]
+async fn rejected_batches_reopen_and_next_request_preserves_reused_ids() {
+    use super::{call_reply, CountLines};
+    use serde_json::Value;
+
+    for &journal in JOURNALS {
+        let dir = Scratch::new("malformed-tool-ids");
+        let probe = RetryProbe::new(&dir, journal);
+        let blank = call_reply("", "count_lines", "{}");
+        let mut duplicate = call_reply("reused", "count_lines", "{}");
+        duplicate.calls.push(duplicate.calls[0].clone());
+        let mut mixed = duplicate.clone();
+        mixed
+            .calls
+            .extend(call_reply(" \t", "count_lines", "{}").calls);
+        mixed
+            .calls
+            .extend(call_reply("valid-but-rejected", "count_lines", "{}").calls);
+        mixed.text = Some("调用前的正文".into());
+        let mut aborted = call_reply("reused", "count_lines", "{}");
+        aborted.stop = Stop::Aborted;
+        let model = ScriptedModel::new(vec![
+            Ok(call_reply("reused", "count_lines", "{}")),
+            Ok(call_reply(
+                "reused",
+                "count_lines",
+                r#"{"path":"missing.txt"}"#,
+            )),
+            Ok(final_reply("正常步骤已完成")),
+            Ok(aborted.clone()),
+            Ok(blank.clone()),
+            Ok(duplicate.clone()),
+            Ok(mixed.clone()),
+        ]);
+        let mut agent = probe.agent(model.clone()).tool(Box::new(CountLines));
+        assert_eq!(
+            agent.run("复用合法 ID，包括一次工具错误").await,
+            RunOutcome::Completed
+        );
+        assert!(matches!(
+            agent.run("相同 ID 的中止批次").await,
+            RunOutcome::Aborted { .. }
+        ));
+        for text in ["空白", "重复", "混合"] {
+            assert!(matches!(
+                agent.run(text).await,
+                RunOutcome::Failed {
+                    code: ErrorCode::Server,
+                    ..
+                }
+            ));
+        }
+        for request in model.seen.borrow().iter() {
+            verify_tool_pairs(&request.messages);
+        }
+        let before = probe.assert_replay(agent, &[]);
+        for expected in [aborted, blank, duplicate, mixed] {
+            assert!(before.iter().any(|row| matches!(&row.event,
+                Event::Assistant { calls, text, stop, .. }
+                    if calls == &expected.calls && text == &expected.text && stop == &expected.stop
+            )));
+        }
+        assert_eq!(
+            before
+                .iter()
+                .filter(|row| matches!(row.event, Event::ToolStarted { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            before
+                .iter()
+                .filter(|row| matches!(row.event, Event::ToolResult { .. }))
+                .count(),
+            2
+        );
+
+        let next = ScriptedModel::new(vec![
+            Ok(call_reply("reused", "count_lines", "{}")),
+            Ok(final_reply("已继续")),
+        ]);
+        let mut reopened =
+            probe.open(Agent::new(Box::new(next.clone())).tool(Box::new(CountLines)));
+        assert_eq!(reopened.session.history().records(), before);
+        assert_eq!(reopened.run("修正 ID 后继续").await, RunOutcome::Completed);
+        assert_eq!(
+            &reopened.session.history().records()[..before.len()],
+            before
+        );
+        let seen = next.seen.borrow();
+        for request in seen.iter() {
+            verify_tool_pairs(&request.messages);
+        }
+        let results: Vec<_> = seen[1]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Msg::Tool {
+                    call_id, content, ..
+                } => {
+                    assert_eq!(call_id, "reused");
+                    Some(serde_json::from_str::<Value>(content).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .map(|v| v["status"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ok", "error", "ok"]
+        );
+        let contexts: Vec<_> = seen[0]
+            .messages
+            .iter()
+            .filter_map(|msg| match msg {
+                Msg::Context(text) => text.strip_prefix("历史工具调用诊断："),
+                _ => None,
+            })
+            .flat_map(|body| serde_json::from_str::<Vec<Value>>(body).unwrap())
+            .collect();
+        for code in [
+            "blank_call_id",
+            "duplicate_call_id",
+            "invalid_batch_call_id",
+        ] {
+            assert!(contexts.iter().any(|v| v["status"] == "skipped"
+                && v["error"]["code"] == code
+                && v["error"]["outcome_unknown"] == false));
+        }
+        assert!(seen[0].messages.iter().any(|msg| matches!(msg, Msg::Assistant {text:Some(text),calls,reasoning} if text == "调用前的正文" && calls.is_empty() && reasoning.is_empty())));
+    }
+}
+
+#[cfg(feature = "jsonl")]
+#[tokio::test]
+async fn crash_after_invalid_declaration_can_reopen_without_replaying_tools() {
+    use super::{call_reply, LedgerAppendExt};
+    let dir = Scratch::new("malformed-open-step");
+    let probe = RetryProbe::new(&dir, Journal::Jsonl);
+    {
+        let mut ledger = Ledger::open(&probe.path, "before-crash").unwrap();
+        ledger.append(Event::TurnStarted { turn: 1 });
+        ledger.append(Event::StepStarted { turn: 1, step: 1 });
+        ledger.append(Event::User("崩溃前的任务".into()));
+        let mut calls = Vec::new();
+        for id in [
+            "repeated",
+            "repeated",
+            " \t",
+            "not-started",
+            "uncertain",
+            "failed",
+        ] {
+            calls.extend(call_reply(id, "count_lines", "{}").calls);
+        }
+        ledger.append(Event::Assistant {
+            text: None,
+            calls,
+            stop: Stop::ToolCalls,
+            reasoning: vec![ReasoningBlock::text("残缺批次的回放")],
+        });
+        // 已提交的启动 / 失败事实必须保留，即使同一步还有不合法的声明。
+        for id in ["uncertain", "failed"] {
+            ledger.append(Event::ToolStarted { call_id: id.into() });
+        }
+        ledger.append(Event::ToolResult {
+            call_id: "failed".into(),
+            is_error: true,
+            content: "此前明确失败".into(),
+        });
+    }
+    let model = ScriptedModel::new(vec![Ok(final_reply("重启后可继续"))]);
+    let mut agent = probe.agent(model.clone());
+    assert_eq!(agent.run("恢复检查").await, RunOutcome::Completed);
+    agent.session.history().inbox_flow().unwrap();
+    let seen = model.seen.borrow();
+    verify_tool_pairs(&seen[0].messages);
+    let results: Vec<_> = seen[0]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Msg::Tool {
+                call_id,
+                content,
+                is_error,
+            } => {
+                assert!(*is_error);
+                Some((call_id.as_str(), content.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, "uncertain");
+    let uncertain: serde_json::Value = serde_json::from_str(results[0].1).unwrap();
+    assert_eq!(uncertain["status"], "unknown");
+    assert_eq!(uncertain["error"]["outcome_unknown"], true);
+    assert_eq!(results[1], ("failed", "此前明确失败"));
+    assert!(seen[0]
+        .messages
+        .iter()
+        .all(|msg| !matches!(msg, Msg::Assistant { reasoning, .. } if !reasoning.is_empty())));
+    assert!(seen[0]
+        .messages
+        .iter()
+        .any(|msg| matches!(msg, Msg::Context(text)
+        if text.contains("not-started") && text.contains("invalid_batch_call_id"))));
+    let raw = agent.session.history().records();
+    assert_eq!(
+        raw.iter()
+            .filter(|row| matches!(row.event, Event::ToolStarted { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        raw.iter()
+            .filter(|row| matches!(row.event, Event::ToolResult { .. }))
+            .count(),
+        2
+    );
+    let committed = raw.to_vec();
+    let published = probe.recorded.borrow();
+    assert_eq!(
+        published.as_slice(),
+        &committed[7..],
+        "只发布恢复及后续提交，不重发原事实"
+    );
+    drop(agent);
+    let reopened = probe.open(empty_agent());
+    assert_eq!(reopened.session.history().records(), committed);
+}

@@ -47,6 +47,40 @@ async fn direct_state_runs_two_turns_with_tool_feedback_without_a_journal() {
     assert!(state.inbox.unsettled().is_empty());
 }
 
+#[tokio::test]
+async fn injected_session_filters_rejected_calls_before_next_model_request() {
+    let mut mixed = call_reply("keep", "count_lines", "{}");
+    mixed
+        .calls
+        .extend(call_reply("", "count_lines", "{}").calls);
+    let model = ScriptedModel::new(vec![
+        Ok(call_reply("keep", "count_lines", "{}")),
+        Ok(final_reply("已完成工具调用")),
+        Ok(mixed),
+        Ok(final_reply("仍可继续")),
+    ]);
+    let mut agent = Agent::with_session(Box::new(model.clone()), MemorySession::default())
+        .tool(Box::new(CountLines));
+    assert_eq!(agent.run("正常工具调用").await, RunOutcome::Completed);
+    assert!(matches!(
+        agent.run("非法批次").await,
+        RunOutcome::Failed { .. }
+    ));
+    assert_eq!(agent.run("继续").await, RunOutcome::Completed);
+    let seen = model.seen.borrow();
+    let request = &seen[3].messages;
+    let ids: Vec<_> = request
+        .iter()
+        .filter_map(|msg| match msg {
+            Msg::Tool { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["keep"]);
+    assert!(request.iter().all(|msg| !matches!(msg, Msg::Assistant { calls, .. } if calls.iter().any(|call| call.id.is_empty()))));
+    assert!(request.iter().any(|msg| matches!(msg, Msg::Context(text) if text.contains("blank_call_id") && text.contains("invalid_batch_call_id"))));
+}
+
 /// 只依据当前投影压缩，旧消息仍由 MemorySession 持有。
 struct Shorten(MessagePhase);
 

@@ -3,6 +3,7 @@
 mod events;
 mod input;
 mod io;
+mod tool_result;
 pub(crate) mod types;
 
 pub use events::{
@@ -15,4 +16,5 @@ pub use io::{
 };
 pub use io::{ExecutionEvent, ToolIdentity};
 pub(crate) use io::{HookRequest, Runtime};
+pub use tool_result::{ToolFailure, ToolResult, ToolStage, ToolStatus};
 pub use types::*;

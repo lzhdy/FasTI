@@ -865,22 +865,21 @@ async fn recovery_does_not_let_answered_call_id_from_closed_step_hide_new_pendin
         .filter_map(|event| match event {
             Event::ToolResult {
                 call_id, content, ..
-            } if content.starts_with("[TOOL_") => Some((call_id, content)),
+            } if content.contains("TOOL_OUTCOME_UNKNOWN") => Some((call_id, content)),
             _ => None,
         })
         .collect();
     assert_eq!(recovery_results.len(), 1, "只应补当前未闭 step 的调用");
     assert_eq!(recovery_results[0].0, "shared-call-id");
-    assert!(
-        recovery_results[0].1.contains("TOOL_OUTCOME_UNKNOWN"),
-        "当前调用已有 ToolStarted，应判为结果未知：{:?}",
-        recovery_results[0].1
-    );
+    let unknown: serde_json::Value = serde_json::from_str(&recovery_results[0].1).unwrap();
+    assert_eq!(unknown["tool"], "count_lines");
+    assert_eq!(unknown["status"], "unknown");
+    assert_eq!(unknown["error"]["outcome_unknown"], true);
 
     agent.recover_open_calls().unwrap();
     let repeated = events(&agent)
         .into_iter()
-        .filter(|event| matches!(event, Event::ToolResult { content, .. } if content.starts_with("[TOOL_")))
+        .filter(|event| matches!(event, Event::ToolResult { content, .. } if content.contains("TOOL_OUTCOME_UNKNOWN")))
         .count();
     assert_eq!(repeated, 1, "重复恢复必须幂等");
 }

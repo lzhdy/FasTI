@@ -117,7 +117,7 @@ fn publish(record: &Record, flow: &mut InboxFlow, confirmed: &mut Confirmed<'_>)
 
 impl<S: Session> Backend for LiveSession<S> {
     fn messages(&self) -> Vec<Msg> {
-        self.state.messages()
+        crate::session::projection::project_messages(self.state.messages())
     }
     fn inbox_projection(&self) -> &InboxFlow {
         self.state.inbox_projection()

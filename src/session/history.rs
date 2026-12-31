@@ -1,5 +1,6 @@
 //! 已确认记录的只读视图与上下文投影。
 use super::fold_inbox_records;
+use super::projection::ModelProjection;
 use crate::contracts::{Event, Msg, Record, StepCheckpoint, Stop};
 use crate::inbox_flow::{FlowError, InboxFlow};
 use std::collections::{HashMap, HashSet};
@@ -263,7 +264,7 @@ impl History {
     }
 
     /// 构造发给模型的历史。中止回复仍由 `project()` 保留给界面 / 账本读模型，
-    /// 但整个 Assistant 不进入后续请求，避免半截 reasoning / 文本破坏厂商前缀配对。
+    /// 但整个 Assistant 不进入后续请求。工具调用在所属回复和步骤内关联，只有可唯一配对的调用与结果进入工具消息。
     pub fn project_for_model(&self) -> Vec<Msg> {
         self.project_inner(true, None)
     }
@@ -286,49 +287,59 @@ impl History {
             _ => None,
         });
 
-        // 流出中断的助手消息里，未派发的残片工具调用不进模型历史；
-        // 对应结果（正常不会产生）也一并隐藏，避免出现没有请求配对的工具消息。
-        let hidden_calls: HashSet<&str> = self
-            .records
-            .iter()
-            .filter(|r| end_seq.is_none_or(|end| r.seq <= end))
-            .filter_map(|r| match &r.event {
-                Event::Assistant {
-                    calls,
-                    stop: Stop::Aborted,
-                    ..
-                } => Some(calls.iter().map(|c| c.id.as_str())),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-
+        let start = checkpoint.as_ref().map(|(seq, _)| *seq);
+        let records = self.records.iter().filter(|record| {
+            start.is_none_or(|start| record.seq > start)
+                && end_seq.is_none_or(|end| record.seq <= end)
+        });
         let mut out = Vec::new();
-        if let Some((up_to_seq, summary)) = checkpoint {
+        if let Some((_, summary)) = checkpoint {
             out.push(Msg::Summary(summary));
-            for r in &self.records {
-                if end_seq.is_some_and(|end| r.seq > end) || r.seq <= up_to_seq {
-                    continue;
-                }
-                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
-            }
-        } else {
-            for r in &self.records {
-                if end_seq.is_some_and(|end| r.seq > end) {
-                    continue;
-                }
-                Self::map_event(&r.event, &mut out, &hidden_calls, skip_aborted_assistant);
-            }
         }
-        out
+        if skip_aborted_assistant {
+            let mut projection = ModelProjection::new(true);
+            projection.messages = out;
+            let mut mapped = Vec::new();
+            for record in records {
+                match &record.event {
+                    Event::TurnStarted { .. }
+                    | Event::TurnEnded { .. }
+                    | Event::StepStarted { .. }
+                    | Event::StepEnded { .. }
+                    | Event::Assistant {
+                        stop: Stop::Aborted,
+                        ..
+                    } => projection.flush(),
+                    Event::ToolStarted { call_id } => projection.started(call_id),
+                    event => {
+                        Self::map_event(event, &mut mapped);
+                        for message in mapped.drain(..) {
+                            projection.push(message);
+                        }
+                    }
+                }
+            }
+            projection.flush();
+            projection.messages
+        } else {
+            let mut aborted = false;
+            for record in records {
+                match &record.event {
+                    Event::Assistant { stop, .. } => aborted = *stop == Stop::Aborted,
+                    Event::TurnStarted { .. }
+                    | Event::TurnEnded { .. }
+                    | Event::StepStarted { .. }
+                    | Event::StepEnded { .. } => aborted = false,
+                    Event::ToolResult { .. } if aborted => continue,
+                    _ => {}
+                }
+                Self::map_event(&record.event, &mut out);
+            }
+            out
+        }
     }
 
-    pub(crate) fn map_event(
-        event: &Event,
-        out: &mut Vec<Msg>,
-        hidden_calls: &HashSet<&str>,
-        skip_aborted_assistant: bool,
-    ) {
+    pub(crate) fn map_event(event: &Event, out: &mut Vec<Msg>) {
         match event {
             Event::User(text) => out.push(Msg::User(text.clone())),
             Event::UserParts { text, images } => out.push(Msg::UserParts {
@@ -355,9 +366,6 @@ impl History {
                 stop,
                 reasoning,
             } => {
-                if skip_aborted_assistant && *stop == Stop::Aborted {
-                    return;
-                }
                 out.push(Msg::Assistant {
                     text: text.clone(),
                     calls: if *stop == Stop::Aborted {
@@ -373,16 +381,11 @@ impl History {
                 call_id,
                 is_error,
                 content,
-            } => {
-                if hidden_calls.contains(call_id.as_str()) {
-                    return;
-                }
-                out.push(Msg::Tool {
-                    call_id: call_id.clone(),
-                    is_error: *is_error,
-                    content: content.clone(),
-                })
-            }
+            } => out.push(Msg::Tool {
+                call_id: call_id.clone(),
+                is_error: *is_error,
+                content: content.clone(),
+            }),
             // 控制类事件不直接作为对话消息投影。
             Event::ToolStarted { .. }
             | Event::RetryScheduled { .. }

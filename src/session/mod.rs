@@ -111,7 +111,9 @@ impl Default for RunState {
 
 mod fold;
 mod history;
+pub(crate) mod projection;
 pub(crate) mod recovery;
+pub(crate) mod tool_calls;
 pub use fold::fold_inbox_records;
 #[cfg(feature = "sqlite")]
 pub(crate) use fold::fold_records;

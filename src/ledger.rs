@@ -324,7 +324,7 @@ mod tests {
             images: vec![ImagePart::new("QUJD", "image/png")],
         };
         let mut out = Vec::new();
-        History::map_event(&event, &mut out, &HashSet::new(), false);
+        History::map_event(&event, &mut out);
         assert_eq!(
             out[0],
             Msg::UserParts {

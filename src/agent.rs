@@ -26,6 +26,7 @@ use crate::ports::{
     ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
+use crate::session::tool_calls::CallIds;
 use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
 use crate::tool_execution::{
     self, ExecutionEvent, ToolIdentity, ToolResult, ToolStage, ToolStatus,
@@ -1620,21 +1621,13 @@ impl<B: Backend> Agent<B> {
         // 同一 Assistant 批次的 call_id 是 ToolStarted / ToolResult 与恢复状态的唯一配对键。
         // 空或纯空白 id 无法形成有意义的调用身份；重复时无法判断结果属于哪一次调用。两种情况都
         // 整批不执行，保留 Assistant 作为故障证据，但不挑选调用盲目运行或伪造结果。
-        let mut call_ids = HashSet::new();
-        for call in &reply.calls {
-            if call.id.trim().is_empty() {
-                return Ok(StepExit::End(RunOutcome::Failed {
-                    code: ErrorCode::Server,
-                    message: "模型返回了空的工具调用 call_id（空字符串或纯空白），已拒绝执行该批次"
-                        .to_string(),
-                }));
-            }
-            if !call_ids.insert(call.id.as_str()) {
-                return Ok(StepExit::End(RunOutcome::Failed {
-                    code: ErrorCode::Server,
-                    message: "模型在同一步返回重复的工具调用 call_id，已拒绝执行该批次".to_string(),
-                }));
-            }
+        let mut call_ids = CallIds::default();
+        call_ids.add(&reply.calls);
+        if let Some(issue) = call_ids.issue() {
+            return Ok(StepExit::End(RunOutcome::Failed {
+                code: ErrorCode::Server,
+                message: issue.message().into(),
+            }));
         }
 
         let mut info = StepInfo {
