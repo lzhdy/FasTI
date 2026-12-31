@@ -240,7 +240,7 @@ fn standalone_process_supports_full_contract_restart_and_fail_closed_auth() {
 
     let untrusted = decision.client();
     assert!(untrusted
-        .decide(proposal(Principal::new("model", "other"), "create_tool"))
+        .decide(proposal(Principal::new("model", "intruder"), "create_tool"))
         .is_err());
     assert!(!untrusted.is_paused(), "服务端明确拒绝不应暂停客户端");
 
