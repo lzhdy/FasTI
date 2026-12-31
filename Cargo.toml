@@ -21,7 +21,7 @@ jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
 shell-tool = ["dep:libc", "dep:windows-sys"]
-tool-management = []
+tool-management = ["dep:jsonschema"]
 quickjs = ["tool-management", "dep:rquickjs"]
 codemode = ["quickjs"]
 # Retain the original example commands.
@@ -57,6 +57,7 @@ ring = { version = "0.17", optional = true }
 hmac = { version = "0.13.0", optional = true }
 sha2 = { version = "0.11.3", optional = true }
 fs2 = { version = "0.4.3", optional = true }
+jsonschema = { version = "0.68", default-features = false, optional = true }
 rquickjs = { version = "0.15", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]

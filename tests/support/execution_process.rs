@@ -187,7 +187,13 @@ impl Model for EditModel {
                         is_error,
                     } if *call_id == format!("isolated-{i}") => {
                         assert!(!*is_error, "{content}");
-                        Some(content.as_str())
+                        let envelope: serde_json::Value = serde_json::from_str(content).unwrap();
+                        let data = &envelope["data"];
+                        Some(
+                            data.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| data.to_string()),
+                        )
                     }
                     _ => None,
                 })

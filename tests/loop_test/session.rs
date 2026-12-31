@@ -36,7 +36,7 @@ async fn direct_state_runs_two_turns_with_tool_feedback_without_a_journal() {
     ));
     assert!(matches!(seen[2].messages.as_slice(),
         [_,_,_,Msg::Assistant{calls,..},Msg::Tool{call_id, content, is_error:false}]
-        if calls.len()==1 && calls[0].id=="c1" && call_id=="c1" && content=="3"
+        if calls.len()==1 && calls[0].id=="c1" && call_id=="c1" && serde_json::from_str::<serde_json::Value>(content).unwrap()["data"] == "3"
     ));
     let state = agent.session.state();
     assert_eq!(state.messages.len(), 6);
@@ -252,7 +252,7 @@ async fn injected_session_runs_retry_tool_steer_and_stop_without_a_runtime() {
             .count(),
         1
     );
-    assert!(rows.iter().any(|r|matches!(&r.event,Event::ToolResult{call_id,content,is_error:false} if call_id=="c1" && content=="3")));
+    assert!(rows.iter().any(|r|matches!(&r.event,Event::ToolResult{call_id,content,is_error:false} if call_id=="c1" && serde_json::from_str::<serde_json::Value>(content).unwrap()["data"] == "3")));
     assert!(matches!(
         rows.last().unwrap().event,
         Event::TurnEnded {

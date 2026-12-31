@@ -311,7 +311,10 @@ impl Model for ScaleModel {
                             is_error,
                         } if call_id == "scale-call" => {
                             assert!(!*is_error, "{content}");
-                            Some(content.clone())
+                            Some(
+                                serde_json::from_str::<serde_json::Value>(content).unwrap()["data"]
+                                    .to_string(),
+                            )
                         }
                         _ => None,
                     })

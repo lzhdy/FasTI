@@ -470,7 +470,18 @@ fn result(request: &ModelRequest, id: &str, error: bool) -> String {
                 is_error,
             } if call_id == id => {
                 assert_eq!(*is_error, error, "{content}");
-                Some(content.clone())
+                let envelope: serde_json::Value = serde_json::from_str(content).unwrap();
+                let payload = if error {
+                    &envelope["error"]["message"]
+                } else {
+                    &envelope["data"]
+                };
+                Some(
+                    payload
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| payload.to_string()),
+                )
             }
             _ => None,
         })

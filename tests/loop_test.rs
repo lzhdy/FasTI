@@ -530,7 +530,7 @@ async fn tool_call_runs_and_result_goes_back_with_id() {
             ref call_id,
             is_error: false,
             ref content,
-        } if call_id == "c1" && content == "3"
+        } if call_id == "c1" && serde_json::from_str::<serde_json::Value>(content).unwrap()["data"] == "3"
     ));
     assert!(matches!(evs[6], Event::StepEnded { turn: 1, step: 1 }));
     assert!(matches!(
@@ -565,7 +565,10 @@ async fn tool_call_runs_and_result_goes_back_with_id() {
         }) => {
             assert_eq!(call_id, "c1");
             assert!(!is_error);
-            assert_eq!(content, "3");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(content).unwrap()["data"],
+                "3"
+            );
         }
         other => panic!("期望末尾是工具结果，实际 {other:?}"),
     }
@@ -3566,7 +3569,18 @@ async fn after_step_end_discards_update_without_another_request() {
             let decision = if info.reply.calls.is_empty() {
                 StepDecision::Default
             } else {
-                assert_eq!(info.tool_results, [("c1".into(), false, "3".into())]);
+                let [(id, failed, content)] = info.tool_results.as_slice() else {
+                    panic!("预期一个工具结果")
+                };
+                assert_eq!(id, "c1");
+                assert!(!failed);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(content).unwrap(),
+                    serde_json::json!({
+                        "call_id":"c1","tool":"count_lines","parent_call_id":null,"version":null,
+                        "status":"ok","data":"3","error":null
+                    })
+                );
                 StepDecision::End
             };
             (decision, Some(pending_step_update()))

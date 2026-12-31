@@ -125,7 +125,7 @@ impl Executors {
 struct Revision {
     definition: ToolDefinition,
     schema: String,
-    required: Vec<String>,
+    validator: Arc<jsonschema::Validator>,
     executable: Arc<dyn Executable>,
     version: Option<u64>,
 }
@@ -147,13 +147,16 @@ impl Revision {
         if definition.description.trim().is_empty() || definition.input_schema["type"] != "object" {
             return Err("工具描述不能为空，input_schema 须声明 type=object".into());
         }
-        let required = definition
-            .input_schema
-            .get("required")
-            .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-            .transpose()
-            .map_err(|_| "input_schema.required 必须是字符串数组")?
-            .unwrap_or_default();
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&definition.input_schema)
+            .map_err(|error| {
+                format!(
+                    "工具 {name} 的 input_schema 无效（{}）：{}",
+                    error.instance_path(),
+                    error.masked()
+                )
+            })?;
         let executor = executors
             .0
             .get(&definition.executor)
@@ -171,7 +174,7 @@ impl Revision {
         Ok(Self {
             schema: definition.input_schema.to_string(),
             definition,
-            required,
+            validator: Arc::new(validator),
             executable: Arc::from(executable),
             version: None,
         })
@@ -187,18 +190,30 @@ impl Revision {
     fn parse_arguments(&self, arguments: &str) -> Result<Value, String> {
         let input: Value =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具输入 JSON：{e}"))?;
-        let fields = input.as_object().ok_or("工具输入必须是 JSON 对象")?;
-        let missing: Vec<_> = self
-            .required
-            .iter()
-            .filter(|field| !fields.contains_key(*field))
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
+        if let Err(error) = self.validator.validate(&input) {
+            let path = error.instance_path().to_string();
+            if let jsonschema::error::ValidationErrorKind::Required { property } = error.kind() {
+                return Err(format!(
+                    "工具 {} 缺少必填参数：{}{}",
+                    self.name(),
+                    if path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{path}/")
+                    },
+                    property.as_str().unwrap_or_default()
+                ));
+            }
+            let field = if path.is_empty() {
+                "<根对象>"
+            } else {
+                &path
+            };
             return Err(format!(
-                "工具 {} 缺少必填参数：{}",
+                "工具 {} 参数 {field} 不符合声明的 {} 约束：{}",
                 self.name(),
-                missing.join(", ")
+                error.kind().keyword(),
+                error.masked()
             ));
         }
         Ok(input)

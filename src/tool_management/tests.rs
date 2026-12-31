@@ -226,3 +226,81 @@ fn missing_execution_pauses_managed_changes_but_keeps_restored_tools() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+#[cfg(feature = "codemode")]
+#[test]
+fn validated_dynamic_schema_rejects_the_same_inputs_in_both_paths() {
+    use crate::tool_execution::{invoke_tool, ExecutionEvent, ToolStage, ToolStatus};
+    use crate::{InProcessRunner, NoHook, ToolCall};
+    use serde_json::Value;
+
+    let mut executors = Executors::default();
+    executors.register("quickjs", super::QuickJs);
+    let mut growth = Growth::new(executors);
+    growth.enable_codemode(Default::default()).unwrap();
+    let catalog = growth.catalog();
+    let mut tool = definition("multiply", 2);
+    tool.input_schema = json!({
+        "type":"object", "required":["n","items"], "additionalProperties":false,
+        "properties":{
+            "n":{"type":"integer","minimum":1},
+            "items":{"type":"array","items":{"$ref":"#/$defs/item"}}
+        },
+        "$defs":{"item":{"type":"string","minLength":2}}
+    });
+    catalog.create(tool.clone()).unwrap();
+    let mut invalid = definition("invalid", 2);
+    invalid.input_schema = json!({"type":"object","properties":{"n":{"type":"not_a_type"}}});
+    assert!(catalog
+        .create(invalid)
+        .unwrap_err()
+        .contains("input_schema"));
+    let registry = growth.registry();
+    let context = ToolCtx::new("ordinary".into(), CancelToken::default(), Arc::new(|_| {}));
+    let runner = Arc::new(InProcessRunner);
+    for (input, field, keyword) in [
+        (json!({"n":"7","items":[]}), "/n", "integer"),
+        (json!({"n":0,"items":[]}), "/n", "minimum"),
+        (json!({"n":7,"items":["x"]}), "/items/0", "minLength"),
+        (
+            json!({"n":7,"items":[],"extra":0}),
+            "extra",
+            "additionalProperties",
+        ),
+    ] {
+        let call_spec = ToolCall {
+            id: "ordinary".into(),
+            name: "multiply".into(),
+            arguments: input.to_string(),
+            thought_signature: None,
+        };
+        let result = invoke_tool(
+            registry.get("multiply"),
+            &call_spec,
+            &context,
+            runner.clone(),
+            &mut NoHook,
+            Arc::new(|event| {
+                assert!(matches!(
+                    event,
+                    ExecutionEvent::Skipped(_, "invalid_arguments")
+                ));
+            }),
+        );
+        assert_eq!(result.status, ToolStatus::Skipped);
+        let diagnostic = result.error.unwrap();
+        assert_eq!(diagnostic.stage, ToolStage::Validation);
+        assert!(
+            diagnostic.message.contains(field) && diagnostic.message.contains(keyword),
+            "{diagnostic:?}"
+        );
+        let script = format!("return callTool('multiply', {input});");
+        let output = call(&registry, "codemode", &json!({"script":script}).to_string()).unwrap();
+        assert!(output.is_error);
+        let trace: Value = serde_json::from_str(&output.content).unwrap();
+        let child = &trace["calls"][0];
+        assert_eq!(child["status"], "skipped");
+        assert_eq!(child["error"], serde_json::to_value(diagnostic).unwrap());
+    }
+    let output = call(&registry, "multiply", r#"{"n":7,"items":["ok"]}"#).unwrap();
+    assert_eq!(output.content, "14");
+}

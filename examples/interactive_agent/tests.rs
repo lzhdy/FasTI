@@ -81,7 +81,7 @@ impl Model for Script {
                     request.messages.iter().any(|msg| matches!(
                         msg,
                         Msg::Tool { call_id, content, is_error: false }
-                            if call_id == &previous && content == expected
+                            if call_id == &previous && serde_json::from_str::<Value>(content).unwrap()["data"].to_string() == expected
                     )),
                     "缺少调用 {previous} 的实际工具结果 {expected}"
                 );
@@ -184,7 +184,7 @@ impl Model for PersistenceScript {
                     assert!(request.messages.iter().any(|msg| matches!(
                         msg,
                         Msg::Tool { call_id, content, is_error: false }
-                            if call_id == "call-0" && content == "14"
+                            if call_id == "call-0" && serde_json::from_str::<Value>(content).unwrap()["data"] == 14
                     )));
                     DoneReason::Stop
                 }

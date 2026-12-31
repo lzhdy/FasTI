@@ -79,7 +79,7 @@ impl Model for ScriptWithHostTools {
             else {
                 panic!("预期工具成功返回 JSON，实际为 {last:?}");
             };
-            serde_json::from_str::<Value>(content).unwrap()
+            serde_json::from_str::<Value>(content).unwrap()["data"].clone()
         };
         let mut events = vec![ModelEvent::Start];
         let reason = match step {
@@ -114,9 +114,7 @@ impl Model for ScriptWithHostTools {
                 call(&mut events, "read_file", json!({"path":"data.txt"}), step)
             }
             4 => {
-                assert!(
-                    matches!(last, Some(Msg::Tool {is_error:false,content,..}) if content == "beta\r\nrepeat repeat\r\n")
-                );
+                assert_eq!(result_json(), "beta\r\nrepeat repeat\r\n");
                 #[cfg(windows)]
                 let command = "Set-Content -NoNewline -LiteralPath marker.txt -Value 'done'; [Console]::Out.Write('ready')";
                 #[cfg(unix)]
@@ -147,9 +145,7 @@ impl Model for ScriptWithHostTools {
             }
             8 => call(&mut events, "scale", json!({"n":7}), step),
             9 => {
-                assert!(
-                    matches!(last, Some(Msg::Tool {is_error:false,content,..}) if content == "14")
-                );
+                assert_eq!(result_json(), 14);
                 DoneReason::Stop
             }
             10 => call(

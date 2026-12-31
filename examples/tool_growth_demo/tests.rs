@@ -16,7 +16,7 @@ struct Script {
     revisions: [Value; 2],
 }
 
-fn tool_result(request: &ModelRequest, id: &str, expected_error: bool) -> String {
+fn tool_result(request: &ModelRequest, id: &str, expected_error: bool) -> Value {
     request
         .messages
         .iter()
@@ -28,7 +28,7 @@ fn tool_result(request: &ModelRequest, id: &str, expected_error: bool) -> String
                 is_error,
             } if call_id == id => {
                 assert_eq!(*is_error, expected_error, "工具 {id}：{content}");
-                Some(content.clone())
+                Some(serde_json::from_str(content).unwrap())
             }
             _ => None,
         })
@@ -79,13 +79,15 @@ impl Model for Script {
             }
             1 => {
                 assert_eq!(sample.unwrap().description, "乘以 2");
-                assert!(tool_result(request, "call-0", false).contains("已接受 sample_scale"));
+                assert!(tool_result(request, "call-0", false)["data"]
+                    .as_str()
+                    .unwrap()
+                    .contains("已接受 sample_scale"));
                 ("sample_scale", json!({"n": 7}))
             }
             2 => {
-                assert_eq!(tool_result(request, "call-1", false), "14");
-                let failure: Value =
-                    serde_json::from_str(&tool_result(request, "missing-n", true)).unwrap();
+                assert_eq!(tool_result(request, "call-1", false)["data"], json!(14));
+                let failure = tool_result(request, "missing-n", true);
                 assert_eq!(failure["status"], "skipped");
                 assert_eq!(failure["error"]["stage"], "validation");
                 assert_eq!(
@@ -97,13 +99,22 @@ impl Model for Script {
             }
             3 => {
                 assert_eq!(sample.unwrap().description, "乘以 3");
-                assert_eq!(tool_result(request, "old-in-update-batch", false), "14");
-                assert!(tool_result(request, "call-2", false).contains("已接受 sample_scale"));
+                assert_eq!(
+                    tool_result(request, "old-in-update-batch", false)["data"],
+                    json!(14)
+                );
+                assert!(tool_result(request, "call-2", false)["data"]
+                    .as_str()
+                    .unwrap()
+                    .contains("已接受 sample_scale"));
                 ("sample_scale", json!({"n": 7}))
             }
             4 => {
-                assert_eq!(tool_result(request, "call-3", false), "21");
-                assert_eq!(tool_result(request, "returns-null", false), "null");
+                assert_eq!(tool_result(request, "call-3", false)["data"], json!(21));
+                assert_eq!(
+                    tool_result(request, "returns-null", false)["data"],
+                    json!(null)
+                );
                 return Ok(model_text("示例执行结束。"));
             }
             _ => panic!("多余的模型请求 {step}"),

@@ -47,7 +47,7 @@ flowchart TD
 
 Agent 根据当前 Registry 快照解析工具与版本，校验参数，调用 `ToolHook::before`，再把调用交给 `ToolRunner`。`ToolHook::after` 接收执行结果，可改写回复或终止提示，执行失败仍保留错误状态。准备阶段失败的调用不会进入执行器。外部模块可调用 [`tool_execution::invoke_tool`](../src/tool_execution.rs)，由调用方从自己的授权快照传入工具和执行契约。工具可通过 `ToolCtx::invoke` 发起子调用，沿用父调用的执行器、钩子和观察出口。
 
-`ToolResult` 提供调用 ID、父调用 ID、工具名、实际版本、状态、数据和错误。错误包含阶段、原因、参数名，以及结果是否未知。状态为 `ok`、`error`、`skipped` 或 `unknown`。例如后端中断且拿不到结果时返回 `unknown`，调用方可据此避免盲目重试。工具和原有执行器继续使用 `ToolOutput`。Agent 对成功结果保留原有文本回灌，对失败回灌结构化诊断，账本事件格式保持兼容。
+`ToolResult` 提供调用 ID、父调用 ID、工具名、实际版本、状态、数据和错误。错误包含阶段、原因、参数名，以及结果是否未知。状态为 `ok`、`error`、`skipped` 或 `unknown`。例如后端中断且拿不到结果时返回 `unknown`，调用方可据此避免盲目重试。工具和原有执行器继续使用 `ToolOutput`。Agent 以同一 JSON 结构回灌成功和失败。原始文本或 JSON 值放在 `data` 中，错误详情放在 `error` 中。无数据或无错误时，相应字段为 `null`。旧账本仍可读取。
 
 CodeMode 的 `calls` 按原顺序保留子调用状态和错误。若工具已成功但结果超出脚本预算，子调用仍为 `ok`，另有 `transfer_error`，组合调用标记失败。观察记录区分跳过与实际开始、结束，并通过父调用 ID 关联嵌套执行。只有调用方负责写入会话、回灌模型和继续循环。
 
@@ -69,7 +69,7 @@ CodeMode 的 `calls` 按原顺序保留子调用状态和错误。若工具已�
 }
 ```
 
-外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称、入参对象和变更条件，并在调用时检查顶层 `required` 字段是否存在。缺少字段会把字段名作为工具错误回灌。完整 schema 供模型生成调用，工具函数负责字段类型和值的语义。JSON `null` 可以作为成功的返回值。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
+外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称和变更条件，并在发布工具版本时编译其 JSON Schema。普通调用与 CodeMode 都在前置钩子和工具执行前验证输入，错误包含字段路径及违反的约束。Schema 可使用文档内部引用，远程与文件引用关闭。JSON `null` 可以作为成功的返回值。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
 
 QuickJS 每次调用使用新上下文，接收 JSON 参数对象并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../src/tool_management/quickjs.rs)
 

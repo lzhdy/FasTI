@@ -6,9 +6,11 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub use crate::contracts::{ExecutionEvent, ToolIdentity};
-use crate::contracts::{HookRequest, Runtime, ToolExecutionEnd};
+use crate::contracts::{
+    HookRequest, Runtime, Tool, ToolCall, ToolCtx, ToolExecutionEnd, ToolOutput, ToolOutputLimits,
+    ToolRunner,
+};
 use crate::ports::{InProcessRunner, NoHook, ToolHook};
-use crate::{Tool, ToolCall, ToolCtx, ToolOutput, ToolRunner};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,9 +59,7 @@ pub struct ToolResult {
     #[serde(flatten)]
     pub identity: ToolIdentity,
     pub status: ToolStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ToolFailure>,
     #[serde(skip)]
     pub output: ToolOutput,
@@ -103,29 +103,27 @@ impl ToolResult {
         }
     }
 
-    pub(crate) fn bounded_model_content(&self, limits: crate::ToolOutputLimits) -> String {
+    pub(crate) fn bounded_model_content(&self, limits: ToolOutputLimits) -> String {
         let mut result = self.clone();
         if let Some(error) = &mut result.error {
             error.message = crate::ports::bound_tool_output(&error.message, limits);
         }
-        if result
-            .data
-            .as_ref()
-            .is_some_and(|data| data.to_string().len() > limits.max_bytes)
-        {
-            result.data = None;
+        if let Some(data) = &result.data {
+            let text = data
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| data.to_string());
+            let bounded = crate::ports::bound_tool_output(&text, limits);
+            if bounded != text {
+                result.data = Some(serde_json::Value::String(bounded));
+            }
         }
         result.model_content()
     }
 
-    /// Caller-selected compatibility projection. Successful tool text retains its
-    /// existing wire format, while failures give the model the structured diagnostic.
+    /// The common envelope for model feedback, with the tool payload in data.
     pub fn model_content(&self) -> String {
-        if self.error.is_some() {
-            serde_json::to_string(self).expect("tool diagnostic serializes")
-        } else {
-            self.output.content.clone()
-        }
+        serde_json::to_string(self).expect("tool result serializes")
     }
 }
 
@@ -271,7 +269,9 @@ pub(crate) fn execute(
         ToolResult {
             identity,
             status: ToolStatus::Ok,
-            data: tool.result_data(&output),
+            data: tool
+                .result_data(&output)
+                .or_else(|| Some(serde_json::Value::String(output.content.clone()))),
             error: None,
             output,
         }

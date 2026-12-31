@@ -42,8 +42,14 @@ def answer(text):
 
 
 def reply(request, id_):
-    return next(m["content"] for m in request["messages"]
-                if m.get("role") == "tool" and m.get("tool_call_id") == id_)
+    content = next(m["content"] for m in request["messages"]
+                   if m.get("role") == "tool" and m.get("tool_call_id") == id_)
+    result = json.loads(content)
+    assert result["call_id"] == id_
+    if result["status"] == "ok":
+        assert result["error"] is None
+        return str(result["data"])
+    return result["error"]["message"]
 
 
 def tools(request):

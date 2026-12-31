@@ -1858,11 +1858,7 @@ impl<B: Backend> Agent<B> {
         if let Some(context) = output.context.as_ref() {
             contexts.push(bound_tool_output(context, limits));
         }
-        let content = if result.error.is_some() {
-            result.bounded_model_content(limits)
-        } else {
-            bound_tool_output(&output.content, limits)
-        };
+        let content = result.bounded_model_content(limits);
         self.record(Event::ToolResult {
             call_id: call_id.to_string(),
             is_error: output.is_error,

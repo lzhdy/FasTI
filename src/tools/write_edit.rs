@@ -67,6 +67,10 @@ fn edit_arguments(arguments: &str) -> Result<EditArgs, String> {
 }
 
 impl Tool for WriteFile {
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        serde_json::from_str(&output.content).ok()
+    }
+
     fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
         write_arguments(arguments).map(|_| ())
     }
@@ -97,6 +101,10 @@ impl Tool for WriteFile {
 }
 
 impl Tool for EditFile {
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        serde_json::from_str(&output.content).ok()
+    }
+
     fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
         edit_arguments(arguments).map(|_| ())
     }

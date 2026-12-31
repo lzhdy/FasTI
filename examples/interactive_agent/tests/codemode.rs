@@ -56,15 +56,18 @@ impl Model for Compose {
             2 => {
                 let (failed, reply) = last_tool();
                 assert!(!failed, "{reply}");
-                assert_eq!(reply["result"], json!({"doubled": [4, 10], "sum": 14}));
+                assert_eq!(
+                    reply["data"]["result"],
+                    json!({"doubled": [4, 10], "sum": 14})
+                );
                 for (index, tool) in ["read_file", "scale", "scale"].iter().enumerate() {
-                    let child = &reply["calls"][index];
+                    let child = &reply["data"]["calls"][index];
                     assert_eq!(child["tool"], *tool);
                     assert_eq!(child["status"], "ok");
                     assert_eq!(child["call_id"], format!("call-1:internal:{index}"));
-                    assert!(child.get("error").is_none());
+                    assert!(child["error"].is_null());
                 }
-                assert_eq!(reply["calls"][1]["version"], "1");
+                assert_eq!(reply["data"]["calls"][1]["version"], "1");
                 DoneReason::Stop
             }
             3 => {
@@ -322,7 +325,11 @@ async fn ordinary_and_nested_calls_share_validation_hooks_runner_and_observation
                     })
                     .collect();
                 assert_eq!(results.len(), 5);
-                assert_eq!(results[2], (false, &"完成".to_owned()));
+                assert!(!results[2].0);
+                let success: Value = serde_json::from_str(results[2].1).unwrap();
+                assert_eq!(success["status"], "ok");
+                assert_eq!(success["data"], "完成");
+                assert!(success["error"].is_null());
                 assert!(results[4].0);
                 let aggregate: Value = serde_json::from_str(results[4].1).unwrap();
                 assert_eq!(aggregate["data"]["result"], "script completed");

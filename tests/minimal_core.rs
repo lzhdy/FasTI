@@ -40,12 +40,16 @@ impl Model for RouteModel {
             }
             message => {
                 let city = match message {
-                    Msg::User(city) => city,
+                    Msg::User(city) => city.clone(),
                     Msg::Tool {
                         call_id,
                         content,
                         is_error: false,
-                    } if call_id == "stop-1" => content,
+                    } if call_id == "stop-1" => serde_json::from_str::<serde_json::Value>(content)
+                        .unwrap()["data"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
                     _ => panic!("期待城市或对应的工具结果，收到 {message:?}"),
                 };
                 let previous = request.messages.iter().rev().find_map(|m| match m {
