@@ -1,6 +1,7 @@
 //! Real standalone decision process over Windows named pipes.
 #![cfg(windows)]
 
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -185,7 +186,7 @@ impl Drop for DecisionProcess {
 
 fn child_kill(child: &mut Child) -> std::io::Result<()> {
     let _ = child.kill();
-    child.wait()
+    child.wait().map(|_| ())
 }
 
 fn proposal(proposer: Principal, operation: &str) -> Proposal {
@@ -277,7 +278,7 @@ fn standalone_process_supports_full_contract_restart_and_fail_closed_auth() {
         let matching: Vec<_> = page
             .facts
             .into_iter()
-            .filter(|fact| fact.operation_id.as_deref() == Some(grant.id.as_str()))
+            .filter(|fact| fact.operation_id == grant.id)
             .collect();
         if matching
             .iter()
