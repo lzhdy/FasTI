@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import closing
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -244,10 +245,29 @@ def main():
             first["identity"], first["version"], first["generation"])
         assert second["active_pid"] != first["active_pid"]
 
-        out = chat(program, {**env, "FASTI_SERVICE_BIN_DIR": str(state / "missing-services")},
-                   state, unavailable, 3, "Try while governance is unavailable.\n/exit\n")
+        # Only the executor is unavailable. The real observer and decision binaries still start.
+        partial_bin_dir = state / "without-executor"
+        partial_bin_dir.mkdir()
+        suffix = ".exe" if os.name == "nt" else ""
+        for name in ("fasti-observer", "fasti-decision"):
+            binary = name + suffix
+            shutil.copy2(bin_dir / binary, partial_bin_dir / binary)
+        previous_fact_id = max(f["id"] for f in read_facts(state))
+        out = chat(program, {**env, "FASTI_SERVICE_BIN_DIR": str(partial_bin_dir)},
+                   state, unavailable, 3, "Try while execution is unavailable.\n/exit\n")
         assert "Existing tools still work." in out, out
         assert after == records(state)
+        facts = [f for f in read_facts(state) if f["id"] > previous_fact_id]
+        failures = [f for f in facts if f["kind"] == "runtime.governance.start_failed"]
+        assert len(failures) == 1, facts
+        failure = failures[0]
+        assert failure["data"]["service"] == "fasti-executor" and failure["status"] == "error"
+        assert failure["error"]["message"]
+        run = next(f for f in facts if f["kind"] == "run.started" and f["id"] > failure["id"])
+        assert any(f["kind"] == "run.ended" and f["run_id"] == run["run_id"]
+                   and f["status"] == "completed" for f in facts), facts
+        assert any(f["kind"] == "tool.call.committed" and f["run_id"] == run["run_id"]
+                   and f["call_id"] == "still-scale" for f in facts), facts
         for path in (state / "facts" / "facts.jsonl", state / "session.jsonl", state / "decisions.sqlite"):
             assert API_KEY.encode() not in path.read_bytes()
     print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")

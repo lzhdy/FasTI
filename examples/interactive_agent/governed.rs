@@ -12,7 +12,7 @@ use fasthi_loop::execution_authority::handover::{
     FileHandoverStore, HandoverConfig, HandoverController, HandoverStore, ObservationHandover,
     WorkerProgram,
 };
-use fasthi_loop::observability::Observation;
+use fasthi_loop::observability::{ErrorDetail, FactEvent, Observation};
 use fasthi_loop::tool_management::{Executors, Growth, JsonToolStore, QuickJs};
 use fasthi_loop::{Agent, Tool};
 
@@ -119,31 +119,16 @@ fn random_hex() -> Result<String, String> {
     Ok(hex(&random_key()?))
 }
 
-struct Governance {
-    // Field order keeps the observation service alive while the worker and
-    // decision process shut down. The execution entry is held by the Agent.
-    controller: HandoverController,
-    decisions: Arc<DecisionClient>,
+struct ObservedRuntime {
     observation: Observation,
-    _decision: Service,
+    address: String,
+    instance: String,
     _observer: Service,
-    _endpoint: Endpoint,
 }
 
-impl Governance {
-    fn start(dir: &Path) -> Result<Self, String> {
-        let bin_dir = std::env::var_os("FASTI_SERVICE_BIN_DIR")
-            .map(PathBuf::from)
-            .ok_or("请设置 FASTI_SERVICE_BIN_DIR")?;
-        let bin_dir = bin_dir
-            .canonicalize()
-            .map_err(|e| format!("服务目录不可用：{e}"))?;
-        let policy =
-            std::env::var_os("FASTI_DECISION_POLICY").ok_or("请设置 FASTI_DECISION_POLICY")?;
-        // Check the same policy format as the formal server, before starting children.
-        fasthi_loop::decision_authority::ConfiguredPolicy::load(&policy)?;
-
-        let mut observer = service_command(&bin_dir, "fasti-observer");
+impl ObservedRuntime {
+    fn start(dir: &Path, bin_dir: &Path) -> Result<Self, String> {
+        let mut observer = service_command(bin_dir, "fasti-observer");
         observer
             .args(["serve", "--listen", "127.0.0.1:0", "--sync-each"])
             .arg("--dir")
@@ -151,22 +136,88 @@ impl Governance {
         let (observer, address) = Service::start(observer, "fasti-observer listening ")?;
         let observation = Observation::connect(&address, Default::default())?;
 
+        let instance = format!("interactive-agent-{}", random_hex()?);
+        eprintln!("观察服务 {address}");
+        Ok(Self {
+            observation,
+            address,
+            instance,
+            _observer: observer,
+        })
+    }
+
+    fn startup_failed(&self, service: &str, summary: &str) {
+        self.observation.source("runtime", &self.instance).emit(
+            FactEvent::new("runtime.governance.start_failed", "error")
+                .data("service", service)
+                .error(ErrorDetail::message(summary)),
+        );
+    }
+}
+
+struct Decisions {
+    client: Arc<DecisionClient>,
+    _decision: Service,
+    _endpoint: Endpoint,
+}
+
+impl Decisions {
+    fn start(dir: &Path, bin_dir: &Path, address: &str) -> Result<Self, String> {
+        let policy =
+            std::env::var_os("FASTI_DECISION_POLICY").ok_or("请设置 FASTI_DECISION_POLICY")?;
+        fasthi_loop::decision_authority::ConfiguredPolicy::load(&policy)?;
+
         let endpoint = Endpoint::new(dir)?;
         let key = random_key()?;
-        let mut decision = service_command(&bin_dir, "fasti-decision");
+        let mut decision = service_command(bin_dir, "fasti-decision");
         decision
             .env("FASTI_DECISION_DB", dir.join("decisions.sqlite"))
             .env("FASTI_DECISION_SOCKET", &endpoint.0)
             .env("FASTI_DECISION_CLIENT_ID", CLIENT)
             .env("FASTI_DECISION_TOKEN", hex(&key))
             .env("FASTI_DECISION_POLICY", policy)
-            .env("FASTI_DECISION_OBSERVER", &address)
+            .env("FASTI_DECISION_OBSERVER", address)
             .env(
                 "FASTI_DECISION_PROPOSERS",
                 "model:agent-model,user:local_cli,system:execution_authority",
             );
         let (decision, _) = Service::start(decision, "fasti-decision listening ")?;
         let decisions = Arc::new(DecisionClient::new(&endpoint.0, CLIENT, key));
+        Ok(Self {
+            client: decisions,
+            _decision: decision,
+            _endpoint: endpoint,
+        })
+    }
+}
+
+struct Governance {
+    controller: HandoverController,
+    decisions: Decisions,
+}
+
+impl Governance {
+    fn start(dir: &Path, bin_dir: &Path, observed: &ObservedRuntime) -> Result<Self, String> {
+        let decisions = Decisions::start(dir, bin_dir, &observed.address).inspect_err(|_| {
+            observed.startup_failed("fasti-decision", "无法启动决策服务");
+        })?;
+        let controller = Self::start_execution(dir, bin_dir, observed, decisions.client.as_ref())
+            .inspect_err(|_| {
+            observed.startup_failed("fasti-executor", "无法启动或恢复执行域")
+        })?;
+        eprintln!("执行代次 {}", controller.state().generation);
+        Ok(Self {
+            controller,
+            decisions,
+        })
+    }
+
+    fn start_execution(
+        dir: &Path,
+        bin_dir: &Path,
+        observed: &ObservedRuntime,
+        decisions: &dyn DecisionService,
+    ) -> Result<HandoverController, String> {
         let store = Arc::new(FileHandoverStore::new(dir.join("execution.json")));
         if decisions.execution_instance()?.is_none() {
             if store.load_existing()?.is_some() {
@@ -191,8 +242,8 @@ impl Governance {
             decisions.activate_execution_instance(&grant)?;
         }
 
-        let controller = HandoverController::start(
-            decisions.as_ref(),
+        HandoverController::start(
+            decisions,
             store,
             BTreeMap::from([(
                 VERSION.into(),
@@ -204,26 +255,22 @@ impl Governance {
             VERSION,
             HandoverConfig {
                 observer: Some(Arc::new(ObservationHandover::new(
-                    &observation,
-                    format!("interactive-agent-{}", random_hex()?),
+                    &observed.observation,
+                    observed.instance.clone(),
                 ))),
-                worker_observer_address: Some(address.clone()),
+                worker_observer_address: Some(observed.address.clone()),
                 ..Default::default()
             },
-        )?;
-        eprintln!(
-            "观察服务 {address}，执行代次 {}",
-            controller.state().generation
-        );
-        Ok(Self {
-            controller,
-            decisions,
-            observation,
-            _decision: decision,
-            _observer: observer,
-            _endpoint: endpoint,
-        })
+        )
     }
+}
+
+fn service_bin_dir() -> Result<PathBuf, String> {
+    let bin_dir =
+        std::env::var_os("FASTI_SERVICE_BIN_DIR").ok_or("请设置 FASTI_SERVICE_BIN_DIR")?;
+    PathBuf::from(bin_dir)
+        .canonicalize()
+        .map_err(|error| format!("服务目录不可用：{error}"))
 }
 
 pub(super) async fn run(
@@ -259,21 +306,35 @@ pub(super) async fn run(
         Ok("0") | Err(std::env::VarError::NotPresent) => {}
         _ => return Err("FASTI_PERSIST_SESSION 只接受 0 或 1".into()),
     }
-    let governance = Governance::start(&dir)
-        .map_err(|error| eprintln!("工具成长已暂停：{error}"))
-        .ok();
+    let services = service_bin_dir().and_then(|bin_dir| {
+        ObservedRuntime::start(&dir, &bin_dir).map(|observed| (bin_dir, observed))
+    });
+    let (observed, governance) = match services {
+        Ok((bin_dir, observed)) => {
+            let governance = Governance::start(&dir, &bin_dir, &observed)
+                .map_err(|error| eprintln!("工具成长已暂停：{error}"))
+                .ok();
+            (Some(observed), governance)
+        }
+        Err(error) => {
+            eprintln!("观察服务不可用，工具成长已暂停：{error}");
+            (None, None)
+        }
+    };
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
     let growth = Growth::managed(
         executors,
         governance
             .as_ref()
-            .map(|g| -> Arc<dyn DecisionService> { g.decisions.clone() }),
+            .map(|g| -> Arc<dyn DecisionService> { g.decisions.client.clone() }),
     );
+    let catalog = growth.catalog();
     if let Some(services) = &governance {
-        let trace = services.observation.agent("interactive-agent");
-        let catalog = growth.catalog();
         catalog.set_execution_entry(services.controller.execution_entry())?;
+    }
+    if let Some(observed) = &observed {
+        let trace = observed.observation.agent("interactive-agent");
         catalog.set_lifecycle_sink(Arc::new(trace.clone()));
         catalog.set_execution_observer(Arc::new(trace.clone()));
         let correlation = trace.clone();
@@ -281,6 +342,7 @@ pub(super) async fn run(
         agent = agent.add_loop_sink(trace.into_sink());
     }
 
+    drop(catalog);
     eprintln!("会话工具命令：/pin <工具名>、/unpin <工具名>、/unload <工具名>");
     let result = {
         let (agent, catalog) = super::assemble_with_agent(
@@ -292,8 +354,9 @@ pub(super) async fn run(
         )?;
         super::run_cli(agent, &catalog).await
     };
-    if let Some(services) = &governance {
-        if let Err(error) = services.observation.flush() {
+    drop(governance);
+    if let Some(observed) = &observed {
+        if let Err(error) = observed.observation.flush() {
             eprintln!("刷新运行观察事实失败：{error}");
         }
     }
