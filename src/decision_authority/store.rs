@@ -705,4 +705,54 @@ impl DecisionStore for SqliteDecisionStore {
         rows.map(|row| decode_growth_feedback(row.map_err(|e| e.to_string())?))
             .collect()
     }
+
+    fn commit_growth_review(
+        &self,
+        decision: &DecisionRecord,
+        application: &GrowthApplicationRecord,
+        expected: ApplicationStatus,
+        feedback: &GrowthFeedback,
+    ) -> Result<bool, String> {
+        let decision_json = serde_json::to_string(decision).map_err(|e| e.to_string())?;
+        let decision_status = serde_json::to_string(&decision.status).map_err(|e| e.to_string())?;
+        let application_json = serde_json::to_string(application).map_err(|e| e.to_string())?;
+        let application_status =
+            serde_json::to_string(&application.status).map_err(|e| e.to_string())?;
+        let expected = serde_json::to_string(&expected).map_err(|e| e.to_string())?;
+        let feedback_json = serde_json::to_string(feedback).map_err(|e| e.to_string())?;
+        let feedback_status = serde_json::to_string(&feedback.status).map_err(|e| e.to_string())?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let updated = transaction
+            .execute(
+                "UPDATE growth_applications SET record=?1, status=?2 WHERE id=?3 AND status=?4",
+                params![
+                    application_json,
+                    application_status,
+                    application.id,
+                    expected
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated != 1 {
+            transaction.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        transaction
+            .execute(
+                "INSERT INTO decisions (id, record, status) VALUES (?1, ?2, ?3)",
+                params![decision.id, decision_json, decision_status],
+            )
+            .map_err(|e| e.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO growth_feedback (id, record, status) VALUES (?1, ?2, ?3)",
+                params![feedback.id, feedback_json, feedback_status],
+            )
+            .map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 }

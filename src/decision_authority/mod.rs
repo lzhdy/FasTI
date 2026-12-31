@@ -243,6 +243,20 @@ pub trait DecisionStore: Send + Sync {
     fn list_growth_feedback(&self, _limit: usize) -> Result<Vec<GrowthFeedback>, String> {
         Err("决策存储不支持成长反馈".into())
     }
+
+    /// Atomically persist the review decision, the application terminal state
+    /// and the pending feedback in one durable commit. Returns false without
+    /// changing any of the three when the expected application status no longer
+    /// matches.
+    fn commit_growth_review(
+        &self,
+        _decision: &DecisionRecord,
+        _application: &GrowthApplicationRecord,
+        _expected: ApplicationStatus,
+        _feedback: &GrowthFeedback,
+    ) -> Result<bool, String> {
+        Err("决策存储不支持成长申请原子评审提交".into())
+    }
 }
 
 /// Observation contains identifiers and status only. It has no grant or store access.
@@ -552,14 +566,14 @@ impl Authority {
         self.finish_decision(id, recorded, evaluation, acceptance, execution_instance)
     }
 
-    fn finish_decision(
+    fn prepare_decision(
         &self,
         id: &str,
         recorded: &Proposal,
         evaluation: Evaluation,
         acceptance: Value,
         execution_instance: Option<ExecutionInstance>,
-    ) -> Result<Decision, String> {
+    ) -> Result<(Decision, Instant), String> {
         let deadline = Instant::now()
             .checked_add(self.ttl)
             .ok_or("授权有效期超限")?;
@@ -594,17 +608,44 @@ impl Authority {
             }),
             None => None,
         };
-        self.durable(self.store.insert(&record))?;
-        if let Some(grant) = &authorization {
+        Ok((
+            Decision {
+                record,
+                authorization,
+            },
+            deadline,
+        ))
+    }
+
+    fn register_decision_ticket(
+        &self,
+        authorization: Option<&Authorization>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        if let Some(grant) = authorization {
             let mut tickets = self.tickets.lock().map_err(|_| "授权服务不可用")?;
             let now = Instant::now();
             tickets.ready.retain(|_, (_, end)| *end > now);
-            tickets.ready.insert(id.into(), (grant.token, deadline));
+            tickets
+                .ready
+                .insert(grant.id.clone(), (grant.token, deadline));
         }
-        Ok(Decision {
-            record,
-            authorization,
-        })
+        Ok(())
+    }
+
+    fn finish_decision(
+        &self,
+        id: &str,
+        recorded: &Proposal,
+        evaluation: Evaluation,
+        acceptance: Value,
+        execution_instance: Option<ExecutionInstance>,
+    ) -> Result<Decision, String> {
+        let (decision, deadline) =
+            self.prepare_decision(id, recorded, evaluation, acceptance, execution_instance)?;
+        self.durable(self.store.insert(&decision.record))?;
+        self.register_decision_ticket(decision.authorization.as_ref(), deadline)?;
+        Ok(decision)
     }
 
     pub fn activate_execution_instance(
@@ -916,26 +957,21 @@ impl Authority {
         } else {
             Value::Null
         };
-        let decision = match self.finish_decision(
-            &id,
-            &recorded,
-            evaluation,
-            acceptance,
-            execution_instance,
-        ) {
-            Ok(decision) => decision,
-            Err(error) => {
-                self.emit(&id, &recorded, "decided", "unavailable");
-                return Err(error);
-            }
-        };
+        let (decision, deadline) =
+            match self.prepare_decision(&id, &recorded, evaluation, acceptance, execution_instance)
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.emit(&id, &recorded, "decided", "unavailable");
+                    return Err(error);
+                }
+            };
         let approved = decision.record.evaluation.approved;
-        self.emit(
-            &id,
-            &recorded,
-            "decided",
-            if approved { "approved" } else { "denied" },
-        );
+        let authorization = decision.authorization.clone();
+        if approved && authorization.is_none() {
+            self.emit(&id, &recorded, "decided", "unavailable");
+            return Err("批准决策缺少授权凭据".into());
+        }
         let now = millis();
         let review = ReviewResult {
             approved,
@@ -953,23 +989,6 @@ impl Authority {
         updated.review = Some(review.clone());
         updated.decision_id = Some(decision.record.id.clone());
         updated.decided_at_ms = Some(now);
-        if !self.durable(
-            self.store
-                .update_growth_application(&updated, ApplicationStatus::PendingReview),
-        )? {
-            return Err("成长申请状态已变化，评审结果未写入".into());
-        }
-        if approved {
-            let grant = decision
-                .authorization
-                .clone()
-                .ok_or("批准决策缺少授权凭据")?;
-            self.growth
-                .lock()
-                .map_err(|_| "成长申请服务不可用")?
-                .grants
-                .insert(application_id.to_string(), grant);
-        }
         let feedback = GrowthFeedback {
             id: new_id("growth-feedback"),
             application_id: application_id.to_string(),
@@ -982,7 +1001,33 @@ impl Authority {
             created_at_ms: now,
             delivered_at_ms: None,
         };
-        self.durable(self.store.insert_growth_feedback(&feedback))?;
+        let committed = match self.durable(self.store.commit_growth_review(
+            &decision.record,
+            &updated,
+            ApplicationStatus::PendingReview,
+            &feedback,
+        )) {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.emit(&id, &recorded, "decided", "unavailable");
+                return Err(error);
+            }
+        };
+        if !committed {
+            self.emit(&id, &recorded, "decided", "unavailable");
+            return Err("成长申请状态已变化，评审结果未写入".into());
+        }
+        self.emit(
+            &id,
+            &recorded,
+            "decided",
+            if approved { "approved" } else { "denied" },
+        );
+        if let Some(grant) = authorization {
+            let mut growth = self.growth.lock().map_err(|_| "成长申请服务不可用")?;
+            self.register_decision_ticket(Some(&grant), deadline)?;
+            growth.grants.insert(application_id.to_string(), grant);
+        }
         let delivery = self
             .growth
             .lock()

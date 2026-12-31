@@ -1221,3 +1221,84 @@ async fn growth_application_ipc_full_flow_survives_restart_and_delivers_feedback
         .iter()
         .all(|feedback| feedback.status == GrowthFeedbackStatus::Delivered));
 }
+
+#[test]
+fn growth_review_crash_after_commit_keeps_atomic_state_without_duplicate_or_lost_feedback() {
+    let mut fixture = Fixture::new("growth-crash");
+    fixture.crash_after = Some("growth-review");
+    fixture.start();
+    let client = fixture.client();
+    let submitted = client
+        .submit_growth_application(growth_application("approve", &["ev:crash"]))
+        .unwrap();
+    assert_eq!(submitted.status, ApplicationStatus::PendingReview);
+    let application_id = submitted.application_id;
+    let error = client
+        .review_growth_application(&application_id)
+        .err()
+        .expect("提交后中断不应返回评审结果");
+    assert!(client.is_paused(), "{error}");
+
+    fixture.crash_after = None;
+    fixture.stop();
+    fixture.start();
+    let recovered = fixture.client();
+    let records = recovered.growth_applications(10).unwrap();
+    assert_eq!(records.len(), 1);
+    let record = records
+        .iter()
+        .find(|record| record.id == application_id)
+        .unwrap();
+    assert_eq!(record.status, ApplicationStatus::Approved);
+    let review = record.review.as_ref().unwrap();
+    assert!(review.approved);
+    let decision_id = review.decision_id.clone();
+    assert_eq!(record.decision_id.as_deref(), Some(decision_id.as_str()));
+    assert_eq!(review.evidence_ids, ["ev:crash"]);
+
+    let decisions = recovered.recent(10).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].id, decision_id);
+    assert_eq!(decisions[0].status, Status::Ready);
+    assert!(decisions[0].evaluation.approved);
+    assert!(recovered
+        .growth_application_grant(&application_id)
+        .unwrap()
+        .is_none());
+
+    let pending = recovered.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    let feedback_id = pending[0].id.clone();
+    assert_eq!(pending[0].application_id, application_id);
+    assert_eq!(pending[0].decision_id, decision_id);
+    assert!(pending[0].approved);
+    assert_eq!(pending[0].status, GrowthFeedbackStatus::Pending);
+
+    let duplicate = recovered
+        .review_growth_application(&application_id)
+        .err()
+        .expect("终态申请不得重复审批");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    assert_eq!(recovered.recent(10).unwrap().len(), 1);
+    assert_eq!(recovered.growth_applications(10).unwrap().len(), 1);
+    assert_eq!(recovered.pending_growth_feedback(10).unwrap().len(), 1);
+
+    assert!(recovered
+        .mark_growth_feedback_delivered(&feedback_id)
+        .unwrap());
+    assert!(recovered.pending_growth_feedback(10).unwrap().is_empty());
+    assert!(!recovered
+        .mark_growth_feedback_delivered(&feedback_id)
+        .unwrap());
+
+    fixture.stop();
+    fixture.start();
+    let final_client = fixture.client();
+    assert_eq!(final_client.recent(10).unwrap().len(), 1);
+    assert_eq!(final_client.growth_applications(10).unwrap().len(), 1);
+    let feedback = final_client.growth_feedback(10).unwrap();
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].id, feedback_id);
+    assert_eq!(feedback[0].status, GrowthFeedbackStatus::Delivered);
+    assert!(feedback[0].delivered_at_ms.is_some());
+}

@@ -960,3 +960,103 @@ async fn model_growth_tools_submit_review_asynchronously_and_deliver_feedback() 
             if text.contains(&record.id) && text.contains("被退回")
     )));
 }
+
+#[test]
+fn growth_review_commit_failure_rolls_back_all_three_and_retry_issues_authorization_once() {
+    let temp = Scratch::new("atomic-rollback");
+    let path = temp.0.join("decisions.sqlite");
+    let service = authority(&path, None);
+    let submitted = service
+        .submit_growth_application(
+            fields(
+                "approve",
+                Some("session-atomic"),
+                &["ev:atomic"],
+                vec![GrowthPermission::new("tool", "create")],
+                None,
+            )
+            .into_application(Change {
+                target: Target {
+                    kind: "tool".into(),
+                    id: "scale".into(),
+                    version: None,
+                },
+                operation: "create_tool".into(),
+                scope: "scope".into(),
+                payload: serde_json::to_value(definition(2)).unwrap(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(submitted.status, ApplicationStatus::PendingReview);
+
+    let side = rusqlite::Connection::open(&path).unwrap();
+    side.execute_batch(
+        "CREATE TRIGGER fail_growth_feedback
+         BEFORE INSERT ON growth_feedback
+         BEGIN SELECT RAISE(ABORT, 'injected feedback failure'); END;",
+    )
+    .unwrap();
+    let error = service
+        .review_growth_application(&submitted.application_id)
+        .err()
+        .expect("提交失败应返回错误");
+    assert!(error.contains("存储不可用"), "{error}");
+    assert!(service.recent(10).unwrap().is_empty());
+    let record = service
+        .get_growth_application(&submitted.application_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, ApplicationStatus::PendingReview);
+    assert!(record.review.is_none());
+    assert!(record.decision_id.is_none());
+    assert!(record.decided_at_ms.is_none());
+    assert!(service.growth_feedback(10).unwrap().is_empty());
+    assert!(service.pending_growth_feedback(10).unwrap().is_empty());
+
+    side.execute_batch("DROP TRIGGER fail_growth_feedback;")
+        .unwrap();
+    drop(side);
+
+    let fresh = authority(&path, None);
+    assert!(fresh
+        .growth_application_grant(&submitted.application_id)
+        .unwrap()
+        .is_none());
+    let decision = fresh
+        .review_growth_application(&submitted.application_id)
+        .unwrap();
+    assert!(decision.record.evaluation.approved);
+    assert!(decision.authorization.is_some());
+    assert_eq!(fresh.recent(10).unwrap().len(), 1);
+    let record = fresh
+        .get_growth_application(&submitted.application_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, ApplicationStatus::Approved);
+    assert_eq!(
+        record.review.as_ref().unwrap().decision_id,
+        decision.record.id
+    );
+    assert_eq!(
+        record.decision_id.as_deref(),
+        Some(decision.record.id.as_str())
+    );
+    let pending = fresh.pending_growth_feedback(10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].application_id, submitted.application_id);
+    assert_eq!(pending[0].decision_id, decision.record.id);
+    assert_eq!(fresh.growth_feedback(10).unwrap().len(), 1);
+    let grant = fresh
+        .growth_application_grant(&submitted.application_id)
+        .unwrap()
+        .expect("提交成功后授权应生效");
+    assert_eq!(grant.id, decision.record.id);
+
+    let duplicate = fresh
+        .review_growth_application(&submitted.application_id)
+        .err()
+        .expect("终态申请不得再次审批");
+    assert!(duplicate.contains("不在待评审状态"), "{duplicate}");
+    assert_eq!(fresh.recent(10).unwrap().len(), 1);
+    assert_eq!(fresh.growth_feedback(10).unwrap().len(), 1);
+}
