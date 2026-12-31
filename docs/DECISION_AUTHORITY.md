@@ -104,10 +104,27 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 - **获批回滚**。`RollbackPlan` 必须匹配原更替决策 ID，且目标版本位于原计划批准的 `rollback_scope` 内，并作为新代次重新激活；回滚授权绑定当前实际实例。当前执行进程仍可用时拒绝恢复入口；故障后无法由已死亡的活跃实例驱动时，只能通过显式 `execute_recovery` 恢复入口执行获批回滚，事件标明 `driver: "recovery"`，不伪装成已死亡实例仍在驱动。恢复入口只接受获批回滚。回滚失败时恢复原持久记录并保持既有暂停状态，禁止通过重放旧授权绕过。
 - **观察与边界**。`handover.*`（含暂停、排空、激活、对账、切换、完成、阻塞、失败、恢复与 `handover.rollback.*`）写入独立观察系统，不含授权、回执或凭据。只支持当前执行域的受控代次更替，不实现通用软件升级平台或其他模块更新，不引入常驻宿主。持久记录写入半途、无法确认实际代次或结果未知时保持暂停并禁止自动重放；进程配置、密钥分发与故障后的人工核对仍由应用负责，不提供后台常驻的自动恢复；跨重启恢复需宿主显式调用 `HandoverController::start`。
 
+## 成长申请与异步评审
+
+成长申请复用现有 `Proposal`、`Change`、`References`、决策记录与执行边界，不引入第四权柄或独立工具管理系统。统一契约位于 [authority_contracts](../src/authority_contracts.rs)：
+
+- `GrowthApplication` 固定通用字段：契约版本 `schema_version`（当前为 `1`）、申请来源与身份 `applicant`、成长目标 `goal`、变更对象与当前版本 `change.target`、操作与影响范围/具体实现 `change.operation/scope/payload`、实现版本 `implementation_version`、观察证据引用 `references.evidence_ids`、依赖 `dependencies`、所需权限 `permissions`、验收条件 `acceptance`，以及可选 `session_id` 与关联原申请的 `relation`。成长对象专属内容统一放入 JSON 对象 `extension`，由宿主注册的 `GrowthApplicationValidator` 校验。`GrowthApplication::proposal()` 直接投影为既有 `Proposal`。
+- `ScreeningIssue { code, field, message }` 使用稳定字段路径，代码为 `missing_field`、`invalid_contract`、`permission_not_requestable`、`invalid_relation`、`unsupported_schema`。`ApplicationReceipt { application_id, status, screening_issues }` 为提交返回。`ApplicationStatus` 为 `screening_rejected`、`pending_review`、`rejected`、`approved`。
+- `GrowthApplicationRecord` 持久化原始提交文档、可解析契约、筛查问题、评审结果与决策 ID；`GrowthCandidate` 由已通过初筛的记录派生，筛查失败不会成为候选。`ReviewResult` 记录批准/退回、决策 ID、理由、退回证据与时间。`GrowthFeedback` 记录关联申请、会话、决策、批准状态、理由、证据与 `pending/delivered` 状态，消息文本不含凭据。
+
+`Authority` 新增与 `DecisionService` 同名的异步成长申请入口：`submit_growth_application`、`submit_growth_application_document`、`get_growth_application`、`growth_applications`、`growth_candidates`、`review_growth_application`、`review_next_growth_application`、`review_pending_growth_applications`、`growth_feedback`、`pending_growth_feedback`、`deliver_pending_growth_feedback`、`growth_application_grant`。默认策略方法 `evaluate_growth_application` / `acceptance_growth_application` 回退到既有 `evaluate` / `acceptance`，不覆盖时保持兼容。SQLite 决策库在同一文件新增 `growth_applications` 与 `growth_feedback` 表；未实现这些方法的旧存储或 IPC 客户端保持原有拒绝行为。
+
+提交阶段程序初筛由 `GrowthScreening` 执行：公共必填字段、契约版本、JSON 对象形态、证据引用、验收条件、权限 allowlist（`with_permission` 注册可申请权限）、关联原申请是否存在，以及按 `change.target.kind` 注册的目标校验器。未注册目标契约与 `decision_authority` 目标直接退回。初筛不通过时同步持久化 `screening_rejected` 审计记录并返回结构化原因，不进入评审；通过只表示受理为 `pending_review`，不产生决策记录也不表示批准。修正或申诉通过 `relation { application_id, kind: correction|appeal }` 关联原申请。
+
+异步评审调用 `review_growth_application` 或批量入口时生成既有 `DecisionRecord` 与一次性 `Authorization`，并写入 `review` 与 `GrowthFeedback`。`rejected` 候选保留原实现与退回证据并可被新任务发现后重新提交；`approved` 的授权仅保存在内存中，重启后与旧授权一样失效，不写入记录或消息。工具目录通过 `tool_growth_screening()` 注册 `ToolApplicationContract`（仅允许 `create_tool`/`update_tool`、目标版本与操作匹配、payload 为合法 `ToolDefinition`）；`ToolCatalog::submit_growth_application` 快照当前范围、目标代数与实现后提交，`load_approved_growth_candidate` 仅对已批准候选取出授权并走既有执行边界复核目标、版本、范围、内容与验收条件后消费。未获准、被退回、已消费、版本变化或缺少授权的候选始终不能加载，也不进入目录或模型工具表。
+
+`SessionFeedbackRouter` 实现 `GrowthFeedbackDelivery`：在评审完成时若关联会话仍活跃，通过该会话已有的 `SteerHandle::send(Turn::steer().request_id(...))` 投递固定反馈文本；若会话已结束或未绑定，反馈保持 `pending`，`deliver_pending_growth_feedback` 仅在会话重新活跃时显式投递。路由只入队消息，不调用 `Agent::run` / `run_pending`，不会自动重启对话或唤醒模型。决策反馈沿用既有消息/插队与幂等键机制；申请内容不可调用、不可加载，不经由自动发现或真实大模型评审。
+
 ## 离线验收
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
+cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test growth_application
 cargo test --locked --no-default-features --features decision-authority,execution-authority --test execution_instance
 cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
 cargo test --locked --no-default-features --features decision-ipc,observability --test decision_windows
@@ -119,7 +136,7 @@ cargo test --locked --no-default-features --test minimal_core
 
 ## 当前范围
 
-当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
+当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、活跃会话插队反馈、结束会话待处理反馈，以及审批后经既有执行边界加载。未实现真实大模型评审、自动候选发现、脚本执行器或自动固化策略；普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
 
 当前提供进程内 `DecisionPort`、Unix 域套接字和 Windows 命名管道适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。其他平台没有本地 IPC 传输。
 

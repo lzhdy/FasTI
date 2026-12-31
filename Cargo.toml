@@ -161,6 +161,10 @@ name = "decision_authority"
 required-features = ["decision-authority", "execution-authority", "quickjs", "observability"]
 
 [[test]]
+name = "growth_application"
+required-features = ["decision-authority", "execution-authority", "quickjs", "observability"]
+
+[[test]]
 name = "execution_instance"
 required-features = ["decision-authority", "execution-authority"]
 

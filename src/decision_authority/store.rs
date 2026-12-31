@@ -1,6 +1,7 @@
 use super::{
-    AdmissionBinding, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord, DecisionStore,
-    ExecutionInstance, ResumeAdmissionOutcome, Status,
+    AdmissionBinding, BindAdmissionOutcome, ApplicationStatus, ConsumeOutcome, DecisionRecord,
+    DecisionStore, ExecutionInstance, GrowthApplicationRecord, GrowthFeedback,
+    GrowthFeedbackStatus, ResumeAdmissionOutcome, Status,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -40,6 +41,14 @@ impl SqliteDecisionStore {
                expected_identity TEXT,
                expected_version TEXT,
                expected_generation INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS growth_applications (
+               id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL,
+               status TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS growth_feedback (
+               id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL,
+               status TEXT NOT NULL
              );",
             )
             .map_err(|e| e.to_string())?;
@@ -88,6 +97,25 @@ fn decode(row: Row) -> Result<DecisionRecord, String> {
 
 fn row_values(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+type StatusRow = (String, String);
+
+fn status_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StatusRow> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+fn decode_growth_application(row: StatusRow) -> Result<GrowthApplicationRecord, String> {
+    let mut record: GrowthApplicationRecord =
+        serde_json::from_str(&row.0).map_err(|e| e.to_string())?;
+    record.status = serde_json::from_str(&row.1).map_err(|e| e.to_string())?;
+    Ok(record)
+}
+
+fn decode_growth_feedback(row: StatusRow) -> Result<GrowthFeedback, String> {
+    let mut feedback: GrowthFeedback = serde_json::from_str(&row.0).map_err(|e| e.to_string())?;
+    feedback.status = serde_json::from_str(&row.1).map_err(|e| e.to_string())?;
+    Ok(feedback)
 }
 
 fn read_instance(connection: &Connection) -> Result<Option<ExecutionInstance>, String> {
@@ -578,5 +606,108 @@ impl DecisionStore for SqliteDecisionStore {
         write_binding(&transaction, false, None)?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    fn insert_growth_application(&self, record: &GrowthApplicationRecord) -> Result<(), String> {
+        let json = serde_json::to_string(record).map_err(|e| e.to_string())?;
+        let status = serde_json::to_string(&record.status).map_err(|e| e.to_string())?;
+        self.connection()?
+            .execute(
+                "INSERT INTO growth_applications (id, record, status) VALUES (?1, ?2, ?3)",
+                params![record.id, json, status],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn update_growth_application(
+        &self,
+        record: &GrowthApplicationRecord,
+        expected: ApplicationStatus,
+    ) -> Result<bool, String> {
+        let json = serde_json::to_string(record).map_err(|e| e.to_string())?;
+        let status = serde_json::to_string(&record.status).map_err(|e| e.to_string())?;
+        let expected = serde_json::to_string(&expected).map_err(|e| e.to_string())?;
+        self.connection()?
+            .execute(
+                "UPDATE growth_applications SET record=?1, status=?2 WHERE id=?3 AND status=?4",
+                params![json, status, record.id, expected],
+            )
+            .map(|count| count == 1)
+            .map_err(|e| e.to_string())
+    }
+
+    fn get_growth_application(
+        &self,
+        id: &str,
+    ) -> Result<Option<GrowthApplicationRecord>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT record, status FROM growth_applications WHERE id=?1",
+                [id],
+                status_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map(decode_growth_application)
+            .transpose()
+    }
+
+    fn list_growth_applications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GrowthApplicationRecord>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT record, status FROM growth_applications ORDER BY rowid ASC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([limit.min(10_000) as i64], status_row)
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| decode_growth_application(row.map_err(|e| e.to_string())?))
+            .collect()
+    }
+
+    fn insert_growth_feedback(&self, feedback: &GrowthFeedback) -> Result<(), String> {
+        let json = serde_json::to_string(feedback).map_err(|e| e.to_string())?;
+        let status = serde_json::to_string(&feedback.status).map_err(|e| e.to_string())?;
+        self.connection()?
+            .execute(
+                "INSERT INTO growth_feedback (id, record, status) VALUES (?1, ?2, ?3)",
+                params![feedback.id, json, status],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn update_growth_feedback(
+        &self,
+        feedback: &GrowthFeedback,
+        expected: GrowthFeedbackStatus,
+    ) -> Result<bool, String> {
+        let json = serde_json::to_string(feedback).map_err(|e| e.to_string())?;
+        let status = serde_json::to_string(&feedback.status).map_err(|e| e.to_string())?;
+        let expected = serde_json::to_string(&expected).map_err(|e| e.to_string())?;
+        self.connection()?
+            .execute(
+                "UPDATE growth_feedback SET record=?1, status=?2 WHERE id=?3 AND status=?4",
+                params![json, status, feedback.id, expected],
+            )
+            .map(|count| count == 1)
+            .map_err(|e| e.to_string())
+    }
+
+    fn list_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT record, status FROM growth_feedback ORDER BY rowid ASC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([limit.min(10_000) as i64], status_row)
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| decode_growth_feedback(row.map_err(|e| e.to_string())?))
+            .collect()
     }
 }

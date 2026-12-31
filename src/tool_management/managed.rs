@@ -72,7 +72,7 @@ impl Gate {
         }
     }
 
-    fn authority(&self) -> Result<&dyn DecisionService, String> {
+    pub(super) fn authority(&self) -> Result<&dyn DecisionService, String> {
         self.authority
             .as_deref()
             .ok_or_else(|| "决策权不可用，工具变更已暂停".into())
@@ -328,7 +328,7 @@ impl ToolCatalog {
         }
     }
 
-    fn intent(&self, request: &ToolChange, gate: &Gate) -> Result<Change, String> {
+    pub(super) fn intent(&self, request: &ToolChange, gate: &Gate) -> Result<Change, String> {
         let (operation, name, payload) = match request {
             ToolChange::Create(def) => (CREATE, def.name.clone(), definition_payload(def)?),
             ToolChange::Update(def) => (UPDATE, def.name.clone(), definition_payload(def)?),
