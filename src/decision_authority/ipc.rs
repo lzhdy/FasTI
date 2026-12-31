@@ -381,7 +381,7 @@ impl DecisionService for DecisionClient {
 /// Server side of the local decision adapter. It owns the `Authority` and its store. Each
 /// connection authenticates both sides before a single framed request is served.
 pub struct DecisionServer {
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
     #[cfg(windows)]
     listener: WindowsPipeListener,
@@ -413,7 +413,7 @@ impl DecisionServer {
                 return Err("决策 IPC 客户端标识重复".into());
             }
         }
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let listener = std::os::unix::net::UnixListener::bind(path.as_ref())
@@ -461,7 +461,7 @@ impl DecisionServer {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     fn accept(&self) -> Result<DecisionStream, String> {
         self.listener
             .accept()
