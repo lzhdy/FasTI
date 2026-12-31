@@ -401,11 +401,6 @@ pub(crate) fn validate_script_payload(
     issues
 }
 
-#[cfg(feature = "decision-authority")]
-pub(crate) fn is_script_executor(id: &str) -> bool {
-    id == PowerShell.id()
-}
-
 struct ScriptProgram {
     config: ScriptExecutorConfig,
     language: Arc<dyn ScriptLanguage>,

@@ -32,6 +32,8 @@ pub(super) struct Gate {
     references: Option<DecisionReferences>,
     #[cfg(feature = "execution-authority")]
     observer: Option<Arc<dyn ExecutionObserver>>,
+    #[cfg(feature = "execution-authority")]
+    pub(super) trial_observer: Option<Arc<dyn super::TrialObserver>>,
     #[cfg(feature = "execution-ipc")]
     worker: Option<Arc<dyn ExecutionEntry>>,
     scope: String,
@@ -48,6 +50,8 @@ impl Gate {
             references: None,
             #[cfg(feature = "execution-authority")]
             observer: None,
+            #[cfg(feature = "execution-authority")]
+            trial_observer: None,
             #[cfg(feature = "execution-ipc")]
             worker: None,
             scope: new_id("tool-session"),

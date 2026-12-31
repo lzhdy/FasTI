@@ -68,6 +68,15 @@ fn main() {
             emit(&json!({"present": present}));
         }
         "snapshot" => emit(&json!({"script": script})),
+        "marker" => {
+            if let Some(parent) = std::path::Path::new(rest).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = std::fs::write(rest, b"run") {
+                fail(&format!("marker write failed: {error}"), 65);
+            }
+            emit(&json!({"marker": rest}));
+        }
         "cwd" => {
             let cwd = std::env::current_dir()
                 .map(|path| path.to_string_lossy().into_owned())

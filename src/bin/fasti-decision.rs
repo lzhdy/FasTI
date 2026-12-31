@@ -94,13 +94,24 @@ fn run() -> Result<(), String> {
 
     let store = SqliteDecisionStore::open(&database)
         .map_err(|error| format!("打开决策数据库失败：{error}"))?;
-    let screening = fasthi_loop::tool_management::tool_growth_screening()
-        .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
-            "tool", "create",
-        ))
-        .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
-            "tool", "update",
-        ));
+    let script_executor = match std::env::var("FASTI_DECISION_SCRIPT_EXECUTOR").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("FASTI_DECISION_SCRIPT_EXECUTOR 只接受 0 或 1".into()),
+    };
+    if script_executor && cfg!(not(all(feature = "script-executor", any(unix, windows)))) {
+        return Err(
+            "FASTI_DECISION_SCRIPT_EXECUTOR=1 需要 script-executor 特性及受支持平台".into(),
+        );
+    }
+    let screening =
+        fasthi_loop::tool_management::tool_growth_screening_with_script_executor(script_executor)
+            .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
+                "tool", "create",
+            ))
+            .with_permission(fasthi_loop::decision_authority::GrowthPermission::new(
+                "tool", "update",
+            ));
     let mut authority =
         Authority::new(store, policy, Duration::from_secs(ttl)).with_growth_screening(screening);
 

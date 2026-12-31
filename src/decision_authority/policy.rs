@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{Evaluation, GrowthApplication, Policy, Principal, Proposal};
+use super::{Change, Evaluation, GrowthApplication, Policy, Principal, Proposal};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,7 @@ struct Rule {
     target_id: Option<String>,
     operations: Vec<String>,
     implementation_version: Option<String>,
+    executor: Option<String>,
     #[serde(default = "default_acceptance")]
     acceptance: Value,
     reason: Option<String>,
@@ -57,6 +58,7 @@ impl ConfiguredPolicy {
     }
 
     fn matching(&self, proposal: &Proposal) -> Option<&Rule> {
+        let executor = change_executor(&proposal.change);
         self.config.rules.iter().find(|rule| {
             rule.implementation_version.is_none()
                 && rule.proposer == proposal.proposer
@@ -69,10 +71,12 @@ impl ConfiguredPolicy {
                     .as_ref()
                     .is_none_or(|id| id == &proposal.change.target.id)
                 && rule.operations.contains(&proposal.change.operation)
+                && executor_matches(rule, executor)
         })
     }
 
     fn growth_matching(&self, application: &GrowthApplication) -> Option<&Rule> {
+        let executor = change_executor(&application.change);
         self.config.rules.iter().find(|rule| {
             rule.proposer == application.applicant
                 && rule
@@ -88,7 +92,35 @@ impl ConfiguredPolicy {
                     .implementation_version
                     .as_ref()
                     .is_none_or(|version| version == &application.implementation_version)
+                && executor_matches(rule, executor)
         })
+    }
+}
+
+/// The actual executor of a tool change: definitions carry `executor`, while
+/// trial payloads nest the definition. Non-tool targets have no executor.
+fn change_executor(change: &Change) -> Option<&str> {
+    if change.target.kind != "tool" {
+        return None;
+    }
+    change
+        .payload
+        .get("executor")
+        .or_else(|| {
+            change
+                .payload
+                .get("definition")
+                .and_then(|definition| definition.get("executor"))
+        })
+        .and_then(Value::as_str)
+}
+
+/// A rule without `executor` keeps matching legacy in-process QuickJS tools and
+/// changes that carry no executor, but never an external script executor.
+fn executor_matches(rule: &Rule, actual: Option<&str>) -> bool {
+    match rule.executor.as_deref() {
+        Some(executor) => actual == Some(executor),
+        None => matches!(actual, None | Some("quickjs")),
     }
 }
 
@@ -121,6 +153,10 @@ impl PolicyFile {
                     .implementation_version
                     .as_ref()
                     .is_some_and(|version| version.trim().is_empty())
+                || rule
+                    .executor
+                    .as_ref()
+                    .is_some_and(|executor| executor.trim().is_empty())
                 || !rule.acceptance.is_object()
             {
                 return Err("决策策略包含无效规则".into());
@@ -330,5 +366,109 @@ mod tests {
         );
         let ordinary = proposal(agent, "create_tool");
         assert!(!policy.evaluate(&ordinary).unwrap().approved);
+    }
+
+    #[test]
+    fn legacy_rules_do_not_implicitly_allow_external_scripts() {
+        let policy = policy(json!([{
+            "proposer": {"kind": "model", "id": "agent"},
+            "target_kind": "tool",
+            "target_id": "scale",
+            "operations": ["create_tool", "trial_tool"]
+        }]));
+        let agent = Principal::new("model", "agent");
+
+        let mut quickjs = proposal(agent.clone(), "create_tool");
+        quickjs.change.payload = json!({"executor": "quickjs"});
+        assert!(policy.evaluate(&quickjs).unwrap().approved);
+        let plain = proposal(agent.clone(), "create_tool");
+        assert!(policy.evaluate(&plain).unwrap().approved);
+
+        let mut script = proposal(agent.clone(), "create_tool");
+        script.change.payload = json!({"executor": "powershell"});
+        assert!(!policy.evaluate(&script).unwrap().approved);
+        let mut trial = proposal(agent.clone(), "trial_tool");
+        trial.change.payload = json!({"definition": {"executor": "powershell"}});
+        assert!(!policy.evaluate(&trial).unwrap().approved);
+        let mut trial_quickjs = proposal(agent.clone(), "trial_tool");
+        trial_quickjs.change.payload = json!({"definition": {"executor": "quickjs"}});
+        assert!(policy.evaluate(&trial_quickjs).unwrap().approved);
+
+        let mut script_app = application(agent.clone(), "create_tool", "approve");
+        script_app.change.payload = json!({"executor": "powershell"});
+        assert!(
+            !policy
+                .evaluate_growth_application(&script_app)
+                .unwrap()
+                .approved
+        );
+        let mut quickjs_app = application(agent, "create_tool", "approve");
+        quickjs_app.change.payload = json!({"executor": "quickjs"});
+        assert!(
+            policy
+                .evaluate_growth_application(&quickjs_app)
+                .unwrap()
+                .approved
+        );
+    }
+
+    #[test]
+    fn explicit_executor_rule_matches_exactly_and_empty_executor_is_rejected() {
+        let policy = policy(json!([
+            {
+                "proposer": {"kind": "model", "id": "agent"},
+                "target_kind": "tool",
+                "target_id": "scale",
+                "operations": ["create_tool", "trial_tool"],
+                "executor": "powershell"
+            },
+            {
+                "proposer": {"kind": "model", "id": "agent"},
+                "target_kind": "tool",
+                "target_id": "scale",
+                "operations": ["create_tool"],
+                "implementation_version": "approve",
+                "executor": "powershell"
+            }
+        ]));
+        let agent = Principal::new("model", "agent");
+        let mut script = proposal(agent.clone(), "create_tool");
+        script.change.payload = json!({"executor": "powershell"});
+        assert!(policy.evaluate(&script).unwrap().approved);
+        let mut quickjs = proposal(agent.clone(), "create_tool");
+        quickjs.change.payload = json!({"executor": "quickjs"});
+        assert!(!policy.evaluate(&quickjs).unwrap().approved);
+        let mut trial = proposal(agent.clone(), "trial_tool");
+        trial.change.payload = json!({"definition": {"executor": "powershell"}});
+        assert!(policy.evaluate(&trial).unwrap().approved);
+        let mut trial_missing = proposal(agent.clone(), "trial_tool");
+        trial_missing.change.payload = json!({"definition": {}});
+        assert!(!policy.evaluate(&trial_missing).unwrap().approved);
+
+        let mut app = application(agent.clone(), "create_tool", "approve");
+        app.change.payload = json!({"executor": "powershell"});
+        assert!(policy.evaluate_growth_application(&app).unwrap().approved);
+        let mut quickjs_app = application(agent, "create_tool", "approve");
+        quickjs_app.change.payload = json!({"executor": "quickjs"});
+        assert!(
+            !policy
+                .evaluate_growth_application(&quickjs_app)
+                .unwrap()
+                .approved
+        );
+
+        for executor in ["", "   "] {
+            let invalid: PolicyFile = serde_json::from_value(json!({
+                "decider": {"kind": "policy", "id": "test"},
+                "version": "test-1",
+                "rules": [{
+                    "proposer": {"kind": "model", "id": "agent"},
+                    "operations": ["create_tool"],
+                    "executor": executor
+                }]
+            }))
+            .unwrap();
+            assert!(invalid.validate().is_err());
+        }
     }
 }

@@ -73,7 +73,7 @@ CodeMode 的 `calls` 按原顺序保留子调用状态和错误。若工具已�
 
 QuickJS 每次调用使用新上下文，接收 JSON 参数对象并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../src/tool_management/quickjs.rs)
 
-可选外部脚本执行器通过 `ScriptExecutorConfig::new(解释器绝对路径).enable()` 与 `ScriptExecutor::new(config, PowerShell)` 显式装配。成长申请的脚本实现必须绑定 `script`、`version`、`digest` 与 `output_schema`（可选 `timeout_ms`），不含可替换的 `path` 字段；获批执行只使用申请记录中的原始内容与摘要快照，不读取工作区文件。脚本通过标准输入/输出交换 JSON，错误、非零退出、超时、取消、无效 JSON、schema 不符和输出超限返回结构化错误并标记结果是否未知。[脚本执行器](../src/tool_management/script.rs) 会清空并仅按白名单传递子进程环境，不继承模型密钥；工作目录不是沙箱，不会隐式扩大文件或网络权限。受管理目录还可通过 `ToolCatalog::trial_growth_candidate` 经既有决策与执行授权对候选脚本做隔离试用，试用不会固化或发布工具。详细边界与离线验收见[决策权与执行权](DECISION_AUTHORITY.md#可选脚本执行器)。
+可选外部脚本执行器通过 `ScriptExecutorConfig::new(解释器绝对路径).enable()` 与 `ScriptExecutor::new(config, PowerShell)` 显式装配，默认禁用，路径只来自宿主可信配置，模型不能自行开启或提供解释器。成长申请的脚本实现必须绑定 `script`、`version`、`digest` 与 `output_schema`（可选 `timeout_ms`），不含可替换的 `path` 字段；获批执行只使用申请记录中的原始内容与摘要快照，不读取工作区文件。外部脚本的创建、更新和试用还须由决策策略中带 `"executor": "powershell"` 的规则显式授权，未写 `executor` 的旧规则只匹配 QuickJS 或不带执行器的变更。脚本通过标准输入/输出交换 JSON，错误、非零退出、超时、取消、无效 JSON、schema 不符和输出超限返回结构化错误并标记结果是否未知。[脚本执行器](../src/tool_management/script.rs) 会清空并仅按白名单传递子进程环境，不继承模型密钥；脚本仍按宿主账户权限运行，具有完整文件系统和网络权限，工作目录、快照目录和临时目录都不是安全沙箱，不构成 OS 隔离。受管理目录还可通过 `ToolCatalog::trial_growth_candidate` 经既有决策与执行授权对候选脚本做隔离试用，试用走既有工具执行管线，要求宿主安装观察出口并记录 `tool.trial.*` 事实（申请 ID、决策 ID、脚本摘要、实际调用结果与错误），未安装时拒绝运行；试用不会注册、固化或改变候选状态、工具存储或目录，且与正式发布分别授权。详细边界与离线验收见[决策权与执行权](DECISION_AUTHORITY.md#可选脚本执行器)。
 
 ## 可重复的离线验证
 

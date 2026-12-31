@@ -1,4 +1,5 @@
 """Run the actual interactive executable twice against a local OpenAI SSE stub."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,71 @@ def definition(factor, name="scale"):
         "input_schema": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
         "executor": "quickjs",
         "implementation": {"source": f"({{n}}) => n * {factor}"},
+    }
+
+
+def script_digest(script):
+    return "sha256:" + hashlib.sha256(script.encode("utf-8")).hexdigest()
+
+
+def script_definition(script, version, schema=None, name="ps_tool"):
+    if schema is None:
+        schema = {
+            "type": "object", "additionalProperties": False,
+            "properties": {"value": {"type": "integer"}}, "required": ["value"],
+        }
+    return {
+        "name": name,
+        "description": f"Authorized script tool {version}",
+        "input_schema": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
+        "executor": "powershell",
+        "implementation": {
+            "script": script,
+            "version": version,
+            "digest": script_digest(script),
+            "output_schema": schema,
+        },
+    }
+
+
+def powershell_runtime(bin_dir):
+    if os.name == "nt":
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        return os.path.join(root, r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    return str(bin_dir / "fasti-script-fixture")
+
+
+def success_script():
+    if os.name == "nt":
+        return ("$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+                "$out = @{ value = [int]$req.n * 2 } | ConvertTo-Json -Compress; "
+                "[Console]::Out.Write($out)")
+    return "multiply 2"
+
+
+def invalid_script():
+    if os.name == "nt":
+        return "[Console]::Out.Write('not-json')"
+    return "invalid"
+
+
+def marker_script(path):
+    if os.name == "nt":
+        escaped = str(path).replace("'", "''")
+        return f"[System.IO.File]::WriteAllText('{escaped}', 'run')"
+    return f"marker {path}"
+
+
+def submit_script(definition_value, version, evidence):
+    return {
+        "operation": "create_tool",
+        "definition": definition_value,
+        "goal": "Grow a governed script tool",
+        "implementation_version": version,
+        "evidence_ids": [evidence],
+        "acceptance": {"status": "applied"},
+        "permissions": [{"resource": "tool", "action": "create"}],
+        "extension": {"tool_contract": "v1"},
     }
 
 
@@ -632,6 +698,369 @@ def growth_flow(program, env, state, policy):
     assert before_records == records(state)
     assert before_growth == growth_state(state)
 
+def script_flow(program, env, state, policy, bin_dir):
+    state.mkdir()
+    success = success_script()
+    broken_script = invalid_script()
+    valid = script_definition(success, "approve")
+    broken = script_definition(broken_script, "broken")
+    policy = json.loads(json.dumps(policy))
+    policy["rules"].extend([
+        {
+            "proposer": {"kind": "model", "id": "agent-model"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["create_tool"],
+            "implementation_version": "approve", "executor": "powershell",
+            "reason": "script implementation explicitly approved",
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["trial_tool"], "executor": "powershell",
+            "reason": "script trial explicitly approved",
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["pin", "unpin", "unload"], "executor": "powershell",
+            "reason": "script persistence explicitly approved",
+        },
+    ])
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    run_env = {
+        **env, "FASTI_GOVERNED_DIR": str(state),
+        "FASTI_DECISION_POLICY": str(policy_path),
+        "FASTI_ENABLE_POWERSHELL": "1",
+        "FASTI_POWERSHELL_PATH": powershell_runtime(bin_dir),
+    }
+    ids = {}
+
+    def script(step, request, state):
+        if step == 0:
+            assert "ps_tool" not in tools(request)
+            return call("submit_growth_application", "ps-submit",
+                        submit_script(valid, "approve", "ev:script-approve"))
+        if step == 1:
+            receipt = json.loads(reply(request, "ps-submit"))
+            assert receipt["status"] == "pending_review", receipt
+            assert receipt["screening_issues"] == [], receipt
+            ids["approved"] = receipt["application_id"]
+            wait_growth(state, lambda apps, feedback: (
+                any(app["id"] == receipt["application_id"] and app["status"] == "approved"
+                    for app in apps)
+                and any(item["application_id"] == receipt["application_id"]
+                        and item["approved"] is True and item["status"] == "delivered"
+                        for item in feedback)
+            ), "approved script candidate")
+            assert "ps_tool" not in tools(request)
+            return answer("Script candidate approved.")
+        if step == 2:
+            assert message_with(request, ids["approved"], "已获批准"), request["messages"]
+            assert "ps_tool" not in tools(request)
+            return answer("Approval feedback acknowledged.")
+        if step == 3:
+            assert "ps_tool" not in tools(request)  # trial did not publish
+            return call("submit_growth_application", "ps-broken-submit",
+                        submit_script(broken, "broken", "ev:script-broken"))
+        if step == 4:
+            receipt = json.loads(reply(request, "ps-broken-submit"))
+            assert receipt["status"] == "pending_review", receipt
+            ids["rejected"] = receipt["application_id"]
+            wait_growth(state, lambda apps, feedback: (
+                any(app["id"] == receipt["application_id"] and app["status"] == "rejected"
+                    for app in apps)
+                and any(item["application_id"] == receipt["application_id"]
+                        and item["approved"] is False and item["status"] == "delivered"
+                        for item in feedback)
+            ), "rejected broken script")
+            return answer("Broken script candidate rejected.")
+        if step == 5:
+            assert message_with(request, ids["rejected"], "被退回"), request["messages"]
+            assert "ps_tool" not in tools(request)
+            return answer("Rejection feedback acknowledged.")
+        if step == 6:
+            assert "ps_tool" in tools(request)
+            return call("ps_tool", "ps-call", {"n": 7})
+        if step == 7:
+            assert reply(request, "ps-call") == "{'value': 14}", reply(request, "ps-call")
+            return answer("Script tool runs.")
+        raise AssertionError(f"unexpected script flow step {step}")
+
+    out = chat(
+        program, run_env, state, script, 8,
+        'Submit script growth.\n/growth-trial ps_tool {"n":4}\nSubmit broken script.\n'
+        '/growth-trial ps_tool {"n":1}\n/growth-load ps_tool\nUse the script tool.\n'
+        '/pin ps_tool\n/exit\n',
+    )
+    for expected in ("Script candidate approved.", "Broken script candidate rejected.",
+                     "Script tool runs.", "已加载获准成长候选 ps_tool", "已固化工具 ps_tool"):
+        assert expected in out, out
+    results = [json.loads(line.split("成长候选试用结果 ", 1)[1])
+               for line in out.splitlines() if "成长候选试用结果 " in line]
+    assert len(results) == 2, out
+    first, second = results
+    assert first["application_id"] == ids["approved"], first
+    assert first["implementation_version"] == "approve", first
+    assert first["decision_id"] and first["record_error"] is None, first
+    assert first["is_error"] is False and first["outcome_unknown"] is False, first
+    assert first["error"] is None and first["result"] == {"value": 8}, first
+    assert second["application_id"] == ids["rejected"], second
+    assert second["implementation_version"] == "broken", second
+    assert second["decision_id"] and second["decision_id"] != first["decision_id"], second
+    assert second["is_error"] is True and second["outcome_unknown"] is False, second
+    assert second["result"] is None and "invalid_json" in second["error"], second
+    assert json.loads((state / "tools.json").read_text(encoding="utf-8")) == [valid]
+
+    before_records = records(state)
+    trials = [(id_, record, status) for id_, (record, status) in before_records.items()
+              if record["proposal"]["change"]["operation"] == "trial_tool"
+              and record["proposal"]["change"]["target"]["id"] == "ps_tool"]
+    assert len(trials) == 2, trials
+    assert all(status == "Succeeded" and record["proposal"]["proposer"] ==
+               {"kind": "user", "id": "local_cli"} for _, record, status in trials), trials
+    created = [(id_, record, status) for id_, (record, status) in before_records.items()
+               if record["proposal"]["change"]["operation"] == "create_tool"
+               and record["proposal"]["change"]["target"]["id"] == "ps_tool"]
+    assert len(created) == 2, created
+    assert sorted(status for _, _, status in created) == ["Denied", "Succeeded"], created
+    before_growth = growth_state(state)
+
+    wait_facts(state, [
+        lambda f: f["kind"] == "tool.trial.started" and f["status"] == "started"
+        and f.get("operation_id") == first["decision_id"],
+        lambda f: f["kind"] == "tool.trial.ended" and f["status"] == "ok"
+        and f.get("operation_id") == first["decision_id"],
+        lambda f: f["kind"] == "tool.trial.fact" and f["status"] == "ok"
+        and f.get("operation_id") == first["decision_id"],
+        lambda f: f["kind"] == "tool.trial.ended" and f["status"] == "error"
+        and f.get("operation_id") == second["decision_id"],
+        lambda f: f["kind"] == "tool.trial.fact" and f["status"] == "error"
+        and f.get("operation_id") == second["decision_id"],
+    ])
+    facts = read_facts(state)
+    started = next(f for f in facts if f["kind"] == "tool.trial.started"
+                   and f.get("operation_id") == first["decision_id"])
+    assert started["session_id"] and started["call_id"] == "trial-ps_tool", started
+    assert started["data"]["application_id"] == first["application_id"], started
+    assert started["data"]["decision_id"] == first["decision_id"], started
+    assert started["data"]["name"] == "ps_tool" and started["data"]["tool"] == "ps_tool", started
+    assert started["data"]["executor"] == "powershell", started
+    assert started["data"]["implementation_version"] == "approve", started
+    assert started["data"]["digest"] == script_digest(success), started
+    ended = next(f for f in facts if f["kind"] == "tool.trial.ended"
+                 and f.get("operation_id") == first["decision_id"])
+    assert ended["status"] == "ok" and ended.get("error") is None, ended
+    assert isinstance(ended["data"]["duration_ms"], int), ended
+    assert ended["data"]["outcome_unknown"] is False, ended
+    assert ended["data"]["is_error"] is False, ended
+    assert ended["data"]["digest"] == script_digest(success), ended
+    fact = next(f for f in facts if f["kind"] == "tool.trial.fact"
+                and f.get("operation_id") == first["decision_id"])
+    assert fact["status"] == "ok" and fact.get("error") is None, fact
+    assert fact["data"]["fact_kind"] == "tool.script.execution", fact
+    assert fact["data"]["application_id"] == first["application_id"], fact
+    assert fact["data"]["decision_id"] == first["decision_id"], fact
+    assert fact["data"]["language"] == "powershell", fact
+    assert fact["data"]["implementation_version"] == "approve", fact
+    assert fact["data"]["digest"] == script_digest(success), fact
+    failed = next(f for f in facts if f["kind"] == "tool.trial.ended"
+                  and f.get("operation_id") == second["decision_id"])
+    assert failed["status"] == "error", failed
+    assert failed["data"]["outcome_unknown"] is False, failed
+    assert failed["data"]["is_error"] is True, failed
+    assert failed["data"]["application_id"] == second["application_id"], failed
+    assert failed["data"]["digest"] == script_digest(broken_script), failed
+    assert "invalid_json" in failed["error"]["message"], failed
+    failed_fact = next(f for f in facts if f["kind"] == "tool.trial.fact"
+                       and f.get("operation_id") == second["decision_id"])
+    assert failed_fact["status"] == "error", failed_fact
+    assert failed_fact["data"]["fact_kind"] == "tool.script.execution", failed_fact
+    assert failed_fact["data"]["error_kind"] == "invalid_json", failed_fact
+    assert failed_fact["data"]["digest"] == script_digest(broken_script), failed_fact
+    assert failed_fact["data"]["application_id"] == second["application_id"], failed_fact
+    assert "invalid_json" in failed_fact["error"]["message"], failed_fact
+
+    def restored(step, request, state):
+        if step == 0:
+            assert "ps_tool" in tools(request)
+            return call("ps_tool", "ps-restored", {"n": 9})
+        assert step == 1
+        assert reply(request, "ps-restored") == "{'value': 18}", reply(request, "ps-restored")
+        return answer("Restored script tool works.")
+
+    out = chat(program, run_env, state, restored, 2, "Use restored script tool.\n/exit\n")
+    assert "Restored script tool works." in out, out
+    assert before_records == records(state)
+    assert before_growth == growth_state(state)
+    assert json.loads((state / "tools.json").read_text(encoding="utf-8")) == [valid]
+
+
+def script_disabled(program, env, state, policy, bin_dir):
+    state.mkdir()
+    marker = state / "marker"
+    definition_value = script_definition(
+        marker_script(marker), "approve", schema={"type": "object"})
+    policy = json.loads(json.dumps(policy))
+    policy["rules"].extend([
+        {
+            "proposer": {"kind": "model", "id": "agent-model"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["create_tool"],
+            "implementation_version": "approve", "executor": "powershell",
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["trial_tool"], "executor": "powershell",
+        },
+    ])
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    run_env = {**env, "FASTI_GOVERNED_DIR": str(state),
+               "FASTI_DECISION_POLICY": str(policy_path)}
+    run_env.pop("FASTI_ENABLE_POWERSHELL", None)
+    run_env.pop("FASTI_POWERSHELL_PATH", None)
+
+    def script(step, request, state):
+        if step == 0:
+            assert "ps_tool" not in tools(request)
+            return call("submit_growth_application", "disabled-submit",
+                        submit_script(definition_value, "approve", "ev:script-disabled"))
+        assert step == 1
+        receipt = json.loads(reply(request, "disabled-submit"))
+        assert receipt["status"] == "screening_rejected", receipt
+        assert any(issue["field"] == "change.payload.executor"
+                   and ("未启用" in issue["message"] or "宿主" in issue["message"])
+                   for issue in receipt["screening_issues"]), receipt
+        assert not marker.exists()
+        return answer("Host disabled script.")
+
+    out = chat(program, run_env, state, script, 2, "Submit script growth.\n/exit\n")
+    assert "Host disabled script." in out, out
+    assert not marker.exists()
+    applications, feedback = growth_state(state)
+    assert len(applications) == 1 and applications[0]["status"] == "screening_rejected"
+    assert feedback == []
+    def targeted_records():
+        return [(id_, record, status) for id_, (record, status) in records(state).items()
+                if record["proposal"]["change"]["target"]["id"] == "ps_tool"]
+    assert targeted_records() == []
+    facts = read_facts(state)
+    assert not any(f["kind"].startswith("tool.trial.") or f["kind"] == "tool.script.execution"
+                   for f in facts), facts
+
+    def no_model(step, request, state):
+        raise AssertionError("screened-out trial must not run a model request")
+
+    application_id = applications[0]["id"]
+    out = chat(program, run_env, state, no_model, 0,
+               f'/growth-trial {application_id} {{"n":1}}\n/exit\n')
+    assert "[命令错误]" in out and ("初筛" in out or "禁止试用" in out), out
+    assert not marker.exists()
+    facts = read_facts(state)
+    assert not any(f["kind"].startswith("tool.trial.") or f["kind"] == "tool.script.execution"
+                   for f in facts), facts
+    assert targeted_records() == []
+
+
+def script_denied(program, env, state, policy, bin_dir):
+    state.mkdir()
+    marker = state / "marker"
+    definition_value = script_definition(
+        marker_script(marker), "approve", schema={"type": "object"})
+    policy = json.loads(json.dumps(policy))
+    legacy = [
+        {
+            "proposer": {"kind": "model", "id": "agent-model"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["create_tool"], "implementation_version": "approve",
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["trial_tool"],
+        },
+        {
+            "proposer": {"kind": "user", "id": "local_cli"},
+            "target_kind": "tool", "target_id": "ps_tool",
+            "operations": ["pin", "unpin", "unload"],
+        },
+    ]
+    quickjs = []
+    for rule in legacy:
+        rule = json.loads(json.dumps(rule))
+        rule["executor"] = "quickjs"
+        rule.pop("reason", None)
+        quickjs.append(rule)
+    policy["rules"].extend(legacy + quickjs)
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    run_env = {
+        **env, "FASTI_GOVERNED_DIR": str(state),
+        "FASTI_DECISION_POLICY": str(policy_path),
+        "FASTI_ENABLE_POWERSHELL": "1",
+        "FASTI_POWERSHELL_PATH": powershell_runtime(bin_dir),
+    }
+
+    ids = {}
+
+    def script(step, request, state):
+        if step == 0:
+            assert "ps_tool" not in tools(request)
+            return call("submit_growth_application", "denied-submit",
+                        submit_script(definition_value, "approve", "ev:script-denied"))
+        if step == 1:
+            receipt = json.loads(reply(request, "denied-submit"))
+            assert receipt["status"] == "pending_review", receipt
+            assert receipt["screening_issues"] == [], receipt
+            ids["denied"] = receipt["application_id"]
+            wait_growth(state, lambda apps, feedback: (
+                any(app["id"] == receipt["application_id"] and app["status"] == "rejected"
+                    for app in apps)
+                and any(item["application_id"] == receipt["application_id"]
+                        and item["approved"] is False and item["status"] == "delivered"
+                        for item in feedback)
+            ), "executor-scoped policy denial")
+            assert not marker.exists()
+            return answer("Legacy rules did not authorize the script.")
+        if step == 2:
+            assert message_with(request, ids["denied"], "被退回"), request["messages"]
+            assert "ps_tool" not in tools(request)
+            return answer("Script tool was not loaded.")
+        assert step == 3
+        assert "ps_tool" not in tools(request)
+        return answer("Tool list still excludes the script.")
+
+    out = chat(
+        program, run_env, state, script, 4,
+        'Submit same-name script.\n/growth-trial ps_tool {"n":1}\n'
+        '/growth-load ps_tool\nVerify tool list.\n/exit\n',
+    )
+    assert "Legacy rules did not authorize the script." in out, out
+    assert "Script tool was not loaded." in out, out
+    assert "成长候选试用结果" not in out, out
+    assert "[命令错误]" in out and "拒绝" in out, out
+    assert "找不到工具 ps_tool 已获准的成长候选" in out or "尚未获准" in out, out
+    assert not marker.exists()
+    applications, feedback = growth_state(state)
+    assert len(applications) == 1 and applications[0]["status"] == "rejected"
+    assert applications[0]["review"]["approved"] is False
+    targeted = [(id_, record, status) for id_, (record, status) in records(state).items()
+                if record["proposal"]["change"]["target"]["id"] == "ps_tool"]
+    assert targeted, targeted
+    assert all(status == "Denied" for _, _, status in targeted), targeted
+    assert {record["proposal"]["change"]["operation"]
+            for _, record, _ in targeted} >= {"create_tool", "trial_tool"}
+    facts = read_facts(state)
+    assert not any(f["kind"].startswith("tool.trial.") or f["kind"] == "tool.script.execution"
+                   for f in facts), facts
+    assert not any(f["kind"].startswith("execution.")
+                   and f.get("data", {}).get("target") == "ps_tool" for f in facts), facts
+    tools_path = state / "tools.json"
+    assert not tools_path.exists() or "ps_tool" not in tools_path.read_text(encoding="utf-8")
+
+
 def main():
     bin_dir = Path(sys.argv[1]).resolve()
     program = bin_dir / "examples" / ("interactive_agent.exe" if os.name == "nt" else "interactive_agent")
@@ -705,10 +1134,14 @@ def main():
         recovery_replacement(program, env, state / "module-allowed", policy, approve=True)
         recovery_replacement(program, env, state / "module-denied", policy, approve=False)
         growth_flow(program, env, state / "growth", policy)
+        script_flow(program, env, state / "script-allowed", policy, bin_dir)
+        script_disabled(program, env, state / "script-disabled", policy, bin_dir)
+        script_denied(program, env, state / "script-denied", policy, bin_dir)
     print("Governed recovery: retry counts, approval, denial, observations and restart passed.")
     print("Evidence repair: genuine failure, approval, retry, duplicate rejection and policy denial passed.")
     print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")
     print("Growth applications: rejection, appeal, approval, loading, restart and feedback passed.")
+    print("Script executor: trusted config, explicit executor policy, trial observation, publication and restart passed.")
 
 
 if __name__ == "__main__":

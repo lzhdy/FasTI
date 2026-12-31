@@ -15,6 +15,12 @@ mod transport;
 mod task;
 #[cfg(feature = "tool-management")]
 mod tools;
+#[cfg(all(
+    feature = "tool-management",
+    feature = "decision-authority",
+    feature = "execution-authority"
+))]
+mod trials;
 #[cfg(feature = "task-runtime")]
 pub use task::{ObservedTaskExecutor, ObservedTaskStore};
 

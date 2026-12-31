@@ -20,8 +20,9 @@ use fasthi_loop::observability::{
 #[cfg(windows)]
 use fasthi_loop::tool_management::PowerShell;
 use fasthi_loop::tool_management::{
-    script_digest, tool_growth_screening, Executable, Executor, Executors, Growth, JsonToolStore,
-    QuickJs, ScriptExecutor, ScriptExecutorConfig, ScriptLanguage, ToolChange, ToolDefinition,
+    script_digest, tool_growth_screening_with_script_executor, Executable, Executor, Executors,
+    Growth, JsonToolStore, QuickJs, ScriptExecutor, ScriptExecutorConfig, ScriptLanguage,
+    ToolChange, ToolDefinition,
 };
 use fasthi_loop::{
     Agent, CancelToken, DoneReason, Model, ModelError, ModelEvent, ModelRequest, ModelStream,
@@ -460,7 +461,7 @@ fn executors_with_script() -> Executors {
 }
 
 fn authority(path: &Path) -> Arc<Authority> {
-    let screening = tool_growth_screening()
+    let screening = tool_growth_screening_with_script_executor(true)
         .with_permission(GrowthPermission::new("tool", "create"))
         .with_permission(GrowthPermission::new("tool", "update"));
     Arc::new(
@@ -529,6 +530,14 @@ fn all_facts(observation: &Observation) -> Vec<Fact> {
         after = page.next_after_id;
     }
     result
+}
+
+fn trial_facts(observation: &Observation, decision_id: &str) -> Vec<Fact> {
+    observation.flush().unwrap();
+    all_facts(observation)
+        .into_iter()
+        .filter(|fact| fact.kind.starts_with("tool.trial.") && fact.operation_id == decision_id)
+        .collect()
 }
 
 struct OneCallModel {
@@ -624,6 +633,12 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
         .restore(Box::new(JsonToolStore(store_path.clone())))
         .unwrap();
     let catalog = growth.catalog();
+    let obs = Observation::with_store(
+        Box::new(MemoryFactStore::new()),
+        ObservationConfig::default(),
+    )
+    .unwrap();
+    catalog.set_trial_observer(Arc::new(obs.agent("script-trial-session")));
 
     // 1. Screening rejects malformed script contracts before any review.
     let mut wrong_digest = script_definition("approve", "multiply 2");
@@ -730,6 +745,50 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
     );
     assert!(!pending_trial.outcome_unknown);
     assert!(pending_trial.record_error.is_none());
+    let facts = trial_facts(&obs, &pending_trial.decision_id);
+    let started = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.trial.started")
+        .expect("trial started fact");
+    assert_eq!(started.status, "started");
+    assert_eq!(started.session_id.as_deref(), Some("script-trial-session"));
+    assert_eq!(started.operation_id, pending_trial.decision_id);
+    assert_eq!(
+        started.data["application_id"].as_str(),
+        Some(rejected_app.application_id.as_str())
+    );
+    assert_eq!(started.data["decision_id"], pending_trial.decision_id);
+    assert_eq!(started.data["name"], "transform");
+    assert_eq!(started.data["executor"], "powershell");
+    assert_eq!(started.data["implementation_version"], "reject-trial");
+    assert_eq!(started.data["digest"], script_digest("multiply 4"));
+    assert_eq!(started.data["call_id"], "trial-transform");
+    let ended = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.trial.ended")
+        .expect("trial ended fact");
+    assert_eq!(ended.status, "ok");
+    assert!(ended.data["duration_ms"].is_u64());
+    assert_eq!(ended.data["outcome_unknown"], false);
+    assert_eq!(ended.data["is_error"], false);
+    assert_eq!(ended.data["call_id"], "trial-transform");
+    assert_eq!(ended.data["digest"], script_digest("multiply 4"));
+    assert!(ended.error.is_none());
+    let fact = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.trial.fact")
+        .expect("trial fact");
+    assert_eq!(fact.status, "ok");
+    assert_eq!(fact.data["fact_kind"], "tool.script.execution");
+    assert_eq!(fact.data["language"], "powershell");
+    assert_eq!(fact.data["implementation_version"], "reject-trial");
+    assert_eq!(fact.data["digest"], script_digest("multiply 4"));
+    assert_eq!(
+        fact.data["application_id"].as_str(),
+        Some(rejected_app.application_id.as_str())
+    );
+    assert_eq!(fact.data["decision_id"], pending_trial.decision_id);
+    assert!(fact.error.is_none());
     assert_eq!(
         catalog
             .growth_application(&rejected_app.application_id)
@@ -740,6 +799,10 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
     );
     assert!(catalog.get("transform").is_none());
     assert!(!growth.registry().has("transform"));
+    let before_denied = all_facts(&obs)
+        .iter()
+        .filter(|fact| fact.kind.starts_with("tool.trial."))
+        .count();
     let denied = catalog
         .trial_growth_candidate(
             &rejected_app.application_id,
@@ -748,6 +811,14 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
         )
         .unwrap_err();
     assert!(denied.contains("拒绝"), "{denied}");
+    obs.flush().unwrap();
+    assert_eq!(
+        all_facts(&obs)
+            .iter()
+            .filter(|fact| fact.kind.starts_with("tool.trial."))
+            .count(),
+        before_denied
+    );
     let review = service
         .review_growth_application(&rejected_app.application_id)
         .unwrap();
@@ -802,6 +873,43 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
     let body: Value = serde_json::from_str(&invalid_trial.output.content).unwrap();
     assert_eq!(body["kind"], "invalid_json");
     assert!(!invalid_trial.outcome_unknown);
+    let facts = trial_facts(&obs, &invalid_trial.decision_id);
+    let ended = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.trial.ended")
+        .expect("trial ended fact");
+    assert_eq!(ended.status, "error");
+    assert_eq!(ended.data["outcome_unknown"], false);
+    assert_eq!(ended.data["is_error"], true);
+    assert_eq!(ended.data["digest"], script_digest("invalid"));
+    assert_eq!(
+        ended.data["application_id"].as_str(),
+        Some(invalid_app.application_id.as_str())
+    );
+    assert!(ended
+        .error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("invalid_json"));
+    let fact = facts
+        .iter()
+        .find(|fact| fact.kind == "tool.trial.fact")
+        .expect("trial fact");
+    assert_eq!(fact.status, "error");
+    assert_eq!(fact.data["fact_kind"], "tool.script.execution");
+    assert_eq!(fact.data["digest"], script_digest("invalid"));
+    assert_eq!(fact.data["error_kind"], "invalid_json");
+    assert_eq!(
+        fact.data["application_id"].as_str(),
+        Some(invalid_app.application_id.as_str())
+    );
+    assert!(fact
+        .error
+        .as_ref()
+        .unwrap()
+        .message
+        .contains("invalid_json"));
     assert_eq!(
         service
             .get(&invalid_trial.decision_id)
@@ -918,6 +1026,10 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
         serde_json::from_str::<Value>(&update_trial.output.content).unwrap(),
         json!({"value": 21})
     );
+    let facts = trial_facts(&obs, &update_trial.decision_id);
+    assert!(facts.iter().any(|fact| fact.kind == "tool.trial.fact"
+        && fact.data["implementation_version"] == "approve-v2"
+        && fact.data["digest"] == script_digest("multiply 3")));
     assert_eq!(catalog.get("transform").unwrap().version, Some(1));
     assert_eq!(catalog.definition("transform"), Some(v1_definition.clone()));
     let update_decision = service
@@ -1002,6 +1114,9 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
     restored
         .restore(Box::new(JsonToolStore(store_path.clone())))
         .unwrap();
+    restored
+        .catalog()
+        .set_trial_observer(Arc::new(obs.agent("script-trial-restored")));
     assert_eq!(
         restored.catalog().definition("transform"),
         Some(v2_definition.clone())
@@ -1043,6 +1158,9 @@ async fn growth_application_binds_script_snapshot_runs_trials_and_restores_after
         serde_json::from_str::<Value>(&persisted_trial.output.content).unwrap(),
         json!({"value": 24})
     );
+    let facts = trial_facts(&obs, &persisted_trial.decision_id);
+    assert!(facts.iter().any(|fact| fact.kind == "tool.trial.started"
+        && fact.session_id.as_deref() == Some("script-trial-restored")));
     assert_eq!(
         restored.catalog().get("transform").unwrap().version,
         Some(1)

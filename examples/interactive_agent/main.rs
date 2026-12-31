@@ -128,6 +128,73 @@ async fn run_interactive(
 }
 
 fn tool_command(catalog: &ToolCatalog, line: &str) -> Option<Result<String, String>> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("/growth-trial") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return Some((|| {
+                let rest = rest.trim_start();
+                let (target, input) = rest
+                    .split_once(char::is_whitespace)
+                    .map(|(target, input)| (target, input.trim()))
+                    .filter(|(_, input)| !input.is_empty())
+                    .ok_or("用法：/growth-trial <申请 ID 或工具名> <JSON 输入>")?;
+                let input: serde_json::Value = serde_json::from_str(input)
+                    .map_err(|error| format!("试用输入必须是有效 JSON：{error}"))?;
+                #[cfg(all(feature = "decision-authority", feature = "execution-authority"))]
+                {
+                    if !catalog.is_managed() {
+                        return Err("/growth-trial 需要受管理目录".into());
+                    }
+                    let application_id = match catalog.growth_application(target)? {
+                        Some(record) => record.id,
+                        None => catalog
+                            .growth_applications(10_000)?
+                            .into_iter()
+                            .rev()
+                            .find(|record| {
+                                record.application.as_ref().is_some_and(|application| {
+                                    application.change.target.kind == "tool"
+                                        && application.change.target.id == target
+                                })
+                            })
+                            .map(|record| record.id)
+                            .ok_or_else(|| format!("找不到目标为 {target} 的成长申请"))?,
+                    };
+                    let trial = catalog.trial_growth_candidate(
+                        &application_id,
+                        input,
+                        fasthi_loop::decision_authority::Principal::new("user", "local_cli"),
+                    )?;
+                    let is_error = trial.output.is_error;
+                    let result = if is_error {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::from_str(&trial.output.content).unwrap_or_else(|_| {
+                            serde_json::Value::String(trial.output.content.clone())
+                        })
+                    };
+                    let error = is_error.then(|| trial.output.content.clone());
+                    let body = serde_json::json!({
+                        "application_id": trial.application_id,
+                        "decision_id": trial.decision_id,
+                        "implementation_version": trial.implementation_version,
+                        "is_error": is_error,
+                        "outcome_unknown": trial.outcome_unknown,
+                        "result": result,
+                        "error": error,
+                        "output": trial.output.content,
+                        "record_error": trial.record_error,
+                    });
+                    return Ok(format!("成长候选试用结果 {body}"));
+                }
+                #[cfg(not(all(feature = "decision-authority", feature = "execution-authority")))]
+                {
+                    let _ = (catalog, target, input);
+                    Err("/growth-trial 需要决策权和执行权特性".into())
+                }
+            })());
+        }
+    }
     let mut args = line.split_whitespace();
     let command @ ("/pin" | "/unpin" | "/unload" | "/growth-load") = args.next()? else {
         return None;

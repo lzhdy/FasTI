@@ -22,9 +22,11 @@ pub use catalog::{ToolCatalog, ToolInfo, ToolSource};
 pub use codemode::DataLimits;
 pub use growth::Growth;
 #[cfg(all(feature = "decision-authority", feature = "execution-authority"))]
-pub use growth_application::GrowthTrial;
+pub use growth_application::{GrowthTrial, TrialContext, TrialEvent, TrialObserver};
 #[cfg(feature = "decision-authority")]
-pub use growth_application::{tool_growth_screening, ToolApplicationContract};
+pub use growth_application::{
+    tool_growth_screening, tool_growth_screening_with_script_executor, ToolApplicationContract,
+};
 #[cfg(feature = "decision-authority")]
 pub use managed::ToolChange;
 #[cfg(feature = "quickjs")]

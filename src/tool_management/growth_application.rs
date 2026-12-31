@@ -18,7 +18,25 @@ use super::{ToolCatalog, ToolChange, ToolDefinition, CREATE, UPDATE};
 
 /// Target contract for tool growth. The common screening has already checked
 /// stable fields; this validator enforces the exact tool contract and payload.
-pub struct ToolApplicationContract;
+pub struct ToolApplicationContract {
+    script_executor: bool,
+}
+
+impl ToolApplicationContract {
+    pub fn new(script_executor: bool) -> Self {
+        Self { script_executor }
+    }
+}
+
+impl Default for ToolApplicationContract {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+fn is_external_script_executor(id: &str) -> bool {
+    id == "powershell"
+}
 
 impl GrowthApplicationValidator for ToolApplicationContract {
     fn validate(&self, application: &GrowthApplication) -> Vec<ScreeningIssue> {
@@ -100,15 +118,33 @@ impl GrowthApplicationValidator for ToolApplicationContract {
                     "必须指定执行器",
                 ));
             }
-            #[cfg(all(feature = "script-executor", any(unix, windows)))]
             if !definition.executor.trim().is_empty()
-                && super::script::is_script_executor(&definition.executor)
+                && is_external_script_executor(&definition.executor)
             {
-                for (field, message) in super::script::validate_script_payload(
-                    &definition.implementation,
-                    &application.implementation_version,
-                ) {
-                    issues.push(ScreeningIssue::invalid_contract(field, message));
+                if !self.script_executor {
+                    issues.push(ScreeningIssue::invalid_contract(
+                        "change.payload.executor",
+                        format!(
+                            "宿主未启用外部脚本执行器 {}，禁止运行具有完整宿主权限的脚本",
+                            definition.executor
+                        ),
+                    ));
+                } else {
+                    #[cfg(all(feature = "script-executor", any(unix, windows)))]
+                    for (field, message) in super::script::validate_script_payload(
+                        &definition.implementation,
+                        &application.implementation_version,
+                    ) {
+                        issues.push(ScreeningIssue::invalid_contract(field, message));
+                    }
+                    #[cfg(not(all(feature = "script-executor", any(unix, windows))))]
+                    issues.push(ScreeningIssue::invalid_contract(
+                        "change.payload.executor",
+                        format!(
+                            "当前宿主构建不支持外部脚本执行器 {}，禁止运行具有完整宿主权限的脚本",
+                            definition.executor
+                        ),
+                    ));
                 }
             }
         }
@@ -116,10 +152,16 @@ impl GrowthApplicationValidator for ToolApplicationContract {
     }
 }
 
-/// Standard host screening for tool growth. Additional requestable permissions
-/// can be chained with `GrowthScreening::with_permission`.
+/// Standard host screening for tool growth. External script executors stay
+/// disabled unless the trusted host explicitly enables them.
 pub fn tool_growth_screening() -> GrowthScreening {
-    GrowthScreening::new().with_validator("tool", ToolApplicationContract)
+    tool_growth_screening_with_script_executor(false)
+}
+
+/// Host screening that also validates external script payloads when the trusted
+/// host has explicitly enabled a script executor.
+pub fn tool_growth_screening_with_script_executor(script_executor: bool) -> GrowthScreening {
+    GrowthScreening::new().with_validator("tool", ToolApplicationContract::new(script_executor))
 }
 
 impl ToolCatalog {
@@ -231,8 +273,9 @@ impl ToolCatalog {
     }
 }
 
-/// Result of one authorized isolated trial. Trial execution never publishes the
-/// candidate, pins it or writes the tool store.
+/// Result of one authorized trial. Trial execution never publishes the
+/// candidate, pins it or writes the tool store. It is not an OS sandbox: an
+/// authorized script keeps the host account's full filesystem and network access.
 #[cfg(feature = "execution-authority")]
 #[derive(Debug, Clone)]
 pub struct GrowthTrial {
@@ -242,6 +285,38 @@ pub struct GrowthTrial {
     pub output: crate::ToolOutput,
     pub outcome_unknown: bool,
     pub record_error: Option<String>,
+}
+
+/// Exact trial identity attached to every trial observation event.
+#[cfg(feature = "execution-authority")]
+#[derive(Debug, Clone)]
+pub struct TrialContext {
+    pub application_id: String,
+    pub decision_id: String,
+    pub tool_name: String,
+    pub executor: String,
+    pub implementation_version: String,
+    pub digest: Option<String>,
+    pub target_version: Option<u64>,
+}
+
+/// Events from the shared tool execution pipeline exposed for an authorized trial.
+#[cfg(feature = "execution-authority")]
+#[derive(Debug)]
+pub enum TrialEvent {
+    Started(crate::contracts::ToolIdentity),
+    Ended(
+        crate::contracts::ToolIdentity,
+        crate::contracts::ToolExecutionEnd,
+    ),
+    Skipped(crate::contracts::ToolIdentity, &'static str),
+    Fact(crate::contracts::ToolFact),
+}
+
+/// Host observation outlet for authorized trials. A trial never runs without one.
+#[cfg(feature = "execution-authority")]
+pub trait TrialObserver: Send + Sync {
+    fn on_trial_event(&self, context: &TrialContext, event: TrialEvent);
 }
 
 #[cfg(feature = "execution-authority")]
@@ -295,6 +370,8 @@ struct TrialCapability<'a> {
     application_id: String,
     input: Value,
     outcome: Arc<Mutex<Option<TrialOutcome>>>,
+    context: TrialContext,
+    observer: Arc<dyn TrialObserver>,
 }
 
 #[cfg(feature = "execution-authority")]
@@ -326,15 +403,50 @@ impl crate::execution_authority::Capability for TrialCapability<'_> {
         let revision = super::Revision::assemble(payload.definition, &self.catalog.executors)?;
         let arguments = serde_json::to_string(&payload.input).map_err(|e| e.to_string())?;
         revision.parse_arguments(&arguments)?;
+        let call = crate::contracts::ToolCall {
+            id: format!("trial-{}", actual.target.id),
+            name: actual.target.id.clone(),
+            arguments,
+            thought_signature: None,
+        };
+        let fact_observer = self.observer.clone();
+        let fact_context = self.context.clone();
         let ctx = crate::ToolCtx::new(
-            format!("trial-{}", actual.target.id),
+            call.id.clone(),
             crate::contracts::CancelToken::default(),
             Arc::new(|_| {}),
+        )
+        .with_fact_reporter(Arc::new(move |fact| {
+            fact_observer.on_trial_event(&fact_context, TrialEvent::Fact(fact));
+        }));
+        let observer = self.observer.clone();
+        let context = self.context.clone();
+        let observe = Arc::new(move |event: crate::contracts::ExecutionEvent| {
+            let event = match event {
+                crate::contracts::ExecutionEvent::Started(identity) => {
+                    TrialEvent::Started(identity)
+                }
+                crate::contracts::ExecutionEvent::Ended(identity, end) => {
+                    TrialEvent::Ended(identity, end)
+                }
+                crate::contracts::ExecutionEvent::Skipped(identity, reason) => {
+                    TrialEvent::Skipped(identity, reason)
+                }
+            };
+            observer.on_trial_event(&context, event);
+        });
+        let mut hook = crate::ports::NoHook;
+        let result = crate::tool_execution::invoke_tool(
+            Some(&revision),
+            &call,
+            &ctx,
+            Arc::new(crate::ports::InProcessRunner),
+            &mut hook,
+            observe,
         );
-        let output = crate::Tool::run(&revision, &arguments, &ctx)?;
-        let outcome_unknown = crate::Tool::outcome_unknown(&revision, &output);
+        let outcome_unknown = result.status == crate::contracts::ToolStatus::Unknown;
         *self.outcome.lock().map_err(|_| "试用结果锁不可用")? = Some(TrialOutcome {
-            output,
+            output: result.output,
             outcome_unknown,
         });
         Ok(())
@@ -361,11 +473,34 @@ impl ToolCatalog {
         let application = record.application.as_ref().ok_or("成长候选缺少申请内容")?;
         let payload: TrialPayload = serde_json::from_value(change.payload.clone())
             .map_err(|_| "成长候选工具定义无效".to_string())?;
+        let executor = payload.definition.executor.clone();
+        let digest = payload
+            .definition
+            .implementation
+            .get("digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let target_version = change.target.version;
+        let tool_name = application.change.target.id.clone();
         let revision = super::Revision::assemble(payload.definition, &self.executors)?;
         let arguments = serde_json::to_string(&payload.input).map_err(|e| e.to_string())?;
         revision.parse_arguments(&arguments)?;
 
+        let observer = gate
+            .trial_observer
+            .clone()
+            .ok_or("未配置候选试用观察出口，禁止运行候选试用")?;
         let authorization = gate.authorize(change, proposer, None)?;
+        let decision_id = authorization.decision_id().to_owned();
+        let context = TrialContext {
+            application_id: application_id.to_owned(),
+            decision_id: decision_id.clone(),
+            tool_name,
+            executor,
+            implementation_version: application.implementation_version.clone(),
+            digest,
+            target_version,
+        };
         let outcome = Arc::new(Mutex::new(None));
         let capability = TrialCapability {
             catalog: self,
@@ -373,6 +508,8 @@ impl ToolCatalog {
             application_id: application_id.to_owned(),
             input,
             outcome: outcome.clone(),
+            context,
+            observer,
         };
         let execution = self.execute_capability(&authorization, "tool_trial", &capability)?;
         if let Err(error) = execution.result {
@@ -386,10 +523,20 @@ impl ToolCatalog {
         Ok(GrowthTrial {
             application_id: application_id.to_owned(),
             implementation_version: application.implementation_version.clone(),
-            decision_id: authorization.decision_id().to_owned(),
+            decision_id,
             output: captured.output,
             outcome_unknown: captured.outcome_unknown,
             record_error: execution.record_error,
         })
+    }
+}
+
+#[cfg(feature = "execution-authority")]
+impl ToolCatalog {
+    /// Install the mandatory observation outlet for authorized candidate trials.
+    pub fn set_trial_observer(&self, observer: Arc<dyn TrialObserver>) {
+        if let Some(gate) = &mut self.state.borrow_mut().gate {
+            gate.trial_observer = Some(observer);
+        }
     }
 }

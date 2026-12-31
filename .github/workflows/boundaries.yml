@@ -73,6 +73,6 @@ jobs:
           python-version: '3.12'
       - run: cargo fetch --locked
       - name: Build interactive runtime and real services
-        run: cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --example interactive_agent
+        run: cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --bin fasti-script-fixture --example interactive_agent
       - name: Exercise the three services, conversation and restart
         run: python tests/governed_runtime.py target/debug

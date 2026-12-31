@@ -185,6 +185,34 @@ Linux 使用同一构建命令，导出同名环境变量并运行 `target/debug
 python tests/governed_runtime.py target/debug
 ```
 
+### 显式启用 PowerShell 外部脚本执行器
+
+`governed-runtime` 已包含 `script-executor`，但外部脚本执行器默认关闭，模型不能打开或替换解释器。仅当宿主在启动交互式 Agent 前显式设置 `FASTI_ENABLE_POWERSHELL=1`，并用 `FASTI_POWERSHELL_PATH` 指定可信解释器的绝对路径时，交互进程才注册 `powershell` 执行器；未设置或为 `0` 时不注册。交互进程启动的独立决策子进程会同步收到 `FASTI_DECISION_SCRIPT_EXECUTOR=1/0`，决策端据此装配相同的外部脚本初筛契约。关闭时，脚本申请会在初筛被拒绝，已保存的脚本候选也不能试用或加载。
+
+```powershell
+$env:FASTI_ENABLE_POWERSHELL = '1'
+$env:FASTI_POWERSHELL_PATH = (Get-Command pwsh).Source
+cargo build --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --bin fasti-script-fixture --example interactive_agent
+```
+
+决策策略还必须用 `"executor": "powershell"` 显式授权脚本变更和试用。未写 `executor` 的旧规则只匹配 QuickJS 或不带执行器的变更，不会隐式允许外部脚本；同名 QuickJS 规则也不能复用于脚本。
+
+```json
+{
+  "proposer": {"kind": "model", "id": "agent-model"},
+  "target_kind": "tool",
+  "target_id": "ps_tool",
+  "operations": ["create_tool", "update_tool"],
+  "executor": "powershell",
+  "implementation_version": "approve",
+  "acceptance": {"status": "applied"}
+}
+```
+
+在 `你>` 提示符输入 `/growth-trial <申请 ID 或工具名> <JSON 输入>`，会对指定候选申请提交一次 `trial_tool` 决策，获批后按原脚本快照执行并输出试用结果。试用与正式发布分别授权：试用不注册工具、不固化定义、不改变候选状态、工具存储或目录；`/growth-load` 仍需单独获批。试用经既有工具执行管线运行，并写入 `tool.trial.started`、`tool.trial.ended`、`tool.trial.skipped`、`tool.trial.fact` 事实，包含申请 ID、决策 ID、脚本摘要、实际调用结果与错误；未配置观察出口时拒绝运行试用。
+
+脚本按宿主账户权限执行，具有访问文件系统和网络的完整宿主权限。试用只在独立 `Revision` 上运行，**不是 OS 安全沙箱**；临时目录、快照目录和工作目录都不构成隔离。
+
 ### 显式证据检查
 
 在独立三权模式下设置 `FASTI_EVIDENCE_RULE` 为[参考规则](../examples/interactive_agent/evidence-rule.example.json)的路径。将以下两条规则加入用户决策策略的 `rules`。第一条允许模型创建参考工具，第二条允许决策进程依据证据提出的更新。

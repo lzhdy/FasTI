@@ -15,7 +15,10 @@ use fasthi_loop::execution_authority::handover::{
     WorkerProgram,
 };
 use fasthi_loop::observability::{ErrorDetail, FactEvent, Observation};
-use fasthi_loop::tool_management::{Executors, Growth, JsonToolStore, QuickJs, ToolCatalog};
+use fasthi_loop::tool_management::{
+    Executors, Growth, JsonToolStore, PowerShell, QuickJs, ScriptExecutor, ScriptExecutorConfig,
+    ToolCatalog,
+};
 use fasthi_loop::{Agent, Tool};
 
 const CLIENT: &str = "interactive-runtime";
@@ -164,7 +167,12 @@ struct Decisions {
 }
 
 impl Decisions {
-    fn start(dir: &Path, bin_dir: &Path, observed: &ObservedRuntime) -> Result<Self, String> {
+    fn start(
+        dir: &Path,
+        bin_dir: &Path,
+        observed: &ObservedRuntime,
+        powershell: bool,
+    ) -> Result<Self, String> {
         let policy =
             std::env::var_os("FASTI_DECISION_POLICY").ok_or("请设置 FASTI_DECISION_POLICY")?;
         fasthi_loop::decision_authority::ConfiguredPolicy::load(&policy)?;
@@ -187,7 +195,11 @@ impl Decisions {
             .env("FASTI_DECISION_TOKEN", hex(&key))
             .env("FASTI_DECISION_POLICY", policy)
             .env("FASTI_DECISION_OBSERVER", &observed.address)
-            .env("FASTI_DECISION_PROPOSERS", proposers);
+            .env("FASTI_DECISION_PROPOSERS", proposers)
+            .env(
+                "FASTI_DECISION_SCRIPT_EXECUTOR",
+                if powershell { "1" } else { "0" },
+            );
         let (decision, _) = Service::start(decision, "fasti-decision listening ")?;
         let decisions = Arc::new(DecisionClient::new(&endpoint.0, CLIENT, key));
         Ok(Self {
@@ -204,8 +216,13 @@ struct Governance {
 }
 
 impl Governance {
-    fn start(dir: &Path, bin_dir: &Path, observed: &ObservedRuntime) -> Result<Self, String> {
-        let decisions = Decisions::start(dir, bin_dir, observed).inspect_err(|_| {
+    fn start(
+        dir: &Path,
+        bin_dir: &Path,
+        observed: &ObservedRuntime,
+        powershell: bool,
+    ) -> Result<Self, String> {
+        let decisions = Decisions::start(dir, bin_dir, observed, powershell).inspect_err(|_| {
             observed.startup_failed("fasti-decision", "无法启动决策服务");
         })?;
         let controller = Self::start_execution(dir, bin_dir, observed, decisions.client.as_ref())
@@ -381,12 +398,26 @@ pub(super) async fn run(
         Ok("0") | Err(std::env::VarError::NotPresent) => {}
         _ => return Err("FASTI_PERSIST_SESSION 只接受 0 或 1".into()),
     }
+    let powershell = match std::env::var("FASTI_ENABLE_POWERSHELL").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("FASTI_ENABLE_POWERSHELL 只接受 0 或 1".into()),
+    };
+    let powershell_executor = if powershell {
+        let path = std::env::var_os("FASTI_POWERSHELL_PATH")
+            .filter(|value| !value.is_empty())
+            .ok_or("启用 PowerShell 执行器时必须设置 FASTI_POWERSHELL_PATH")?;
+        let config = ScriptExecutorConfig::new(PathBuf::from(path)).enable();
+        Some(ScriptExecutor::new(config, PowerShell)?)
+    } else {
+        None
+    };
     let services = service_bin_dir().and_then(|bin_dir| {
         ObservedRuntime::start(&dir, &bin_dir).map(|observed| (bin_dir, observed))
     });
     let (observed, governance) = match services {
         Ok((bin_dir, observed)) => {
-            let governance = Governance::start(&dir, &bin_dir, &observed)
+            let governance = Governance::start(&dir, &bin_dir, &observed, powershell)
                 .map_err(|error| eprintln!("工具成长已暂停：{error}"))
                 .ok();
             (Some(observed), governance)
@@ -398,6 +429,9 @@ pub(super) async fn run(
     };
     let mut executors = Executors::default();
     executors.register("quickjs", QuickJs);
+    if let Some(executor) = powershell_executor {
+        executors.register("powershell", executor);
+    }
     let feedback = Arc::new(SessionFeedbackRouter::new());
     if let Some(observed) = &observed {
         feedback.attach(observed.instance.clone(), agent.steer_handle());
@@ -440,6 +474,7 @@ pub(super) async fn run(
     if let Some(trace) = &trace {
         catalog.set_lifecycle_sink(Arc::new(trace.clone()));
         catalog.set_execution_observer(Arc::new(trace.clone()));
+        catalog.set_trial_observer(Arc::new(trace.clone()));
         let correlation = trace.clone();
         catalog.set_decision_references(move |call_id| correlation.references(call_id))?;
         agent = agent.add_loop_sink(trace.clone().into_sink());
@@ -462,7 +497,7 @@ pub(super) async fn run(
     }
 
     drop(catalog);
-    eprintln!("会话工具命令：/pin <工具名>、/unpin <工具名>、/unload <工具名>、/growth-load <申请 ID 或工具名>");
+    eprintln!("会话工具命令：/pin <工具名>、/unpin <工具名>、/unload <工具名>、/growth-load <申请 ID 或工具名>、/growth-trial <申请 ID 或工具名> <JSON 输入>");
     let result = {
         let (agent, catalog) = super::assemble_with_agent(
             agent,
