@@ -153,3 +153,32 @@ return { doubled, sum: doubled.reduce((a, b) => a + b, 0) };
 在 `f382989` 的实测中，TeleChat3-438B-A24B 自主调用一次 CodeMode，内部 4 次 `read_file` 和 1 次 `git_stats` 均成功。共 2 次模型请求，耗时 38.8 秒，使用 5,352 token。最终统计为新增 2,098 行、删除 214 行，与独立统计一致。本次记录未提供具体脚本。
 
 这些是实操观察。各次的引导方式、完成状态和 token 记录条件有差别，无法据此得出严格同条件的性能结论。
+
+## 独立三权装配与重启
+
+启用 `governed-runtime`，并设置 `FASTI_GOVERNED_DIR`，即可用现有 `interactive_agent` 启动独立观察、决策和执行服务。应用通过现有 IPC 接入，执行进程由 `HandoverController` 启动和恢复。每次交互结束后关闭这次启动的服务。
+
+在仓库根目录构建并运行。先按上文设置 `FASTI_API_KEY`、`FASTI_MODEL`，需要自定义模型服务时再设置 `FASTI_BASE_URL`。
+
+```powershell
+cargo build --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --example interactive_agent
+$env:FASTI_SERVICE_BIN_DIR = Join-Path $PWD 'target/debug'
+$env:FASTI_DECISION_POLICY = Join-Path $PWD 'examples/interactive_agent/policy.example.json'
+$env:FASTI_GOVERNED_DIR = Join-Path $HOME '.fasti-local'
+$env:FASTI_PERSIST_SESSION = '1'
+& (Join-Path $env:FASTI_SERVICE_BIN_DIR 'examples/interactive_agent.exe')
+```
+
+Linux 使用同一构建命令，导出同名环境变量并运行 `target/debug/examples/interactive_agent`。状态目录请选用户专用、路径较短的本地目录，Unix 域套接字路径受平台长度限制。使用自定义 Cargo 目标目录时，相应调整 `FASTI_SERVICE_BIN_DIR`。
+
+[策略示例](../examples/interactive_agent/policy.example.json)显式授权初始执行实例激活、模型创建和更新 `scale`，以及用户对该工具执行 `/pin scale`、`/unpin scale`、`/unload scale`。根据需要编辑策略副本。系统在首次启动时申请激活，之后用同一状态目录恢复持久实例和原代次。
+
+`/exit` 后用相同配置再次运行即可恢复已固化工具和治理记录。`FASTI_PERSIST_SESSION=1` 将对话写入 `session.jsonl` 并在重启时恢复对话和关闭遗留调用。省略此设置时每次使用内存会话。持久会话包含历史正文和工具回灌，请按本地会话数据管理。有效工具只从 `tools.json` 恢复，未固化定义即使出现在历史消息里也不会注册。
+
+授权或服务故障时成长暂停，普通对话和已有工具继续工作。已消费且结果不明时沿用执行权冻结和核对流程。观察文件是事实记录，服务异常终止时可能存在缺口。通过决策 ID 关联决策和执行事实，模型提案还带有运行 ID 和工具调用引用。模型密钥只用于交互进程。
+
+构建后可用标准库模拟 OpenAI 流式接口的端到端验收，无需真实模型密钥。
+
+```sh
+python tests/governed_runtime.py target/debug
+```

@@ -24,9 +24,12 @@ pub enum ToolChange {
     Unload(String),
 }
 
+type DecisionReferences = Arc<dyn Fn(Option<&str>) -> References + Send + Sync>;
+
 #[derive(Clone)]
 pub(super) struct Gate {
     authority: Option<Arc<dyn DecisionService>>,
+    references: Option<DecisionReferences>,
     #[cfg(feature = "execution-authority")]
     observer: Option<Arc<dyn ExecutionObserver>>,
     #[cfg(feature = "execution-ipc")]
@@ -40,6 +43,7 @@ impl Gate {
     pub(super) fn new(authority: Option<Arc<dyn DecisionService>>) -> Self {
         Self {
             authority,
+            references: None,
             #[cfg(feature = "execution-authority")]
             observer: None,
             #[cfg(feature = "execution-ipc")]
@@ -91,13 +95,20 @@ impl Gate {
         {
             return Err("执行服务异常，相关成长已暂停".into());
         }
+        let mut references = self
+            .references
+            .as_ref()
+            .map_or_else(References::default, |source| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    source(call_id.as_deref())
+                }))
+                .unwrap_or_default()
+            });
+        references.call_id = call_id;
         let decision = self.authority()?.decide(Proposal {
             proposer,
             change,
-            references: References {
-                call_id,
-                ..References::default()
-            },
+            references,
         })?;
         decision.authorization.ok_or_else(|| {
             format!(
@@ -217,6 +228,20 @@ impl ToolCatalog {
             }
             gate.observer = Some(observer);
         }
+    }
+
+    /// Attach runtime correlation before taking the first tool registry snapshot.
+    pub fn set_decision_references(
+        &self,
+        source: impl Fn(Option<&str>) -> References + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        let gate = state.gate.as_mut().ok_or("需要受管理目录")?;
+        if gate.sealed {
+            return Err("目录已开始运行，无法设置决策关联".into());
+        }
+        gate.references = Some(Arc::new(source));
+        Ok(())
     }
 
     pub fn is_managed(&self) -> bool {

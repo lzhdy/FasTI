@@ -59,3 +59,20 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
       - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration --test execution_handover --test execution_instance
+
+  governed-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fetch --locked
+      - name: Build interactive runtime and real services
+        run: cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --example interactive_agent
+      - name: Exercise the three services, conversation and restart
+        run: python tests/governed_runtime.py target/debug

@@ -1,0 +1,24 @@
+{
+  "decider": {"kind": "policy", "id": "local-operator"},
+  "version": "local-1",
+  "rules": [
+    {
+      "proposer": {"kind": "system", "id": "execution_authority"},
+      "target_kind": "execution_domain",
+      "target_id": "executor",
+      "operations": ["activate_instance"]
+    },
+    {
+      "proposer": {"kind": "model", "id": "agent-model"},
+      "target_kind": "tool",
+      "target_id": "scale",
+      "operations": ["create_tool", "update_tool"]
+    },
+    {
+      "proposer": {"kind": "user", "id": "local_cli"},
+      "target_kind": "tool",
+      "target_id": "scale",
+      "operations": ["pin", "unpin", "unload"]
+    }
+  ]
+}

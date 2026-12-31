@@ -1,0 +1,257 @@
+"""Run the actual interactive executable twice against a local OpenAI SSE stub."""
+import json
+import os
+from pathlib import Path
+from contextlib import closing
+import sqlite3
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+import traceback
+
+API_KEY = "local-fixture-key-never-forward-to-services"
+MEMORY = "Remember the phrase blue lantern."
+REPO = Path(__file__).resolve().parents[1]
+
+
+def definition(factor, name="scale"):
+    return {
+        "name": name,
+        "description": f"Multiply by {factor}",
+        "input_schema": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
+        "executor": "quickjs",
+        "implementation": {"source": f"({{n}}) => n * {factor}"},
+    }
+
+
+def call(name, id_, args):
+    return {
+        "tool_calls": [{
+            "index": 0, "id": id_, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }],
+    }, "tool_calls"
+
+
+def answer(text):
+    return {"content": text}, "stop"
+
+
+def reply(request, id_):
+    return next(m["content"] for m in request["messages"]
+                if m.get("role") == "tool" and m.get("tool_call_id") == id_)
+
+
+def tools(request):
+    return {t["function"]["name"] for t in request.get("tools", [])}
+
+
+def records(state):
+    with closing(sqlite3.connect(state / "decisions.sqlite")) as db:
+        return {json.loads(r)["id"]: (json.loads(r), json.loads(status))
+                for r, status in db.execute("SELECT record,status FROM decisions")}
+
+
+def read_facts(state):
+    journal = state / "facts" / "facts.jsonl"
+    if not journal.exists():
+        return []
+    # Only inspect lines that the independent observer has already written.
+    return [json.loads(line) for line in journal.read_bytes().split(b"\n")[:-1]]
+
+
+def wait_facts(state, expected):
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        facts = read_facts(state)
+        if all(any(test(fact) for fact in facts) for test in expected):
+            return facts
+        time.sleep(0.03)
+    raise AssertionError("independent observer did not persist correlated facts")
+
+
+def phase_one(step, request, state):
+    if step == 0:
+        assert MEMORY in [m.get("content") for m in request["messages"]]
+        assert "scale" not in tools(request)
+        return call("create_tool", "first-create", definition(2))
+    if step == 1:
+        assert "scale" in tools(request)
+        return call("scale", "first-scale", {"n": 7})
+    if step == 2:
+        assert reply(request, "first-scale") == "14"
+        return call("update_tool", "first-update", definition(3))
+    if step == 3:
+        return call("scale", "updated-scale", {"n": 8})
+    if step == 4:
+        assert reply(request, "updated-scale") == "24"
+        return call("create_tool", "ephemeral-create", definition(4, "ephemeral"))
+    if step == 5:
+        assert "ephemeral" in tools(request)
+        return answer("I remember blue lantern.")
+    assert step == 6
+    expected = []
+    for decision_id, (record, status) in records(state).items():
+        change = record["proposal"]["change"]
+        if change["target"]["kind"] != "tool":
+            continue
+        assert status == "Succeeded"
+        expected += [
+            lambda f, id_=decision_id: f["kind"] == "execution.apply"
+            and f["operation_id"] == id_ and f["status"] == "ok"
+            and f.get("session_id", "").startswith("executor-"),
+            lambda f, id_=decision_id: f["kind"] == "decision.decided"
+            and f["operation_id"] == id_ and f["status"] == "approved",
+        ]
+        if change["operation"] in ("create_tool", "update_tool"):
+            refs = record["proposal"]["references"]
+            assert refs["run_id"] and refs["operation_id"] and refs["call_id"], refs
+            expected.append(lambda f, ref=refs: f["kind"] == "tool.call.committed"
+                            and f["run_id"] == ref["run_id"] and f["call_id"] == ref["call_id"])
+    wait_facts(state, expected)
+    return answer("Pinned.")
+
+
+def phase_two(step, request, state):
+    if step == 0:
+        assert MEMORY in [m.get("content") for m in request["messages"]]
+        assert "scale" in tools(request) and "ephemeral" not in tools(request)
+        return call("scale", "restored-scale", {"n": 9})
+    if step == 1:
+        assert reply(request, "restored-scale") == "27"
+        return call("create_tool", "forbidden-create", definition(9, "forbidden"))
+    if step == 2:
+        assert "拒绝" in reply(request, "forbidden-create")
+        assert "forbidden" not in tools(request)
+        deny = [id_ for id_, (r, status) in records(state).items()
+                if status == "Denied" and r["proposal"]["change"]["target"]["id"] == "forbidden"]
+        assert len(deny) == 1
+        wait_facts(state, [
+            lambda f: f["kind"] == "decision.decided" and f["operation_id"] == deny[0]
+            and f["status"] == "denied",
+            lambda f: f["kind"] == "handover.recovered" and f["data"]["generation"] == 1
+            and not f["data"]["paused"],
+        ])
+        return answer("Recovered blue lantern.")
+    assert step == 3
+    assert "scale" not in tools(request)  # after unload
+    return answer("Ordinary dialogue continues.")
+
+
+def unavailable(step, request, _state):
+    if step == 0:
+        assert "scale" in tools(request)
+        return call("update_tool", "paused-update", definition(10))
+    if step == 1:
+        assert "暂停" in reply(request, "paused-update")
+        return call("scale", "still-scale", {"n": 10})
+    assert step == 2
+    assert reply(request, "still-scale") == "30"
+    return answer("Existing tools still work.")
+
+
+def chat(program, env, state, script, steps, inputs):
+    errors = []
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            try:
+                assert self.path == "/v1/chat/completions"
+                assert self.headers["Authorization"] == f"Bearer {API_KEY}"
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(data)
+                delta, finish = script(len(seen) - 1, data, state)
+                frames = [
+                    {"choices": [{"delta": {"role": "assistant", **delta}, "finish_reason": None}]},
+                    {"choices": [{"delta": {}, "finish_reason": finish}]},
+                ]
+                body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
+                        + "data: [DONE]\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                errors.append(traceback.format_exc())
+                self.send_error(400)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = subprocess.run(
+                [program], input=inputs, env={**env, "FASTI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1"},
+                capture_output=True, encoding="utf-8", timeout=60, check=False,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    details = output.stdout + output.stderr
+    assert API_KEY not in details
+    assert not errors, "\n".join(errors) + details
+    assert output.returncode == 0 and len(seen) == steps, details
+    return details
+
+
+def main():
+    bin_dir = Path(sys.argv[1]).resolve()
+    program = bin_dir / "examples" / ("interactive_agent.exe" if os.name == "nt" else "interactive_agent")
+    with TemporaryDirectory(prefix="ft-") as temp:
+        state = Path(temp)
+        policy = json.loads((REPO / "examples/interactive_agent/policy.example.json").read_text(encoding="utf-8"))
+        policy["rules"].append({
+            "proposer": {"kind": "model", "id": "agent-model"}, "target_kind": "tool",
+            "target_id": "ephemeral", "operations": ["create_tool"],
+        })
+        policy_path = state / "policy.json"
+        policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FASTI_")}
+        env.update(
+            FASTI_SERVICE_BIN_DIR=str(bin_dir), FASTI_GOVERNED_DIR=temp,
+            FASTI_DECISION_POLICY=str(policy_path), FASTI_PERSIST_SESSION="1",
+            FASTI_MODEL="fixture", FASTI_API_KEY=API_KEY,
+        )
+        out = chat(program, env, state, phase_one, 7, f"{MEMORY}\n/pin scale\nConfirm pin.\n/exit\n")
+        assert "已固化工具 scale" in out, out
+        saved = json.loads((state / "tools.json").read_text(encoding="utf-8"))
+        assert saved == [definition(3)], saved
+        execution_path = state / "execution.json"
+        first = json.loads(execution_path.read_text(encoding="utf-8"))
+        assert first["generation"] == 1
+        before = records(state)
+        assert len(before) == 5 and all(status == "Succeeded" for _, status in before.values())
+
+        out = chat(program, env, state, phase_two, 4,
+                   "Use the restored context and tool.\n/unpin scale\n/pin scale\n/unload scale\nContinue.\n/exit\n")
+        for message in ("Recovered blue lantern.", "Ordinary dialogue continues.",
+                        "已取消固化工具 scale", "已固化工具 scale", "已从当前会话卸载工具 scale"):
+            assert message in out, out
+        after = records(state)
+        assert before.items() <= after.items()
+        activations = [r for r, status in after.values()
+                       if r["proposal"]["change"]["operation"] == "activate_instance"]
+        assert len(activations) == 1
+        second = json.loads(execution_path.read_text(encoding="utf-8"))
+        assert (second["identity"], second["version"], second["generation"]) == (
+            first["identity"], first["version"], first["generation"])
+        assert second["active_pid"] != first["active_pid"]
+
+        out = chat(program, {**env, "FASTI_SERVICE_BIN_DIR": str(state / "missing-services")},
+                   state, unavailable, 3, "Try while governance is unavailable.\n/exit\n")
+        assert "Existing tools still work." in out, out
+        assert after == records(state)
+        for path in (state / "facts" / "facts.jsonl", state / "session.jsonl", state / "decisions.sqlite"):
+            assert API_KEY.encode() not in path.read_bytes()
+    print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")
+
+
+if __name__ == "__main__":
+    main()

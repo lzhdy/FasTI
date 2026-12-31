@@ -4,6 +4,8 @@
 mod chat;
 #[cfg(feature = "decision-authority")]
 mod decisions;
+#[cfg(feature = "governed-runtime")]
+mod governed;
 #[cfg(test)]
 mod tests;
 #[path = "../support/tool_prompt.rs"]
@@ -37,6 +39,16 @@ fn assemble_agent(
     codemode: bool,
     growth: Growth,
 ) -> Result<(Agent, ToolCatalog), String> {
+    assemble_with_agent(Agent::new(model), store, host_tools, codemode, growth)
+}
+
+fn assemble_with_agent(
+    agent: Agent,
+    store: Option<Box<dyn ToolStore>>,
+    host_tools: Vec<Arc<dyn Tool>>,
+    codemode: bool,
+    growth: Growth,
+) -> Result<(Agent, ToolCatalog), String> {
     let mut growth = growth.with_host_tools(host_tools)?;
     if codemode {
         #[cfg(feature = "codemode")]
@@ -48,7 +60,7 @@ fn assemble_agent(
         growth.restore(store)?;
     }
     let catalog = growth.catalog();
-    let agent = Agent::new(model)
+    let agent = agent
         .tools(growth.registry())
         .turn_hooks(Box::new(growth))
         .system(tool_prompt::SYSTEM_PROMPT);
@@ -160,13 +172,10 @@ async fn run_interactive(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), String> {
-    let store = std::env::var_os("FASTI_TOOL_STORE")
-        .filter(|path| !path.is_empty())
-        .map(|path| Box::new(JsonToolStore(path.into())) as Box<dyn ToolStore>);
-    if store.is_some() {
-        eprintln!("工具固化命令：/pin <工具名>、/unpin <工具名>");
+    #[cfg(not(feature = "governed-runtime"))]
+    if std::env::var_os("FASTI_GOVERNED_DIR").is_some() {
+        return Err("FASTI_GOVERNED_DIR 需要 governed-runtime 特性".into());
     }
-    eprintln!("会话工具命令：/unload <工具名>");
     let file_root = std::env::var_os("FASTI_FILE_ROOT")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
@@ -186,6 +195,17 @@ async fn main() -> Result<(), String> {
         Ok("0" | "") | Err(std::env::VarError::NotPresent) => false,
         _ => return Err("FASTI_ENABLE_CODEMODE 只接受 0 或 1".into()),
     };
+    #[cfg(feature = "governed-runtime")]
+    if let Some(dir) = std::env::var_os("FASTI_GOVERNED_DIR") {
+        return governed::run(dir.into(), tools, codemode).await;
+    }
+    let store = std::env::var_os("FASTI_TOOL_STORE")
+        .filter(|path| !path.is_empty())
+        .map(|path| Box::new(JsonToolStore(path.into())) as Box<dyn ToolStore>);
+    if store.is_some() {
+        eprintln!("工具固化命令：/pin <工具名>、/unpin <工具名>");
+    }
+    eprintln!("会话工具命令：/unload <工具名>");
     #[cfg(feature = "decision-authority")]
     let (agent, catalog) = decisions::assemble(
         chat::openai_model("interactive_agent example")?,
@@ -200,10 +220,14 @@ async fn main() -> Result<(), String> {
         tools,
         codemode,
     )?;
+    run_cli(agent, &catalog).await
+}
+
+async fn run_cli(agent: Agent, catalog: &ToolCatalog) -> Result<(), String> {
     let mut agent = agent
         .event_sink(Box::new(chat::PrintModelEvents))
-        .loop_sink(Box::new(chat::PrintToolResults));
-    run_interactive(&mut agent, &catalog, io::stdin().lock(), io::stdout())
+        .add_loop_sink(Box::new(chat::PrintToolResults));
+    run_interactive(&mut agent, catalog, io::stdin().lock(), io::stdout())
         .await
         .map_err(|e| e.to_string())
 }
