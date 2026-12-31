@@ -1218,24 +1218,17 @@ fn windows_powershell() -> PathBuf {
 #[tokio::test]
 async fn real_windows_powershell_executes_script_protocol_and_environment_isolation() {
     let interpreter = windows_powershell();
-    // Use the host's normal budget for cold startup and the first JSON cmdlet.
-    // The dedicated timeout case below sets a 200 ms budget explicitly.
     let config = ScriptExecutorConfig::new(&interpreter)
         .enable()
+        .with_timeout(Duration::from_secs(15))
         .with_output_limit(64 * 1024);
     let executor = real_powershell_executor(config.clone());
 
     let script = concat!(
-        "[Console]::Error.WriteLine('diag:script-enter ' + [DateTime]::UtcNow.Ticks); ",
-        "$body = [Console]::In.ReadToEnd(); ",
-        "[Console]::Error.WriteLine('diag:stdin-read ' + [DateTime]::UtcNow.Ticks); ",
-        "$req = $body | ConvertFrom-Json; ",
-        "[Console]::Error.WriteLine('diag:json-read ' + [DateTime]::UtcNow.Ticks); ",
+        "$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; ",
         "$name = if ($req.name) { [string]$req.name } else { '' }; ",
         "$out = @{ value = [int]$req.n * 2; text = $name } | ConvertTo-Json -Compress; ",
-        "[Console]::Error.WriteLine('diag:json-written ' + [DateTime]::UtcNow.Ticks); ",
-        "[Console]::Out.Write($out); ",
-        "[Console]::Error.WriteLine('diag:stdout-written ' + [DateTime]::UtcNow.Ticks)"
+        "[Console]::Out.Write($out)"
     );
     let schema = json!({
         "type": "object",
