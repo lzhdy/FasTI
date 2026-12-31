@@ -300,6 +300,42 @@ impl ToolCatalog {
         self.execute_authorized(ToolChange::Update(definition), grant)
     }
 
+    /// Dispatch one authorized capability through the installed execution
+    /// boundary. IPC, instance binding and observer behavior stay identical
+    /// for catalog edits and isolated trials.
+    #[cfg(feature = "execution-authority")]
+    pub(super) fn execute_capability(
+        &self,
+        authorization: &Authorization,
+        capability_name: &str,
+        capability: &dyn crate::execution_authority::Capability,
+    ) -> Result<Execution, String> {
+        let gate = self.gate().ok_or("受管理目录配置缺失")?;
+        #[cfg(not(feature = "execution-ipc"))]
+        let _ = capability_name;
+        #[cfg(feature = "execution-ipc")]
+        if let Some(client) = &gate.worker {
+            let mut registry = CapabilityRegistry::default();
+            registry.register(capability_name, capability)?;
+            return client.execute(authorization, gate.authority()?, &registry);
+        }
+        match gate.authority()?.execution_instance() {
+            Ok(Some(_)) => {
+                return Err("绑定执行实例时禁止进程内执行，须通过独立执行进程".into());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!("决策服务不可用，变更已暂停：{error}"));
+            }
+        }
+        let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
+        let mut execution = ExecutionAuthority::new(decisions);
+        if let Some(observer) = &gate.observer {
+            execution = execution.with_observer(observer.clone());
+        }
+        execution.execute(authorization, &[capability])
+    }
+
     pub(super) fn execute_authorized(
         &self,
         request: ToolChange,
@@ -307,32 +343,11 @@ impl ToolCatalog {
     ) -> Result<Execution, String> {
         #[cfg(feature = "execution-authority")]
         {
-            let gate = self.gate().ok_or("受管理目录配置缺失")?;
             let capability = ToolCapability {
                 catalog: self,
                 request,
             };
-            #[cfg(feature = "execution-ipc")]
-            if let Some(client) = &gate.worker {
-                let mut registry = CapabilityRegistry::default();
-                registry.register("tool_catalog", &capability)?;
-                return client.execute(authorization, gate.authority()?, &registry);
-            }
-            match gate.authority()?.execution_instance() {
-                Ok(Some(_)) => {
-                    return Err("绑定执行实例时禁止进程内执行，须通过独立执行进程".into());
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(format!("决策服务不可用，变更已暂停：{error}"));
-                }
-            }
-            let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
-            let mut execution = ExecutionAuthority::new(decisions);
-            if let Some(observer) = &gate.observer {
-                execution = execution.with_observer(observer.clone());
-            }
-            execution.execute(authorization, &[&capability])
+            self.execute_capability(authorization, "tool_catalog", &capability)
         }
         #[cfg(not(feature = "execution-authority"))]
         {

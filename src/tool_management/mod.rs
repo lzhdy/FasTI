@@ -11,6 +11,8 @@ mod growth_application;
 mod managed;
 #[cfg(feature = "quickjs")]
 mod quickjs;
+#[cfg(all(feature = "script-executor", any(unix, windows)))]
+mod script;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -19,12 +21,19 @@ pub use catalog::{ToolCatalog, ToolInfo, ToolSource};
 #[cfg(feature = "codemode")]
 pub use codemode::DataLimits;
 pub use growth::Growth;
+#[cfg(all(feature = "decision-authority", feature = "execution-authority"))]
+pub use growth_application::GrowthTrial;
 #[cfg(feature = "decision-authority")]
 pub use growth_application::{tool_growth_screening, ToolApplicationContract};
 #[cfg(feature = "decision-authority")]
 pub use managed::ToolChange;
 #[cfg(feature = "quickjs")]
 pub use quickjs::QuickJs;
+#[cfg(all(feature = "script-executor", any(unix, windows)))]
+pub use script::{
+    script_digest, PowerShell, ScriptExecutor, ScriptExecutorConfig, ScriptLanguage,
+    MAX_SCRIPT_BYTES, MAX_SCRIPT_TIMEOUT_MS,
+};
 pub use store::{JsonToolStore, ToolStore};
 
 /// 工具目录主动暴露的生命周期事实；不含工具实现、定义正文或调用参数。
@@ -79,6 +88,21 @@ pub trait Executor: Send + Sync {
 
 pub trait Executable: Send + Sync {
     fn run(&self, input: &Value) -> Result<Value, String>;
+
+    /// Run one call with the tool context, allowing structured error and
+    /// outcome-unknown reporting while keeping `run` compatible.
+    fn run_with_context(&self, input: &Value, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        self.run(input)
+            .map(|value| ToolOutput::ok(value.to_string()))
+    }
+
+    fn outcome_unknown(&self, _output: &ToolOutput) -> bool {
+        false
+    }
+
+    fn failure_message(&self, output: &ToolOutput) -> String {
+        output.content.clone()
+    }
 
     #[cfg(feature = "codemode")]
     /// Return serialized JSON so the caller can meter it before importing it into the script.
@@ -259,6 +283,14 @@ impl Tool for Revision {
         }
     }
 
+    fn failure_message(&self, output: &ToolOutput) -> String {
+        self.executable.failure_message(output)
+    }
+
+    fn outcome_unknown(&self, output: &ToolOutput) -> bool {
+        self.executable.outcome_unknown(output)
+    }
+
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         let input = self.arguments(arguments, ctx)?;
         #[cfg(feature = "codemode")]
@@ -268,7 +300,6 @@ impl Tool for Revision {
                 .run_in_script(&input, deadline, ctx)
                 .map(ToolOutput::ok);
         }
-        let output = self.executable.run(&input)?;
-        Ok(ToolOutput::ok(output.to_string()))
+        self.executable.run_with_context(&input, ctx)
     }
 }

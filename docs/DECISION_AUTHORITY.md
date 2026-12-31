@@ -124,11 +124,32 @@ cargo run --locked --no-default-features --features llm,quickjs,decision-authori
 
 受管理目录向模型提供两个实际可调用的入口：`submit_growth_application`（仅接受 `create_tool`/`update_tool`、完整工具定义、目标、实现版本、证据与验收条件，拒绝未知字段）和 `growth_candidates`（查询已持久化候选，包含待评审、已退回及退回证据、已获准但未加载）。模型参数不能提交或覆盖 `applicant` 与 `session_id`，二者由宿主通过 `Growth::with_growth_context` 注入；非受管理目录不暴露这两个工具。提交在初筛通过后立即返回 `pending_review` 回执，并在后台线程执行确定性评审与反馈投递，不阻塞当前 Loop；批准也不会自动把候选加入目录或工具表。模型仅能通过 `growth_candidates` 发现候选，加载仍须显式走宿主入口 `load_approved_growth_candidate` / `load_approved_growth_candidate_by_tool` 或交互命令 `/growth-load <申请 ID 或工具名>`，并经过既有执行边界。交互示例启动治理客户端时装配 `SessionFeedbackRouter`，先执行 `review_pending_growth_applications` 与 `deliver_pending_growth_feedback` 恢复遗留待评审与待投递反馈；重启不会重复评审已终态申请，未消费的内存授权失效，已批准候选不能直接加载，需按现有授权模型重新申请。`SessionFeedbackRouter` 实现 `GrowthFeedbackDelivery`：在评审完成时若关联会话仍活跃，通过该会话已有的 `SteerHandle::send(Turn::steer().request_id(...))` 投递固定反馈文本；若会话已结束或未绑定，反馈保持 `pending`，`deliver_pending_growth_feedback` 仅在会话重新活跃时显式投递。路由只入队消息，不调用 `Agent::run` / `run_pending`，不会自动重启对话或唤醒模型。决策反馈沿用既有消息/插队与幂等键机制；申请内容不可调用、不可加载，不经由自动发现或真实大模型评审。
 
+## 可选脚本执行器
+
+`script-executor` 是默认关闭的独立可选特性，不进入最小内核，也不改变默认工具装配。宿主必须用可信配置指定解释器绝对路径并显式启用后才能注册：
+
+```rust
+let config = ScriptExecutorConfig::new(absolute_interpreter_path)
+    .enable()
+    .with_timeout(Duration::from_secs(10))
+    .with_output_limit(64 * 1024);
+executors.register("powershell", ScriptExecutor::new(config, PowerShell)?);
+```
+
+- **默认禁用与可信配置**。未显式启用、解释器路径不是绝对路径或文件不存在、超时/输出上限为零、指定工作目录不是目录时，`ScriptExecutor::new` 拒绝构造。解释器只来自宿主可信配置，模型不能提供路径或替换解释器。首版提供 `PowerShell` 语言实现；其他语言可通过 `ScriptLanguage` 扩展，不在内核中写死。语言扩展只配置可信解释器命令行，不能改变环境清理、进程树清理、输出与超时边界。
+- **实现契约与快照**。脚本实现的 `implementation` 必须且只能包含 `script`、`version`、`digest`（`sha256:` 加 64 位小写十六进制摘要）、`output_schema`，可选 `timeout_ms`；`path` 等未知字段被拒绝。`version` 必须等于成长申请的 `implementation_version`，脚本有大小上限，超时不得超过宿主配置上限。成长申请初筛在 `executor == "powershell"` 时校验该契约。获批执行只使用持久化申请记录中的原始脚本内容与摘要，装配时重新核对摘要；不会读取或替换为工作区文件。每次执行把脚本写入私有临时目录快照（Unix `0700`/`0600`），执行后删除。
+- **JSON 协议与错误**。脚本从标准输入接收已通过 `input_schema` 校验的 JSON 对象；成功退出时标准输出必须恰好是一个符合 `output_schema` 的 JSON 值。失败返回结构化错误 `{kind, error, exit_code, stderr, outcome_unknown, duration_ms}`，`kind` 为 `cancelled`、`serialize_failed`、`setup_failed`、`spawn_failed`、`io_failed`、`output_limit`、`timeout`、`nonzero_exit`、`invalid_json` 或 `output_schema`。超时、执行中取消、输出超限和 IO 失败标记 `outcome_unknown=true`；预取消、非零退出、无效 JSON 与 schema 不符是已确认失败。超时、取消或超出输出上限时终止整个子进程组（Unix）或 Job Object（Windows），不只结束直接子进程。
+- **环境与权限边界**。子进程环境先清空，只按白名单传入 `PATH`、`SystemRoot`、`WINDIR`、`TEMP`、`TMP`、`TMPDIR`、`PATHEXT`，不继承模型密钥等宿主凭据。执行器不会隐式扩大文件或网络权限；脚本仍按解释器和宿主账户权限运行，**工作目录不是沙箱**。宿主可通过 `with_working_directory` 指定启动目录，默认是私有临时快照目录。
+- **观察**。通用 `tool.execution.started` / `tool.execution.ended` 记录具体工具名称、目录版本、耗时、错误与 `outcome_unknown`；脚本执行另记录 `tool.script.execution` 事实，包含 `language`、`implementation_version`、`digest`、`script_bytes`、`duration_ms`、`exit_code`、`outcome_unknown`、`output_bytes` 和 `error_kind`，不包含脚本正文、调用参数或输出正文。
+- **受授权隔离试用**。`ToolCatalog::trial_growth_candidate(application_id, input, proposer)` 只用于受管理目录，拒绝初筛未通过的记录。它通过既有决策边界提交 `operation = "trial_tool"` 提案，由同一 `Policy::evaluate` 与 `DecisionService` 授权；获批后在隔离的 `Revision` 上按原快照执行，不写目录、固化定义、工具存储或成长申请状态，试用不等于固化。试用经既有执行边界（本地或独立执行进程能力 `tool_trial`）运行；工具自身错误按普通工具输出返回且仍不固化，授权、装配或边界失败返回错误。待评审、已退回及已批准候选都可试用，正式加载仍须另行显式调用 `load_approved_growth_candidate` 并复核授权。创建、更新、固化和重启恢复继续使用原快照与版本绑定。
+
 ## 离线验收
 
 ```powershell
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test decision_authority
 cargo test --locked --no-default-features --features decision-authority,execution-authority,quickjs,observability --test growth_application
+cargo test --locked --no-default-features --features script-executor,decision-authority,execution-authority,quickjs,observability --test script_executor
+cargo check --locked --no-default-features --features script-executor
 cargo test --locked --no-default-features --features decision-authority,execution-authority --test execution_instance
 cargo build --locked --no-default-features --features execution-ipc --bin fasti-executor
 cargo test --locked --no-default-features --features decision-ipc,observability --test decision_windows
@@ -138,9 +159,11 @@ cargo test --locked --no-default-features --features decision-authority,quickjs 
 cargo test --locked --no-default-features --test minimal_core
 ```
 
+`script_executor` 集成测试在离线环境使用确定性夹具解释器；Windows CI 的 `decision-windows` 任务同时运行该测试，其中 `#[cfg(windows)]` 用例调用真实 Windows PowerShell 验证 JSON 协议、环境清理、超时和完整成长流程，Linux 治理任务以夹具覆盖同一流程与协议。
+
 ## 当前范围
 
-当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、模型工具异步提交与反馈、活跃会话插队反馈、结束会话待处理反馈、独立决策进程 IPC 与重启恢复，以及审批后经既有执行边界加载。未实现真实大模型评审、自动候选发现、脚本执行器或自动固化策略；普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
+当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。统一成长申请与异步评审已覆盖提交初筛、修正/申诉关联、候选发现、确定性模拟评审、模型工具异步提交与反馈、活跃会话插队反馈、结束会话待处理反馈、独立决策进程 IPC 与重启恢复，以及审批后经既有执行边界加载。可选 `script-executor` 已提供默认禁用的 PowerShell 外部解释器执行器、可信配置、JSON 协议、快照绑定、结构化错误、观察事实与受授权隔离试用；其他脚本语言通过扩展接口接入。未实现真实大模型评审、自动候选发现或自动固化策略，也未提供上网工具；普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
 
 当前提供进程内 `DecisionPort`、Unix 域套接字和 Windows 命名管道适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。其他平台没有本地 IPC 传输。
 

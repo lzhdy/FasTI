@@ -22,6 +22,7 @@ sqlite = ["task-runtime", "dep:rusqlite"]
 file-tools = []
 shell-tool = ["dep:libc", "dep:windows-sys"]
 tool-management = ["dep:jsonschema"]
+script-executor = ["tool-management", "dep:sha2", "dep:libc", "dep:windows-sys"]
 quickjs = ["tool-management", "dep:rquickjs"]
 codemode = ["quickjs"]
 # Retain the original example commands.
@@ -77,6 +78,12 @@ name = "fasti-tool-crash-fixture"
 path = "tests/fixtures/tool_crash_host.rs"
 test = false
 required-features = ["host", "llm", "jsonl"]
+
+[[bin]]
+name = "fasti-script-fixture"
+path = "tests/fixtures/script_interpreter.rs"
+test = false
+required-features = ["script-executor"]
 
 [[bin]]
 name = "fasti-decision"
@@ -155,6 +162,10 @@ required-features = ["llm", "file-tools", "jsonl"]
 name = "observability"
 required-features = ["observability"]
 
+
+[[test]]
+name = "script_executor"
+required-features = ["script-executor", "decision-authority", "execution-authority", "quickjs", "observability"]
 
 [[test]]
 name = "decision_authority"

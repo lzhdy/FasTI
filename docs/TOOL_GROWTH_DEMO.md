@@ -4,7 +4,7 @@
 
 ## 可选工具管理模块
 
-[公开接口](../src/tool_management/mod.rs) 位于 `fasthi_loop::tool_management`。启用 `tool-management` 即可注入执行器，使用工具目录、成长钩子和固化接口。`quickjs` 增加可选执行器，`codemode` 进一步提供脚本组合。原有 `tool-growth-demo` 和 `codemode-demo` 命令仍可用。文件工具、Shell、模型适配器与 L3 均独立选择。
+[公开接口](../src/tool_management/mod.rs) 位于 `fasthi_loop::tool_management`。启用 `tool-management` 即可注入执行器，使用工具目录、成长钩子和固化接口。`quickjs` 增加可选执行器，`codemode` 进一步提供脚本组合；`script-executor` 增加默认禁用、须由可信宿主配置解释器绝对路径并显式开启的外部脚本执行器（首版为 PowerShell），其他语言可通过 `ScriptLanguage` 扩展。原有 `tool-growth-demo` 和 `codemode-demo` 命令仍可用。文件工具、Shell、模型适配器与 L3 均独立选择。
 
 下图箭头表示使用方指向它依赖的接口或实现。虚线表示可选装配。
 
@@ -72,6 +72,8 @@ CodeMode 的 `calls` 按原顺序保留子调用状态和错误。若工具已�
 外部装配用 `Executors::register(id, executor)` 注册实现。执行器验证 `implementation`，装配成不可变的 `Executable`，并以 JSON 值接收输入和返回输出。成长模块校验名称和变更条件，并在发布工具版本时编译其 JSON Schema。普通调用与 CodeMode 都在前置钩子和工具执行前验证输入，错误包含字段路径及违反的约束。Schema 可使用文档内部引用，远程与文件引用关闭。JSON `null` 可以作为成功的返回值。测试里用一个只接受整数 `factor` 的执行器走同一套成长逻辑。
 
 QuickJS 每次调用使用新上下文，接收 JSON 参数对象并同步返回 JSON。装配时验证 source 可求值为函数。缺少执行器、定义错误、执行异常和超限都会作为工具错误回灌。QuickJS 示例设有每次验证或调用 200 ms 的协作式中断预算、8 MiB 堆上限、256 KiB 栈上限和 4 KiB JSON 输出上限。它只装配 JS 语言内建函数，无文件、网络、命令、模块加载器或宿主回调。这些限制适用于受控实验，不能作为运行不可信代码的通用安全沙箱。[QuickJS 适配](../src/tool_management/quickjs.rs)
+
+可选外部脚本执行器通过 `ScriptExecutorConfig::new(解释器绝对路径).enable()` 与 `ScriptExecutor::new(config, PowerShell)` 显式装配。成长申请的脚本实现必须绑定 `script`、`version`、`digest` 与 `output_schema`（可选 `timeout_ms`），不含可替换的 `path` 字段；获批执行只使用申请记录中的原始内容与摘要快照，不读取工作区文件。脚本通过标准输入/输出交换 JSON，错误、非零退出、超时、取消、无效 JSON、schema 不符和输出超限返回结构化错误并标记结果是否未知。[脚本执行器](../src/tool_management/script.rs) 会清空并仅按白名单传递子进程环境，不继承模型密钥；工作目录不是沙箱，不会隐式扩大文件或网络权限。受管理目录还可通过 `ToolCatalog::trial_growth_candidate` 经既有决策与执行授权对候选脚本做隔离试用，试用不会固化或发布工具。详细边界与离线验收见[决策权与执行权](DECISION_AUTHORITY.md#可选脚本执行器)。
 
 ## 可重复的离线验证
 

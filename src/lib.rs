@@ -34,6 +34,8 @@ pub mod ports;
 pub mod recovery;
 #[cfg(feature = "task-runtime")]
 pub mod scheduler;
+#[cfg(all(feature = "script-executor", any(unix, windows)))]
+mod script_process;
 pub mod session;
 pub mod session_state;
 #[cfg(all(feature = "shell-tool", any(unix, windows)))]
