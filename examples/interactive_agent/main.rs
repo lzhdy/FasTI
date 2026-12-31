@@ -66,7 +66,7 @@ fn assemble_with_agent(
     let catalog = growth.catalog();
     let agent = agent
         .tools(growth.registry())
-        .turn_hooks(Box::new(growth))
+        .add_turn_hooks(Box::new(growth))
         .system(tool_prompt::SYSTEM_PROMPT);
     Ok((agent, catalog))
 }
@@ -229,12 +229,41 @@ async fn main() -> Result<(), String> {
     run_cli(agent, &catalog, |_| None).await
 }
 
+fn configure_context(mut agent: Agent) -> Result<Agent, String> {
+    fn positive(name: &str) -> Result<Option<u64>, String> {
+        match std::env::var(name) {
+            Ok(value) => value.parse::<u64>().ok().filter(|value| *value > 0)
+                .map(Some).ok_or_else(|| format!("{name} 需要正整数")),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(format!("{name} 环境变量无效")),
+        }
+    }
+
+    let window = positive("FASTI_CONTEXT_WINDOW_TOKENS")?;
+    let reserve = positive("FASTI_CONTEXT_OUTPUT_RESERVE_TOKENS")?;
+    if let Some(context_window) = window {
+        agent = agent.request_budget(fasthi_loop::RequestBudget {
+            context_window,
+            output_reserve: reserve.unwrap_or_else(|| {
+                (context_window / 4).clamp(1, fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS)
+            }),
+        });
+    }
+    match std::env::var("FASTI_ENABLE_COMPACTION").as_deref() {
+        Ok("1") => Ok(agent.compactor(Box::new(fasthi_loop::ModelCompactor::new(
+            chat::openai_model("interactive_agent context compaction")?,
+        )))),
+        Ok("0" | "") | Err(std::env::VarError::NotPresent) => Ok(agent),
+        _ => Err("FASTI_ENABLE_COMPACTION 只接受 0 或 1".into()),
+    }
+}
+
 async fn run_cli(
     agent: Agent,
     catalog: &ToolCatalog,
     mut command: impl FnMut(&str) -> Option<Result<String, String>>,
 ) -> Result<(), String> {
-    let mut agent = agent
+    let mut agent = configure_context(agent)?
         .event_sink(Box::new(chat::PrintModelEvents))
         .add_loop_sink(Box::new(chat::PrintToolResults));
     chat::run_chat(&mut agent, io::stdin().lock(), io::stdout(), |line| {

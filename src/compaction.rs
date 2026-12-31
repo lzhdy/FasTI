@@ -26,6 +26,63 @@ pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16_384;
 /// pi 对每张图片使用 4800 字符的估算；这里按 UTF-8 字节计数。
 const ESTIMATED_IMAGE_BYTES: u64 = 4800;
 
+/// Host-configured limit for the assembled request and its reserved reply.
+/// Counts the provider-neutral request with a byte-based estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBudget {
+    pub context_window: u64,
+    pub output_reserve: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTokens {
+    pub fixed_input: u64,
+    pub messages: u64,
+    pub output_reserve: u64,
+}
+
+impl RequestTokens {
+    pub fn fixed_total(self) -> u64 {
+        self.fixed_input.saturating_add(self.output_reserve)
+    }
+
+    pub fn total(self) -> u64 {
+        self.fixed_total().saturating_add(self.messages)
+    }
+}
+
+impl RequestBudget {
+    pub fn estimate(self, request: &ModelRequest) -> RequestTokens {
+        let option_bytes = serde_json::to_vec(&request.options).map_or(0, |json| json.len() as u64);
+        let declared_output = ["max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens"]
+            .iter()
+            .filter_map(|key| request.options.sampling.get(*key).and_then(serde_json::Value::as_u64))
+            .max()
+            .unwrap_or(0);
+        let message_bytes = request.messages.iter().fold(0u64, |total, message| {
+            let metadata = match message {
+                Msg::Assistant { calls, reasoning, .. } => {
+                    let calls = calls.iter().map(|call| {
+                        24 + call.id.len() as u64 + call.thought_signature.as_ref().map_or(0, |s| s.len() as u64)
+                    }).sum::<u64>();
+                    calls + reasoning.iter().map(|block| 12 + block.kind.len() as u64).sum::<u64>()
+                }
+                Msg::Tool { call_id, .. } => call_id.len() as u64,
+                _ => 0,
+            };
+            total.saturating_add(16).saturating_add(metadata).saturating_add(message_bytes(message))
+        });
+        RequestTokens {
+            fixed_input: estimate_fixed_context_tokens(request.system.as_deref(), &request.tools)
+                .saturating_add(tokens_from_bytes(option_bytes))
+                .saturating_add(request.tools.len() as u64 * 8)
+                .saturating_add(8),
+            messages: tokens_from_bytes(message_bytes),
+            output_reserve: self.output_reserve.max(declared_output),
+        }
+    }
+}
+
 /// 估算将进入主模型的消息体量。pi 使用字符数 / 3.5；FasTI 使用 UTF-8 字节数 / 4，
 /// 避免把中文等多字节文本低估成单字节。它不是厂商 tokenizer；无可用 usage 时，
 /// 调用方另加系统提示与工具定义，溢出仍有反应式压缩兜底。
@@ -321,10 +378,18 @@ impl ModelCompactor {
         projected > context_window.saturating_sub(self.reserve_tokens)
     }
 
-    async fn compact_detailed(
+    async fn compact_detailed(&self, ledger: &History, cancel: &CancelToken) -> CompactionOutcome {
+        let mut usage = None;
+        let mut outcome: CompactionOutcome = self.summarize(ledger, cancel, &mut usage).await.into();
+        outcome.usage = usage;
+        outcome
+    }
+
+    async fn summarize(
         &self,
         ledger: &History,
         cancel: &CancelToken,
+        usage: &mut Option<crate::contracts::Usage>,
     ) -> Result<Option<(u64, String)>, String> {
         let records = ledger.records();
         let Some(cutoff) = select_cutoff(records) else {
@@ -388,7 +453,8 @@ impl ModelCompactor {
                     ));
                     break;
                 }
-                ModelEvent::Done { reason, .. } => {
+                ModelEvent::Done { reason, usage: measured, .. } => {
+                    *usage = measured;
                     done_reason = Some(reason);
                     break;
                 }
@@ -428,6 +494,15 @@ impl ModelCompactor {
 
 #[async_trait::async_trait(?Send)]
 impl Compactor for ModelCompactor {
+    fn request_budget(&self) -> Option<RequestBudget> {
+        self.context_window.map(|context_window| RequestBudget { context_window, output_reserve: self.reserve_tokens })
+    }
+
+    async fn compact_for_request(
+        &self, ledger: &Ledger, _request: &ModelRequest, _tokens: RequestTokens, cancel: &CancelToken,
+    ) -> CompactionOutcome {
+        self.compact_detailed(ledger.history(), cancel).await
+    }
     async fn maybe_compact(
         &self,
         ledger: &Ledger,
@@ -448,7 +523,7 @@ impl Compactor for ModelCompactor {
         if !self.threshold_exceeded(ledger.history(), fixed_context_tokens) {
             return CompactionOutcome::no_checkpoint();
         }
-        self.compact_detailed(ledger.history(), cancel).await.into()
+        self.compact_detailed(ledger.history(), cancel).await
     }
 
     async fn compact_on_overflow(
@@ -466,7 +541,7 @@ impl Compactor for ModelCompactor {
         ledger: &Ledger,
         cancel: &CancelToken,
     ) -> CompactionOutcome {
-        self.compact_detailed(ledger.history(), cancel).await.into()
+        self.compact_detailed(ledger.history(), cancel).await
     }
 }
 

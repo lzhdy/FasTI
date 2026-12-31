@@ -70,7 +70,7 @@ pub use agent::{Agent, RunOutcome, SteerHandle, Turn, WithdrawHandle};
 #[cfg(feature = "task-runtime")]
 pub use agent_task::{AgentDrainExecutor, AGENT_DRAIN_KIND, AGENT_DRAIN_VERSION};
 pub use assembler::Assembler;
-pub use compaction::ModelCompactor;
+pub use compaction::{ModelCompactor, RequestBudget, RequestTokens};
 pub use contracts::{Audience, InputSource};
 #[cfg(feature = "host")]
 pub use host::{Host, HostHandle, HostTaskError};
@@ -81,7 +81,7 @@ pub use ports::{
     LoopEvent, LoopSink, MessagePhase, Model, ModelStream, NoCompaction, NoHook, NoHooks,
     NoLoopSink, NoSink, NoSleep, Registry, RequestInfo, Sleeper, StdSleeper, StepDecision,
     StepInfo, StreamSink, Tool, ToolCtx, ToolExecutionMode, ToolHook, ToolOutputLimits, ToolRunner,
-    TurnHooks,
+    TurnHookChain, TurnHooks,
 };
 pub use recovery::{
     complete_with_retry, BoundedRetry, RecoveryAction, RecoveryPolicy, RetryConfig,

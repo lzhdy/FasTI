@@ -11,6 +11,8 @@ use fasthi_loop::*;
 #[cfg(any(feature = "sqlite", feature = "jsonl"))]
 #[path = "loop_test/persistence.rs"]
 mod persistence;
+#[path = "loop_test/request_budget.rs"]
+mod request_budget;
 #[path = "loop_test/session.rs"]
 mod session;
 

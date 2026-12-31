@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::compaction::{RequestBudget, RequestTokens};
 use crate::contracts::{Audience, Event, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::contracts::{
     CallOptions, CancelSource, ErrorCode, HookRequest, ImagePart, ModelAttemptEnd, ModelRequest,
@@ -33,6 +34,7 @@ use crate::tool_execution::{
 };
 
 mod session_adapter;
+use session_adapter::CompactionAttempt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -238,6 +240,11 @@ impl LoopSink for FanoutLoopSink {
         self.additional.on_compaction_started(turn, step, phase);
     }
 
+    fn on_compaction_usage(&mut self, turn: u64, step: u64, phase: &str, usage: &crate::contracts::Usage) {
+        self.primary.on_compaction_usage(turn, step, phase, usage);
+        self.additional.on_compaction_usage(turn, step, phase, usage);
+    }
+
     fn on_compaction(
         &mut self,
         turn: u64,
@@ -284,6 +291,7 @@ pub struct Agent<B = LedgerSession> {
     /// 本次模型的输入上下文窗口（token）。仅在调用方明确知道时启用静默溢出判定；
     /// 不从自定义 OpenAI 兼容端点的模型 id 猜测。
     context_window: Option<u64>,
+    request_budget: Option<RequestBudget>,
     /// 调用方明确知道的正常期望输出上限，仅用于判断 length 是否可恢复；
     /// 本字段不会被自动改写成请求的 max_tokens。未知时关闭该恢复。
     desired_max_output: Option<u64>,
@@ -537,6 +545,7 @@ impl<B: Backend> Agent<B> {
             run_state_rx,
             call_options: CallOptions::default(),
             context_window: None,
+            request_budget: None,
             desired_max_output: None,
             system_prompt: None,
             runtime_context: None,
@@ -564,6 +573,12 @@ impl<B: Backend> Agent<B> {
     /// 此值仍适用于换模后的模型，当前内核不追踪 Assistant 的 provider/model 身份。
     pub fn desired_max_output(mut self, tokens: Option<u64>) -> Self {
         self.desired_max_output = tokens.filter(|limit| *limit > 0);
+        self
+    }
+
+    /// Set a preflight budget independently of the ledger or compaction strategy.
+    pub fn request_budget(mut self, budget: RequestBudget) -> Self {
+        self.request_budget = Some(budget);
         self
     }
 
@@ -631,6 +646,12 @@ impl<B: Backend> Agent<B> {
     /// 注入步末裁决和请求前的钩子。
     pub fn turn_hooks(mut self, hooks: Box<dyn TurnHooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Append a hook without replacing already installed behavior.
+    pub fn add_turn_hooks(mut self, hooks: Box<dyn TurnHooks>) -> Self {
+        self.hooks = Box::new(crate::ports::TurnHookChain::new(vec![self.hooks, hooks]));
         self
     }
 
@@ -1465,16 +1486,8 @@ impl<B: Backend> Agent<B> {
 
         // 模型调用：常规瞬时错误走有界退避；上下文超长先反应式压缩，再用更小上下文重试一次。
         let mut overflow_retried = false;
+        let mut proactive_checked = false;
         let (reply, usage) = loop {
-            // 可选的持久压缩先于插话认领，随后从当前会话重新投影。
-            self.compact_ledger(turn, step, MessagePhase::BeforeRequest)
-                .await?;
-
-            // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
-            if self.cancel.is_cancelled() {
-                return Ok(StepExit::End(self.aborted(String::new())));
-            }
-
             // 压缩 / 异步准备期间可能又有外部 steer：此时当前 step 已打开，新认领批次
             // 必须先过准入；拒绝 / 取消只退回这批未开步消息，旧批次仍由轮末结算。
             let (late_inputs, late_ids) = self.claim_step_steers()?;
@@ -1533,6 +1546,41 @@ impl<B: Backend> Agent<B> {
                 options: self.call_options.clone(),
             };
 
+            let budget = self.effective_request_budget();
+            if let Some(limit) = budget {
+                let tokens = limit.estimate(&request);
+                if tokens.fixed_total() > limit.context_window {
+                    return Ok(StepExit::End(Self::budget_failure(limit, tokens, "系统提示、工具声明、请求配置和输出预留已超限")));
+                }
+                if tokens.total() > limit.context_window {
+                    if proactive_checked || overflow_retried {
+                        return Ok(StepExit::End(Self::budget_failure(limit, tokens, "重建后的请求仍超限")));
+                    }
+                    proactive_checked = true;
+                    let attempt = self.compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, Some(tokens)).await?;
+                    if self.cancel.is_cancelled() {
+                        return Ok(StepExit::End(self.aborted(String::new())));
+                    }
+                    let reason = match attempt {
+                        CompactionAttempt::Committed => continue,
+                        CompactionAttempt::Failed(error) => format!("压缩失败：{error}"),
+                        CompactionAttempt::Unchanged => "压缩未启用或没有可压缩的历史".into(),
+                    };
+                    return Ok(StepExit::End(Self::budget_failure(limit, tokens, &reason)));
+                }
+            }
+            if self.request_budget.is_none() && !proactive_checked && !overflow_retried {
+                // Compatibility for custom policies that choose proactive thresholds internally.
+                proactive_checked = true;
+                let attempt = self.compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, None).await?;
+                if self.cancel.is_cancelled() {
+                    return Ok(StepExit::End(self.aborted(String::new())));
+                }
+                if matches!(attempt, CompactionAttempt::Committed) {
+                    continue;
+                }
+            }
+
             let mut result = self.complete_request(&request, turn, step).await;
             let overflow = match &result {
                 Ok(completion) => recovery::is_recoverable_length(
@@ -1544,12 +1592,13 @@ impl<B: Backend> Agent<B> {
                 Err(CompletionError::Storage(_)) => false,
             };
             if overflow && !overflow_retried {
-                // 两条路径共用一次恢复机会。只有写入检查点才重新认领插话并准备请求。
-                if self
-                    .compact_ledger(turn, step, MessagePhase::Overflow)
-                    .await?
-                {
-                    overflow_retried = true;
+                // A provider can reject an estimate. At most one retry, and with
+                // a configured budget at most one ledger compaction per step.
+                overflow_retried = true;
+                if (budget.is_none() || !proactive_checked) && matches!(
+                    self.compact_ledger(turn, step, MessagePhase::Overflow, &request, None).await?,
+                    CompactionAttempt::Committed
+                ) {
                     continue;
                 }
                 if self.cancel.is_cancelled() {
@@ -1566,6 +1615,12 @@ impl<B: Backend> Agent<B> {
                 }
                 if let Some(messages) = replacement.filter(|m| *m != request.messages) {
                     request.messages = messages;
+                    if let Some(limit) = budget {
+                        let tokens = limit.estimate(&request);
+                        if tokens.total() > limit.context_window {
+                            return Ok(StepExit::End(Self::budget_failure(limit, tokens, "超长恢复后的请求仍超限")));
+                        }
+                    }
                     result = self.complete_request(&request, turn, step).await;
                 }
             }
@@ -1682,6 +1737,22 @@ impl<B: Backend> Agent<B> {
         })
     }
 
+    fn effective_request_budget(&self) -> Option<RequestBudget> {
+        let mut budget = self.request_budget.or_else(|| self.compactor.as_ref()?.request_budget())?;
+        budget.output_reserve = budget.output_reserve.max(self.desired_max_output.unwrap_or(0));
+        Some(budget)
+    }
+
+    fn budget_failure(limit: RequestBudget, tokens: RequestTokens, reason: &str) -> RunOutcome {
+        RunOutcome::Failed {
+            code: ErrorCode::ContextTooLong,
+            message: format!(
+                "{reason}（固定输入 {}，消息 {}，输出预留 {}，总计估算 {} tokens，上限 {}）",
+                tokens.fixed_input, tokens.messages, tokens.output_reserve, tokens.total(), limit.context_window
+            ),
+        }
+    }
+
     async fn complete_request(
         &mut self,
         request: &ModelRequest,
@@ -1691,7 +1762,7 @@ impl<B: Backend> Agent<B> {
         recovery::complete_with_recorder(
             self.model.as_ref(),
             request,
-            self.context_window,
+            self.context_window.or_else(|| self.effective_request_budget().map(|budget| budget.context_window)),
             turn,
             step,
             self.recovery.as_mut(),

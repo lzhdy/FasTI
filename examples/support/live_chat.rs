@@ -23,6 +23,18 @@ impl StreamSink for PrintModelEvents {
 pub struct PrintToolResults;
 
 impl LoopSink for PrintToolResults {
+    fn on_compaction(&mut self, _: u64, _: u64, phase: &str, committed: bool, _: bool, error: Option<String>) {
+        if let Some(error) = error {
+            eprintln!("[上下文压缩 {phase}] {error}");
+        } else if committed {
+            eprintln!("[上下文压缩 {phase}] 已保存摘要检查点");
+        }
+    }
+
+    fn on_compaction_usage(&mut self, _: u64, _: u64, phase: &str, usage: &fasthi_loop::Usage) {
+        eprintln!("[上下文压缩 {phase}] 输入 {}、输出 {} tokens", usage.input_tokens, usage.output_tokens);
+    }
+
     fn on_loop_event(&mut self, event: &LoopEvent) {
         if let LoopEvent::Recorded {
             event: Event::ToolResult {

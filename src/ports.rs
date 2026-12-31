@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::compaction::{RequestBudget, RequestTokens};
 use crate::contracts::{
     AssistantReply, CallOptions, Event, ModelAttemptEnd, Msg, RunOrigin, ToolCall,
     ToolExecutionEnd, ToolFact, ToolOutput, ToolSpec,
@@ -245,6 +246,8 @@ pub trait LoopSink {
 
     fn on_compaction_started(&mut self, _turn: u64, _step: u64, _phase: &str) {}
 
+    fn on_compaction_usage(&mut self, _turn: u64, _step: u64, _phase: &str, _usage: &crate::contracts::Usage) {}
+
     fn on_compaction(
         &mut self,
         _turn: u64,
@@ -334,6 +337,7 @@ impl LoopSink for NoLoopSink {}
 /// 模型失败或摘要未通过完整性校验时把原因放入 error，不能伪报为无需压缩。
 #[derive(Debug, Clone)]
 pub struct CompactionOutcome {
+    pub usage: Option<crate::contracts::Usage>,
     pub checkpoint: Option<(u64, String)>,
     pub error: Option<String>,
 }
@@ -341,6 +345,7 @@ pub struct CompactionOutcome {
 impl CompactionOutcome {
     pub fn no_checkpoint() -> Self {
         Self {
+            usage: None,
             checkpoint: None,
             error: None,
         }
@@ -348,6 +353,7 @@ impl CompactionOutcome {
 
     pub fn failed(error: impl Into<String>) -> Self {
         Self {
+            usage: None,
             checkpoint: None,
             error: Some(error.into()),
         }
@@ -358,6 +364,7 @@ impl From<Result<Option<(u64, String)>, String>> for CompactionOutcome {
     fn from(result: Result<Option<(u64, String)>, String>) -> Self {
         match result {
             Ok(checkpoint) => Self {
+                usage: None,
                 checkpoint,
                 error: None,
             },
@@ -374,6 +381,18 @@ impl From<Result<Option<(u64, String)>, String>> for CompactionOutcome {
 /// 压缩返回后如何二次取插话，由 loop 固定，不在本 trait 内决定。
 #[async_trait::async_trait(?Send)]
 pub trait Compactor {
+    /// The proactive budget this strategy offers to its caller, when configured.
+    fn request_budget(&self) -> Option<RequestBudget> {
+        None
+    }
+
+    /// Called only after measuring an assembled request that cannot fit.
+    async fn compact_for_request(
+        &self, ledger: &Ledger, _request: &crate::contracts::ModelRequest, tokens: RequestTokens, cancel: &CancelToken,
+    ) -> CompactionOutcome {
+        self.maybe_compact_with_diagnostic(ledger, tokens.fixed_input, cancel).await
+    }
+
     /// 步前主动压缩（如达到阈值）。`fixed_context_tokens` 是当前系统提示与工具定义的
     /// 估算，只应在压缩器没有可信 usage 基线时加入；已有 usage 通常已包含这部分。
     async fn maybe_compact(
@@ -391,6 +410,7 @@ pub trait Compactor {
         cancel: &CancelToken,
     ) -> CompactionOutcome {
         CompactionOutcome {
+            usage: None,
             checkpoint: self
                 .maybe_compact(ledger, fixed_context_tokens, cancel)
                 .await,
@@ -414,6 +434,7 @@ pub trait Compactor {
         cancel: &CancelToken,
     ) -> CompactionOutcome {
         CompactionOutcome {
+            usage: None,
             checkpoint: self.compact_on_overflow(ledger, cancel).await,
             error: None,
         }
@@ -539,7 +560,7 @@ impl HookUpdate {
 /// 动态换工具集、注入下一步说明。默认全部不干预。
 #[async_trait::async_trait(?Send)]
 pub trait TurnHooks {
-    /// 每次真正发起模型请求前调用（插队消息与工具变更声明均已入账）。
+    /// 组装模型请求时调用，压缩后重建请求会再次调用。此时插队消息已入账。
     /// 可替换本次及后续请求使用的系统提示 / 选项 / 模型 / 工具集。
     async fn prepare_request(&mut self, info: &RequestInfo) -> Option<HookUpdate> {
         let _ = info;
@@ -564,6 +585,73 @@ pub trait TurnHooks {
     /// 仅在确认继续且记录 StepEnded 后，先写入 notes，再应用运行时覆盖。
     async fn after_step(&mut self, _info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
         (StepDecision::Default, None)
+    }
+}
+
+/// Runs hooks in installation order. Later explicit updates win for the same
+/// field. Other fields survive, and the next transform sees the previous output.
+pub struct TurnHookChain(Vec<Box<dyn TurnHooks>>);
+
+impl TurnHookChain {
+    pub fn new(hooks: Vec<Box<dyn TurnHooks>>) -> Self {
+        Self(hooks)
+    }
+}
+
+fn merge_hook_update(current: &mut Option<HookUpdate>, next: HookUpdate) {
+    let destination = current.get_or_insert_with(HookUpdate::default);
+    if next.system.is_some() { destination.system = next.system; }
+    if next.options.is_some() { destination.options = next.options; }
+    if next.model.is_some() { destination.model = next.model; }
+    if next.tools.is_some() { destination.tools = next.tools; }
+    destination.notes.extend(next.notes);
+}
+
+#[async_trait::async_trait(?Send)]
+impl TurnHooks for TurnHookChain {
+    async fn prepare_request(&mut self, info: &RequestInfo) -> Option<HookUpdate> {
+        let mut combined = None;
+        for hook in &mut self.0 {
+            if let Some(update) = hook.prepare_request(info).await {
+                merge_hook_update(&mut combined, update);
+            }
+        }
+        combined
+    }
+
+    async fn transform_messages(&mut self, phase: MessagePhase, messages: &[Msg], cancel: &CancelToken) -> Option<Vec<Msg>> {
+        let mut current: Option<Vec<Msg>> = None;
+        for hook in &mut self.0 {
+            if cancel.is_cancelled() { break; }
+            if let Some(next) = hook.transform_messages(phase, current.as_deref().unwrap_or(messages), cancel).await {
+                current = Some(next);
+            }
+        }
+        current
+    }
+
+    async fn after_step(&mut self, info: &StepInfo) -> (StepDecision, Option<HookUpdate>) {
+        let mut combined = None;
+        let mut end = false;
+        let mut continue_once = false;
+        let mut injected = Vec::new();
+        for hook in &mut self.0 {
+            let (decision, update) = hook.after_step(info).await;
+            if let Some(update) = update {
+                merge_hook_update(&mut combined, update);
+            }
+            match decision {
+                StepDecision::Default => {}
+                StepDecision::End => end = true,
+                StepDecision::ContinueOnce => continue_once = true,
+                StepDecision::Inject(inputs) => injected.extend(inputs.into_iter().filter(|text| !text.trim().is_empty())),
+            }
+        }
+        // End takes precedence. Meaningful injections come next and retain hook order.
+        let decision = if end { StepDecision::End } else if !injected.is_empty() {
+            StepDecision::Inject(injected)
+        } else if continue_once { StepDecision::ContinueOnce } else { StepDecision::Default };
+        (decision, combined)
     }
 }
 

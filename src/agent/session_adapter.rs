@@ -1,6 +1,7 @@
 //! 默认会话的装配和基于账本的压缩器适配。
 use super::Agent;
-use crate::contracts::Event;
+use crate::compaction::RequestTokens;
+use crate::contracts::{Event, ModelRequest};
 use crate::ledger::Ledger;
 use crate::ports::{Compactor, MessagePhase};
 use crate::session::SessionJournal;
@@ -46,19 +47,27 @@ impl Agent {
     }
 }
 
+pub(super) enum CompactionAttempt {
+    Committed,
+    Unchanged,
+    Failed(String),
+}
+
 impl<B: Backend> Agent<B> {
-    /// 只有配置了账本压缩器才计算预算。返回 true 表示已提交检查点，须重新投影。
+    /// A committed checkpoint changes the next projection; failures leave it unchanged.
     pub(super) async fn compact_ledger(
         &mut self,
         turn: u64,
         step: u64,
         phase: MessagePhase,
-    ) -> std::io::Result<bool> {
+        request: &ModelRequest,
+        budget_tokens: Option<RequestTokens>,
+    ) -> std::io::Result<CompactionAttempt> {
         let Some(compactor) = &self.compactor else {
-            return Ok(false);
+            return Ok(CompactionAttempt::Unchanged);
         };
         let Some(source) = self.session.compaction_source() else {
-            return Ok(false);
+            return Ok(CompactionAttempt::Unchanged);
         };
         let phase_name = match phase {
             MessagePhase::BeforeRequest => "before_request",
@@ -67,13 +76,14 @@ impl<B: Backend> Agent<B> {
         self.loop_sink.on_compaction_started(turn, step, phase_name);
         let outcome = match phase {
             MessagePhase::BeforeRequest => {
-                let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
-                    self.system_prompt.as_deref(),
-                    &self.tools.specs(),
-                );
-                compactor
-                    .maybe_compact_with_diagnostic(source, fixed_tokens, &self.cancel)
-                    .await
+                if let Some(tokens) = budget_tokens {
+                    compactor.compact_for_request(source, request, tokens, &self.cancel).await
+                } else {
+                    let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
+                        request.system.as_deref(), &request.tools,
+                    );
+                    compactor.maybe_compact_with_diagnostic(source, fixed_tokens, &self.cancel).await
+                }
             }
             MessagePhase::Overflow => {
                 compactor
@@ -81,19 +91,22 @@ impl<B: Backend> Agent<B> {
                     .await
             }
         };
+        if let Some(usage) = &outcome.usage {
+            self.loop_sink.on_compaction_usage(turn, step, phase_name, usage);
+        }
         if self.cancel.is_cancelled() {
             self.loop_sink
                 .on_compaction(turn, step, phase_name, false, true, None);
-            return Ok(false);
+            return Ok(CompactionAttempt::Unchanged);
         }
         if let Some((up_to_seq, summary)) = outcome.checkpoint {
             self.record(Event::Compaction { up_to_seq, summary })?;
             self.loop_sink
                 .on_compaction(turn, step, phase_name, true, false, None);
-            return Ok(true);
+            return Ok(CompactionAttempt::Committed);
         }
         self.loop_sink
-            .on_compaction(turn, step, phase_name, false, false, outcome.error);
-        Ok(false)
+            .on_compaction(turn, step, phase_name, false, false, outcome.error.clone());
+        Ok(outcome.error.map_or(CompactionAttempt::Unchanged, CompactionAttempt::Failed))
     }
 }
