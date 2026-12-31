@@ -12,7 +12,7 @@ path = "src/lib.rs"
 default = ["task-runtime", "jsonl", "sqlite", "file-tools", "llm", "host", "observability"]
 observability = ["dep:fs2"]
 decision-authority = ["dep:rusqlite", "dep:getrandom"]
-decision-ipc = ["decision-authority", "dep:hmac", "dep:sha2"]
+decision-ipc = ["decision-authority", "dep:hmac", "dep:sha2", "dep:windows-sys"]
 execution-authority = []
 execution-ipc = ["execution-authority", "dep:ring", "dep:fs2"]
 task-runtime = []
@@ -68,13 +68,18 @@ libc = { version = "0.2.191", optional = true }
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 
 [[bin]]
 name = "fasti-tool-crash-fixture"
 path = "tests/fixtures/tool_crash_host.rs"
 test = false
 required-features = ["host", "llm", "jsonl"]
+
+[[bin]]
+name = "fasti-decision"
+path = "src/bin/fasti-decision.rs"
+required-features = ["decision-ipc"]
 
 [[bin]]
 name = "fasti-decision-fixture"
@@ -160,6 +165,10 @@ required-features = ["decision-authority", "execution-authority"]
 [[test]]
 name = "decision_ipc"
 required-features = ["decision-ipc", "execution-authority", "quickjs", "observability"]
+
+[[test]]
+name = "decision_windows"
+required-features = ["decision-ipc", "observability"]
 
 [[test]]
 name = "governance_integration"
