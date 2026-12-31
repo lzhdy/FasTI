@@ -3,12 +3,13 @@
 mod store;
 pub use store::SqliteDecisionStore;
 
+mod policy;
+pub use policy::ConfiguredPolicy;
+
 #[cfg(feature = "decision-ipc")]
 pub mod ipc;
 
-use crate::authority_contracts::{
-    millis, DecisionPort, DecisionService, ExecutionReport, Receipt,
-};
+use crate::authority_contracts::{millis, DecisionPort, DecisionService, ExecutionReport, Receipt};
 pub use crate::authority_contracts::{
     Authorization, Change, Decision, DecisionRecord, Evaluation, ExecutionActivation,
     ExecutionInstance, Principal, Proposal, References, Status, Target,
@@ -353,9 +354,7 @@ impl Authority {
         match self.durable(self.store.bind_handover_admission(&id, &expected))? {
             BindAdmissionOutcome::Bound => Ok(()),
             BindAdmissionOutcome::InstanceChanged => Err("执行实例已失效".into()),
-            BindAdmissionOutcome::Conflict => {
-                Err("执行准入已绑定其他获批交接，禁止替换".into())
-            }
+            BindAdmissionOutcome::Conflict => Err("执行准入已绑定其他获批交接，禁止替换".into()),
             BindAdmissionOutcome::DecisionUnavailable => Err("授权已消费或未获准".into()),
         }
     }
@@ -637,8 +636,7 @@ impl Authority {
                 if record.execution_instance.is_none() {
                     return Err("执行实例未绑定，禁止独立执行消费".into());
                 }
-            } else if grant.execution_instance.is_some() || record.execution_instance.is_some()
-            {
+            } else if grant.execution_instance.is_some() || record.execution_instance.is_some() {
                 return Err("绑定执行实例的授权只能通过独立执行实例消费".into());
             }
             match self.durable(self.store.consume_ready(
