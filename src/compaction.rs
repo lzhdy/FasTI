@@ -53,6 +53,15 @@ impl RequestTokens {
 
 impl RequestBudget {
     pub fn estimate(self, request: &ModelRequest) -> RequestTokens {
+        self.estimate_with_baseline(request, None)
+    }
+
+    /// 使用持久 usage 作为至少本次上下文估算的基数；字节估算仍覆盖请求期新增内容。
+    pub(crate) fn estimate_with_baseline(
+        self,
+        request: &ModelRequest,
+        baseline: Option<u64>,
+    ) -> RequestTokens {
         let option_bytes = serde_json::to_vec(&request.options).map_or(0, |json| json.len() as u64);
         let declared_output = [
             "max_tokens",
@@ -99,14 +108,20 @@ impl RequestBudget {
                 .saturating_add(metadata)
                 .saturating_add(message_bytes(message))
         });
-        RequestTokens {
+        let mut tokens = RequestTokens {
             fixed_input: estimate_fixed_context_tokens(request.system.as_deref(), &request.tools)
                 .saturating_add(tokens_from_bytes(option_bytes))
                 .saturating_add(request.tools.len() as u64 * 8)
                 .saturating_add(8),
             messages: tokens_from_bytes(message_bytes),
             output_reserve: self.output_reserve.max(declared_output),
+        };
+        if let Some(baseline) = baseline {
+            tokens.messages = tokens
+                .messages
+                .max(baseline.saturating_sub(tokens.fixed_input));
         }
+        tokens
     }
 }
 
@@ -194,7 +209,7 @@ fn ledger_event_bytes(event: &Event) -> u64 {
 
 /// 对齐 pi `estimateContextTokens`：最近有效 Assistant usage 作为当时完整前缀的实测基数，
 /// 其后的消息再估算。压缩发生在 usage 之后时，旧 usage 的输入已被摘要改变，必须弃用。
-fn usage_based_context_tokens(ledger: &History) -> Option<u64> {
+pub(crate) fn usage_based_context_tokens(ledger: &History) -> Option<u64> {
     let records = ledger.records();
     let latest_prefix_edit = records.iter().rposition(|record| {
         matches!(

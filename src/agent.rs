@@ -1555,7 +1555,7 @@ impl<B: Backend> Agent<B> {
 
             let budget = self.effective_request_budget();
             if let Some(limit) = budget {
-                let tokens = limit.estimate(&request);
+                let tokens = self.estimate_request(limit, &request);
                 if tokens.fixed_total() > limit.context_window {
                     return Ok(StepExit::End(Self::budget_failure(
                         limit,
@@ -1592,8 +1592,8 @@ impl<B: Backend> Agent<B> {
                     return Ok(StepExit::End(Self::budget_failure(limit, tokens, &reason)));
                 }
             }
-            if self.request_budget.is_none() && !proactive_checked && !overflow_retried {
-                // Compatibility for custom policies that choose proactive thresholds internally.
+            if budget.is_none() && !proactive_checked && !overflow_retried {
+                // Compatibility only for custom policies without a request budget.
                 proactive_checked = true;
                 let attempt = self
                     .compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, None)
@@ -1644,7 +1644,7 @@ impl<B: Backend> Agent<B> {
                 if let Some(messages) = replacement.filter(|m| *m != request.messages) {
                     request.messages = messages;
                     if let Some(limit) = budget {
-                        let tokens = limit.estimate(&request);
+                        let tokens = self.estimate_request(limit, &request);
                         if tokens.total() > limit.context_window {
                             return Ok(StepExit::End(Self::budget_failure(
                                 limit,
@@ -1777,6 +1777,14 @@ impl<B: Backend> Agent<B> {
             .output_reserve
             .max(self.desired_max_output.unwrap_or(0));
         Some(budget)
+    }
+
+    fn estimate_request(&self, limit: RequestBudget, request: &ModelRequest) -> RequestTokens {
+        let baseline = self
+            .session
+            .compaction_source()
+            .and_then(|ledger| crate::compaction::usage_based_context_tokens(ledger.history()));
+        limit.estimate_with_baseline(request, baseline)
     }
 
     fn budget_failure(limit: RequestBudget, tokens: RequestTokens, reason: &str) -> RunOutcome {

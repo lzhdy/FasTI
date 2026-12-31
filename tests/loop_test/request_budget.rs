@@ -232,3 +232,43 @@ async fn budget_accepts_fit_and_stops_after_fixed_overflow_summary_failure_or_st
         );
     }
 }
+
+#[tokio::test]
+async fn threshold_budget_estimate_fit_still_compacts_after_provider_overflow() {
+    let main = ScriptedModel::new(vec![
+        Ok(final_reply("history saved")),
+        Err(ModelError::new(
+            ErrorCode::ContextTooLong,
+            "context length exceeded",
+        )),
+        Ok(final_reply("continued")),
+    ]);
+    let summary = ScriptedModel::new(vec![Ok(final_reply("compact history"))])
+        .with_usages(vec![Some(output_usage(5))]);
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let mut agent = Agent::new(Box::new(main.clone()))
+        .system("base")
+        .compactor(Box::new(
+            ModelCompactor::new(Box::new(summary.clone()))
+                .with_threshold(Some(BUDGET.context_window), BUDGET.output_reserve),
+        ))
+        .loop_sink(Box::new(Observe(trace.clone())));
+
+    assert_eq!(agent.run("old task").await, RunOutcome::Completed);
+    assert_eq!(agent.run("next").await, RunOutcome::Completed);
+
+    let seen = main.seen.borrow();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        BUDGET.estimate(&seen[1]).total() <= BUDGET.context_window,
+        "请求估算未超预算，应由模型错误触发反应式压缩"
+    );
+    assert_eq!(summary.calls(), 1, "模型实际报超长后应压缩一次");
+    assert!(seen[2]
+        .messages
+        .iter()
+        .any(|msg| matches!(msg, Msg::Summary(text) if text == "compact history")));
+    assert!(BUDGET.estimate(&seen[2]).total() <= BUDGET.context_window);
+    assert_eq!(trace.borrow().compactions, [(2, true, None)]);
+    assert_eq!(trace.borrow().usage, [(2, 5)]);
+}
