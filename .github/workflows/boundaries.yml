@@ -50,10 +50,8 @@ jobs:
           code=$?
           cat decision-windows-output.txt
           if [ $code -ne 0 ]; then
-            grep -n -E 'test result|FAILED|panicked|assertion|error\[|failures:' decision-windows-output.txt | tail -n 80 | while IFS= read -r line; do
-              line="${line//'%'/'%25'}"
-              printf '::error title=decision-windows::%s\n' "$line"
-            done
+            detail=$(tail -c 8000 decision-windows-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
+            printf '::error title=decision-windows::%s\n' "$detail"
           fi
           exit $code
       - uses: actions/upload-artifact@v4
@@ -99,10 +97,8 @@ jobs:
           code=$?
           cat governed-output.txt
           if [ $code -ne 0 ]; then
-            tail -n 80 governed-output.txt | while IFS= read -r line; do
-              line="${line//'%'/'%25'}"
-              printf '::error title=governed-runtime::%s\n' "$line"
-            done
+            detail=$(tail -c 8000 governed-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
+            printf '::error title=governed-runtime::%s\n' "$detail"
           fi
           exit $code
       - uses: actions/upload-artifact@v4
