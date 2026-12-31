@@ -24,8 +24,7 @@ impl Policy for FixturePolicy {
 
     fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
         let change = &proposal.change;
-        let execution_switch = proposal.proposer
-            == Principal::new("system", "execution_authority")
+        let execution_switch = proposal.proposer == Principal::new("system", "execution_authority")
             && change.target.kind == "execution_domain"
             && change.target.id == "executor"
             && change.operation == "activate_instance";
@@ -36,9 +35,7 @@ impl Policy for FixturePolicy {
                         matches!(change.operation.as_str(), "create_tool" | "update_tool")
                             && change.target.id == "scale"
                     }
-                    "system" => {
-                        change.operation == "create_tool" && change.target.id == "scale"
-                    }
+                    "system" => change.operation == "create_tool" && change.target.id == "scale",
                     "user" => matches!(change.operation.as_str(), "pin" | "unpin" | "unload"),
                     _ => false,
                 });
@@ -241,8 +238,7 @@ fn run() -> Result<(), String> {
         }],
     )?;
     if let Ok(ready) = std::env::var("FASTI_DECISION_READY_FILE") {
-        std::fs::write(&ready, b"ready")
-            .map_err(|error| format!("写入就绪标记失败：{error}"))?;
+        std::fs::write(&ready, b"ready").map_err(|error| format!("写入就绪标记失败：{error}"))?;
     }
     server.serve()
 }

@@ -597,8 +597,13 @@ pub trait HostEventSink: Send + Sync {
 /// 一次 POST 的接收结果：新输入进入易失命令通道；已知 request_id 直接回放当前快照。
 #[derive(Debug)]
 pub enum SubmitOutcome {
-    Accepted { request_id: String },
-    Existing { request_id: String, submission: String },
+    Accepted {
+        request_id: String,
+    },
+    Existing {
+        request_id: String,
+        submission: String,
+    },
 }
 
 impl HostHandle {
@@ -910,7 +915,10 @@ impl<S: TaskStore + 'static> Host<S> {
     #[doc(hidden)]
     /// 无 task runtime 的 Host 不实际持有 S；允许调用方统一外层装饰器类型。
     pub fn cast_without_tasks<T: TaskStore + 'static>(self) -> Host<T> {
-        assert!(self.tasks.is_none(), "only a host without tasks can change store type");
+        assert!(
+            self.tasks.is_none(),
+            "only a host without tasks can change store type"
+        );
         Host {
             agent: self.agent,
             tasks: None,
@@ -4658,7 +4666,10 @@ impl AsyncWrite for ObservedStream {
                 self.response_status = status;
                 self.emit(
                     "http.response.headers_written",
-                    status.map(|code| code.to_string()).as_deref().unwrap_or("written"),
+                    status
+                        .map(|code| code.to_string())
+                        .as_deref()
+                        .unwrap_or("written"),
                     status,
                     None,
                 );
@@ -4692,7 +4703,10 @@ fn normalize_host_route(target: &str) -> String {
     let without_query = target.split(['?', '#']).next().unwrap_or(target);
     let path = if let Some(scheme_end) = without_query.find("://") {
         let after_scheme = &without_query[scheme_end + 3..];
-        after_scheme.find('/').map(|index| &after_scheme[index..]).unwrap_or("/")
+        after_scheme
+            .find('/')
+            .map(|index| &after_scheme[index..])
+            .unwrap_or("/")
     } else {
         without_query
     };
@@ -6207,7 +6221,10 @@ where
         Err(_) => return respond_storage_unavailable(head_request, &mut sock).await,
     };
     match outcome {
-        SubmitOutcome::Existing { request_id, submission } => {
+        SubmitOutcome::Existing {
+            request_id,
+            submission,
+        } => {
             sock.observe_submission(&request_id, false);
             respond_json(head_request, &mut sock, 200, "OK", &submission).await
         }
@@ -6997,7 +7014,10 @@ where
     }
 }
 
-async fn write_model_delta(sock: &mut (impl AsyncRead + AsyncWrite + Unpin), delta: &LiveModelDelta) -> std::io::Result<()> {
+async fn write_model_delta(
+    sock: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    delta: &LiveModelDelta,
+) -> std::io::Result<()> {
     let data = serde_json::json!({
         "turn": delta.turn,
         "step": delta.step,
@@ -7024,7 +7044,10 @@ async fn write_tool_progress(
     write_http_frame(sock, &frame).await
 }
 
-async fn write_tool_call(sock: &mut (impl AsyncRead + AsyncWrite + Unpin), call: &LiveToolCall) -> std::io::Result<()> {
+async fn write_tool_call(
+    sock: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    call: &LiveToolCall,
+) -> std::io::Result<()> {
     let (event_name, data) = match &call.kind {
         LiveToolCallKind::Start { call_id, name } => (
             "tool_call_start",
@@ -7065,7 +7088,10 @@ async fn write_tool_call(sock: &mut (impl AsyncRead + AsyncWrite + Unpin), call:
     write_http_frame(sock, &frame).await
 }
 
-async fn write_resync(sock: &mut (impl AsyncRead + AsyncWrite + Unpin), reason: &str) -> std::io::Result<()> {
+async fn write_resync(
+    sock: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    reason: &str,
+) -> std::io::Result<()> {
     let data = serde_json::json!({ "reason": reason });
     let frame = format!("event: resync\ndata: {data}\n\n");
     write_http_frame(sock, &frame).await
@@ -7495,7 +7521,10 @@ fn error_json(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
-async fn respond_stopping(head: bool, sock: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<()> {
+async fn respond_stopping(
+    head: bool,
+    sock: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> std::io::Result<()> {
     respond_json(
         head,
         sock,
@@ -7525,7 +7554,10 @@ async fn respond_withdraw_error(
     }
 }
 
-async fn respond_storage_unavailable(head: bool, sock: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> std::io::Result<()> {
+async fn respond_storage_unavailable(
+    head: bool,
+    sock: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> std::io::Result<()> {
     respond_json(
         head,
         sock,

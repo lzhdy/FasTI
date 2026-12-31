@@ -45,7 +45,10 @@ fn plain_text_omits_optional_metadata() {
     let json = serde_json::to_value(&draft).unwrap();
     assert!(json.get("source").is_none());
     assert!(json.get("audience").is_none());
-    assert_eq!(serde_json::from_value::<l0::NewSubmission>(json).unwrap(), draft);
+    assert_eq!(
+        serde_json::from_value::<l0::NewSubmission>(json).unwrap(),
+        draft
+    );
 }
 
 #[test]

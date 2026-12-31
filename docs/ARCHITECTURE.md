@@ -1,6 +1,6 @@
 # FasTI 当前架构交接
 
-`master` 是后续开发主线，已纳入 `refactor/core-layering` 的验收提交 `de406b6`。目标是开放、简洁、可组合的单 Agent 内核。协作范围见[根目录约定](../AGENTS.md)。
+`master` 是后续开发主线。本文按当前实现描述内核边界与已落地能力；历史交接提交和旧方案仅用于追溯。协作范围见[根目录约定](../AGENTS.md)。
 
 ## 最小内核与依赖方向
 
@@ -16,7 +16,26 @@
 
 层级描述职责，Cargo 特性决定实际装配。[Cargo.toml](../Cargo.toml) 默认开启完整装配。`task-runtime` 启用 L3，当前 `host` 和 `sqlite` 都会带入它。`jsonl`、`llm`、`file-tools`、`observability` 也可按需启用。L4 是外层职责的称呼，没有同名特性。
 
-[统一观察系统](OBSERVABILITY.md)是独立于 L0–L2 与会话账本的横向设施：模块通过公开 sink 主动暴露事实，观察器提供 JSONL/内存存储、查询、订阅和缺口健康状态；同一套契约既可进程内使用，也可通过可替换传输发送给独立 `fasti-observer` 进程。它只记录身份、状态、消耗与诊断，不保存会话正文，不做分析或决策；未安装观察器时不改变 Agent 运行。
+## 三个独立治理域
+
+**观察、决策、执行是平级的独立治理域，不是 L0–L2 的新层级，不是 L5，也不是第四种宿主权柄。** 它们横向服务于内核、L3/L4 和彼此，可分别安装、替换、退出；普通 Agent Loop 不依赖治理域才能运行。
+
+| 治理域 | 当前职责与边界 |
+| --- | --- |
+| 观察 | [统一观察系统](OBSERVABILITY.md)通过公开 sink 接收模块主动暴露的事实，提供 JSONL/内存存储、查询、订阅和缺口健康状态；支持进程内和独立 `fasti-observer`。只记录身份、状态、消耗与脱敏诊断，不保存会话正文，不做证据整理、评分、分析或决策。 |
+| 决策 | [决策权](DECISION_AUTHORITY.md)接收可信提案，按可替换 `Policy` 和证据规则审核，持久化决策并签发一次性授权。正式入口为 `fasti-decision`，支持进程内 `Authority`、Unix 域套接字和 Windows 命名管道；未匹配策略的提案默认拒绝。 |
+| 执行 | [执行权](DECISION_AUTHORITY.md#独立执行进程)通过唯一匹配的 `Capability` 核对现场、消费授权并实施获批变更。支持进程内执行和独立 `fasti-executor`，以及当前执行实例的受控交接、恢复和获批回滚；不得绕过授权直接修改被治理模块。 |
+
+观察故障不阻断 Agent；决策或执行不可用时，受治理的成长暂停，普通对话与已有工具仍可继续。授权、回执和通信凭据不进入决策记录、模型上下文或观察事实。
+
+## 当前已验证的成长链路
+
+- **工具目录**：模型或受信任用户发起创建、更新、固化、取消固化和卸载；决策授权后，由执行端核对目标、版本、范围和确切内容，再调用 QuickJS 工具管理能力。异步模型编辑还会在步边界复核目录代数。
+- **失败证据辅助更新**：交互示例的 `/check <工具名>` 显式触发当前工具失败证据检查；证据匹配后形成更新提案，仍须经过决策和独立执行。这不是观察器自行分析，也不是后台无条件自动修复。
+- **模型恢复策略**：启用 `FASTI_GOVERN_RECOVERY=1` 后，`/recovery no-retry|bounded-retry` 可申请替换现有恢复策略；获批后由模块能力持久化并热切换，当前支持无重试和一次有界重试。
+- **执行实例生命周期**：首个实例激活、受控代次交接、故障后的显式恢复及获批回滚已有独立流程；它们保证执行入口与授权代次一致，不等于通用软件升级或任意模块更替平台。
+
+除上述链路外，普通工具调用、可信初始装配和会话恢复仍走原路径；尚未实现任意模块的自动发现、通用代码生成后自动发布、无人值守的全系统自我修复或跨模块自主成长。
 
 ## 已完成的接入方式
 
@@ -50,6 +69,27 @@ cargo test --locked --no-default-features --test minimal_core
 | `two_agents_continue_independently_from_a_settled_session` | 从已结束且无未结算输入的“杭州”会话复制两份状态，各自装配 Agent。两边使用同一请求键分别续到宁波和黄山，消息和收件箱相互独立，原会话保持不变。 |
 
 只验证一个场景时，在上述命令末尾追加 `-- --exact 测试名`。只检查最小库编译时运行 `cargo check --locked --no-default-features --lib`。
+
+## 启动与重启
+
+普通 OpenAI 兼容对话使用 `live_chat`；需要本地工具固化时使用 `tool-growth-demo`，具体模型环境变量和 PowerShell 命令见[交互式示例](LIVE_CHAT.md)。
+
+独立三权的已装配入口是 `interactive_agent`，不是新增的 `fasti-governor` 或宿主权柄。配置好 `FASTI_API_KEY`、`FASTI_MODEL`（以及可选的 `FASTI_BASE_URL`）后，Linux/macOS 可使用：
+
+```sh
+cargo build --locked --no-default-features --features governed-runtime \
+  --bin fasti-observer --bin fasti-decision --bin fasti-executor \
+  --example interactive_agent
+export FASTI_SERVICE_BIN_DIR="$PWD/target/debug"
+export FASTI_DECISION_POLICY="$PWD/examples/interactive_agent/policy.example.json"
+export FASTI_GOVERNED_DIR="$HOME/.fasti-local"
+export FASTI_PERSIST_SESSION=1
+target/debug/examples/interactive_agent
+```
+
+Windows PowerShell 的对应命令、可选证据检查和恢复策略配置见[独立三权装配与重启](LIVE_CHAT.md#独立三权装配与重启)。程序启动时会拉起本次使用的观察、决策和执行进程，退出时关闭它们；再次使用**同一个 `FASTI_GOVERNED_DIR`** 启动，即可恢复决策 SQLite、工具 JSON、交接状态和所选恢复策略。`FASTI_PERSIST_SESSION=1` 还会恢复 `session.jsonl` 的对话正文；不设置时仍使用内存会话。已固化工具从 `tools.json` 恢复，未固化定义不会仅因出现在历史消息中而注册。
+
+`HandoverController::start` 在交互程序启动时显式核对并恢复执行实例；其他宿主也必须显式调用，不存在后台自动恢复服务。若存在未知消费结果、持久记录与决策不一致或授权冻结，系统保持暂停并等待核对，不自动重放。单独启动观察和决策进程的方式分别见[观察系统](OBSERVABILITY.md#独立观察进程)与[决策服务](DECISION_AUTHORITY.md#独立服务启动)。
 
 ## 暂缓事项与工作方式
 

@@ -255,7 +255,7 @@ pub struct FactPage {
 /// 实时订阅项。持久事实与内存缺口使用同一顺序通道；缺口也可能已由恢复标记持久化。
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubscriptionItem {
-    Fact(Fact),
+    Fact(Box<Fact>),
     Gap(RecordGap),
 }
 

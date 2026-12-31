@@ -84,7 +84,9 @@ impl Tool for NextStop {
 
 fn last_reply(state: &MemorySession) -> &str {
     match state.messages.last() {
-        Some(Msg::Assistant { text: Some(text), .. }) => text,
+        Some(Msg::Assistant {
+            text: Some(text), ..
+        }) => text,
         other => panic!("期待最终回答，收到 {other:?}"),
     }
 }
@@ -144,7 +146,10 @@ async fn two_agents_continue_independently_from_a_settled_session() {
     for state in [east.session.state(), west.session.state()] {
         assert!(state.messages.starts_with(&snapshot.messages));
         assert_eq!(state.messages.len(), snapshot.messages.len() + 2);
-        assert_eq!(state.inbox.submissions.len(), snapshot.inbox.submissions.len() + 1);
+        assert_eq!(
+            state.inbox.submissions.len(),
+            snapshot.inbox.submissions.len() + 1
+        );
         assert!(state.inbox.unsettled().is_empty());
     }
 }

@@ -1720,7 +1720,10 @@ async fn after_step_injected_message_enters_next_request() {
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .turn_hooks(step_hook(|info| match info.step {
-            1 => (StepDecision::Inject(vec!["再确认一下文件编码".into()]), None),
+            1 => (
+                StepDecision::Inject(vec!["再确认一下文件编码".into()]),
+                None,
+            ),
             _ => (StepDecision::Default, None),
         }))
         .sleeper(Box::new(NoSleep));
@@ -3569,7 +3572,8 @@ async fn after_step_end_discards_update_without_another_request() {
             (decision, Some(pending_step_update()))
         }));
 
-    for (index, input) in ["调完工具就停", "直接回答", "检查配置"].iter().enumerate() {
+    for (index, input) in ["调完工具就停", "直接回答", "检查配置"].iter().enumerate()
+    {
         assert_eq!(agent.run(*input).await, RunOutcome::Completed);
         assert_eq!(model.calls(), index + 1);
         assert_eq!(model.seen.borrow()[index].system.as_deref(), Some("原提示"));
@@ -3607,7 +3611,10 @@ async fn after_step_cancellation_at_step_end_discards_pending_update() {
             _ => (StepDecision::Default, None),
         }));
 
-    assert!(matches!(agent.run("取消").await, RunOutcome::Aborted { .. }));
+    assert!(matches!(
+        agent.run("取消").await,
+        RunOutcome::Aborted { .. }
+    ));
     assert_eq!(model.calls(), 1);
     assert_eq!(agent.run("再来").await, RunOutcome::Completed);
     assert_eq!(model.seen.borrow()[1].system.as_deref(), Some("原提示"));
@@ -3656,7 +3663,9 @@ async fn after_step_tool_feedback_does_not_consume_bare_continue() {
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(CountLines))
         .turn_hooks(step_hook(move |info| {
-            steps.borrow_mut().push((info.step, info.tool_results.len()));
+            steps
+                .borrow_mut()
+                .push((info.step, info.tool_results.len()));
             (StepDecision::ContinueOnce, None)
         }));
 
@@ -3673,7 +3682,9 @@ async fn after_step_empty_injection_keeps_default_behavior() {
     ]);
     let mut agent = Agent::new(Box::new(model.clone()))
         .tool(Box::new(CountLines))
-        .turn_hooks(step_hook(|_| (StepDecision::Inject(vec![" ".into()]), None)));
+        .turn_hooks(step_hook(|_| {
+            (StepDecision::Inject(vec![" ".into()]), None)
+        }));
 
     assert_eq!(agent.run("统计行数").await, RunOutcome::Completed);
     assert_eq!(model.calls(), 2);
@@ -3719,7 +3730,10 @@ async fn after_step_is_skipped_on_abort_failure_and_missing_calls() {
     let mut agent = Agent::new(Box::new(model.clone()))
         .turn_hooks(step_hook(|_| panic!("异常不能进入正常裁决")));
 
-    assert!(matches!(agent.run("中止").await, RunOutcome::Aborted { .. }));
+    assert!(matches!(
+        agent.run("中止").await,
+        RunOutcome::Aborted { .. }
+    ));
     for code in [ErrorCode::Auth, ErrorCode::Server] {
         assert!(matches!(
             agent.run("失败").await,

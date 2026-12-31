@@ -416,7 +416,7 @@ pub(crate) async fn complete_with_recorder(
             Ok(completion) => ModelAttemptEnd {
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_started,
-                stop: Some(completion.reply.stop.clone()),
+                stop: Some(completion.reply.stop),
                 usage: completion.usage.clone(),
                 error: None,
             },
@@ -428,13 +428,9 @@ pub(crate) async fn complete_with_recorder(
                 error: Some(error.clone()),
             },
         };
-        recorder.sink.on_model_attempt_ended(
-            turn,
-            step,
-            request_id,
-            attempt_no,
-            &end,
-        );
+        recorder
+            .sink
+            .on_model_attempt_ended(turn, step, request_id, attempt_no, &end);
 
         match attempt {
             Ok(completion) => return Ok(completion),

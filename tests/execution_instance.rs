@@ -53,19 +53,13 @@ impl Policy for AllowPolicy {
         let approved = match proposal.proposer.kind.as_str() {
             "operator" => ExecutionActivation::parse(&proposal.change).is_ok(),
             "model" => {
-                proposal.change.target.kind == "tool"
-                    && proposal.change.operation == "create_tool"
+                proposal.change.target.kind == "tool" && proposal.change.operation == "create_tool"
             }
             _ => false,
         };
         Ok(Evaluation {
             approved,
-            reason: if approved {
-                "allowed"
-            } else {
-                "denied"
-            }
-            .into(),
+            reason: if approved { "allowed" } else { "denied" }.into(),
         })
     }
 }
@@ -123,11 +117,7 @@ fn consume_error(service: &Authority, grant: &Authorization, actual: &Change) ->
     }
 }
 
-fn consume_instance_error(
-    service: &Authority,
-    grant: &Authorization,
-    actual: &Change,
-) -> String {
+fn consume_instance_error(service: &Authority, grant: &Authorization, actual: &Change) -> String {
     match service.consume_for_instance(grant, actual) {
         Ok(_) => panic!("consume unexpectedly succeeded"),
         Err(error) => error,
@@ -216,7 +206,11 @@ fn generation_persists_across_restart_and_stale_expected_cannot_reset() {
         Some(instance("worker-b", "v2", 2))
     );
 
-    let pending = service.decide(change_proposal()).unwrap().authorization.unwrap();
+    let pending = service
+        .decide(change_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
     assert_eq!(
         pending.execution_instance,
         Some(instance("worker-b", "v2", 2))
@@ -360,7 +354,10 @@ fn concurrent_switches_only_one_succeeds() {
         )
     };
     assert_eq!(winner_result, effective);
-    assert_eq!(service_b.execution_instance().unwrap(), Some(effective.clone()));
+    assert_eq!(
+        service_b.execution_instance().unwrap(),
+        Some(effective.clone())
+    );
     assert_eq!(
         service_a
             .get(winner_grant.decision_id())
@@ -369,10 +366,7 @@ fn concurrent_switches_only_one_succeeds() {
             .status,
         Status::Succeeded
     );
-    assert_eq!(
-        service_a.get(loser).unwrap().unwrap().status,
-        Status::Ready
-    );
+    assert_eq!(service_a.get(loser).unwrap().unwrap().status, Status::Ready);
 
     assert!(service_a.activate_execution_instance(&grant_a).is_err());
     assert!(service_b.activate_execution_instance(&grant_b).is_err());
@@ -406,7 +400,11 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         .unwrap();
     service.activate_execution_instance(&gen1_grant).unwrap();
 
-    let old_grant = service.decide(change_proposal()).unwrap().authorization.unwrap();
+    let old_grant = service
+        .decide(change_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
     assert_eq!(
         old_grant.execution_instance,
         Some(instance("worker-a", "v1", 1))
@@ -437,12 +435,23 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
     assert!(error.contains("执行实例已失效"), "{error}");
     assert_eq!(capability.calls.get(), 0);
     assert_eq!(
-        service.get(old_grant.decision_id()).unwrap().unwrap().status,
+        service
+            .get(old_grant.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
         Status::Ready
     );
     let error = consume_error(&service, &old_grant, &old_grant.change);
     assert!(error.contains("执行实例已失效"), "{error}");
-    assert_eq!(service.get(old_grant.decision_id()).unwrap().unwrap().status, Status::Ready);
+    assert_eq!(
+        service
+            .get(old_grant.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Ready
+    );
 
     let rollback_grant = service
         .decide(activation_proposal("worker-a", "v1", 2))
@@ -453,7 +462,9 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         .pause_execution_admission_for(&rollback_grant)
         .unwrap();
     assert_eq!(
-        service.activate_execution_instance(&rollback_grant).unwrap(),
+        service
+            .activate_execution_instance(&rollback_grant)
+            .unwrap(),
         instance("worker-a", "v1", 3)
     );
     service
@@ -468,7 +479,11 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
     assert!(error.contains("执行实例已失效"), "{error}");
     assert_eq!(capability.calls.get(), 0);
     assert_eq!(
-        service.get(old_grant.decision_id()).unwrap().unwrap().status,
+        service
+            .get(old_grant.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
         Status::Ready
     );
 
@@ -478,11 +493,19 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
     assert!(error.contains("绑定不匹配"), "{error}");
     assert_eq!(capability.calls.get(), 0);
     assert_eq!(
-        service.get(old_grant.decision_id()).unwrap().unwrap().status,
+        service
+            .get(old_grant.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
         Status::Ready
     );
 
-    let fresh = service.decide(change_proposal()).unwrap().authorization.unwrap();
+    let fresh = service
+        .decide(change_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
     assert_eq!(
         fresh.execution_instance,
         Some(instance("worker-a", "v1", 3))
@@ -494,9 +517,7 @@ fn stale_generation_credentials_fail_after_switch_and_rollback() {
         service.get(fresh.decision_id()).unwrap().unwrap().status,
         Status::Ready
     );
-    let receipt = service
-        .consume_for_instance(&fresh, &fresh.change)
-        .unwrap();
+    let receipt = service.consume_for_instance(&fresh, &fresh.change).unwrap();
     service
         .report(ExecutionReport {
             receipt,
@@ -515,7 +536,11 @@ fn grants_are_single_use_and_switches_use_the_activation_entry() {
     let path = temp.0.join("decisions.sqlite");
     let service = open(&path, Duration::from_secs(20));
 
-    let grant = service.decide(change_proposal()).unwrap().authorization.unwrap();
+    let grant = service
+        .decide(change_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
     let execution = ExecutionAuthority::new(&service);
     let capability = TestCapability {
         actual: grant.change.clone(),
@@ -724,10 +749,7 @@ fn consume_check_interleaves_atomically_with_pause_and_activation() {
 
     let gate = Arc::new(Gate::new());
     let checker = Arc::new(Authority::new(
-        GatedStore::new(
-            SqliteDecisionStore::open(&path).unwrap(),
-            gate.clone(),
-        ),
+        GatedStore::new(SqliteDecisionStore::open(&path).unwrap(), gate.clone()),
         AllowPolicy,
         Duration::from_secs(20),
     ));
@@ -739,7 +761,10 @@ fn consume_check_interleaves_atomically_with_pause_and_activation() {
     let runner = checker.clone();
     let attempt = change.clone();
     let thread = thread::spawn(move || runner.consume_for_instance(&attempt, &attempt.change));
-    assert!(gate.wait_entered(Duration::from_secs(5)), "消费未进入原子检查");
+    assert!(
+        gate.wait_entered(Duration::from_secs(5)),
+        "消费未进入原子检查"
+    );
     service.pause_execution_admission_for(&switch).unwrap();
     gate.release();
     let error = result_error(thread.join().unwrap());
@@ -752,16 +777,11 @@ fn consume_check_interleaves_atomically_with_pause_and_activation() {
         service.execution_instance().unwrap(),
         Some(instance("worker-a", "v1", 1))
     );
-    service
-        .resume_execution_admission_for(&switch)
-        .unwrap();
+    service.resume_execution_admission_for(&switch).unwrap();
 
     let gate = Arc::new(Gate::new());
     let checker = Arc::new(Authority::new(
-        GatedStore::new(
-            SqliteDecisionStore::open(&path).unwrap(),
-            gate.clone(),
-        ),
+        GatedStore::new(SqliteDecisionStore::open(&path).unwrap(), gate.clone()),
         AllowPolicy,
         Duration::from_secs(20),
     ));
@@ -773,7 +793,10 @@ fn consume_check_interleaves_atomically_with_pause_and_activation() {
     let runner = checker.clone();
     let attempt = change.clone();
     let thread = thread::spawn(move || runner.consume_for_instance(&attempt, &attempt.change));
-    assert!(gate.wait_entered(Duration::from_secs(5)), "消费未进入原子检查");
+    assert!(
+        gate.wait_entered(Duration::from_secs(5)),
+        "消费未进入原子检查"
+    );
     service.pause_execution_admission_for(&switch).unwrap();
     assert_eq!(
         service.activate_execution_instance(&switch).unwrap(),
@@ -823,9 +846,7 @@ fn direct_pause_cannot_activate_and_bound_resume_is_required() {
     service.resume_execution_admission().unwrap();
     assert!(!service.execution_admission_paused().unwrap());
 
-    service
-        .pause_execution_admission_for(&switch)
-        .unwrap();
+    service.pause_execution_admission_for(&switch).unwrap();
     let error = service.resume_execution_admission().unwrap_err();
     assert!(error.contains("绑定"), "{error}");
     assert!(service.execution_admission_paused().unwrap());
@@ -836,9 +857,7 @@ fn direct_pause_cannot_activate_and_bound_resume_is_required() {
     let error = service.resume_execution_admission().unwrap_err();
     assert!(error.contains("绑定"), "{error}");
     assert!(service.execution_admission_paused().unwrap());
-    service
-        .resume_execution_admission_for(&switch)
-        .unwrap();
+    service.resume_execution_admission_for(&switch).unwrap();
     assert!(!service.execution_admission_paused().unwrap());
 }
 
@@ -861,9 +880,7 @@ fn bound_admission_entries_verify_grant_credentials() {
     let mut forged = switch.clone();
     forged.token[0] ^= 1;
 
-    let error = service
-        .pause_execution_admission_for(&forged)
-        .unwrap_err();
+    let error = service.pause_execution_admission_for(&forged).unwrap_err();
     assert!(error.contains("凭据"), "{error}");
     assert!(!service.execution_admission_paused().unwrap());
     assert_eq!(
@@ -871,12 +888,8 @@ fn bound_admission_entries_verify_grant_credentials() {
         Status::Ready
     );
 
-    service
-        .pause_execution_admission_for(&switch)
-        .unwrap();
-    let error = service
-        .resume_execution_admission_for(&forged)
-        .unwrap_err();
+    service.pause_execution_admission_for(&switch).unwrap();
+    let error = service.resume_execution_admission_for(&forged).unwrap_err();
     assert!(error.contains("凭据"), "{error}");
     assert!(service.execution_admission_paused().unwrap());
 
@@ -884,15 +897,11 @@ fn bound_admission_entries_verify_grant_credentials() {
         service.activate_execution_instance(&switch).unwrap(),
         instance("worker-b", "v2", 2)
     );
-    let error = service
-        .resume_execution_admission_for(&forged)
-        .unwrap_err();
+    let error = service.resume_execution_admission_for(&forged).unwrap_err();
     assert!(error.contains("凭据"), "{error}");
     assert!(service.execution_admission_paused().unwrap());
 
-    service
-        .resume_execution_admission_for(&switch)
-        .unwrap();
+    service.resume_execution_admission_for(&switch).unwrap();
     assert!(!service.execution_admission_paused().unwrap());
     assert_eq!(
         service.execution_instance().unwrap(),
@@ -948,17 +957,13 @@ fn bound_admission_entries_reject_expired_grants() {
         .unwrap()
         .authorization
         .unwrap();
-    service
-        .pause_execution_admission_for(&switch)
-        .unwrap();
+    service.pause_execution_admission_for(&switch).unwrap();
     assert_eq!(
         service.activate_execution_instance(&switch).unwrap(),
         instance("worker-b", "v2", 2)
     );
     thread::sleep(Duration::from_millis(650));
-    let error = service
-        .resume_execution_admission_for(&switch)
-        .unwrap_err();
+    let error = service.resume_execution_admission_for(&switch).unwrap_err();
     assert!(error.contains("过期"), "{error}");
     assert!(service.execution_admission_paused().unwrap());
     assert_eq!(
@@ -1001,7 +1006,11 @@ fn stale_generation_cannot_resume_admission_or_consume() {
     let error = consume_instance_error(&service, &old_change, &old_change.change);
     assert!(error.contains("执行实例已失效"), "{error}");
     assert_eq!(
-        service.get(old_change.decision_id()).unwrap().unwrap().status,
+        service
+            .get(old_change.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
         Status::Ready
     );
 
@@ -1022,16 +1031,18 @@ fn stale_generation_cannot_resume_admission_or_consume() {
         service.execution_instance().unwrap(),
         Some(instance("worker-c", "v3", 3))
     );
-    service
-        .resume_execution_admission_for(&second)
-        .unwrap();
+    service.resume_execution_admission_for(&second).unwrap();
     assert!(!service.execution_admission_paused().unwrap());
     let error = service.resume_execution_admission_for(&first).unwrap_err();
     assert!(error.contains("未绑定"), "{error}");
     let error = consume_instance_error(&service, &old_change, &old_change.change);
     assert!(error.contains("执行实例已失效"), "{error}");
     assert_eq!(
-        service.get(old_change.decision_id()).unwrap().unwrap().status,
+        service
+            .get(old_change.decision_id())
+            .unwrap()
+            .unwrap()
+            .status,
         Status::Ready
     );
 }

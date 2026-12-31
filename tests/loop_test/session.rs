@@ -167,7 +167,10 @@ async fn session_compaction_cancellation_stops_before_dispatch_or_retry() {
         }
     }
 
-    for (phase, calls) in [(MessagePhase::BeforeRequest, 0), (MessagePhase::Overflow, 1)] {
+    for (phase, calls) in [
+        (MessagePhase::BeforeRequest, 0),
+        (MessagePhase::Overflow, 1),
+    ] {
         let model = ScriptedModel::new(vec![Err(overflow())]);
         let mut agent = Agent::with_session(Box::new(model.clone()), with_history())
             .turn_hooks(Box::new(CancelAt(phase)));

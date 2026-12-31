@@ -64,8 +64,7 @@ impl<B: Backend> Agent<B> {
             MessagePhase::BeforeRequest => "before_request",
             MessagePhase::Overflow => "overflow",
         };
-        self.loop_sink
-            .on_compaction_started(turn, step, phase_name);
+        self.loop_sink.on_compaction_started(turn, step, phase_name);
         let outcome = match phase {
             MessagePhase::BeforeRequest => {
                 let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
