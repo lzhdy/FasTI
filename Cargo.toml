@@ -161,6 +161,10 @@ name = "decision_ipc"
 required-features = ["decision-ipc", "execution-authority", "quickjs", "observability"]
 
 [[test]]
+name = "decision_windows"
+required-features = ["decision-ipc", "observability"]
+
+[[test]]
 name = "governance_integration"
 required-features = ["decision-ipc", "execution-authority", "quickjs", "observability"]
 
