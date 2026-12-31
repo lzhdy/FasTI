@@ -240,9 +240,16 @@ impl LoopSink for FanoutLoopSink {
         self.additional.on_compaction_started(turn, step, phase);
     }
 
-    fn on_compaction_usage(&mut self, turn: u64, step: u64, phase: &str, usage: &crate::contracts::Usage) {
+    fn on_compaction_usage(
+        &mut self,
+        turn: u64,
+        step: u64,
+        phase: &str,
+        usage: &crate::contracts::Usage,
+    ) {
         self.primary.on_compaction_usage(turn, step, phase, usage);
-        self.additional.on_compaction_usage(turn, step, phase, usage);
+        self.additional
+            .on_compaction_usage(turn, step, phase, usage);
     }
 
     fn on_compaction(
@@ -1550,14 +1557,30 @@ impl<B: Backend> Agent<B> {
             if let Some(limit) = budget {
                 let tokens = limit.estimate(&request);
                 if tokens.fixed_total() > limit.context_window {
-                    return Ok(StepExit::End(Self::budget_failure(limit, tokens, "系统提示、工具声明、请求配置和输出预留已超限")));
+                    return Ok(StepExit::End(Self::budget_failure(
+                        limit,
+                        tokens,
+                        "系统提示、工具声明、请求配置和输出预留已超限",
+                    )));
                 }
                 if tokens.total() > limit.context_window {
                     if proactive_checked || overflow_retried {
-                        return Ok(StepExit::End(Self::budget_failure(limit, tokens, "重建后的请求仍超限")));
+                        return Ok(StepExit::End(Self::budget_failure(
+                            limit,
+                            tokens,
+                            "重建后的请求仍超限",
+                        )));
                     }
                     proactive_checked = true;
-                    let attempt = self.compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, Some(tokens)).await?;
+                    let attempt = self
+                        .compact_ledger(
+                            turn,
+                            step,
+                            MessagePhase::BeforeRequest,
+                            &request,
+                            Some(tokens),
+                        )
+                        .await?;
                     if self.cancel.is_cancelled() {
                         return Ok(StepExit::End(self.aborted(String::new())));
                     }
@@ -1572,7 +1595,9 @@ impl<B: Backend> Agent<B> {
             if self.request_budget.is_none() && !proactive_checked && !overflow_retried {
                 // Compatibility for custom policies that choose proactive thresholds internally.
                 proactive_checked = true;
-                let attempt = self.compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, None).await?;
+                let attempt = self
+                    .compact_ledger(turn, step, MessagePhase::BeforeRequest, &request, None)
+                    .await?;
                 if self.cancel.is_cancelled() {
                     return Ok(StepExit::End(self.aborted(String::new())));
                 }
@@ -1595,10 +1620,13 @@ impl<B: Backend> Agent<B> {
                 // A provider can reject an estimate. At most one retry, and with
                 // a configured budget at most one ledger compaction per step.
                 overflow_retried = true;
-                if (budget.is_none() || !proactive_checked) && matches!(
-                    self.compact_ledger(turn, step, MessagePhase::Overflow, &request, None).await?,
-                    CompactionAttempt::Committed
-                ) {
+                if (budget.is_none() || !proactive_checked)
+                    && matches!(
+                        self.compact_ledger(turn, step, MessagePhase::Overflow, &request, None)
+                            .await?,
+                        CompactionAttempt::Committed
+                    )
+                {
                     continue;
                 }
                 if self.cancel.is_cancelled() {
@@ -1618,7 +1646,11 @@ impl<B: Backend> Agent<B> {
                     if let Some(limit) = budget {
                         let tokens = limit.estimate(&request);
                         if tokens.total() > limit.context_window {
-                            return Ok(StepExit::End(Self::budget_failure(limit, tokens, "超长恢复后的请求仍超限")));
+                            return Ok(StepExit::End(Self::budget_failure(
+                                limit,
+                                tokens,
+                                "超长恢复后的请求仍超限",
+                            )));
                         }
                     }
                     result = self.complete_request(&request, turn, step).await;
@@ -1738,8 +1770,12 @@ impl<B: Backend> Agent<B> {
     }
 
     fn effective_request_budget(&self) -> Option<RequestBudget> {
-        let mut budget = self.request_budget.or_else(|| self.compactor.as_ref()?.request_budget())?;
-        budget.output_reserve = budget.output_reserve.max(self.desired_max_output.unwrap_or(0));
+        let mut budget = self
+            .request_budget
+            .or_else(|| self.compactor.as_ref()?.request_budget())?;
+        budget.output_reserve = budget
+            .output_reserve
+            .max(self.desired_max_output.unwrap_or(0));
         Some(budget)
     }
 
@@ -1748,7 +1784,11 @@ impl<B: Backend> Agent<B> {
             code: ErrorCode::ContextTooLong,
             message: format!(
                 "{reason}（固定输入 {}，消息 {}，输出预留 {}，总计估算 {} tokens，上限 {}）",
-                tokens.fixed_input, tokens.messages, tokens.output_reserve, tokens.total(), limit.context_window
+                tokens.fixed_input,
+                tokens.messages,
+                tokens.output_reserve,
+                tokens.total(),
+                limit.context_window
             ),
         }
     }
@@ -1762,7 +1802,10 @@ impl<B: Backend> Agent<B> {
         recovery::complete_with_recorder(
             self.model.as_ref(),
             request,
-            self.context_window.or_else(|| self.effective_request_budget().map(|budget| budget.context_window)),
+            self.context_window.or_else(|| {
+                self.effective_request_budget()
+                    .map(|budget| budget.context_window)
+            }),
             turn,
             step,
             self.recovery.as_mut(),

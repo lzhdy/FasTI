@@ -54,23 +54,50 @@ impl RequestTokens {
 impl RequestBudget {
     pub fn estimate(self, request: &ModelRequest) -> RequestTokens {
         let option_bytes = serde_json::to_vec(&request.options).map_or(0, |json| json.len() as u64);
-        let declared_output = ["max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens"]
-            .iter()
-            .filter_map(|key| request.options.sampling.get(*key).and_then(serde_json::Value::as_u64))
-            .max()
-            .unwrap_or(0);
+        let declared_output = [
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "maxOutputTokens",
+        ]
+        .iter()
+        .filter_map(|key| {
+            request
+                .options
+                .sampling
+                .get(*key)
+                .and_then(serde_json::Value::as_u64)
+        })
+        .max()
+        .unwrap_or(0);
         let message_bytes = request.messages.iter().fold(0u64, |total, message| {
             let metadata = match message {
-                Msg::Assistant { calls, reasoning, .. } => {
-                    let calls = calls.iter().map(|call| {
-                        24 + call.id.len() as u64 + call.thought_signature.as_ref().map_or(0, |s| s.len() as u64)
-                    }).sum::<u64>();
-                    calls + reasoning.iter().map(|block| 12 + block.kind.len() as u64).sum::<u64>()
+                Msg::Assistant {
+                    calls, reasoning, ..
+                } => {
+                    let calls = calls
+                        .iter()
+                        .map(|call| {
+                            24 + call.id.len() as u64
+                                + call
+                                    .thought_signature
+                                    .as_ref()
+                                    .map_or(0, |s| s.len() as u64)
+                        })
+                        .sum::<u64>();
+                    calls
+                        + reasoning
+                            .iter()
+                            .map(|block| 12 + block.kind.len() as u64)
+                            .sum::<u64>()
                 }
                 Msg::Tool { call_id, .. } => call_id.len() as u64,
                 _ => 0,
             };
-            total.saturating_add(16).saturating_add(metadata).saturating_add(message_bytes(message))
+            total
+                .saturating_add(16)
+                .saturating_add(metadata)
+                .saturating_add(message_bytes(message))
         });
         RequestTokens {
             fixed_input: estimate_fixed_context_tokens(request.system.as_deref(), &request.tools)
@@ -380,7 +407,8 @@ impl ModelCompactor {
 
     async fn compact_detailed(&self, ledger: &History, cancel: &CancelToken) -> CompactionOutcome {
         let mut usage = None;
-        let mut outcome: CompactionOutcome = self.summarize(ledger, cancel, &mut usage).await.into();
+        let mut outcome: CompactionOutcome =
+            self.summarize(ledger, cancel, &mut usage).await.into();
         outcome.usage = usage;
         outcome
     }
@@ -453,7 +481,11 @@ impl ModelCompactor {
                     ));
                     break;
                 }
-                ModelEvent::Done { reason, usage: measured, .. } => {
+                ModelEvent::Done {
+                    reason,
+                    usage: measured,
+                    ..
+                } => {
                     *usage = measured;
                     done_reason = Some(reason);
                     break;
@@ -495,11 +527,18 @@ impl ModelCompactor {
 #[async_trait::async_trait(?Send)]
 impl Compactor for ModelCompactor {
     fn request_budget(&self) -> Option<RequestBudget> {
-        self.context_window.map(|context_window| RequestBudget { context_window, output_reserve: self.reserve_tokens })
+        self.context_window.map(|context_window| RequestBudget {
+            context_window,
+            output_reserve: self.reserve_tokens,
+        })
     }
 
     async fn compact_for_request(
-        &self, ledger: &Ledger, _request: &ModelRequest, _tokens: RequestTokens, cancel: &CancelToken,
+        &self,
+        ledger: &Ledger,
+        _request: &ModelRequest,
+        _tokens: RequestTokens,
+        cancel: &CancelToken,
     ) -> CompactionOutcome {
         self.compact_detailed(ledger.history(), cancel).await
     }
@@ -744,8 +783,8 @@ mod tests {
 
         let mut ledger = Ledger::default();
         push(&mut ledger, Event::TurnStarted { turn: 1 });
-        push(&mut ledger, Event::User("旧任务".into()));
-        push(&mut ledger, old_assistant("旧回答"));
+        push(&mut ledger, Event::User("旧任务".repeat(20)));
+        push(&mut ledger, old_assistant(&"旧回答".repeat(20)));
         push(
             &mut ledger,
             Event::TurnEnded {
@@ -760,7 +799,9 @@ mod tests {
                 requests: requests.clone(),
             })
         };
-        let compactor = ModelCompactor::new(model()).with_threshold(Some(100), 20);
+        // 窗口须容纳固定输入与输出预留，否则会按不可压缩固定内容直接失败；
+        // 未计入大系统提示时历史本身不超过窗口，计入后才触发一次压缩。
+        let compactor = ModelCompactor::new(model()).with_threshold(Some(200), 20);
         #[cfg(feature = "observability")]
         let observation = crate::observability::Observation::with_store(
             Box::new(crate::observability::MemoryFactStore::new()),

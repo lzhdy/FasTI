@@ -996,7 +996,13 @@ impl LoopSink for AgentObservation {
         self.emit("context", event, Some(turn), Some(step));
     }
 
-    fn on_compaction_usage(&mut self, turn: u64, step: u64, phase: &str, usage: &crate::contracts::Usage) {
+    fn on_compaction_usage(
+        &mut self,
+        turn: u64,
+        step: u64,
+        phase: &str,
+        usage: &crate::contracts::Usage,
+    ) {
         let event = FactEvent::new("context.compaction.usage", "measured")
             .data("phase", phase)
             .data("usage", serde_json::to_value(usage).ok());

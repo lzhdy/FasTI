@@ -246,7 +246,14 @@ pub trait LoopSink {
 
     fn on_compaction_started(&mut self, _turn: u64, _step: u64, _phase: &str) {}
 
-    fn on_compaction_usage(&mut self, _turn: u64, _step: u64, _phase: &str, _usage: &crate::contracts::Usage) {}
+    fn on_compaction_usage(
+        &mut self,
+        _turn: u64,
+        _step: u64,
+        _phase: &str,
+        _usage: &crate::contracts::Usage,
+    ) {
+    }
 
     fn on_compaction(
         &mut self,
@@ -388,9 +395,14 @@ pub trait Compactor {
 
     /// Called only after measuring an assembled request that cannot fit.
     async fn compact_for_request(
-        &self, ledger: &Ledger, _request: &crate::contracts::ModelRequest, tokens: RequestTokens, cancel: &CancelToken,
+        &self,
+        ledger: &Ledger,
+        _request: &crate::contracts::ModelRequest,
+        tokens: RequestTokens,
+        cancel: &CancelToken,
     ) -> CompactionOutcome {
-        self.maybe_compact_with_diagnostic(ledger, tokens.fixed_input, cancel).await
+        self.maybe_compact_with_diagnostic(ledger, tokens.fixed_input, cancel)
+            .await
     }
 
     /// 步前主动压缩（如达到阈值）。`fixed_context_tokens` 是当前系统提示与工具定义的
@@ -600,10 +612,18 @@ impl TurnHookChain {
 
 fn merge_hook_update(current: &mut Option<HookUpdate>, next: HookUpdate) {
     let destination = current.get_or_insert_with(HookUpdate::default);
-    if next.system.is_some() { destination.system = next.system; }
-    if next.options.is_some() { destination.options = next.options; }
-    if next.model.is_some() { destination.model = next.model; }
-    if next.tools.is_some() { destination.tools = next.tools; }
+    if next.system.is_some() {
+        destination.system = next.system;
+    }
+    if next.options.is_some() {
+        destination.options = next.options;
+    }
+    if next.model.is_some() {
+        destination.model = next.model;
+    }
+    if next.tools.is_some() {
+        destination.tools = next.tools;
+    }
     destination.notes.extend(next.notes);
 }
 
@@ -619,11 +639,21 @@ impl TurnHooks for TurnHookChain {
         combined
     }
 
-    async fn transform_messages(&mut self, phase: MessagePhase, messages: &[Msg], cancel: &CancelToken) -> Option<Vec<Msg>> {
+    async fn transform_messages(
+        &mut self,
+        phase: MessagePhase,
+        messages: &[Msg],
+        cancel: &CancelToken,
+    ) -> Option<Vec<Msg>> {
         let mut current: Option<Vec<Msg>> = None;
         for hook in &mut self.0 {
-            if cancel.is_cancelled() { break; }
-            if let Some(next) = hook.transform_messages(phase, current.as_deref().unwrap_or(messages), cancel).await {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if let Some(next) = hook
+                .transform_messages(phase, current.as_deref().unwrap_or(messages), cancel)
+                .await
+            {
                 current = Some(next);
             }
         }
@@ -644,13 +674,21 @@ impl TurnHooks for TurnHookChain {
                 StepDecision::Default => {}
                 StepDecision::End => end = true,
                 StepDecision::ContinueOnce => continue_once = true,
-                StepDecision::Inject(inputs) => injected.extend(inputs.into_iter().filter(|text| !text.trim().is_empty())),
+                StepDecision::Inject(inputs) => {
+                    injected.extend(inputs.into_iter().filter(|text| !text.trim().is_empty()))
+                }
             }
         }
         // End takes precedence. Meaningful injections come next and retain hook order.
-        let decision = if end { StepDecision::End } else if !injected.is_empty() {
+        let decision = if end {
+            StepDecision::End
+        } else if !injected.is_empty() {
             StepDecision::Inject(injected)
-        } else if continue_once { StepDecision::ContinueOnce } else { StepDecision::Default };
+        } else if continue_once {
+            StepDecision::ContinueOnce
+        } else {
+            StepDecision::Default
+        };
         (decision, combined)
     }
 }

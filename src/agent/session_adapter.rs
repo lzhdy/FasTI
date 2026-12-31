@@ -77,12 +77,17 @@ impl<B: Backend> Agent<B> {
         let outcome = match phase {
             MessagePhase::BeforeRequest => {
                 if let Some(tokens) = budget_tokens {
-                    compactor.compact_for_request(source, request, tokens, &self.cancel).await
+                    compactor
+                        .compact_for_request(source, request, tokens, &self.cancel)
+                        .await
                 } else {
                     let fixed_tokens = crate::compaction::estimate_fixed_context_tokens(
-                        request.system.as_deref(), &request.tools,
+                        request.system.as_deref(),
+                        &request.tools,
                     );
-                    compactor.maybe_compact_with_diagnostic(source, fixed_tokens, &self.cancel).await
+                    compactor
+                        .maybe_compact_with_diagnostic(source, fixed_tokens, &self.cancel)
+                        .await
                 }
             }
             MessagePhase::Overflow => {
@@ -92,7 +97,8 @@ impl<B: Backend> Agent<B> {
             }
         };
         if let Some(usage) = &outcome.usage {
-            self.loop_sink.on_compaction_usage(turn, step, phase_name, usage);
+            self.loop_sink
+                .on_compaction_usage(turn, step, phase_name, usage);
         }
         if self.cancel.is_cancelled() {
             self.loop_sink
@@ -107,6 +113,8 @@ impl<B: Backend> Agent<B> {
         }
         self.loop_sink
             .on_compaction(turn, step, phase_name, false, false, outcome.error.clone());
-        Ok(outcome.error.map_or(CompactionAttempt::Unchanged, CompactionAttempt::Failed))
+        Ok(outcome
+            .error
+            .map_or(CompactionAttempt::Unchanged, CompactionAttempt::Failed))
     }
 }

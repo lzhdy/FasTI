@@ -232,8 +232,12 @@ async fn main() -> Result<(), String> {
 fn configure_context(mut agent: Agent) -> Result<Agent, String> {
     fn positive(name: &str) -> Result<Option<u64>, String> {
         match std::env::var(name) {
-            Ok(value) => value.parse::<u64>().ok().filter(|value| *value > 0)
-                .map(Some).ok_or_else(|| format!("{name} 需要正整数")),
+            Ok(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .map(Some)
+                .ok_or_else(|| format!("{name} 需要正整数")),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(_) => Err(format!("{name} 环境变量无效")),
         }
@@ -245,7 +249,10 @@ fn configure_context(mut agent: Agent) -> Result<Agent, String> {
         agent = agent.request_budget(fasthi_loop::RequestBudget {
             context_window,
             output_reserve: reserve.unwrap_or_else(|| {
-                (context_window / 4).clamp(1, fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS)
+                (context_window / 4).clamp(
+                    1,
+                    fasthi_loop::compaction::DEFAULT_COMPACTION_RESERVE_TOKENS,
+                )
             }),
         });
     }
