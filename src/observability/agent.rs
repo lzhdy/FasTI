@@ -295,7 +295,7 @@ impl AgentObservation {
                             state.active_request = None;
                         }
                     }
-                    Event::TurnEnded { turn: _, .. } => {
+                    Event::TurnEnded { .. } => {
                         run.active_step = None;
                         run.active_turn = None;
                     }
@@ -947,10 +947,7 @@ impl LoopSink for AgentObservation {
             .data
             .insert("parent_call_id".into(), Value::from(call_id));
         event.call_id = Some(internal_call_id);
-        event.error = fact
-            .error
-            .clone()
-            .map(|message| ErrorDetail::message(message));
+        event.error = fact.error.clone().map(ErrorDetail::message);
         self.emit("tool", event, Some(turn), Some(step));
     }
 
@@ -1058,7 +1055,7 @@ fn explicit_position(event: &Event) -> Option<(Option<u64>, Option<u64>)> {
 }
 
 fn event_position(event: &Event) -> Option<(Option<u64>, Option<u64>)> {
-    explicit_position(event).or_else(|| match event {
+    explicit_position(event).or(match event {
         Event::StepCheckpoint(checkpoint) => Some((Some(checkpoint.turn), Some(checkpoint.step))),
         _ => None,
     })

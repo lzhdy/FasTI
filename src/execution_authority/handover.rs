@@ -8,8 +8,8 @@
 //! in-process execution.
 
 use super::ipc::{
-    drive_control, CapabilityRegistry, ControlCall, ControlReply, ExecutionClient,
-    ExecutionEntry, ExecutionGate,
+    drive_control, CapabilityRegistry, ControlCall, ControlReply, ExecutionClient, ExecutionEntry,
+    ExecutionGate,
 };
 use super::{Capability, ExecutionObserver};
 use crate::authority_contracts::{
@@ -376,10 +376,7 @@ impl Plan {
             if change.operation == crate::authority_contracts::ACTIVATE_INSTANCE_OPERATION {
                 let _ = activation;
                 if serde_json::from_value::<RollbackPlan>(change.payload.clone()).is_ok()
-                    && change
-                        .payload
-                        .get("handover_decision_id")
-                        .is_some()
+                    && change.payload.get("handover_decision_id").is_some()
                 {
                     return RollbackPlan::parse(change).map(Self::Rollback);
                 }
@@ -445,8 +442,7 @@ impl Plan {
             return Err("执行权当前状态与交接计划不匹配".into());
         }
         if let Self::Rollback(plan) = self {
-            if state.handover_decision_id.as_deref()
-                != Some(plan.handover_decision_id.as_str())
+            if state.handover_decision_id.as_deref() != Some(plan.handover_decision_id.as_str())
                 || !state.rollback_scope.contains(&plan.version)
             {
                 return Err("回滚范围未获预授权".into());
@@ -566,13 +562,7 @@ impl Shared {
             .map_err(|error| format!("读取权威交接记录失败：{error}"))
     }
 
-    fn emit(
-        &self,
-        kind: &str,
-        status: &str,
-        decision_id: Option<&str>,
-        data: Vec<(&str, Value)>,
-    ) {
+    fn emit(&self, kind: &str, status: &str, decision_id: Option<&str>, data: Vec<(&str, Value)>) {
         let Some(observer) = &self.observer else {
             return;
         };
@@ -585,9 +575,7 @@ impl Shared {
                 .map(|(key, value)| (key.to_string(), value))
                 .collect(),
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            observer.record(&event)
-        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer.record(&event)));
     }
 
     fn is_effective(&self, instance: &ExecutionInstance, pid: u32) -> bool {
@@ -825,7 +813,12 @@ impl ExecutionGate for Shared {
             match decisions.execution_instance() {
                 Ok(Some(effective)) if effective == active_instance => {}
                 Ok(effective) => {
-                    stale = Some((active_instance.clone(), state.clone(), effective, "effective"));
+                    stale = Some((
+                        active_instance.clone(),
+                        state.clone(),
+                        effective,
+                        "effective",
+                    ));
                 }
                 Err(error) => return Err(format!("决策服务不可用，变更已暂停：{error}")),
             }
@@ -1026,15 +1019,7 @@ impl HandoverController {
             return Err(error);
         }
         Ok(build_controller(
-            store,
-            programs,
-            config,
-            state,
-            process,
-            handle,
-            false,
-            None,
-            owner,
+            store, programs, config, state, process, handle, false, None, owner,
         ))
     }
 
@@ -2163,7 +2148,10 @@ fn confirmed_revert_state(
     effective: &ExecutionInstance,
 ) -> Result<HandoverState, String> {
     let mismatch = || state_mismatch(current, effective);
-    let id = current.handover_decision_id.as_deref().ok_or_else(mismatch)?;
+    let id = current
+        .handover_decision_id
+        .as_deref()
+        .ok_or_else(mismatch)?;
     let record = decisions.get(id)?.ok_or_else(mismatch)?;
     if record.status != Status::Ready || !record.evaluation.approved {
         return Err(mismatch());

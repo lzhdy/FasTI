@@ -1,10 +1,10 @@
 //! One dispatch per loopback connection. A fresh two-sided challenge binds the
 //! directional AEAD keys to this session. Counters are implicit and never reset.
+use crate::authority_contracts::ExecutionInstance;
 use ring::{
     aead, hkdf,
     rand::{SecureRandom, SystemRandom},
 };
-use crate::authority_contracts::ExecutionInstance;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     io::{Read, Write},
@@ -85,12 +85,8 @@ impl Channel {
     }
 
     pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<(), String> {
-        self.stream
-            .set_read_timeout(timeout)
-            .map_err(|_| IO)?;
-        self.stream
-            .set_write_timeout(timeout)
-            .map_err(|_| IO)?;
+        self.stream.set_read_timeout(timeout).map_err(|_| IO)?;
+        self.stream.set_write_timeout(timeout).map_err(|_| IO)?;
         Ok(())
     }
 

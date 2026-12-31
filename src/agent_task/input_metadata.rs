@@ -10,7 +10,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("system", "System"),
 ];
 
-pub(crate) fn parse_source(value: &str) -> Result<InputSource, String> {
+pub fn parse_source(value: &str) -> Result<InputSource, String> {
     SOURCES
         .iter()
         .find(|(wire, _)| *wire == value)
@@ -18,7 +18,7 @@ pub(crate) fn parse_source(value: &str) -> Result<InputSource, String> {
         .ok_or_else(|| format!("未知 source：{value}"))
 }
 
-pub(crate) fn parse_audience_flag(value: &str) -> Result<Audience, String> {
+pub fn parse_audience_flag(value: &str) -> Result<Audience, String> {
     match value {
         "default" => Ok("Default".into()),
         "all" => Ok("All".into()),
@@ -26,7 +26,7 @@ pub(crate) fn parse_audience_flag(value: &str) -> Result<Audience, String> {
     }
 }
 
-pub(crate) fn persona(value: &str) -> Result<Audience, String> {
+pub fn persona(value: &str) -> Result<Audience, String> {
     if value.trim().is_empty() {
         return Err("audience.persona 不能为空".to_string());
     }
@@ -39,7 +39,7 @@ pub(crate) fn persona(value: &str) -> Result<Audience, String> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn source_name(source: Option<&str>) -> &str {
+pub fn source_name(source: Option<&str>) -> &str {
     let label = source.unwrap_or("UserText");
     SOURCES
         .iter()
@@ -48,7 +48,7 @@ pub(crate) fn source_name(source: Option<&str>) -> &str {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn audience_json(audience: Option<&Audience>) -> serde_json::Value {
+pub fn audience_json(audience: Option<&Audience>) -> serde_json::Value {
     use serde_json::json;
     match audience {
         None => json!("default"),

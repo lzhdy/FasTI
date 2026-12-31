@@ -218,7 +218,10 @@ fn bind_tools<'js>(
             .data("call_id", internal_call_id)
             .data("parent_call_id", outer.call_id().to_string())
             .data("tool", name.chars().take(64).collect::<String>())
-            .data("error_bytes", result.as_ref().err().map(|error| error.len()));
+            .data(
+                "error_bytes",
+                result.as_ref().err().map(|error| error.len()),
+            );
         if let Some(version) = version {
             fact = fact.data("version", version);
         }
@@ -372,10 +375,7 @@ mod tests {
         }
 
         fn run(&self, _arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
-            Err(format!(
-                "simulated read failure: {}",
-                "x".repeat(5_000)
-            ))
+            Err(format!("simulated read failure: {}", "x".repeat(5_000)))
         }
     }
 

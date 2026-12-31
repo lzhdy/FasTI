@@ -21,9 +21,9 @@ use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
 use crate::ports::{
     bound_tool_output, Admission, AllowAll, CancelToken, Compactor, HookUpdate, InProcessRunner,
-    LoopEvent, LoopRecorder, LoopSink, MessagePhase, Model, NoHook, NoHooks,
-    NoLoopSink, NoSink, Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo,
-    StreamSink, ToolCtx, ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
+    LoopEvent, LoopRecorder, LoopSink, MessagePhase, Model, NoHook, NoHooks, NoLoopSink, NoSink,
+    Registry, RequestInfo, Sleeper, StdSleeper, StepDecision, StepInfo, StreamSink, ToolCtx,
+    ToolExecutionMode, ToolHook, ToolRunner, TurnHooks,
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
 use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
@@ -100,11 +100,7 @@ impl LoopSink for FanoutLoopSink {
         self.additional.on_loop_event(event);
     }
 
-    fn on_inbox_changed(
-        &mut self,
-        flow: &crate::inbox_flow::InboxFlow,
-        changed_ids: &[u64],
-    ) {
+    fn on_inbox_changed(&mut self, flow: &crate::inbox_flow::InboxFlow, changed_ids: &[u64]) {
         self.primary.on_inbox_changed(flow, changed_ids);
         self.additional.on_inbox_changed(flow, changed_ids);
     }
@@ -183,7 +179,8 @@ impl LoopSink for FanoutLoopSink {
         call_id: &str,
         end: &ToolExecutionEnd,
     ) {
-        self.primary.on_tool_execution_ended(turn, step, call_id, end);
+        self.primary
+            .on_tool_execution_ended(turn, step, call_id, end);
         self.additional
             .on_tool_execution_ended(turn, step, call_id, end);
     }
@@ -910,11 +907,8 @@ impl<B: Backend> Agent<B> {
 
             // 先开轮，再在第一步把认领消息入账；无论怎么退出都配对 TurnEnded。
             let turn = self.session.next_turn();
-            self.loop_sink.on_turn_started(
-                turn,
-                self.session.inbox_projection(),
-                &ids,
-            );
+            self.loop_sink
+                .on_turn_started(turn, self.session.inbox_projection(), &ids);
             self.record(Event::TurnStarted { turn })?;
 
             outcome = self
@@ -1467,7 +1461,8 @@ impl<B: Backend> Agent<B> {
         let mut overflow_retried = false;
         let (reply, usage) = loop {
             // 可选的持久压缩先于插话认领，随后从当前会话重新投影。
-            self.compact_ledger(turn, step, MessagePhase::BeforeRequest).await?;
+            self.compact_ledger(turn, step, MessagePhase::BeforeRequest)
+                .await?;
 
             // 压缩可能是一次慢请求：它返回后若整轮已被取消，不再取插话 / 调模型。
             if self.cancel.is_cancelled() {
@@ -1544,7 +1539,10 @@ impl<B: Backend> Agent<B> {
             };
             if overflow && !overflow_retried {
                 // 两条路径共用一次恢复机会。只有写入检查点才重新认领插话并准备请求。
-                if self.compact_ledger(turn, step, MessagePhase::Overflow).await? {
+                if self
+                    .compact_ledger(turn, step, MessagePhase::Overflow)
+                    .await?
+                {
                     overflow_retried = true;
                     continue;
                 }
@@ -1735,13 +1733,8 @@ impl<B: Backend> Agent<B> {
                 for call in &reply.calls {
                     let output = match self.prepare_call(call, truncated) {
                         Err((output, reason)) => {
-                            self.loop_sink.on_tool_prepare_failed(
-                                turn,
-                                step,
-                                &call.id,
-                                &call.name,
-                                reason,
-                            );
+                            self.loop_sink
+                                .on_tool_prepare_failed(turn, step, &call.id, &call.name, reason);
                             output
                         }
                         Ok(()) => {
@@ -1769,13 +1762,8 @@ impl<B: Backend> Agent<B> {
                 for call in &reply.calls {
                     match self.prepare_call(call, truncated) {
                         Err((output, reason)) => {
-                            self.loop_sink.on_tool_prepare_failed(
-                                turn,
-                                step,
-                                &call.id,
-                                &call.name,
-                                reason,
-                            );
+                            self.loop_sink
+                                .on_tool_prepare_failed(turn, step, &call.id, &call.name, reason);
                             prepared.push((call.clone(), Some(output)));
                         }
                         Ok(()) => {
@@ -1946,8 +1934,7 @@ impl<B: Backend> Agent<B> {
                 });
             }
             WorkerMsg::Fact { call_id, fact } => {
-                self.loop_sink
-                    .on_tool_fact(turn, step, &call_id, &fact);
+                self.loop_sink.on_tool_fact(turn, step, &call_id, &fact);
             }
         }
     }
@@ -1956,10 +1943,7 @@ impl<B: Backend> Agent<B> {
         self.tools.get(name).and_then(|tool| tool.version())
     }
 
-    fn tool_execution_end(
-        output: &ToolOutput,
-        started: std::time::Instant,
-    ) -> ToolExecutionEnd {
+    fn tool_execution_end(output: &ToolOutput, started: std::time::Instant) -> ToolExecutionEnd {
         ToolExecutionEnd {
             duration_ms: started.elapsed().as_millis() as u64,
             is_error: output.is_error,
@@ -2145,12 +2129,8 @@ impl<B: Backend> Agent<B> {
                 None => {}
             }
         }
-        self.loop_sink.on_recovery_completed(
-            resume,
-            cold_start,
-            max_turn,
-            event_count,
-        );
+        self.loop_sink
+            .on_recovery_completed(resume, cold_start, max_turn, event_count);
         Ok(())
     }
 }

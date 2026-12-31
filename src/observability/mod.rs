@@ -248,6 +248,13 @@ struct SourceState {
     emit_lock: Mutex<()>,
 }
 
+#[derive(Default)]
+struct ObservationBackends {
+    store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
+    query_transport: Option<Arc<Mutex<Box<dyn FactQueryTransport>>>>,
+    sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
+}
+
 struct Inner {
     external_handles: AtomicUsize,
     next_id: AtomicU64,
@@ -314,9 +321,11 @@ impl Observation {
         let observation = Self::new_inner(
             next_id,
             new_operation_id("producer"),
-            Some(store.clone()),
-            None,
-            Some(sender),
+            ObservationBackends {
+                store: Some(store.clone()),
+                sender: Some(sender),
+                ..ObservationBackends::default()
+            },
             gap_tx,
             open_warnings,
             config,
@@ -351,9 +360,11 @@ impl Observation {
         let observation = Self::new_inner(
             1,
             new_operation_id("producer"),
-            None,
-            query_transport,
-            Some(sender),
+            ObservationBackends {
+                query_transport,
+                sender: Some(sender),
+                ..ObservationBackends::default()
+            },
             gap_tx,
             Vec::new(),
             config,
@@ -443,7 +454,6 @@ impl Observation {
                                     &source_key,
                                     source_seq,
                                     &error,
-                                    delivery == DeliveryCertainty::ConfirmedMissing,
                                     delivery,
                                 ),
                             }
@@ -513,9 +523,7 @@ impl Observation {
         let observation = Self::new_inner(
             1,
             new_operation_id("producer"),
-            None,
-            None,
-            None,
+            ObservationBackends::default(),
             gap_tx,
             Vec::new(),
             ObservationConfig::default(),
@@ -527,13 +535,16 @@ impl Observation {
     fn new_inner(
         next_id: u64,
         producer_id: String,
-        store: Option<Arc<Mutex<Box<dyn FactStore>>>>,
-        query_transport: Option<Arc<Mutex<Box<dyn FactQueryTransport>>>>,
-        sender: Option<std::sync::mpsc::SyncSender<WriterMsg>>,
+        backends: ObservationBackends,
         gap_tx: broadcast::Sender<RecordGap>,
         open_warnings: Vec<InvalidRecord>,
         config: ObservationConfig,
     ) -> Self {
+        let ObservationBackends {
+            store,
+            query_transport,
+            sender,
+        } = backends;
         Self {
             inner: Arc::new(Inner {
                 external_handles: AtomicUsize::new(1),
@@ -713,7 +724,7 @@ impl Observation {
         let batch = vec![fact];
 
         let Some(sender) = &self.inner.sender else {
-            self.record_failure(source, &source_key, source_seq, "观察后端不可用", true);
+            self.record_failure(source, &source_key, source_seq, "观察后端不可用");
             return;
         };
         let message = WriterMsg::Append {
@@ -732,18 +743,11 @@ impl Observation {
                     "观察写线程已停止，当前事实被丢弃".to_string()
                 }
             };
-            self.record_failure(source, &source_key, source_seq, &reason, true);
+            self.record_failure(source, &source_key, source_seq, &reason);
         }
     }
 
-    fn record_failure(
-        &self,
-        source: &Source,
-        source_key: &str,
-        seq: u64,
-        error: &str,
-        count_dropped: bool,
-    ) {
+    fn record_failure(&self, source: &Source, source_key: &str, seq: u64, error: &str) {
         record_failure_inner(
             &self.inner,
             &source.module,
@@ -751,7 +755,6 @@ impl Observation {
             source_key,
             seq,
             error,
-            count_dropped,
             DeliveryCertainty::ConfirmedMissing,
         );
     }
@@ -1239,11 +1242,10 @@ fn record_failure_inner(
     source_key: &str,
     seq: u64,
     error: &str,
-    count_dropped: bool,
     delivery: DeliveryCertainty,
 ) {
     inner.write_failures.fetch_add(1, Ordering::Relaxed);
-    if count_dropped {
+    if delivery == DeliveryCertainty::ConfirmedMissing {
         inner.dropped_facts.fetch_add(1, Ordering::Relaxed);
     }
     let message = sanitize(error, inner.config.max_error_chars);
@@ -1289,7 +1291,7 @@ impl FactSubscription {
         loop {
             if let Some(fact) = self.buffer.pop_front() {
                 self.after_id = fact.id;
-                return Ok(SubscriptionItem::Fact(fact));
+                return Ok(SubscriptionItem::Fact(Box::new(fact)));
             }
             let notified = self.observation.inner.notify.notified();
             let page = self

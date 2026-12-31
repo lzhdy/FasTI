@@ -100,8 +100,7 @@ fn read_instance(connection: &Connection) -> Result<Option<ExecutionInstance>, S
         .optional()
         .map_err(|e| e.to_string())?;
     row.map(|(identity, version, generation)| {
-        let generation =
-            u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
+        let generation = u64::try_from(generation).map_err(|_| "执行实例代次无效".to_string())?;
         Ok(ExecutionInstance {
             identity,
             version,
@@ -117,24 +116,29 @@ struct Admission {
 }
 
 fn read_admission(connection: &Connection) -> Result<Option<Admission>, String> {
-    let row: Option<(i64, Option<String>, Option<String>, Option<String>, Option<i64>)> =
-        connection
-            .query_row(
-                "SELECT paused, decision_id, expected_identity, expected_version,
+    let row: Option<(
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    )> = connection
+        .query_row(
+            "SELECT paused, decision_id, expected_identity, expected_version,
                         expected_generation FROM execution_admission WHERE slot = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     let Some((paused, decision_id, identity, version, generation)) = row else {
         return Ok(None);
     };
@@ -386,9 +390,7 @@ impl DecisionStore for SqliteDecisionStore {
             let binding = read_admission(&transaction)?.and_then(|admission| admission.binding);
             write_binding(&transaction, true, binding.as_ref())?;
         } else {
-            if read_admission(&transaction)?
-                .is_some_and(|admission| admission.binding.is_some())
-            {
+            if read_admission(&transaction)?.is_some_and(|admission| admission.binding.is_some()) {
                 transaction.rollback().map_err(|e| e.to_string())?;
                 return Err("执行准入已绑定获批交接，禁止直接恢复".into());
             }

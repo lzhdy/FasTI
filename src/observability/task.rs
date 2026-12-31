@@ -240,9 +240,7 @@ impl<E: TaskExecutor> TaskExecutor for ObservedTaskExecutor<E> {
             TaskExecution::Sleep { until_ms, .. } => {
                 ("sleeping", "sleep", Some(*until_ms), None, None)
             }
-            TaskExecution::Wait { on, mode: _, .. } => {
-                ("waiting", "wait", None, Some(on.clone()), None)
-            }
+            TaskExecution::Wait { on, .. } => ("waiting", "wait", None, Some(on.clone()), None),
         };
         let wait_mode = match &execution {
             TaskExecution::Wait { mode, .. } => Some(format!("{mode:?}")),

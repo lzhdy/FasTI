@@ -214,14 +214,7 @@ pub trait LoopSink {
     }
 
     /// 工具内部子操作主动上报的开放事实。
-    fn on_tool_fact(
-        &mut self,
-        _turn: u64,
-        _step: u64,
-        _call_id: &str,
-        _fact: &ToolFact,
-    ) {
-    }
+    fn on_tool_fact(&mut self, _turn: u64, _step: u64, _call_id: &str, _fact: &ToolFact) {}
 
     /// 从当前会话投影读取模型消息；count 是消息条数，不是正文。
     fn on_session_read(&mut self, _turn: u64, _step: u64, _kind: &str, _count: usize) {}
@@ -386,7 +379,9 @@ pub trait Compactor {
         cancel: &CancelToken,
     ) -> CompactionOutcome {
         CompactionOutcome {
-            checkpoint: self.maybe_compact(ledger, fixed_context_tokens, cancel).await,
+            checkpoint: self
+                .maybe_compact(ledger, fixed_context_tokens, cancel)
+                .await,
             error: None,
         }
     }

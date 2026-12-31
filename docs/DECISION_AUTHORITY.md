@@ -1,6 +1,7 @@
 # 决策权与执行权
 
-`decision-authority`、`execution-authority` 和 `decision-ipc` 是默认关闭、独立于 L0–L3 的横向特性。决策端审核目标、范围和验收条件。执行端选择能力、实施变更并反馈结果。观察系统记录事实。单独编译执行权无需 SQLite、工具管理或观察系统。
+`decision-authority`、`execution-authority` 和 `decision-ipc` 是默认关闭、独立于 L0–L3 的横向特性。观察、决策、执行是三个平级、可替换的治理域，不是内核新增层级或第四种宿主权柄。决策端审核目标、范围和验收条件，执行端选择能力、实施变更并反馈结果，观察系统只记录原始事实。单独编译执行权无需 SQLite、工具管理或观察系统。
+
 ## 契约与装配
 
 - 稳定契约位于 [authority_contracts](../src/authority_contracts.rs)。保留 `Authorization`、`Receipt`、`ExecutionReport` 和 `DecisionPort` 语义，并提供 `DecisionService` 提交提案（`decide`）及只读查询（`get`、`recent`）。`Authority` 与本地 IPC 客户端实现同一组契约，工具管理只依赖契约而不依赖具体 `Authority`。
@@ -32,7 +33,7 @@
 
 `tests/fixtures/decision_service.rs` 是仅用于离线验证的进程夹具，不是产品入口。集成测试通过真实子进程验证工具创建、更新、拒绝、执行结果回传、运行域退出后的只读查询、重启、断开与结果不明、伪造凭据与重复消费。
 
-当前边界：Unix 域套接字在 Linux 离线治理测试中验证；Windows 命名管道由 `decision_windows` 真实进程测试覆盖。其他平台编译为明确返回不可用的占位实现，没有网络回退。进程内 `Authority` 装配方式不受影响。
+当前边界：Unix 域套接字在 Linux 离线治理测试中验证；Windows 命名管道由 `decision_windows` 真实进程测试覆盖。Windows 读写超时仍未与 Unix 的 10 秒超时完全对齐；断线、认证和请求错误已有测试，对端长期停滞需另行处理。其他平台编译为明确返回不可用的占位实现，没有网络回退。进程内 `Authority` 装配方式不受影响。
 
 ## 独立服务启动
 
@@ -54,6 +55,8 @@
 
 必填环境变量：`FASTI_DECISION_DB`、`FASTI_DECISION_SOCKET`、`FASTI_DECISION_CLIENT_ID`、`FASTI_DECISION_PROPOSERS`、`FASTI_DECISION_POLICY`，以及 `FASTI_DECISION_TOKEN_FILE` 或 `FASTI_DECISION_TOKEN`。令牌为 32 字节的 64 位十六进制；推荐使用仅当前用户可读的令牌文件，避免出现在命令行。`FASTI_DECISION_PROPOSERS` 使用逗号分隔的 `kind:id` 白名单。可选 `FASTI_DECISION_TTL_SECS`（默认 30）、`FASTI_DECISION_READY_FILE` 和 `FASTI_DECISION_OBSERVER`；观察地址指向独立 `fasti-observer` 的监听地址，故障不会阻断决策服务。
 
+启用失败证据提案时还必须设置 `FASTI_EVIDENCE_RULE`、`FASTI_EVIDENCE_SESSION` 和 `FASTI_DECISION_OBSERVER`，并把 `system:evidence_growth` 加入发起者白名单。交互运行时会自动传递这些值；手工启动独立服务时需自行配置。
+
 ```powershell
 $env:FASTI_DECISION_DB = 'D:\fasti\decisions.sqlite'
 $env:FASTI_DECISION_SOCKET = '\\.\pipe\fasti-decision'
@@ -66,6 +69,8 @@ cargo run --locked --no-default-features --features decision-ipc,observability -
 
 Unix 将 `FASTI_DECISION_SOCKET` 设为 `0600` 权限的域套接字路径；Windows 使用完整的 `\\.\pipe\...` 名称。当前正式入口配置一个客户端凭据；`DecisionServer` 本身仍支持多个 `ServerCredential`。
 
+使用同一决策数据库、策略和客户端配置重启服务后，历史决策记录仍可查询，新策略在重启后生效。授权票据和单调期限只保存在原服务内存中，因此旧授权重启后不能直接消费；记录中的 `Ready` 状态也不等于旧凭据仍可使用，需要重新提案或按宿主恢复流程核对，禁止自动重放。
+
 ## 工具目录接入
 
 受治理工具需要同时启用 `decision-authority`、`execution-authority` 和 `tool-management`。缺少执行特性时，`Growth::managed` 暂停所有变更，普通对话和已恢复工具仍可用。`Growth::managed` 接受 `Option<Arc<dyn DecisionService>>`，可传入进程内 `Authority` 或本地 IPC 客户端。`Growth::new` 仍供显式选择非治理模式的应用使用。受管理目录没有回退到该模式的路径。
@@ -74,7 +79,7 @@ Unix 将 `FASTI_DECISION_SOCKET` 设为 `0600` 权限的域套接字路径；Win
 
 `Growth::managed` 在首次发布工具列表后封闭可信初始化。已固化工具在初始化期间从受信任的应用工具存储恢复。运行期的模型创建、更新、直接目录 API、固化、取消固化和卸载共用决策入口。工具目录的代数在每次获准的成功变更后递增。异步模型编辑先获得绑定到当前请求快照的授权，后续在步边界重新核验当前代数和定义，持久化消费授权后才装配并发布。拒绝会作为工具错误回灌。步边界执行失败会作为下一步上下文出现。若工具已发布但决策终态写入失败，下一步仍会收到已发布的工具和明确的记录异常说明，后续工具变更暂停。
 
-交互示例启用两项特性后采用一个确定性策略，允许模型创建 QuickJS 工具，允许本地用户用 CLI 执行固化、取消固化和卸载。模型更新由该示例策略拒绝。其他应用可以注入自己的策略。缺少决策数据库或写入失败时，受管理的变更暂停。普通对话和已有工具调用继续使用当前目录。
+下面的进程内示例采用确定性策略，允许模型创建 QuickJS 工具，允许本地用户用 CLI 执行固化、取消固化和卸载；模型更新由该示例策略拒绝。其他应用可以注入自己的策略。缺少决策数据库或写入失败时，受管理的变更暂停，普通对话和已有工具调用继续使用当前目录。需要独立观察、决策和执行进程时，使用 `governed-runtime` 装配，完整步骤见[交互式示例](LIVE_CHAT.md#独立三权装配与重启)。
 
 在配置好模型环境变量后，可用以下命令启动。观察目录为可选项。
 
@@ -112,9 +117,9 @@ cargo test --locked --no-default-features --features decision-authority,quickjs 
 cargo test --locked --no-default-features --test minimal_core
 ```
 
-## 本次边界
+## 当前范围
 
-本轮只迁移工具目录的创建、更新、固化、取消固化和卸载。普通工具调用、可信初始装配和恢复保持原路径。其他成长域尚未接入。
+当前已接入工具目录的创建、更新、固化、取消固化和卸载，以及交互示例中的模型恢复策略替换。普通工具调用、可信初始装配和会话恢复保持原路径；证据辅助更新仍需显式检查并经过授权，其他成长域和任意模块的通用自动更替尚未接入。
 
 当前提供进程内 `DecisionPort`、Unix 域套接字和 Windows 命名管道适配器。未实现远程网络接口、远程身份认证或跨进程时钟协调。传输端保护凭据并相互认证；凭据及单调时钟期限只在签发服务内存中有效，重启后失效。其他平台没有本地 IPC 传输。
 

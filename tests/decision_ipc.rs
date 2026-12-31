@@ -437,13 +437,19 @@ async fn independent_process_handles_governed_growth_and_queries_after_runtime_e
     assert_eq!(update.status, Status::Succeeded);
     assert_eq!(failed.status, Status::Failed);
     assert!(failed.execution_error.is_some());
-    assert_eq!(query.get(&create.id).unwrap().unwrap().status, Status::Succeeded);
+    assert_eq!(
+        query.get(&create.id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
     assert!(query.get("missing").unwrap().is_none());
     let serialized = serde_json::to_string(&records).unwrap();
     assert!(!serialized.contains("\"token\""), "{serialized}");
 
     observation.flush().unwrap();
-    let facts = observation.query(&FactQuery::new().limit(500)).unwrap().facts;
+    let facts = observation
+        .query(&FactQuery::new().limit(500))
+        .unwrap()
+        .facts;
     for record in [create, update, failed] {
         assert!(facts
             .iter()
@@ -519,7 +525,10 @@ fn restart_preserves_records_and_invalidates_outstanding_grants() {
             result: Ok(())
         })
         .is_err());
-    assert_eq!(client.get(&grant.id).unwrap().unwrap().status, Status::Ready);
+    assert_eq!(
+        client.get(&grant.id).unwrap().unwrap().status,
+        Status::Ready
+    );
 
     let receipt = client.consume(&grant, &grant.change).unwrap();
     assert_eq!(receipt.id, grant.id);
@@ -544,7 +553,7 @@ fn restart_preserves_records_and_invalidates_outstanding_grants() {
     client
         .report(ExecutionReport {
             receipt,
-            result: Ok(())
+            result: Ok(()),
         })
         .unwrap();
     assert_eq!(
@@ -586,8 +595,14 @@ fn forged_credentials_and_untrusted_proposers_are_rejected() {
 
     let mut unauthorized = proposal();
     unauthorized.proposer = Principal::new("user", "mallory");
-    let error = trusted.decide(unauthorized).err().expect("未知发起者应被拒绝");
-    assert!(error.contains("身份") || error.contains("不受信任"), "{error}");
+    let error = trusted
+        .decide(unauthorized)
+        .err()
+        .expect("未知发起者应被拒绝");
+    assert!(
+        error.contains("身份") || error.contains("不受信任"),
+        "{error}"
+    );
     assert!(!trusted.is_paused());
     assert!(trusted.recent(10).unwrap().is_empty());
 
@@ -611,16 +626,26 @@ async fn unavailable_decision_process_pauses_growth_but_keeps_conversation_and_t
     let saved = JsonToolStore(fixture.dir.0.join("tools.json"));
     saved.save(&definition(2)).unwrap();
     let client = Arc::new(fixture.client());
-    let mut growth = Growth::managed(executors(), Some(client.clone() as Arc<dyn DecisionService>));
+    let mut growth = Growth::managed(
+        executors(),
+        Some(client.clone() as Arc<dyn DecisionService>),
+    );
     growth
         .restore(Box::new(JsonToolStore(saved.0.clone())))
         .unwrap();
     let catalog = growth.catalog();
     let mut new_tool = definition(3);
     new_tool.name = "other".into();
-    let ctx = ToolCtx::new("unavailable".into(), CancelToken::default(), Arc::new(|_| {}));
+    let ctx = ToolCtx::new(
+        "unavailable".into(),
+        CancelToken::default(),
+        Arc::new(|_| {}),
+    );
     let error = catalog.create(new_tool.clone()).unwrap_err();
-    assert!(error.contains("暂停") || error.contains("不可用"), "{error}");
+    assert!(
+        error.contains("暂停") || error.contains("不可用"),
+        "{error}"
+    );
     assert!(client.is_paused());
     assert!(catalog.get("other").is_none());
     let repeated = catalog.create(new_tool).unwrap_err();
@@ -634,11 +659,9 @@ async fn unavailable_decision_process_pauses_growth_but_keeps_conversation_and_t
         .unwrap();
     assert!(!output.is_error);
     assert_eq!(output.content, "16");
-    let mut agent = Agent::new(Box::new(ScaleModel {
-        step: Cell::new(0),
-    }))
-    .tools(registry)
-    .turn_hooks(Box::new(growth));
+    let mut agent = Agent::new(Box::new(ScaleModel { step: Cell::new(0) }))
+        .tools(registry)
+        .turn_hooks(Box::new(growth));
     assert_eq!(agent.run("调用已有工具").await, RunOutcome::Completed);
 }
 

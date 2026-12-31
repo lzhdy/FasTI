@@ -1,6 +1,6 @@
 //! Agent 队列排空与持久任务调度器的最小适配器。
 
-pub(crate) mod input_metadata;
+pub mod input_metadata;
 mod lifecycle;
 pub use lifecycle::AgentLifecycle;
 

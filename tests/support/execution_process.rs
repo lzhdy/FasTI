@@ -2,8 +2,8 @@
 //! the existing separate decision service as well.
 use super::*;
 use fasthi_loop::authority_contracts::{
-    Authorization, Decision, DecisionPort, ExecutionActivation, ExecutionInstance,
-    ExecutionReport, Receipt,
+    Authorization, Decision, DecisionPort, ExecutionActivation, ExecutionInstance, ExecutionReport,
+    Receipt,
 };
 use fasthi_loop::decision_authority::{Authority, Evaluation, Policy, SqliteDecisionStore};
 use fasthi_loop::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
@@ -23,7 +23,10 @@ impl Worker {
         Self::start_with_instance(observer, None)
     }
 
-    fn start_with_instance(observer: &ObserverProcess, instance: Option<ExecutionInstance>) -> Self {
+    fn start_with_instance(
+        observer: &ObserverProcess,
+        instance: Option<ExecutionInstance>,
+    ) -> Self {
         let mut key = [0; 32];
         getrandom::fill(&mut key).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-executor"));
@@ -677,18 +680,14 @@ fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected
         .authorization
         .expect("switch should be approved");
     if expected_generation > 0 {
-        decisions
-            .pause_execution_admission_for(&grant)
-            .unwrap();
+        decisions.pause_execution_admission_for(&grant).unwrap();
     }
     assert_eq!(
         decisions.activate_execution_instance(&grant).unwrap(),
         *instance
     );
     if expected_generation > 0 {
-        decisions
-            .resume_execution_admission_for(&grant)
-            .unwrap();
+        decisions.resume_execution_admission_for(&grant).unwrap();
     }
 }
 

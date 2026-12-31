@@ -93,10 +93,15 @@ features = ["task-runtime"]
     src.mkdir()
     modules = ["pub use fasthi_loop::*;"]
     for name, file in [("host", "host.rs"), ("llm", "llm/mod.rs"), ("tools", "tools.rs")]:
-        path = (ROOT / "src" / file).as_posix()
-        modules.append(f'#[path = r#"{path}"#] pub mod {name};')
+        if name == "tools":
+            shutil.copyfile(ROOT / "src" / file, src / file)
+            shutil.copytree(ROOT / "src" / name, src / name)
+            modules.append(f"pub mod {name};")
+        else:
+            path = (ROOT / "src" / file).as_posix()
+            modules.append(f'#[path = r#"{path}"#] pub mod {name};')
     (src / "lib.rs").write_text("\n".join(modules) + "\n", encoding="utf-8")
-    features = "host,llm,file-tools"
+    features = "host,llm,file-tools,fasthi-loop/host,fasthi-loop/llm,fasthi-loop/file-tools"
     check_fixture(directory, features)
     check_fixture(directory, features + ",sqlite,fasthi-loop/sqlite")
 

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::input::{NewSubmission, SettleOutcome};
 use super::types::{
-    ErrorCode, ImagePart, ModelError, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop, ToolCall,
-    TurnEnd, Usage,
+    ErrorCode, ImagePart, ModelError, ReasoningBlock, RunStateEvent, StepCheckpoint, Stop,
+    ToolCall, TurnEnd, Usage,
 };
 
 /// 收件箱生命周期事件；顺序即事实，重放结果必须确定。

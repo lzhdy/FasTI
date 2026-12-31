@@ -519,7 +519,10 @@ async fn http_connection_request_and_output_are_observed_without_url_or_body_sec
                 })
                 .collect();
             assert_eq!(submitted.len(), 1, "幂等重放不得产生第二次首次提交");
-            assert_eq!(submitted[0].caused_by.as_deref(), Some(original_operation.as_str()));
+            assert_eq!(
+                submitted[0].caused_by.as_deref(),
+                Some(original_operation.as_str())
+            );
             let turn = facts
                 .iter()
                 .find(|fact| fact.kind == "turn.started")
@@ -528,8 +531,7 @@ async fn http_connection_request_and_output_are_observed_without_url_or_body_sec
             let output = facts
                 .iter()
                 .find(|fact| {
-                    fact.kind == "http.output.closed"
-                        && fact.operation_id == original_operation
+                    fact.kind == "http.output.closed" && fact.operation_id == original_operation
                 })
                 .unwrap();
             assert_eq!(

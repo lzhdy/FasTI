@@ -11,9 +11,9 @@ use fasthi_loop::authority_contracts::{
     ExecutionActivation, ExecutionInstance, ExecutionReport, Principal, Proposal, Receipt,
     References, Status, Target,
 };
-use fasthi_loop::decision_authority::{Authority, Evaluation, Policy, SqliteDecisionStore};
 #[cfg(unix)]
 use fasthi_loop::decision_authority::ipc::DecisionClient;
+use fasthi_loop::decision_authority::{Authority, Evaluation, Policy, SqliteDecisionStore};
 use fasthi_loop::execution_authority::handover::{
     FileHandoverStore, HandoverConfig, HandoverController, HandoverEvent, HandoverObserver,
     HandoverPlan, HandoverState, HandoverStore, ObservationHandover, RollbackPlan, WorkerProgram,
@@ -21,8 +21,7 @@ use fasthi_loop::execution_authority::handover::{
 use fasthi_loop::execution_authority::ipc::CapabilityRegistry;
 use fasthi_loop::execution_authority::{Capability, ExecutionObserver};
 use fasthi_loop::observability::{
-    Fact, FactQuery, FactQueryTransport, Observation, ObservationConfig,
-    TcpFactTransport,
+    Fact, FactQuery, FactQueryTransport, Observation, ObservationConfig, TcpFactTransport,
 };
 use fasthi_loop::tool_management::{
     Executors, Growth, JsonToolStore, QuickJs, ToolChange, ToolDefinition, ToolStore,
@@ -119,7 +118,8 @@ struct DecisionProcess {
 impl DecisionProcess {
     const CLIENT_ID: &'static str = "fasthi-runtime";
     const TOKEN: [u8; 32] = [0x5a; 32];
-    const TOKEN_HEX: &'static str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    const TOKEN_HEX: &'static str =
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
     const PROPOSERS: &'static str =
         "model:agent-model,system:tool_catalog,user:test-operator,system:execution_authority";
 
@@ -1273,10 +1273,8 @@ async fn normal_handover_switches_entry_rejects_stale_and_recycles_v1() {
         Status::Ready
     );
 
-    let (fresh_id, fresh_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(2, 4, "handover-session"),
-    );
+    let (fresh_id, fresh_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(2, 4, "handover-session"));
     let fresh_applies = Arc::new(AtomicUsize::new(0));
     let fresh_capability = CountingCapability {
         actual: fresh_grant.change.clone(),
@@ -1402,10 +1400,8 @@ fn handover_with_real_decision_process_switches_generation() {
     )
     .unwrap();
     let v1_handle = controller.active();
-    let (handover_id, handover_grant) = decide_grant(
-        &decisions,
-        controller.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(&decisions, controller.handover_proposal(handover_plan()));
     let outcome = controller
         .execute_control(&handover_grant, &decisions)
         .unwrap();
@@ -1430,10 +1426,8 @@ fn handover_with_real_decision_process_switches_generation() {
     assert!(!controller.is_paused());
     wait_pid_gone(v1_handle.pid);
 
-    let (change_id, change_grant) = decide_grant(
-        &decisions,
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(&decisions, tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -1474,12 +1468,7 @@ fn v2_startup_failure_keeps_v1_active_without_activation() {
         Arc::new(FileHandoverStore::new(&state_path)),
         programs,
         "v1",
-        handover_config(
-            handover_facts,
-            sink,
-            &observer.addr,
-            Duration::from_secs(5),
-        ),
+        handover_config(handover_facts, sink, &observer.addr, Duration::from_secs(5)),
     )
     .unwrap();
     let v1_handle = controller.active();
@@ -1511,14 +1500,15 @@ fn v2_startup_failure_keeps_v1_active_without_activation() {
         decisions.get(&handover_id).unwrap().unwrap().status,
         Status::Ready
     );
-    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), controller.state());
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
     assert!(!controller.is_paused());
     assert!(controller.active_alive());
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -1547,9 +1537,9 @@ fn v2_startup_failure_keeps_v1_active_without_activation() {
     assert_eq!(failed.status, "error");
     assert_eq!(failed.data["stage"], json!("start"));
     let handover_runtime = remote_facts(&observer.addr, "handover");
-    assert!(!handover_runtime.iter().any(|fact| {
-        fact.operation_id == handover_id && fact.kind == "handover.completed"
-    }));
+    assert!(!handover_runtime
+        .iter()
+        .any(|fact| { fact.operation_id == handover_id && fact.kind == "handover.completed" }));
     assert_no_credentials(&observer.addr);
 }
 
@@ -1570,16 +1560,14 @@ fn record_write_failure_keeps_old_generation_and_instance() {
         store.clone(),
         programs(),
         "v1",
-        handover_config(
-            handover_facts,
-            sink,
-            &observer.addr,
-            Duration::from_secs(5),
-        ),
+        handover_config(handover_facts, sink, &observer.addr, Duration::from_secs(5)),
     )
     .unwrap();
     let v1_handle = controller.active();
-    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), controller.state());
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
     store.fail.store(true, Ordering::Release);
 
     let (handover_id, handover_grant) = decide_grant(
@@ -1610,7 +1598,10 @@ fn record_write_failure_keeps_old_generation_and_instance() {
         decisions.get(&handover_id).unwrap().unwrap().status,
         Status::Ready
     );
-    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), controller.state());
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
     assert!(!controller.is_paused());
     assert!(controller.active_alive());
 
@@ -1626,10 +1617,8 @@ fn record_write_failure_keeps_old_generation_and_instance() {
     assert_eq!(failed.data["stage"], json!("persist"));
     assert_eq!(failed.data["error"], json!("交接记录写入失败"));
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -1679,10 +1668,8 @@ fn lost_activation_acknowledgment_reconciles_to_effective_generation() {
         inner: authority.clone(),
         swallow: AtomicBool::new(true),
     };
-    let (handover_id, handover_grant) = decide_grant(
-        &decisions,
-        controller.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(&decisions, controller.handover_proposal(handover_plan()));
     let outcome = controller
         .execute_control(&handover_grant, &decisions)
         .unwrap();
@@ -1707,10 +1694,8 @@ fn lost_activation_acknowledgment_reconciles_to_effective_generation() {
     assert!(!controller.is_paused());
     wait_pid_gone(v1_handle.pid);
 
-    let (change_id, change_grant) = decide_grant(
-        &decisions,
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(&decisions, tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -1769,10 +1754,8 @@ fn rejected_activation_reverts_record_and_keeps_v1_effective() {
     let decisions = RejectActivation {
         inner: authority.clone(),
     };
-    let (handover_id, handover_grant) = decide_grant(
-        &decisions,
-        controller.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(&decisions, controller.handover_proposal(handover_plan()));
     let error = controller
         .execute_control(&handover_grant, &decisions)
         .unwrap_err();
@@ -1797,7 +1780,10 @@ fn rejected_activation_reverts_record_and_keeps_v1_effective() {
         authority.get(&handover_id).unwrap().unwrap().status,
         Status::Ready
     );
-    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), controller.state());
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
     assert!(!controller.is_paused());
     assert!(controller.active_alive());
 
@@ -1813,10 +1799,8 @@ fn rejected_activation_reverts_record_and_keeps_v1_effective() {
     assert_eq!(failed.data["stage"], json!("activate"));
     assert_eq!(failed.data["error"], json!("执行实例激活失败"));
 
-    let (change_id, change_grant) = decide_grant(
-        &decisions,
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(&decisions, tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -1865,10 +1849,8 @@ async fn handover_waits_for_in_flight_change_while_agent_and_tools_still_run() {
         .unwrap();
     growth.catalog().set_execution_observer(sink);
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let gate = BlockGate::new();
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
@@ -1907,10 +1889,8 @@ async fn handover_waits_for_in_flight_change_while_agent_and_tools_still_run() {
     }
     assert!(!handover_thread.is_finished(), "交接不得越过未完成的旧执行");
 
-    let (probe_id, probe_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(2, 9, "handover-session"),
-    );
+    let (probe_id, probe_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(2, 9, "handover-session"));
     let probe_applies = Arc::new(AtomicUsize::new(0));
     let probe_capability = CountingCapability {
         actual: probe_grant.change.clone(),
@@ -1969,7 +1949,10 @@ async fn handover_waits_for_in_flight_change_while_agent_and_tools_still_run() {
     let applied = wait_fact(&observer.addr, "execution", |fact| {
         fact.operation_id == change_id && fact.kind == "execution.apply"
     });
-    assert_eq!(applied.session_id, Some(format!("executor-{}", v1_handle.pid)));
+    assert_eq!(
+        applied.session_id,
+        Some(format!("executor-{}", v1_handle.pid))
+    );
     let completed = wait_fact(&observer.addr, "handover", |fact| {
         fact.operation_id == handover_id && fact.kind == "handover.completed"
     });
@@ -2000,10 +1983,8 @@ fn drain_timeout_blocks_handover_and_retries_after_old_change_finishes() {
     .unwrap();
     let v1_handle = controller.active();
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let gate = BlockGate::new();
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
@@ -2121,10 +2102,8 @@ async fn unknown_change_blocks_handover_and_replay_while_tools_keep_running() {
         .unwrap();
     growth.catalog().set_execution_observer(sink);
 
-    let (unknown_id, unknown_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (unknown_id, unknown_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: unknown_grant.change.clone(),
@@ -2156,7 +2135,10 @@ async fn unknown_change_blocks_handover_and_replay_while_tools_keep_running() {
     assert!(error.contains("结果未知"), "{error}");
     assert_eq!(controller.state().generation, 1);
     assert_eq!(controller.state().version, "v1");
-    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), controller.state());
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        controller.state()
+    );
     assert_eq!(
         decisions.execution_instance().unwrap(),
         Some(instance("executor-v1", "v1", 1))
@@ -2173,10 +2155,13 @@ async fn unknown_change_blocks_handover_and_replay_while_tools_keep_running() {
         fact.operation_id == handover_id && fact.kind == "handover.blocked"
     });
     assert_eq!(blocked.data["stage"], json!("drain"));
-    assert_eq!(blocked.data["error"], json!("当前执行实例结果未知，禁止切换"));
-    assert!(!remote_facts(&observer.addr, "handover").iter().any(|fact| {
-        fact.operation_id == handover_id && fact.kind == "handover.worker_ready"
-    }));
+    assert_eq!(
+        blocked.data["error"],
+        json!("当前执行实例结果未知，禁止切换")
+    );
+    assert!(!remote_facts(&observer.addr, "handover")
+        .iter()
+        .any(|fact| { fact.operation_id == handover_id && fact.kind == "handover.worker_ready" }));
     let unknown_fact = wait_fact(&observer.addr, "execution", |fact| {
         fact.operation_id == unknown_id && fact.kind == "execution.unknown"
     });
@@ -2185,10 +2170,8 @@ async fn unknown_change_blocks_handover_and_replay_while_tools_keep_running() {
         .iter()
         .all(|fact| fact.operation_id != unknown_id || fact.kind != "execution.apply"));
 
-    let (fresh_id, fresh_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 4, "handover-session"),
-    );
+    let (fresh_id, fresh_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 4, "handover-session"));
     let fresh_applies = Arc::new(AtomicUsize::new(0));
     let fresh_capability = CountingCapability {
         actual: fresh_grant.change.clone(),
@@ -2239,12 +2222,7 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
         Arc::new(FileHandoverStore::new(&state_path)),
         programs(),
         "v1",
-        handover_config(
-            hook.clone(),
-            sink,
-            &observer.addr,
-            Duration::from_secs(10),
-        ),
+        handover_config(hook.clone(), sink, &observer.addr, Duration::from_secs(10)),
     )
     .unwrap();
     let old_v1_handle = controller.active();
@@ -2283,10 +2261,8 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     );
     wait_pid_gone(killed_v2);
 
-    let (blocked_id, blocked_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (blocked_id, blocked_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let blocked_applies = Arc::new(AtomicUsize::new(0));
     let blocked_capability = CountingCapability {
         actual: blocked_grant.change.clone(),
@@ -2309,21 +2285,12 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     );
 
     let denied = decisions
-        .decide(controller.rollback_proposal(rollback_plan(
-            "v2",
-            "v3",
-            2,
-            &handover_id,
-        )))
+        .decide(controller.rollback_proposal(rollback_plan("v2", "v3", 2, &handover_id)))
         .unwrap();
     assert_eq!(denied.record.status, Status::Denied);
     assert!(denied.authorization.is_none());
-    let wrong_owner = controller.rollback_proposal(rollback_plan(
-        "v2",
-        "v1",
-        2,
-        "wrong-handover-id",
-    ));
+    let wrong_owner =
+        controller.rollback_proposal(rollback_plan("v2", "v1", 2, "wrong-handover-id"));
     let (wrong_id, wrong_grant) = decide_grant(decisions.as_ref(), wrong_owner);
     let error = controller
         .execute_recovery(&wrong_grant, decisions.as_ref())
@@ -2372,7 +2339,10 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     assert_eq!(state.identity, "executor-v1");
     assert_eq!(state.version, "v1");
     assert_eq!(state.previous_version.as_deref(), Some("v2"));
-    assert_eq!(state.handover_decision_id.as_deref(), Some(rollback_id.as_str()));
+    assert_eq!(
+        state.handover_decision_id.as_deref(),
+        Some(rollback_id.as_str())
+    );
     assert!(state.rollback_scope.is_empty());
     assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
     assert_eq!(
@@ -2392,10 +2362,8 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
     assert!(!controller.is_paused());
     wait_pid_gone(old_v1_handle.pid);
 
-    let (fresh_id, fresh_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 4, "handover-session"),
-    );
+    let (fresh_id, fresh_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 4, "handover-session"));
     let fresh_applies = Arc::new(AtomicUsize::new(0));
     let fresh_capability = CountingCapability {
         actual: fresh_grant.change.clone(),
@@ -2452,7 +2420,11 @@ fn v2_takeover_failure_is_blocked_and_authorized_rollback_uses_new_generation() 
         });
         assert_eq!(
             fact.status,
-            if kind.ends_with("started") { "started" } else { "ok" },
+            if kind.ends_with("started") {
+                "started"
+            } else {
+                "ok"
+            },
             "{kind}"
         );
     }
@@ -2534,7 +2506,10 @@ fn active_instance_drives_handover_and_recovery_entry_is_explicit() {
     let error = controller
         .execute_control(&rollback_grant, decisions.as_ref())
         .unwrap_err();
-    assert!(error.contains("失效") && error.contains("禁止交接"), "{error}");
+    assert!(
+        error.contains("失效") && error.contains("禁止交接"),
+        "{error}"
+    );
     assert!(!remote_facts(&observer.addr, "handover")
         .iter()
         .any(|fact| fact.operation_id == rollback_id));
@@ -2637,10 +2612,8 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
     );
     decisions.resume_execution_admission().unwrap();
 
-    let (raw_id, raw_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 7, "handover-session"),
-    );
+    let (raw_id, raw_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 7, "handover-session"));
     let raw_applies = Arc::new(AtomicUsize::new(0));
     let raw_capability = CountingCapability {
         actual: raw_grant.change.clone(),
@@ -2662,10 +2635,8 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
     );
     decisions.resume_execution_admission().unwrap();
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "handover-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "handover-session"));
     let gate = BlockGate::new();
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
@@ -2689,7 +2660,9 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
         decisions.get(&change_id).unwrap().unwrap().status,
         Status::Consumed
     );
-    decisions.pause_execution_admission_for(&handover_grant).unwrap();
+    decisions
+        .pause_execution_admission_for(&handover_grant)
+        .unwrap();
     let error = decisions
         .activate_execution_instance(&handover_grant)
         .unwrap_err();
@@ -2786,10 +2759,8 @@ fn restart_restores_persisted_instance_without_resetting_generation() {
     let first_handle = first.active();
     assert_eq!(first_handle.version, "v1");
     assert_eq!(first_handle.generation, 1);
-    let (first_change_id, first_change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "restart-session"),
-    );
+    let (first_change_id, first_change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "restart-session"));
     let first_applies = Arc::new(AtomicUsize::new(0));
     let first_capability = CountingCapability {
         actual: first_change_grant.change.clone(),
@@ -2849,10 +2820,8 @@ fn restart_restores_persisted_instance_without_resetting_generation() {
     assert_eq!(second_handle.generation, 1);
     assert_eq!(second_handle.version, "v1");
 
-    let (fresh_id, fresh_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 4, "restart-session"),
-    );
+    let (fresh_id, fresh_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 4, "restart-session"));
     let fresh_applies = Arc::new(AtomicUsize::new(0));
     let fresh_capability = CountingCapability {
         actual: fresh_grant.change.clone(),
@@ -2906,10 +2875,8 @@ fn restart_after_handover_restores_target_version_generation() {
     )
     .unwrap();
     let v1_handle = first.active();
-    let (handover_id, handover_grant) = decide_grant(
-        decisions.as_ref(),
-        first.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(decisions.as_ref(), first.handover_proposal(handover_plan()));
     let outcome = first
         .execute_control(&handover_grant, decisions.as_ref())
         .unwrap();
@@ -2967,10 +2934,8 @@ fn restart_after_handover_restores_target_version_generation() {
     assert_eq!(restored.version, "v2");
     assert_eq!(restored.generation, 2);
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(2, 5, "restart-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(2, 5, "restart-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -2978,12 +2943,7 @@ fn restart_after_handover_restores_target_version_generation() {
         gate: None,
     };
     let stale_error = second
-        .execute_change(
-            &v1_handle,
-            &change_grant,
-            decisions.as_ref(),
-            &capability,
-        )
+        .execute_change(&v1_handle, &change_grant, decisions.as_ref(), &capability)
         .unwrap_err();
     assert!(stale_error.contains("失效"), "{stale_error}");
     assert_eq!(applies.load(Ordering::Relaxed), 0);
@@ -3060,10 +3020,8 @@ fn duplicate_start_while_controller_active_is_rejected() {
     assert!(first.active_alive());
     assert_eq!(first.active().pid, handle.pid);
 
-    let (change_id, change_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "duplicate-session"),
-    );
+    let (change_id, change_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "duplicate-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: change_grant.change.clone(),
@@ -3109,10 +3067,8 @@ fn restart_recovers_confirmed_takeover_failure_and_rolls_back() {
     )
     .unwrap();
     let old_v1 = first.active();
-    let (handover_id, handover_grant) = decide_grant(
-        decisions.as_ref(),
-        first.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(decisions.as_ref(), first.handover_proposal(handover_plan()));
     let error = first
         .execute_control(&handover_grant, decisions.as_ref())
         .unwrap_err();
@@ -3163,10 +3119,8 @@ fn restart_recovers_confirmed_takeover_failure_and_rolls_back() {
     assert_eq!(recovered_v2.version, "v2");
     assert_eq!(recovered_v2.generation, 2);
 
-    let (blocked_id, blocked_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(2, 3, "restart-session"),
-    );
+    let (blocked_id, blocked_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(2, 3, "restart-session"));
     let blocked_applies = Arc::new(AtomicUsize::new(0));
     let blocked_capability = CountingCapability {
         actual: blocked_grant.change.clone(),
@@ -3249,10 +3203,8 @@ fn restart_preserves_unknown_execution_and_blocks_replay() {
     )
     .unwrap();
     let old_handle = first.active();
-    let (unknown_id, unknown_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 3, "restart-session"),
-    );
+    let (unknown_id, unknown_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 3, "restart-session"));
     let applies = Arc::new(AtomicUsize::new(0));
     let capability = CountingCapability {
         actual: unknown_grant.change.clone(),
@@ -3281,12 +3233,7 @@ fn restart_preserves_unknown_execution_and_blocks_replay() {
         Arc::new(FileHandoverStore::new(&state_path)),
         programs(),
         "v1",
-        handover_config(
-            handover_facts,
-            sink,
-            &observer.addr,
-            Duration::from_secs(5),
-        ),
+        handover_config(handover_facts, sink, &observer.addr, Duration::from_secs(5)),
     )
     .unwrap();
     let state = second.state();
@@ -3298,12 +3245,7 @@ fn restart_preserves_unknown_execution_and_blocks_replay() {
     let restored = second.active();
 
     let replay_error = second
-        .execute_change(
-            &restored,
-            &unknown_grant,
-            decisions.as_ref(),
-            &capability,
-        )
+        .execute_change(&restored, &unknown_grant, decisions.as_ref(), &capability)
         .unwrap_err();
     assert!(replay_error.contains("暂停"), "{replay_error}");
     assert_eq!(applies.load(Ordering::Relaxed), 0);
@@ -3312,10 +3254,8 @@ fn restart_preserves_unknown_execution_and_blocks_replay() {
         Status::Consumed
     );
 
-    let (fresh_id, fresh_grant) = decide_grant(
-        decisions.as_ref(),
-        tool_proposal(1, 4, "restart-session"),
-    );
+    let (fresh_id, fresh_grant) =
+        decide_grant(decisions.as_ref(), tool_proposal(1, 4, "restart-session"));
     let fresh_applies = Arc::new(AtomicUsize::new(0));
     let fresh_capability = CountingCapability {
         actual: fresh_grant.change.clone(),
@@ -3363,10 +3303,13 @@ fn restart_preserves_unknown_execution_and_blocks_replay() {
     let blocked = wait_fact(&observer.addr, "handover", |fact| {
         fact.operation_id == handover_id && fact.kind == "handover.blocked"
     });
-    assert_eq!(blocked.data["error"], json!("当前执行实例结果未知，禁止切换"));
-    assert!(!remote_facts(&observer.addr, "handover").iter().any(|fact| {
-        fact.operation_id == handover_id && fact.kind == "handover.worker_ready"
-    }));
+    assert_eq!(
+        blocked.data["error"],
+        json!("当前执行实例结果未知，禁止切换")
+    );
+    assert!(!remote_facts(&observer.addr, "handover")
+        .iter()
+        .any(|fact| { fact.operation_id == handover_id && fact.kind == "handover.worker_ready" }));
     assert_no_credentials(&observer.addr);
 }
 
@@ -3392,10 +3335,8 @@ fn restart_reverts_confirmed_unapplied_handover_record() {
     )
     .unwrap();
     let old_v1 = first.active();
-    let (handover_id, handover_grant) = decide_grant(
-        decisions.as_ref(),
-        first.handover_proposal(handover_plan()),
-    );
+    let (handover_id, handover_grant) =
+        decide_grant(decisions.as_ref(), first.handover_proposal(handover_plan()));
     drop(first);
     wait_pid_gone(old_v1.pid);
 
@@ -3411,9 +3352,7 @@ fn restart_reverts_confirmed_unapplied_handover_record() {
         handover_decision_id: Some(handover_id.clone()),
         rollback_scope: vec!["v1".into()],
     };
-    FileHandoverStore::new(&state_path)
-        .save(&crashed)
-        .unwrap();
+    FileHandoverStore::new(&state_path).save(&crashed).unwrap();
 
     let second = HandoverController::start(
         decisions.as_ref(),
@@ -3512,10 +3451,7 @@ fn restart_rejects_second_worker_while_persisted_pid_is_alive() {
     .err()
     .expect("旧执行进程仍存活时必须拒绝重复启动");
     assert!(error.contains("已有活动执行实例"), "{error}");
-    assert_eq!(
-        FileHandoverStore::new(&state_path).load().unwrap(),
-        state
-    );
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
     assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
     assert!(owner_path.exists());
     let again = HandoverController::start(
@@ -3560,10 +3496,7 @@ fn restart_rejects_unconfirmed_record_mismatch() {
     .err()
     .expect("无法确认代次的记录必须拒绝自动恢复");
     assert!(error.contains("无法确认实际代次"), "{error}");
-    assert_eq!(
-        FileHandoverStore::new(&state_path).load().unwrap(),
-        state
-    );
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
     assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
     assert!(owner_path.exists());
     let again = HandoverController::start(
