@@ -45,6 +45,14 @@ jobs:
       - name: Standalone decision process and named-pipe IPC
         run: cargo test --offline --locked --no-default-features --features decision-ipc,observability --test decision_windows
 
+  handover-recovery-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - name: Concurrent stale handover recovery race
+        run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover concurrent_processes_racing_stale_recovery_only_one_succeeds -- --exact --nocapture
+
   governance:
     runs-on: ubuntu-latest
     steps:
