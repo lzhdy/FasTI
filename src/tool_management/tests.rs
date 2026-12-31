@@ -132,7 +132,7 @@ fn codemode_and_registry_share_the_same_authorization_and_revision_snapshot() {
         let output = call(registry, "codemode", &script).unwrap();
         serde_json::from_str::<serde_json::Value>(&output.content).unwrap()
     };
-    assert_eq!(compose(&growth.registry())["calls"][0]["status"], "denied");
+    assert_eq!(compose(&growth.registry())["calls"][0]["status"], "skipped");
     catalog.set_active("read_file", true).unwrap();
     let first = growth.registry();
     catalog.update(definition("scale", 3)).unwrap();
@@ -143,7 +143,7 @@ fn codemode_and_registry_share_the_same_authorization_and_revision_snapshot() {
     assert_eq!(info.definition, Some(definition("scale", 3)));
     catalog.set_active("read_file", false).unwrap();
     assert!(!growth.registry().has("read_file"));
-    assert_eq!(compose(&growth.registry())["calls"][0]["status"], "denied");
+    assert_eq!(compose(&growth.registry())["calls"][0]["status"], "skipped");
     for (registry, expected) in [(&first, 14), (&second, 21)] {
         assert_eq!(compose(registry)["result"], expected);
         assert_eq!(
@@ -153,7 +153,7 @@ fn codemode_and_registry_share_the_same_authorization_and_revision_snapshot() {
     }
     catalog.set_active("read_file", true).unwrap();
     assert!(catalog.unload("scale"));
-    assert_eq!(compose(&growth.registry())["calls"][1]["status"], "denied");
+    assert_eq!(compose(&growth.registry())["calls"][1]["status"], "skipped");
 }
 
 #[cfg(all(

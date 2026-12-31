@@ -48,6 +48,7 @@ pub mod store;
 pub mod task_runtime;
 #[cfg(feature = "task-runtime")]
 pub mod task_store;
+pub mod tool_execution;
 #[cfg(feature = "tool-management")]
 pub mod tool_management;
 #[cfg(feature = "file-tools")]

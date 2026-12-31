@@ -13,9 +13,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::contracts::{Audience, Event, InputSource, NewSubmission, QueueMode, SettleOutcome};
 use crate::contracts::{
-    CallOptions, CancelSource, ErrorCode, ImagePart, ModelAttemptEnd, ModelRequest, RunOrigin,
-    RunRecovery, RunStateEvent, StepCheckpoint, StepCheckpointPhase, Stop, ToolCall,
-    ToolExecutionEnd, ToolFact, ToolOutput, TurnEnd,
+    CallOptions, CancelSource, ErrorCode, HookRequest, ImagePart, ModelAttemptEnd, ModelRequest,
+    RunOrigin, RunRecovery, RunStateEvent, Runtime, StepCheckpoint, StepCheckpointPhase, Stop,
+    ToolCall, ToolExecutionEnd, ToolFact, ToolOutput, TurnEnd,
 };
 use crate::inbox::UserInput;
 use crate::inbox_flow::{InboxEvent, InboxFlow, UnsettledKind};
@@ -27,6 +27,9 @@ use crate::ports::{
 };
 use crate::recovery::{self, BoundedRetry, CompletionError, RecoveryPolicy, RetryConfig};
 use crate::session_state::{Backend, LedgerSession, LiveSession, Session, SessionState};
+use crate::tool_execution::{
+    self, ExecutionEvent, ToolIdentity, ToolResult, ToolStage, ToolStatus,
+};
 
 mod session_adapter;
 
@@ -86,6 +89,8 @@ struct ProgressMsg {
 enum WorkerMsg {
     Progress(ProgressMsg),
     Fact { call_id: String, fact: ToolFact },
+    Hook(HookRequest),
+    Execution(ExecutionEvent),
 }
 
 /// 同时保留宿主 / 用户既有出口，并追加观察出口。
@@ -1732,17 +1737,16 @@ impl<B: Backend> Agent<B> {
                 // 逐个准备、启动、执行、落结果，保持账本 Started/Result 交错顺序。
                 for call in &reply.calls {
                     let output = match self.prepare_call(call, truncated) {
-                        Err((output, reason)) => {
-                            self.loop_sink
-                                .on_tool_prepare_failed(turn, step, &call.id, &call.name, reason);
-                            output
+                        Err(result) => {
+                            self.observe_skip(turn, step, &result);
+                            *result
                         }
-                        Ok(()) => {
+                        Ok(identity) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
                             })?;
-                            let ran = self.run_tool_threaded(turn, step, call).await;
-                            self.hook.after(call, ran)
+                            let ran = self.run_tool_threaded(turn, step, call, identity).await;
+                            tool_execution::finish(call, ran, self.hook.as_mut())
                         }
                     };
                     self.close_tool(
@@ -1758,28 +1762,24 @@ impl<B: Backend> Agent<B> {
             ToolExecutionMode::Parallel => {
                 // 准备串行（取消 / 未知 / before 钩子），通过的调用并发执行，
                 // 最终结果仍按模型给出的原始顺序落账与回灌（对齐 pi）。
-                let mut prepared: Vec<(ToolCall, Option<ToolOutput>)> = Vec::new();
+                let mut prepared = Vec::new();
+                let mut runnable = Vec::new();
                 for call in &reply.calls {
                     match self.prepare_call(call, truncated) {
-                        Err((output, reason)) => {
-                            self.loop_sink
-                                .on_tool_prepare_failed(turn, step, &call.id, &call.name, reason);
-                            prepared.push((call.clone(), Some(output)));
+                        Err(result) => {
+                            self.observe_skip(turn, step, &result);
+                            prepared.push((call, Some(*result)));
                         }
-                        Ok(()) => {
+                        Ok(identity) => {
                             self.record(Event::ToolStarted {
                                 call_id: call.id.clone(),
                             })?;
-                            prepared.push((call.clone(), None));
+                            runnable.push((call, identity));
+                            prepared.push((call, None));
                         }
                     }
                 }
 
-                let runnable: Vec<ToolCall> = prepared
-                    .iter()
-                    .filter(|(_, immediate)| immediate.is_none())
-                    .map(|(call, _)| call.clone())
-                    .collect();
                 let executed = if runnable.is_empty() {
                     Vec::new()
                 } else {
@@ -1793,7 +1793,7 @@ impl<B: Backend> Agent<B> {
                         None => {
                             let raw = executed[exec_index].clone();
                             exec_index += 1;
-                            self.hook.after(&call, raw)
+                            tool_execution::finish(call, raw, self.hook.as_mut())
                         }
                     };
                     self.close_tool(
@@ -1816,35 +1816,24 @@ impl<B: Backend> Agent<B> {
         Ok(all_terminate)
     }
 
-    /// 单个调用执行前的统一闸门：截断残参、已取消、未知工具、before 钩子。
-    /// 返回 `Err(output)` 表示不真正启动（不写 `ToolStarted`）。
+    fn observe_skip(&mut self, turn: u64, step: u64, result: &ToolResult) {
+        self.emit_execution(
+            turn,
+            step,
+            ExecutionEvent::Skipped(result.identity.clone(), result.error.as_ref().unwrap().code),
+        );
+    }
+
     fn prepare_call(
         &mut self,
         call: &ToolCall,
         truncated: bool,
-    ) -> Result<(), (ToolOutput, &'static str)> {
-        if truncated {
-            return Err((
-                ToolOutput::error("输出被长度截断，参数不完整，该调用未执行"),
-                "truncated_arguments",
-            ));
-        }
-        if self.cancel.is_cancelled() {
-            return Err((
-                ToolOutput::error("操作已取消，该工具调用未执行"),
-                "cancelled",
-            ));
-        }
-        if !self.tools.has(&call.name) {
-            return Err((
-                ToolOutput::error(format!("未知工具：{}", call.name)),
-                "unknown_tool",
-            ));
-        }
-        self.hook
-            .before(call)
-            .map_err(|output| (output, "before_hook_rejected"))?;
-        Ok(())
+    ) -> Result<ToolIdentity, Box<ToolResult>> {
+        let tool = self.tools.get(&call.name);
+        let identity = ToolIdentity::new(call, tool, None);
+        let ctx = ToolCtx::new(call.id.clone(), self.cancel.clone(), Arc::new(|_| {}));
+        tool_execution::prepare(tool, &identity, call, &ctx, truncated, self.hook.as_mut())?;
+        Ok(identity)
     }
 
     /// 落一条工具结果并聚合终止标记、附加上下文与 step 事实。
@@ -1852,11 +1841,12 @@ impl<B: Backend> Agent<B> {
         &mut self,
         call_id: &str,
         tool_name: &str,
-        output: &ToolOutput,
+        result: &ToolResult,
         all_terminate: &mut bool,
         contexts: &mut Vec<String>,
         tool_results: &mut Vec<(String, bool, String)>,
     ) -> std::io::Result<()> {
+        let output = &result.output;
         if !output.terminate {
             *all_terminate = false;
         }
@@ -1868,7 +1858,11 @@ impl<B: Backend> Agent<B> {
         if let Some(context) = output.context.as_ref() {
             contexts.push(bound_tool_output(context, limits));
         }
-        let content = bound_tool_output(&output.content, limits);
+        let content = if result.error.is_some() {
+            result.bounded_model_content(limits)
+        } else {
+            bound_tool_output(&output.content, limits)
+        };
         self.record(Event::ToolResult {
             call_id: call_id.to_string(),
             is_error: output.is_error,
@@ -1884,22 +1878,19 @@ impl<B: Backend> Agent<B> {
         runner: Arc<dyn ToolRunner>,
         cancel: CancelToken,
         call: ToolCall,
+        identity: ToolIdentity,
         progress_tx: mpsc::UnboundedSender<WorkerMsg>,
-    ) -> oneshot::Receiver<ToolOutput> {
+    ) -> oneshot::Receiver<ToolResult> {
         let (result_tx, result_rx) = oneshot::channel();
         std::thread::spawn(move || {
-            let Some(tool) = tools.get(&call.name) else {
-                let _ = result_tx.send(ToolOutput::error(format!(
-                    "工具 {} 在执行前已被移除",
-                    call.name
-                )));
-                return;
-            };
+            let tool = tools.get(&call.name).expect("immutable prepared registry");
             let pid = call.id.clone();
             let pname = call.name.clone();
             let fact_call_id = call.id.clone();
             let fact_tx = progress_tx.clone();
-            let ctx = ToolCtx::new(
+            let hook_tx = progress_tx.clone();
+            let observation_tx = progress_tx.clone();
+            let mut ctx = ToolCtx::new(
                 call.id.clone(),
                 cancel,
                 Arc::new(move |text: &str| {
@@ -1916,7 +1907,24 @@ impl<B: Backend> Agent<B> {
                     fact,
                 });
             }));
-            let output = runner.execute(tool, &call, &ctx);
+            let observe: Arc<dyn Fn(ExecutionEvent) + Send + Sync> = Arc::new(move |event| {
+                let _ = observation_tx.send(WorkerMsg::Execution(event));
+            });
+            ctx.runtime = Some(Runtime {
+                runner: runner.clone(),
+                hook: Arc::new(move |request| {
+                    let _ = hook_tx.send(WorkerMsg::Hook(request));
+                }),
+                observe: observe.clone(),
+            });
+            let output = tool_execution::execute(
+                tool,
+                &call,
+                &ctx,
+                identity,
+                runner.as_ref(),
+                observe.as_ref(),
+            );
             let _ = result_tx.send(output);
         });
         result_rx
@@ -1936,41 +1944,94 @@ impl<B: Backend> Agent<B> {
             WorkerMsg::Fact { call_id, fact } => {
                 self.loop_sink.on_tool_fact(turn, step, &call_id, &fact);
             }
+            WorkerMsg::Hook(request) => request.respond(self.hook.as_mut()),
+            WorkerMsg::Execution(event) => self.emit_execution(turn, step, event),
         }
     }
 
-    fn tool_version(&self, name: &str) -> Option<String> {
-        self.tools.get(name).and_then(|tool| tool.version())
+    fn emit_execution(&mut self, turn: u64, step: u64, event: ExecutionEvent) {
+        let id = match &event {
+            ExecutionEvent::Started(id)
+            | ExecutionEvent::Ended(id, _)
+            | ExecutionEvent::Skipped(id, _) => id,
+        };
+        if let Some(parent) = &id.parent_call_id {
+            let fact = match &event {
+                ExecutionEvent::Started(_) => ToolFact::new("tool.execution.started", "started"),
+                ExecutionEvent::Ended(_, end) => {
+                    let status = if end.outcome_unknown {
+                        "unknown"
+                    } else if end.is_error {
+                        "error"
+                    } else {
+                        "ok"
+                    };
+                    let mut fact = ToolFact::new("tool.execution.ended", status)
+                        .data("duration_ms", end.duration_ms)
+                        .data("terminate", end.terminate)
+                        .data("output_bytes", end.output_bytes)
+                        .data("context_bytes", end.context_bytes)
+                        .data("outcome_unknown", end.outcome_unknown);
+                    fact.error = end.error.clone();
+                    fact
+                }
+                ExecutionEvent::Skipped(_, reason) => {
+                    let mut fact = ToolFact::new("tool.execution.skipped", "skipped");
+                    fact.error = Some((*reason).into());
+                    fact
+                }
+            }
+            .data("call_id", id.call_id.as_str())
+            .data("name", id.tool.as_str())
+            .data("version", id.version.clone());
+            self.loop_sink.on_tool_fact(turn, step, parent, &fact);
+            return;
+        }
+        match event {
+            ExecutionEvent::Started(id) => self.loop_sink.on_tool_execution_started(
+                turn,
+                step,
+                &id.call_id,
+                &id.tool,
+                id.version.as_deref(),
+            ),
+            ExecutionEvent::Ended(id, end) => {
+                self.loop_sink
+                    .on_tool_execution_ended(turn, step, &id.call_id, &end)
+            }
+            ExecutionEvent::Skipped(id, reason) => {
+                self.loop_sink
+                    .on_tool_prepare_failed(turn, step, &id.call_id, &id.tool, reason)
+            }
+        }
     }
 
-    fn tool_execution_end(output: &ToolOutput, started: std::time::Instant) -> ToolExecutionEnd {
-        ToolExecutionEnd {
-            duration_ms: started.elapsed().as_millis() as u64,
-            is_error: output.is_error,
-            terminate: output.terminate,
-            output_bytes: output.content.len(),
-            context_bytes: output.context.as_ref().map_or(0, String::len),
-            error: output.is_error.then(|| output.content.clone()),
-        }
+    fn missing_tool_result(call: &ToolCall, identity: ToolIdentity) -> ToolResult {
+        ToolResult::failed(
+            identity,
+            call,
+            ToolStage::Execution,
+            "outcome_unknown",
+            ToolStatus::Unknown,
+            ToolOutput::error(format!("工具 {} 未返回执行结果", call.name)),
+        )
     }
 
     /// 在独立工作线程执行一个已放行的调用；等待时让出执行器，不阻塞宿主连接。
-    async fn run_tool_threaded(&mut self, turn: u64, step: u64, call: &ToolCall) -> ToolOutput {
+    async fn run_tool_threaded(
+        &mut self,
+        turn: u64,
+        step: u64,
+        call: &ToolCall,
+        identity: ToolIdentity,
+    ) -> ToolResult {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<WorkerMsg>();
-        let version = self.tool_version(&call.name);
-        self.loop_sink.on_tool_execution_started(
-            turn,
-            step,
-            &call.id,
-            &call.name,
-            version.as_deref(),
-        );
-        let started = std::time::Instant::now();
         let mut result_rx = Self::spawn_tool(
             self.tools.clone(),
             self.runner.clone(),
             self.cancel.clone(),
             call.clone(),
+            identity.clone(),
             progress_tx,
         );
 
@@ -1980,18 +2041,10 @@ impl<B: Backend> Agent<B> {
                     self.emit_worker_msg(turn, step, message);
                 }
                 result = &mut result_rx => {
-                    break result.unwrap_or_else(|_| {
-                        ToolOutput::error(format!("工具 {} 执行线程异常", call.name))
-                    });
+                    break result.unwrap_or_else(|_| Self::missing_tool_result(call, identity));
                 }
             }
         };
-        self.loop_sink.on_tool_execution_ended(
-            turn,
-            step,
-            &call.id,
-            &Self::tool_execution_end(&output, started),
-        );
         // result 与 progress 是两个通道；等工作线程退出并关闭唯一发送端，确保末尾进度不丢。
         while let Some(message) = progress_rx.recv().await {
             self.emit_worker_msg(turn, step, message);
@@ -2004,33 +2057,24 @@ impl<B: Backend> Agent<B> {
         &mut self,
         turn: u64,
         step: u64,
-        calls: &[ToolCall],
-    ) -> Vec<ToolOutput> {
+        calls: &[(&ToolCall, ToolIdentity)],
+    ) -> Vec<ToolResult> {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<WorkerMsg>();
         let mut pending = FuturesUnordered::new();
-        let mut started_at = Vec::with_capacity(calls.len());
-        for (index, call) in calls.iter().enumerate() {
-            let version = self.tool_version(&call.name);
-            self.loop_sink.on_tool_execution_started(
-                turn,
-                step,
-                &call.id,
-                &call.name,
-                version.as_deref(),
-            );
-            started_at.push(std::time::Instant::now());
+        for (index, &(call, ref identity)) in calls.iter().enumerate() {
             let result_rx = Self::spawn_tool(
                 self.tools.clone(),
                 self.runner.clone(),
                 self.cancel.clone(),
                 call.clone(),
+                identity.clone(),
                 progress_tx.clone(),
             );
             pending.push(async move { (index, result_rx.await) });
         }
         drop(progress_tx);
 
-        let mut outputs: Vec<Option<ToolOutput>> = (0..calls.len()).map(|_| None).collect();
+        let mut outputs: Vec<Option<ToolResult>> = (0..calls.len()).map(|_| None).collect();
         let mut remaining = calls.len();
         while remaining > 0 {
             tokio::select! {
@@ -2038,16 +2082,7 @@ impl<B: Backend> Agent<B> {
                     self.emit_worker_msg(turn, step, message);
                 }
                 Some((index, result)) = pending.next() => {
-                    let output = result.unwrap_or_else(|_| {
-                        ToolOutput::error(format!("工具 {} 执行线程异常", calls[index].name))
-                    });
-                    self.loop_sink.on_tool_execution_ended(
-                        turn,
-                        step,
-                        &calls[index].id,
-                        &Self::tool_execution_end(&output, started_at[index]),
-                    );
-                    outputs[index] = Some(output);
+                    outputs[index] = Some(result.unwrap_or_else(|_| Self::missing_tool_result(calls[index].0, calls[index].1.clone())));
                     remaining -= 1;
                 }
                 else => break,
@@ -2062,7 +2097,7 @@ impl<B: Backend> Agent<B> {
             .enumerate()
             .map(|(index, output)| {
                 output.unwrap_or_else(|| {
-                    ToolOutput::error(format!("工具 {} 未返回执行结果", calls[index].name))
+                    Self::missing_tool_result(calls[index].0, calls[index].1.clone())
                 })
             })
             .collect()

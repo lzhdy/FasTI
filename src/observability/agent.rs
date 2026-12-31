@@ -899,11 +899,18 @@ impl LoopSink for AgentObservation {
         end: &ToolExecutionEnd,
     ) {
         let operation = self.tool_operation(turn, step, call_id);
-        let status = if end.is_error { "error" } else { "ok" };
+        let status = if end.outcome_unknown {
+            "unknown"
+        } else if end.is_error {
+            "error"
+        } else {
+            "ok"
+        };
         let mut event = FactEvent::new("tool.execution.ended", status)
             .operation(operation)
             .data("duration_ms", end.duration_ms)
             .data("terminate", end.terminate)
+            .data("outcome_unknown", end.outcome_unknown)
             .data("output_bytes", end.output_bytes)
             .data("context_bytes", end.context_bytes);
         event.call_id = Some(call_id.to_string());
@@ -937,10 +944,7 @@ impl LoopSink for AgentObservation {
             .unwrap_or(call_id)
             .to_string();
         let mut event = FactEvent::new(fact.kind.clone(), fact.status.clone())
-            .operation(format!(
-                "{parent}:internal:{}",
-                fact.data.get("index").and_then(Value::as_u64).unwrap_or(0)
-            ))
+            .operation(self.tool_operation(turn, step, &internal_call_id))
             .parent(parent);
         event.data = fact.data.clone();
         event

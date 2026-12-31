@@ -225,7 +225,7 @@ async fn no_history_run_records_retry_failed_tool_and_live_restart_parity() {
         ScriptedResponse::Events(call_reply(vec![call(
             "c1",
             "probe",
-            "ARGUMENTS_MUST_NOT_BE_RECORDED",
+            r#"{"data":"ARGUMENTS_MUST_NOT_BE_RECORDED"}"#,
         )])),
         ScriptedResponse::Events(call_reply(vec![call("c2", "probe", "{}")])),
         ScriptedResponse::Events(final_reply("MODEL_REPLY_MUST_NOT_BE_RECORDED")),
@@ -1142,7 +1142,7 @@ async fn real_agent_run_keeps_causal_chain_across_processes() {
         ScriptedResponse::Events(call_reply(vec![call(
             "remote-c1",
             "probe",
-            "ARGUMENTS_MUST_NOT_BE_RECORDED",
+            r#"{"data":"ARGUMENTS_MUST_NOT_BE_RECORDED"}"#,
         )])),
         ScriptedResponse::Events(final_reply("MODEL_REPLY_MUST_NOT_BE_RECORDED")),
     ]);

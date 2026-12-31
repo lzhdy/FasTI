@@ -43,6 +43,14 @@ flowchart TD
 
 [交互示例](../examples/interactive_agent/main.rs) 负责读取环境变量和解释 CLI 命令。[成长示例](../examples/tool_growth_demo/main.rs) 只装配执行器和成长钩子，无需固化或文件访问。
 
+## 共享工具执行管线
+
+Agent 根据当前 Registry 快照解析工具与版本，校验参数，调用 `ToolHook::before`，再把调用交给 `ToolRunner`。`ToolHook::after` 接收执行结果，可改写回复或终止提示，执行失败仍保留错误状态。准备阶段失败的调用不会进入执行器。外部模块可调用 [`tool_execution::invoke_tool`](../src/tool_execution.rs)，由调用方从自己的授权快照传入工具和执行契约。工具可通过 `ToolCtx::invoke` 发起子调用，沿用父调用的执行器、钩子和观察出口。
+
+`ToolResult` 提供调用 ID、父调用 ID、工具名、实际版本、状态、数据和错误。错误包含阶段、原因、参数名，以及结果是否未知。状态为 `ok`、`error`、`skipped` 或 `unknown`。例如后端中断且拿不到结果时返回 `unknown`，调用方可据此避免盲目重试。工具和原有执行器继续使用 `ToolOutput`。Agent 对成功结果保留原有文本回灌，对失败回灌结构化诊断，账本事件格式保持兼容。
+
+CodeMode 的 `calls` 按原顺序保留子调用状态和错误。若工具已成功但结果超出脚本预算，子调用仍为 `ok`，另有 `transfer_error`，组合调用标记失败。观察记录区分跳过与实际开始、结束，并通过父调用 ID 关联嵌套执行。只有调用方负责写入会话、回灌模型和继续循环。
+
 ## 工具定义与执行器
 
 工具定义由名称、描述、参数 JSON Schema、执行器标识和执行器自己的实现内容组成。以下是传给 `create_tool` 的参数示例。

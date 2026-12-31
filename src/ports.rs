@@ -50,13 +50,25 @@ pub struct InProcessRunner;
 
 impl ToolRunner for InProcessRunner {
     fn execute(&self, tool: &dyn Tool, call: &ToolCall, ctx: &ToolCtx) -> ToolOutput {
+        self.execute_report(tool, call, ctx).0
+    }
+
+    fn execute_report(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+    ) -> (ToolOutput, bool) {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tool.run(&call.arguments, ctx)
         }));
         match ran {
-            Ok(Ok(output)) => output,
-            Ok(Err(message)) => ToolOutput::error(message),
-            Err(_) => ToolOutput::error(format!("工具 {} 内部异常，未得到结果", call.name)),
+            Ok(Ok(output)) => (output, false),
+            Ok(Err(message)) => (ToolOutput::error(message), false),
+            Err(_) => (
+                ToolOutput::error(format!("工具 {} 内部异常，未得到结果", call.name)),
+                true,
+            ),
         }
     }
 }

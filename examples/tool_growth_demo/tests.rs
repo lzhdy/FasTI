@@ -84,10 +84,15 @@ impl Model for Script {
             }
             2 => {
                 assert_eq!(tool_result(request, "call-1", false), "14");
+                let failure: Value =
+                    serde_json::from_str(&tool_result(request, "missing-n", true)).unwrap();
+                assert_eq!(failure["status"], "skipped");
+                assert_eq!(failure["error"]["stage"], "validation");
                 assert_eq!(
-                    tool_result(request, "missing-n", true),
+                    failure["error"]["message"],
                     "工具 sample_scale 缺少必填参数：n"
                 );
+                assert_eq!(failure["error"]["parameters"], json!(["n"]));
                 ("update_tool", definition(1))
             }
             3 => {
@@ -197,7 +202,6 @@ async fn run_script(
         [
             ("call-0", "create_tool", false),
             ("call-1", "sample_scale", false),
-            ("missing-n", "sample_scale", true),
             ("call-2", "update_tool", false),
             ("old-in-update-batch", "sample_scale", false),
             ("call-3", "sample_scale", false),
@@ -206,10 +210,9 @@ async fn run_script(
     );
     for (index, input, output) in [
         (1, json!({"n": 7}), "14"),
-        (2, json!({}), "工具 sample_scale 缺少必填参数：n"),
-        (4, json!({"n": 7}), "14"),
-        (5, json!({"n": 7}), "21"),
-        (6, json!({"n": 0}), "null"),
+        (3, json!({"n": 7}), "14"),
+        (4, json!({"n": 7}), "21"),
+        (5, json!({"n": 0}), "null"),
     ] {
         let (call, result) = &executions[index];
         assert_eq!(

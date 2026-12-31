@@ -177,6 +177,13 @@ impl Revision {
         })
     }
 
+    fn arguments(&self, arguments: &str, ctx: &ToolCtx) -> Result<Value, String> {
+        if ctx.remaining_time().is_none() && arguments.len() > 16 * 1024 {
+            return Err("工具输入超过 16 KiB".into());
+        }
+        self.parse_arguments(arguments)
+    }
+
     fn parse_arguments(&self, arguments: &str) -> Result<Value, String> {
         let input: Value =
             serde_json::from_str(arguments).map_err(|e| format!("无效的工具输入 JSON：{e}"))?;
@@ -215,11 +222,28 @@ impl Tool for Revision {
         self.version.map(|version| version.to_string())
     }
 
-    fn run(&self, arguments: &str, _ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        if arguments.len() > 16 * 1024 {
-            return Err("工具输入超过 16 KiB".into());
+    fn validate_arguments(&self, arguments: &str, ctx: &ToolCtx) -> Result<(), String> {
+        self.arguments(arguments, ctx).map(|_| ())
+    }
+
+    fn result_data(&self, output: &ToolOutput) -> Option<Value> {
+        if output.is_error {
+            None
+        } else {
+            serde_json::from_str(&output.content).ok()
         }
-        let output = self.executable.run(&self.parse_arguments(arguments)?)?;
+    }
+
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        let input = self.arguments(arguments, ctx)?;
+        #[cfg(feature = "codemode")]
+        if let Some(deadline) = ctx.deadline() {
+            return self
+                .executable
+                .run_in_script(&input, deadline, ctx)
+                .map(ToolOutput::ok);
+        }
+        let output = self.executable.run(&input)?;
         Ok(ToolOutput::ok(output.to_string()))
     }
 }

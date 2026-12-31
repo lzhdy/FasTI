@@ -53,7 +53,23 @@ struct EditArgs {
     new_text: String,
 }
 
+fn write_arguments(arguments: &str) -> Result<WriteArgs, String> {
+    serde_json::from_str(arguments).map_err(|e| format!("path/content 参数无效：{e}"))
+}
+
+fn edit_arguments(arguments: &str) -> Result<EditArgs, String> {
+    let args: EditArgs = serde_json::from_str(arguments)
+        .map_err(|e| format!("path/old_text/new_text 参数无效：{e}"))?;
+    if args.old_text.is_empty() {
+        return Err("old_text 不能为空".into());
+    }
+    Ok(args)
+}
+
 impl Tool for WriteFile {
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        write_arguments(arguments).map(|_| ())
+    }
     fn name(&self) -> &str {
         "write_file"
     }
@@ -71,7 +87,7 @@ impl Tool for WriteFile {
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        let args: WriteArgs = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
+        let args = write_arguments(arguments)?;
         let path = target(&self.0, &args.path, true)?;
         replace(&path, args.content.as_bytes(), ctx)?;
         Ok(ToolOutput::ok(
@@ -81,6 +97,9 @@ impl Tool for WriteFile {
 }
 
 impl Tool for EditFile {
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        edit_arguments(arguments).map(|_| ())
+    }
     fn name(&self) -> &str {
         "edit_file"
     }
@@ -98,7 +117,7 @@ impl Tool for EditFile {
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        let args: EditArgs = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
+        let args = edit_arguments(arguments)?;
         let first_char = args.old_text.chars().next().ok_or("old_text 不能为空")?;
         let path = target(&self.0, &args.path, false)?;
         check_cancelled(ctx)?;

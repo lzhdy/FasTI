@@ -138,6 +138,7 @@ pub struct ModelAttemptEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecutionEnd {
     pub duration_ms: u64,
+    pub outcome_unknown: bool,
     pub is_error: bool,
     pub terminate: bool,
     pub output_bytes: usize,

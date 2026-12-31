@@ -4,7 +4,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::events::ToolExecutionEnd;
 use futures_util::Stream;
+use serde::Serialize;
 use tokio::sync::watch;
 
 use super::types::{CancelSource, ModelError, ModelEvent, ModelRequest, ToolCall, ToolOutput};
@@ -17,10 +19,47 @@ pub type ModelStream<'a> = Pin<Box<dyn Stream<Item = ModelEvent> + 'a>>;
 /// `signal` 与 `onUpdate`）。每个调用独占一个；进度由执行器接到 loop 事件口。
 #[derive(Clone)]
 pub struct ToolCtx {
-    call_id: String,
+    pub(crate) call_id: String,
+    pub(crate) deadline: Option<std::time::Instant>,
+    pub(crate) child_sequence: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) runtime: Option<Runtime>,
     cancel: CancelToken,
     progress: Arc<dyn Fn(&str) + Send + Sync>,
     fact: Arc<dyn Fn(ToolFact) + Send + Sync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolIdentity {
+    pub call_id: String,
+    pub parent_call_id: Option<String>,
+    pub tool: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExecutionEvent {
+    Started(ToolIdentity),
+    Ended(ToolIdentity, ToolExecutionEnd),
+    Skipped(ToolIdentity, &'static str),
+}
+
+pub(crate) enum HookRequest {
+    Before(
+        ToolCall,
+        std::sync::mpsc::SyncSender<Result<(), ToolOutput>>,
+    ),
+    After(
+        ToolCall,
+        ToolOutput,
+        std::sync::mpsc::SyncSender<ToolOutput>,
+    ),
+}
+
+#[derive(Clone)]
+pub(crate) struct Runtime {
+    pub runner: Arc<dyn ToolRunner>,
+    pub hook: Arc<dyn Fn(HookRequest) + Send + Sync>,
+    pub observe: Arc<dyn Fn(ExecutionEvent) + Send + Sync>,
 }
 
 /// 工具内部子操作主动暴露的开放事实；不得携带参数、结果或会话正文。
@@ -57,6 +96,9 @@ impl ToolCtx {
     ) -> Self {
         Self {
             call_id,
+            deadline: None,
+            child_sequence: Default::default(),
+            runtime: None,
             cancel,
             progress,
             fact: Arc::new(|_| {}),
@@ -66,10 +108,8 @@ impl ToolCtx {
     /// 替换内部子操作事实出口；由 Agent 在构造每次调用上下文时安装。
     pub fn with_fact_reporter(self, reporter: Arc<dyn Fn(ToolFact) + Send + Sync>) -> Self {
         Self {
-            call_id: self.call_id,
-            cancel: self.cancel,
-            progress: self.progress,
             fact: reporter,
+            ..self
         }
     }
 
@@ -115,6 +155,31 @@ pub trait Tool: Send + Sync {
     fn version(&self) -> Option<String> {
         None
     }
+    /// Validate input without executing the tool. Typed tools can add their own
+    /// argument checks here and reuse the parser in run.
+    fn validate_arguments(&self, arguments: &str, _ctx: &ToolCtx) -> Result<(), String> {
+        let value: serde_json::Value =
+            serde_json::from_str(arguments).map_err(|e| format!("工具参数不是有效 JSON：{e}"))?;
+        if !value.is_object() {
+            return Err("工具参数须为 JSON 对象".into());
+        }
+        Ok(())
+    }
+
+    /// Optional structured data in addition to the legacy text projection.
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        (!output.is_error).then(|| serde_json::Value::String(output.content.clone()))
+    }
+
+    fn failure_message(&self, output: &ToolOutput) -> String {
+        output.content.clone()
+    }
+
+    /// Some tools can report that execution began but its effects cannot be confirmed.
+    fn outcome_unknown(&self, _output: &ToolOutput) -> bool {
+        false
+    }
+
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String>;
 
     /// 该工具自身的批次执行偏好；`None` 表示跟随 Agent 的全局模式。
@@ -168,6 +233,19 @@ pub enum ToolExecutionMode {
 /// 循环负责批次调度、钩子和结果入账。执行器负责运行一次调用并返回工具结果。
 pub trait ToolRunner: Send + Sync {
     fn execute(&self, tool: &dyn Tool, call: &ToolCall, ctx: &ToolCtx) -> ToolOutput;
+
+    /// Report whether a failed call may have executed without a confirmed result.
+    /// A custom runner that can distinguish confirmed failures should override this.
+    fn execute_report(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        ctx: &ToolCtx,
+    ) -> (ToolOutput, bool) {
+        let output = self.execute(tool, call, ctx);
+        let unknown = output.is_error;
+        (output, unknown)
+    }
 }
 
 /// 模型网关发起一次请求，返回这条响应的统一事件流

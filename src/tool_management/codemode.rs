@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::tool_execution::{ToolFailure, ToolResult, ToolStage, ToolStatus};
 use crate::{Tool, ToolCtx, ToolExecutionMode, ToolOutput};
 use rquickjs::{function::MutFn, Ctx, Exception, Function, Value as JsValue};
 use serde::{Deserialize, Serialize};
@@ -67,10 +68,10 @@ enum Target {
 }
 
 impl Target {
-    fn version(&self) -> Option<String> {
+    fn tool(&self) -> &dyn Tool {
         match self {
-            Target::ReadFile(tool) => tool.version(),
-            Target::Compute(revision) => revision.version.map(|version| version.to_string()),
+            Target::ReadFile(tool) => tool.as_ref(),
+            Target::Compute(revision) => revision,
         }
     }
 }
@@ -83,8 +84,10 @@ struct Script {
 
 #[derive(Serialize)]
 struct Call {
-    tool: String,
-    status: &'static str,
+    #[serde(flatten)]
+    result: ToolResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_error: Option<ToolFailure>,
 }
 
 impl Codemode {
@@ -111,7 +114,7 @@ impl Codemode {
         Self {
             tools: Arc::new(tools),
             limits,
-            description: format!("script 是同步 QuickJS 函数体，使用 return 返回 JSON 值。运行环境不是 Python 或 Node.js，不支持 require/import。callTool(真实工具名, 参数对象) 只允许调用宿主已授权的 read_file（返回文本）和当前已发布的 QuickJS 计算工具（返回 JSON 值）。示例：const data = JSON.parse(callTool('read_file', {{path:'data.json'}})); return data; 每个脚本最多调用 8 次工具，共用 200 ms 执行预算和取消信号。每个运行时限制为 8 MiB 堆和 256 KiB 栈。外部参数上限 16 KiB，脚本最终结果上限 4 KiB。内部工具参数、读取文本和计算结果每项最多 {} 字节，每个脚本累计最多 {} 字节。result 是脚本返回值，calls 是按顺序记录的内部工具名及状态。执行失败时返回 error 和已有 calls。", limits.per_value_bytes, limits.total_bytes),
+            description: format!("script 是同步 QuickJS 函数体，使用 return 返回 JSON 值。运行环境不是 Python 或 Node.js，不支持 require/import。callTool(真实工具名, 参数对象) 只允许调用宿主已授权的 read_file（返回文本）和当前已发布的 QuickJS 计算工具（返回 JSON 值）。示例：const data = JSON.parse(callTool('read_file', {{path:'data.json'}})); return data; 每个脚本最多调用 8 次工具，共用 200 ms 执行预算和取消信号。每个运行时限制为 8 MiB 堆和 256 KiB 栈。外部参数上限 16 KiB，脚本最终结果上限 4 KiB。内部工具参数、读取文本和计算结果每项最多 {} 字节，每个脚本累计最多 {} 字节。result 是脚本返回值，calls 依次记录内部调用身份、版本、执行状态和结构化错误。组合失败时检查 calls，避免重做已完成的操作。", limits.per_value_bytes, limits.total_bytes),
         }
     }
 }
@@ -133,16 +136,22 @@ impl Tool for Codemode {
         Some(ToolExecutionMode::Sequential)
     }
 
-    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        if arguments.len() > MAX_INPUT {
-            return Err("codemode 参数超过 16 KiB".into());
-        }
-        let args: Script =
-            serde_json::from_str(arguments).map_err(|e| format!("脚本参数无效：{e}"))?;
-        if args.script.is_empty() || args.script.len() > MAX_INPUT {
-            return Err("脚本须为 1–16384 字节".into());
-        }
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        script_arguments(arguments).map(|_| ())
+    }
 
+    fn failure_message(&self, output: &ToolOutput) -> String {
+        self.result_data(output)
+            .and_then(|data| data["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| output.content.clone())
+    }
+
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        serde_json::from_str(&output.content).ok()
+    }
+
+    fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
+        let args = script_arguments(arguments)?;
         let calls = Rc::new(RefCell::new(Vec::new()));
         let budget = Budget::new(Some(ctx.clone()));
         let result = with_context(&budget, |js| {
@@ -163,10 +172,23 @@ impl Tool for Codemode {
         // The outer ToolResult carries the ordered trace on both success and failure.
         let calls = calls.borrow();
         Ok(match result {
+            Ok(result) if calls.iter().any(|call: &Call| call.result.status != ToolStatus::Ok || call.transfer_error.is_some()) =>
+                ToolOutput::error(json!({"result": result, "error": "部分内部调用失败，请查看 calls", "calls": *calls}).to_string()),
             Ok(result) => ToolOutput::ok(json!({"result": result, "calls": *calls}).to_string()),
             Err(error) => ToolOutput::error(json!({"error": error, "calls": *calls}).to_string()),
         })
     }
+}
+
+fn script_arguments(arguments: &str) -> Result<Script, String> {
+    if arguments.len() > MAX_INPUT {
+        return Err("codemode 参数超过 16 KiB".into());
+    }
+    let args: Script = serde_json::from_str(arguments).map_err(|e| format!("脚本参数无效：{e}"))?;
+    if args.script.is_empty() || args.script.len() > MAX_INPUT {
+        return Err("脚本须为 1–16384 字节".into());
+    }
+    Ok(args)
 }
 
 fn bind_tools<'js>(
@@ -186,60 +208,84 @@ fn bind_tools<'js>(
         if calls.borrow().len() >= MAX_CALLS {
             return Err(Exception::throw_message(&js, "每次脚本最多调用 8 个工具"));
         }
+        let name: String = name.chars().take(65).collect();
         let target = tools.get(&name);
-        let result = match target {
-            Some(target) => invoke_tool(target, &js, args, &budget, &outer, &mut data),
-            None => Err("此工具不在脚本可调用范围内".into()),
+        let args = script_call_arguments(&js, args, &mut data);
+        let index = calls.borrow().len();
+        let mut result = match args {
+            Ok(args) => outer.invoke(
+                &name,
+                target.map(Target::tool),
+                args,
+                Some(budget.deadline()),
+            ),
+            Err(error) => outer.reject_child(&name, target.map(Target::tool), error),
         };
-        let status = match (&target, &result) {
-            (None, _) => "denied",
-            (_, Ok(_)) => "ok",
-            (_, Err(_)) => "error",
-        };
-        let call_index = {
-            let mut recorded = calls.borrow_mut();
-            recorded.push(Call {
-                tool: name.chars().take(64).collect(),
-                status,
-            });
-            recorded.len().saturating_sub(1)
-        };
-        let internal_call_id = format!("{}:internal:{call_index}", outer.call_id());
-        let version = target.and_then(Target::version);
-        let error = result.as_ref().err().map(|error| {
-            let mut summary: String = error.chars().take(300).collect();
-            if error.chars().count() > 300 {
-                summary.push('…');
+        // The trace keeps outcome and diagnostics. Payloads take the internal
+        // transfer path and may be much larger than the final model response.
+        result.data = None;
+        let payload = std::mem::take(&mut result.output.content);
+        let error_bytes = result.error.as_ref().map(|error| error.message.len());
+        let transfer = if let Some(error) = &mut result.error {
+            if error.message.chars().count() > 300 {
+                error.message = error.message.chars().take(300).chain(['…']).collect();
             }
-            summary
-        });
+            Err(error.message.clone())
+        } else {
+            match target {
+                Some(Target::ReadFile(_)) => data
+                    .charge("读取结果", payload.len())
+                    .map_err(|e| format!("{e}，请分页读取"))
+                    .and_then(|_| serde_json::to_string(&payload).map_err(|e| e.to_string())),
+                Some(Target::Compute(_)) => data.charge("计算结果", payload.len()).map(|_| payload),
+                None => unreachable!("unresolved call cannot succeed"),
+            }
+        };
+        let status = match result.status {
+            ToolStatus::Ok => "ok",
+            ToolStatus::Error => "error",
+            ToolStatus::Skipped if target.is_none() => "denied",
+            ToolStatus::Skipped => "skipped",
+            ToolStatus::Unknown => "unknown",
+        };
         let mut fact = crate::contracts::ToolFact::new("codemode.internal_call", status)
-            .data("index", call_index)
-            .data("call_id", internal_call_id)
-            .data("parent_call_id", outer.call_id().to_string())
-            .data("tool", name.chars().take(64).collect::<String>())
-            .data(
-                "error_bytes",
-                result.as_ref().err().map(|error| error.len()),
-            );
-        if let Some(version) = version {
-            fact = fact.data("version", version);
-        }
-        fact.error = error;
+            .data("index", index)
+            .data("error_bytes", error_bytes)
+            .data("call_id", result.identity.call_id.as_str())
+            .data("parent_call_id", outer.call_id())
+            .data("tool", name.as_str())
+            .data("version", result.identity.version.clone());
+        fact.error = result.error.as_ref().map(|error| error.message.clone());
         outer.report_fact(fact);
-        let value = result.map_err(|e| Exception::throw_message(&js, &e))?;
-        js.json_parse(value)
+        let transfer = transfer.and_then(|payload| {
+            budget.check()?;
+            js.json_parse(payload)
+                .map_err(|e| format!("工具结果无法传给脚本：{}", js_error(&js, e)))
+        });
+        let transfer_error = if result.status == ToolStatus::Ok {
+            transfer.as_ref().err().map(|message| ToolFailure {
+                stage: ToolStage::Result,
+                code: "transfer_failed",
+                message: message.clone(),
+                parameters: Vec::new(),
+                outcome_unknown: false,
+            })
+        } else {
+            None
+        };
+        calls.borrow_mut().push(Call {
+            result,
+            transfer_error,
+        });
+        transfer.map_err(|e| Exception::throw_message(&js, &e))
     });
     js.globals()
         .set("callTool", Function::new(js.clone(), invoke)?)
 }
 
-fn invoke_tool<'js>(
-    target: &Target,
+fn script_call_arguments<'js>(
     js: &Ctx<'js>,
     args: JsValue<'js>,
-    budget: &Budget,
-    outer: &ToolCtx,
     data: &mut DataBudget,
 ) -> Result<String, String> {
     let args = js
@@ -252,28 +298,7 @@ fn invoke_tool<'js>(
         return Err("工具参数须为 JSON 对象".into());
     }
     data.charge("工具参数", args.len())?;
-    budget.check()?;
-    let result = match target {
-        Target::ReadFile(read) => {
-            let output = read.run(&args, outer)?;
-            if output.is_error {
-                return Err(output.content);
-            }
-            data.charge("读取结果", output.content.len())
-                .map_err(|e| format!("{e}，请分页读取"))?;
-            serde_json::to_string(&output.content).map_err(|e| e.to_string())?
-        }
-        Target::Compute(revision) => {
-            let input = revision.parse_arguments(&args)?;
-            let output = revision
-                .executable
-                .run_in_script(&input, budget.deadline(), outer)?;
-            data.charge("计算结果", output.len())?;
-            output
-        }
-    };
-    budget.check()?;
-    Ok(result)
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -319,7 +344,8 @@ mod tests {
             reply["result"],
             json!({"bytes": source.len(), "lines": source.split('\n').count()})
         );
-        assert_eq!(reply["calls"], json!([{"tool":"read_file","status":"ok"}]));
+        assert_eq!(reply["calls"][0]["tool"], "read_file");
+        assert_eq!(reply["calls"][0]["status"], "ok");
         let oversized = error(
             &tool,
             "return callTool('read_file', {path:'src/shell.rs'});",
@@ -346,7 +372,8 @@ mod tests {
             message.contains("读取结果") && message.contains("单项预算 4096"),
             "{message}"
         );
-        assert_eq!(denied["calls"][0]["status"], "error");
+        assert_eq!(denied["calls"][0]["status"], "ok");
+        assert!(denied["calls"][0]["transfer_error"]["stage"] == "result");
     }
 
     fn echo() -> Revision {
@@ -480,10 +507,9 @@ mod tests {
             reply["error"].as_str().unwrap().contains("累计预算 100"),
             "{reply}"
         );
-        assert_eq!(
-            reply["calls"],
-            json!([{"tool":"echo","status":"ok"},{"tool":"echo","status":"error"}])
-        );
+        assert_eq!(reply["calls"][0]["status"], "ok");
+        assert_eq!(reply["calls"][1]["status"], "ok");
+        assert!(reply["calls"][1]["transfer_error"]["stage"] == "result");
         let fresh = run(
             &tool,
             &format!("{script} return 1;"),
@@ -520,7 +546,8 @@ mod tests {
             reply["error"].as_str().unwrap().contains("200 ms"),
             "{reply}"
         );
-        assert_eq!(reply["calls"], json!([{"tool": "slow", "status": "error"}]));
+        assert_eq!(reply["calls"][0]["status"], "error");
+        assert_eq!(reply["calls"][0]["error"]["stage"], "execution");
     }
 
     #[test]

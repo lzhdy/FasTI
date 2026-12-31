@@ -13,4 +13,6 @@ pub use io::{
     CancelToken, Model, ModelStream, Sleeper, StreamSink, Tool, ToolCtx, ToolExecutionMode,
     ToolFact, ToolOutputLimits, ToolRunner,
 };
+pub use io::{ExecutionEvent, ToolIdentity};
+pub(crate) use io::{HookRequest, Runtime};
 pub use types::*;

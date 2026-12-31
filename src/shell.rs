@@ -70,6 +70,31 @@ pub struct Shell<B = SystemShell> {
 }
 
 impl<B: ShellBackend> Shell<B> {
+    fn arguments(&self, arguments: &str) -> Result<(Args, ShellLimits), String> {
+        let args: Args = serde_json::from_str(arguments)
+            .map_err(|e| format!("command/timeout_seconds 参数无效：{e}"))?;
+        if args.command.trim().is_empty() {
+            return Err("command 不能为空".into());
+        }
+        let mut limits = self.limits;
+        if let Some(seconds) = args.timeout_seconds {
+            if seconds == 0 {
+                return Err("timeout_seconds 必须为正整数".into());
+            }
+            let timeout = Duration::from_secs(seconds);
+            if timeout > limits.timeout {
+                return Err(format!(
+                    "timeout_seconds 超过宿主上限 {} 秒",
+                    limits.timeout.as_secs_f64()
+                ));
+            }
+            limits.timeout = timeout;
+        } else {
+            limits.timeout = limits.timeout.min(DEFAULT_TIMEOUT);
+        }
+        Ok((args, limits))
+    }
+
     pub fn new(cwd: impl AsRef<Path>, backend: B, limits: ShellLimits) -> io::Result<Self> {
         // Keep the caller's path spelling. Windows PowerShell providers can
         // misinterpret the verbatim prefix that canonicalize adds to drive paths.
@@ -133,26 +158,27 @@ impl<B: ShellBackend> Tool for Shell<B> {
         }
     }
 
+    fn outcome_unknown(&self, output: &ToolOutput) -> bool {
+        if !output.is_error {
+            return false;
+        }
+        serde_json::from_str::<serde_json::Value>(&output.content)
+            .ok()
+            .is_some_and(|body| {
+                matches!(body["error"].as_str(), Some("命令执行超时" | "命令已取消"))
+            })
+    }
+
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        serde_json::from_str(&output.content).ok()
+    }
+
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        self.arguments(arguments).map(|_| ())
+    }
+
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        let args: Args = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
-        if args.command.trim().is_empty() {
-            return Err("command 不能为空".into());
-        }
-        let mut limits = self.limits;
-        if let Some(seconds) = args.timeout_seconds {
-            if seconds == 0 {
-                return Err("timeout_seconds 必须为正整数".into());
-            }
-            if Duration::from_secs(seconds) > limits.timeout {
-                return Err(format!(
-                    "timeout_seconds 超过宿主上限 {} 秒",
-                    limits.timeout.as_secs_f64()
-                ));
-            }
-            limits.timeout = Duration::from_secs(seconds);
-        } else {
-            limits.timeout = limits.timeout.min(DEFAULT_TIMEOUT);
-        }
+        let (args, limits) = self.arguments(arguments)?;
         let result = if ctx.is_cancelled() {
             Err(io::Error::new(io::ErrorKind::Interrupted, "命令已取消"))
         } else {

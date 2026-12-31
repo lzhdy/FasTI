@@ -46,6 +46,10 @@ impl Tool for ReadFile {
         r#"{"type":"object","properties":{"path":{"type":"string","description":"UTF-8 文件路径，相对路径按工具描述中的目录解析"},"offset":{"type":"integer","minimum":1,"description":"从 1 开始的起始行，省略时从第 1 行读；续读时使用上次提示的 offset"},"limit":{"type":"integer","minimum":1,"description":"本页最多返回的行数，仍受 1 MiB 字节限制"}},"required":["path"],"additionalProperties":false}"#
     }
 
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        read_arguments(arguments).map(|_| ())
+    }
+
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         run_read_file(arguments, ctx, None)
     }
@@ -98,6 +102,10 @@ impl Tool for RootedReadFile {
 
     fn json_schema(&self) -> &str {
         Tool::json_schema(&ReadFile)
+    }
+
+    fn validate_arguments(&self, arguments: &str, ctx: &ToolCtx) -> Result<(), String> {
+        ReadFile.validate_arguments(arguments, ctx)
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
@@ -185,11 +193,7 @@ fn parse_read_params(arguments: &str) -> Result<Value, String> {
         })
 }
 
-fn run_read_file(
-    arguments: &str,
-    ctx: &ToolCtx,
-    root: Option<&Path>,
-) -> Result<ToolOutput, String> {
+fn read_arguments(arguments: &str) -> Result<(String, Option<u64>, Option<u64>), String> {
     let params = parse_read_params(arguments)?;
     let Some(object) = params.as_object() else {
         return Err("read_file 参数必须是 JSON 对象".into());
@@ -212,6 +216,16 @@ fn run_read_file(
     }
     let offset = positive_u64_param(&params, "offset")?;
     let limit = positive_u64_param(&params, "limit")?;
+    Ok((path.to_owned(), offset, limit))
+}
+
+fn run_read_file(
+    arguments: &str,
+    ctx: &ToolCtx,
+    root: Option<&Path>,
+) -> Result<ToolOutput, String> {
+    let (path, offset, limit) = read_arguments(arguments)?;
+    let path = path.as_str();
     let ranged = offset.is_some() || limit.is_some();
     if ctx.is_cancelled() {
         return Err("读取已取消".into());

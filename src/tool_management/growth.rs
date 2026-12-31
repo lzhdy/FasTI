@@ -53,7 +53,17 @@ impl EditTool {
     }
 }
 
+fn edit_arguments(arguments: &str) -> Result<ToolDefinition, String> {
+    if arguments.len() > 16 * 1024 {
+        return Err("工具定义超过 16 KiB".into());
+    }
+    serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))
+}
+
 impl Tool for EditTool {
+    fn validate_arguments(&self, arguments: &str, _: &ToolCtx) -> Result<(), String> {
+        edit_arguments(arguments).map(|_| ())
+    }
     fn name(&self) -> &str {
         self.name
     }
@@ -71,11 +81,7 @@ impl Tool for EditTool {
     }
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
-        if arguments.len() > 16 * 1024 {
-            return Err("工具定义超过 16 KiB".into());
-        }
-        let definition: ToolDefinition =
-            serde_json::from_str(arguments).map_err(|e| format!("无效的工具定义：{e}"))?;
+        let definition = edit_arguments(arguments)?;
         let name = &definition.name;
         let source = self.sources.get(name).copied();
         if ctx.is_cancelled() {
@@ -277,6 +283,10 @@ impl Growth {
 struct HostTool(Arc<dyn Tool>);
 
 impl Tool for HostTool {
+    fn version(&self) -> Option<String> {
+        self.0.version()
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -291,6 +301,20 @@ impl Tool for HostTool {
 
     fn run(&self, arguments: &str, ctx: &ToolCtx) -> Result<ToolOutput, String> {
         self.0.run(arguments, ctx)
+    }
+
+    fn validate_arguments(&self, arguments: &str, ctx: &ToolCtx) -> Result<(), String> {
+        self.0.validate_arguments(arguments, ctx)
+    }
+
+    fn result_data(&self, output: &ToolOutput) -> Option<serde_json::Value> {
+        self.0.result_data(output)
+    }
+    fn failure_message(&self, output: &ToolOutput) -> String {
+        self.0.failure_message(output)
+    }
+    fn outcome_unknown(&self, output: &ToolOutput) -> bool {
+        self.0.outcome_unknown(output)
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
