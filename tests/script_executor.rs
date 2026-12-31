@@ -1226,10 +1226,16 @@ async fn real_windows_powershell_executes_script_protocol_and_environment_isolat
     let executor = real_powershell_executor(config.clone());
 
     let script = concat!(
-        "$req = [Console]::In.ReadToEnd() | ConvertFrom-Json; ",
+        "[Console]::Error.WriteLine('diag:script-enter ' + [DateTime]::UtcNow.Ticks); ",
+        "$body = [Console]::In.ReadToEnd(); ",
+        "[Console]::Error.WriteLine('diag:stdin-read ' + [DateTime]::UtcNow.Ticks); ",
+        "$req = $body | ConvertFrom-Json; ",
+        "[Console]::Error.WriteLine('diag:json-read ' + [DateTime]::UtcNow.Ticks); ",
         "$name = if ($req.name) { [string]$req.name } else { '' }; ",
         "$out = @{ value = [int]$req.n * 2; text = $name } | ConvertTo-Json -Compress; ",
-        "[Console]::Out.Write($out)"
+        "[Console]::Error.WriteLine('diag:json-written ' + [DateTime]::UtcNow.Ticks); ",
+        "[Console]::Out.Write($out); ",
+        "[Console]::Error.WriteLine('diag:stdout-written ' + [DateTime]::UtcNow.Ticks)"
     );
     let schema = json!({
         "type": "object",

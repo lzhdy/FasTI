@@ -131,19 +131,26 @@ pub trait ScriptLanguage: Send + Sync + 'static {
 pub struct PowerShell;
 
 const WINDOWS_WRAPPER: &str = concat!(
+    "[Console]::Error.WriteLine('diag:wrapper ' + [DateTime]::UtcNow.Ticks); ",
     "$stdin = [Console]::OpenStandardInput(); ",
     "$reader = [System.IO.StreamReader]::new($stdin, [System.Text.UTF8Encoding]::new($false), $false, 4096, $true); ",
     "if ($reader.ReadLine() -ne 'run') { exit 1 }; ",
     "$json = $reader.ReadToEnd(); ",
+    "[Console]::Error.WriteLine('diag:protocol-read ' + [DateTime]::UtcNow.Ticks); ",
     "[Console]::SetIn([System.IO.StringReader]::new($json)); ",
     "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
     "[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8; ",
+    "[Console]::Error.WriteLine('diag:encoding ' + [DateTime]::UtcNow.Ticks); ",
     // Read and clear process state directly, without initializing the Env: provider.
     "$path = [Environment]::GetEnvironmentVariable('FASTI_SCRIPT_SNAPSHOT'); ",
     "[Environment]::SetEnvironmentVariable('FASTI_SCRIPT_SNAPSHOT', $null); ",
     "$source = [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)); ",
-    "& ([ScriptBlock]::Create($source)); ",
-    "$ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 }"
+    "[Console]::Error.WriteLine('diag:snapshot ' + [DateTime]::UtcNow.Ticks); ",
+    "$block = [ScriptBlock]::Create($source); ",
+    "[Console]::Error.WriteLine('diag:compiled ' + [DateTime]::UtcNow.Ticks); ",
+    "& $block; ",
+    "$ok = $?; [Console]::Error.WriteLine('diag:returned ' + [DateTime]::UtcNow.Ticks); ",
+    "if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 }"
 );
 
 const UNIX_WRAPPER: &str = concat!(
