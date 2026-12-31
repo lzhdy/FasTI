@@ -43,7 +43,24 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
       - name: Standalone decision process, named-pipe IPC, growth applications and Windows PowerShell script executor
-        run: cargo test --offline --locked --no-default-features --features decision-ipc,tool-management,execution-authority,quickjs,observability,script-executor --test decision_windows --test growth_application --test script_executor
+        shell: bash
+        run: |
+          set +e
+          cargo test --offline --locked --no-default-features --features decision-ipc,tool-management,execution-authority,quickjs,observability,script-executor --test decision_windows --test growth_application --test script_executor > decision-windows-output.txt 2>&1
+          code=$?
+          cat decision-windows-output.txt
+          if [ $code -ne 0 ]; then
+            grep -n -E 'test result|FAILED|panicked|assertion|error\[|failures:' decision-windows-output.txt | tail -n 80 | while IFS= read -r line; do
+              line="${line//'%'/'%25'}"
+              printf '::error title=decision-windows::%s\n' "$line"
+            done
+          fi
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: decision-windows-output
+          path: decision-windows-output.txt
 
   handover-recovery-windows:
     runs-on: windows-latest
@@ -75,4 +92,21 @@ jobs:
       - name: Build interactive runtime and real services
         run: cargo build --offline --locked --no-default-features --features governed-runtime --bin fasti-observer --bin fasti-decision --bin fasti-executor --bin fasti-script-fixture --example interactive_agent
       - name: Exercise the three services, conversation and restart
-        run: python tests/governed_runtime.py target/debug
+        shell: bash
+        run: |
+          set +e
+          python tests/governed_runtime.py target/debug > governed-output.txt 2>&1
+          code=$?
+          cat governed-output.txt
+          if [ $code -ne 0 ]; then
+            tail -n 80 governed-output.txt | while IFS= read -r line; do
+              line="${line//'%'/'%25'}"
+              printf '::error title=governed-runtime::%s\n' "$line"
+            done
+          fi
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: governed-output-${{ matrix.os }}
+          path: governed-output.txt
