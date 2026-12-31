@@ -51,7 +51,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
       - name: Concurrent stale handover recovery race
-        run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover concurrent_processes_racing_stale_recovery_only_one_succeeds -- --exact --nocapture
+        shell: pwsh
+        run: |
+          $output = & cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test execution_handover concurrent_processes_racing_stale_recovery_only_one_succeeds -- --exact --nocapture 2>&1 | Out-String
+          Write-Output $output
+          if ($LASTEXITCODE -ne 0) {
+            $lines = $output -split '\r?\n' | Select-Object -Last 60
+            $message = ($lines -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=windows-test-failure::$message"
+            exit 1
+          }
 
   governance:
     runs-on: ubuntu-latest
