@@ -440,7 +440,10 @@ fn create_snapshot(script: &str, extension: &str) -> Result<(SnapshotDir, PathBu
         "fasti-script-{}-{nonce}-{sequence}",
         std::process::id()
     ));
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(windows)]
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

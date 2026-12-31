@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fasthi_loop::authority_contracts::{DecisionService, ExecutionActivation, Principal, Proposal};
+use fasthi_loop::decision_authority::model_review::{
+    enabled_from_env, ReviewProgress, ReviewTrialReply,
+};
 use fasthi_loop::decision_authority::{
     evidence::Check, ipc::DecisionClient, DecisionObserver, SessionFeedbackRouter,
 };
@@ -16,8 +19,8 @@ use fasthi_loop::execution_authority::handover::{
 };
 use fasthi_loop::observability::{ErrorDetail, FactEvent, Observation};
 use fasthi_loop::tool_management::{
-    Executors, Growth, JsonToolStore, PowerShell, QuickJs, ScriptExecutor, ScriptExecutorConfig,
-    ToolCatalog,
+    Executors, Growth, JsonToolStore, PowerShell, QuickJs, ReviewTrialRuntime, ScriptExecutor,
+    ScriptExecutorConfig, ToolCatalog,
 };
 use fasthi_loop::{Agent, Tool};
 
@@ -200,6 +203,19 @@ impl Decisions {
                 "FASTI_DECISION_SCRIPT_EXECUTOR",
                 if powershell { "1" } else { "0" },
             );
+        if enabled_from_env()? {
+            decision
+                .env("FASTI_MODEL_GROWTH_REVIEW", "1")
+                .env("FASTI_GROWTH_REVIEW_SESSION", &observed.instance);
+            for name in [
+                "FASTI_GROWTH_REVIEW_MODEL",
+                "FASTI_GROWTH_REVIEW_BASE_URL",
+                "FASTI_GROWTH_REVIEW_API_KEY",
+            ] {
+                let value = std::env::var_os(name).ok_or_else(|| format!("缺少 {name}"))?;
+                decision.env(name, value);
+            }
+        }
         let (decision, _) = Service::start(decision, "fasti-decision listening ")?;
         let decisions = Arc::new(DecisionClient::new(&endpoint.0, CLIENT, key));
         Ok(Self {
@@ -208,6 +224,41 @@ impl Decisions {
             _endpoint: endpoint,
         })
     }
+}
+
+fn run_model_growth_review(
+    trials: Arc<ReviewTrialRuntime>,
+    decisions: &DecisionClient,
+    observation: &Observation,
+    application_id: &str,
+) -> Result<bool, String> {
+    observation.flush()?;
+    let mut review = decisions.advance_model_growth_review(application_id, None)?;
+    if let ReviewProgress::Trial { grant } = review {
+        let decision_id = grant.id.clone();
+        let reply = match trials.run_authorized_growth_review_trial(grant) {
+            Ok(trial) if trial.record_error.is_none() => ReviewTrialReply {
+                decision_id: trial.decision_id,
+                is_error: trial.output.is_error,
+                outcome_unknown: trial.outcome_unknown,
+                output: trial.output.content,
+            },
+            _ => ReviewTrialReply {
+                decision_id,
+                is_error: true,
+                outcome_unknown: true,
+                output: String::new(),
+            },
+        };
+        observation.flush()?;
+        review = decisions.advance_model_growth_review(application_id, Some(reply))?;
+    }
+    let result = match review {
+        ReviewProgress::Finished { approved } => Ok(approved),
+        ReviewProgress::Trial { .. } => Err("成长评审未完成裁决".into()),
+    };
+    let _ = decisions.deliver_pending_growth_feedback();
+    result
 }
 
 struct Governance {
@@ -433,6 +484,7 @@ pub(super) async fn run(
         executors.register("powershell", executor);
     }
     let feedback = Arc::new(SessionFeedbackRouter::new());
+    let model_review = enabled_from_env()?;
     if let Some(observed) = &observed {
         feedback.attach(observed.instance.clone(), agent.steer_handle());
     }
@@ -441,12 +493,15 @@ pub(super) async fn run(
             .decisions
             .client
             .set_growth_feedback_delivery(feedback.clone());
-        match services
-            .decisions
-            .client
-            .review_pending_growth_applications(100)
-            .and_then(|_| services.decisions.client.deliver_pending_growth_feedback())
-        {
+        let client = &services.decisions.client;
+        let recovered = if model_review {
+            client.deliver_pending_growth_feedback()
+        } else {
+            client
+                .review_pending_growth_applications(100)
+                .and_then(|_| client.deliver_pending_growth_feedback())
+        };
+        match recovered {
             Ok(delivered) if !delivered.is_empty() => {
                 eprintln!("恢复成长反馈 {} 条", delivered.len());
             }
@@ -454,7 +509,7 @@ pub(super) async fn run(
             Err(error) => eprintln!("成长评审恢复失败：{error}"),
         }
     }
-    let growth = Growth::managed(
+    let mut growth = Growth::managed(
         executors,
         governance
             .as_ref()
@@ -478,6 +533,15 @@ pub(super) async fn run(
         let correlation = trace.clone();
         catalog.set_decision_references(move |call_id| correlation.references(call_id))?;
         agent = agent.add_loop_sink(trace.clone().into_sink());
+    }
+    if model_review {
+        if let Some((services, observed)) = governance.as_ref().zip(observed.as_ref()) {
+            let decisions = services.decisions.client.clone();
+            let observation = observed.observation.clone();
+            growth = growth.with_model_review(move |trials, application_id| {
+                run_model_growth_review(trials, &decisions, &observation, application_id)
+            });
+        }
     }
     let recovery_enabled = match std::env::var("FASTI_GOVERN_RECOVERY").as_deref() {
         Ok("1") => true,

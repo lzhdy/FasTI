@@ -315,6 +315,16 @@ impl ToolCatalog {
         capability: &dyn crate::execution_authority::Capability,
     ) -> Result<Execution, String> {
         let gate = self.gate().ok_or("受管理目录配置缺失")?;
+        Self::execute_capability_with_gate(&gate, authorization, capability_name, capability)
+    }
+
+    #[cfg(feature = "execution-authority")]
+    pub(super) fn execute_capability_with_gate(
+        gate: &Gate,
+        authorization: &Authorization,
+        capability_name: &str,
+        capability: &dyn crate::execution_authority::Capability,
+    ) -> Result<Execution, String> {
         #[cfg(not(feature = "execution-ipc"))]
         let _ = capability_name;
         #[cfg(feature = "execution-ipc")]
