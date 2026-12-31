@@ -6,6 +6,8 @@ mod chat;
 mod decisions;
 #[cfg(feature = "governed-runtime")]
 mod governed;
+#[cfg(feature = "governed-runtime")]
+mod recovery_module;
 #[cfg(test)]
 mod tests;
 #[path = "../support/tool_prompt.rs"]

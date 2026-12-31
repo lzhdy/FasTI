@@ -406,13 +406,31 @@ pub(super) async fn run(
     if let Some(services) = &governance {
         catalog.set_execution_entry(services.controller.execution_entry())?;
     }
-    if let Some(observed) = &observed {
-        let trace = observed.observation.agent(&observed.instance);
+    let trace = observed
+        .as_ref()
+        .map(|observed| observed.observation.agent(&observed.instance));
+    if let Some(trace) = &trace {
         catalog.set_lifecycle_sink(Arc::new(trace.clone()));
         catalog.set_execution_observer(Arc::new(trace.clone()));
         let correlation = trace.clone();
         catalog.set_decision_references(move |call_id| correlation.references(call_id))?;
-        agent = agent.add_loop_sink(trace.into_sink());
+        agent = agent.add_loop_sink(trace.clone().into_sink());
+    }
+    let recovery_enabled = match std::env::var("FASTI_GOVERN_RECOVERY").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("FASTI_GOVERN_RECOVERY 只接受 0 或 1".into()),
+    };
+    let recovery_observer = observed.as_ref().zip(trace).map(|(observed, trace)| {
+        (
+            observed.observation.source("module", &observed.instance),
+            trace,
+        )
+    });
+    let recovery =
+        super::recovery_module::RecoveryModule::open(&dir, recovery_enabled, recovery_observer)?;
+    if let Some(recovery) = &recovery {
+        agent = agent.recovery_policy(recovery.policy());
     }
 
     drop(catalog);
@@ -426,7 +444,20 @@ pub(super) async fn run(
             growth,
         )?;
         super::run_cli(agent, &catalog, |line| {
-            check_evidence(line, &catalog, observed.as_ref(), governance.as_ref())
+            recovery
+                .as_ref()
+                .and_then(|recovery| {
+                    recovery.command(
+                        line,
+                        governance.as_ref().map(|services| {
+                            (
+                                &services.controller,
+                                services.decisions.client.as_ref() as &dyn DecisionService,
+                            )
+                        }),
+                    )
+                })
+                .or_else(|| check_evidence(line, &catalog, observed.as_ref(), governance.as_ref()))
         })
         .await
     };

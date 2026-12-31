@@ -207,3 +207,20 @@ python tests/governed_runtime.py target/debug
 创建名称为 `sum_values` 的 QuickJS 工具，将 `implementation` 设为参考规则的 `before`，参数为含 `values` 数组的 JSON 对象。让模型调用 `{"values":[2,null,5]}`，收到失败结果后输入 `/check sum_values`。获准更新后，用同一参数再调用会得到 `7`。离线端到端测试自动执行这些步骤，并核对合法整数输入和拒绝路径。
 
 每次检查只处理当前运行实例中过去五分钟内的真实失败，要求工具发布版本、当前实现和错误摘要匹配。决策服务每条事实最多生成一次提案，拒绝也记为已处理。重启后的检查使用新观察会话。观察继续记录事实，实际更新沿用决策授权与独立执行，未固化的新版定义按原工具恢复规则处理。
+
+### 受治理的模型恢复策略
+
+首次启动时设置 `FASTI_GOVERN_RECOVERY=1`，独立三权入口会装配 `no-retry` 作为初始策略。授权更替时，将下列规则加入决策策略的 `rules`。
+
+```json
+{
+  "proposer": {"kind": "user", "id": "local_cli"},
+  "target_kind": "module",
+  "target_id": "recovery_policy",
+  "operations": ["replace"]
+}
+```
+
+在对话轮次之间输入 `/recovery bounded-retry`。获准后，可恢复的瞬时错误最多重试一次，退避从 50 毫秒起，等待上限为 500 毫秒。要切回，输入 `/recovery no-retry`。两种操作都经过决策与独立执行。
+
+选定策略、模块版本和决策 ID 保存在状态目录的 `recovery-policy.json`。重启用同一状态目录恢复，执行代次沿用原记录。命令结果与后续策略动作均包含模块版本及决策 ID。已消费且结果未确认时沿用交接控制器的冻结规则。

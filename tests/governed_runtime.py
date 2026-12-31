@@ -168,7 +168,11 @@ def chat(program, env, state, script, steps, inputs):
                 assert self.headers["Authorization"] == f"Bearer {API_KEY}"
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 seen.append(data)
-                delta, finish = script(len(seen) - 1, data, state)
+                response = script(len(seen) - 1, data, state)
+                if response is None:
+                    self.send_error(503, "Temporary outage")
+                    return
+                delta, finish = response
                 frames = [
                     {"choices": [{"delta": {"role": "assistant", **delta}, "finish_reason": None}]},
                     {"choices": [{"delta": {}, "finish_reason": finish}]},
@@ -304,6 +308,115 @@ def evidence_run(program, env, state, policy, allow_repair):
     else:
         assert not applied
 
+def recovery_replacement(program, env, state, policy, approve):
+    state.mkdir()
+    policy = json.loads(json.dumps(policy))
+    if approve:
+        policy["rules"].append({
+            "proposer": {"kind": "user", "id": "local_cli"}, "target_kind": "module",
+            "target_id": "recovery_policy", "operations": ["replace"],
+        })
+    policy_path = state / "policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    env = {**env, "FASTI_GOVERNED_DIR": str(state), "FASTI_DECISION_POLICY": str(policy_path)}
+
+    def script(step, request, _state):
+        user = next(m["content"] for m in reversed(request["messages"]) if m["role"] == "user")
+        if step == 0:
+            assert user == "Healthy before."
+            return answer("Healthy request succeeded.")
+        if step == 1:
+            assert user == "Transient."
+            assert all(r["proposal"]["change"]["target"]["kind"] != "module"
+                       for r, _ in records(state).values())
+            return None
+        changes = [status for r, status in records(state).values()
+                   if r["proposal"]["change"]["target"]["kind"] == "module"]
+        assert changes == (["Succeeded"] if approve else ["Denied"]), changes
+        if step == 2:
+            assert user == "Transient."
+            return None
+        if approve and step == 3:
+            assert user == "Transient."
+            return answer("Recovered after one retry.")
+        if step == (4 if approve else 3):
+            assert user == "Healthy after."
+            return answer("Healthy request still succeeded.")
+        assert approve and step in (5, 6) and user == "Persistent outage."
+        return None
+
+    out = chat(program, {**env, "FASTI_GOVERN_RECOVERY": "1"}, state, script,
+               7 if approve else 4,
+               "Healthy before.\nTransient.\n/recovery bounded-retry\nTransient.\n"
+               "Healthy after.\n" + ("Persistent outage.\n" if approve else "") + "/exit\n")
+    assert "Healthy request succeeded." in out and "Healthy request still succeeded." in out
+    assert ("Recovered after one retry." if approve else "策略更替被拒绝") in out, out
+    changes = [(id_, r, status) for id_, (r, status) in records(state).items()
+               if r["proposal"]["change"]["target"]["kind"] == "module"]
+    assert len(changes) == 1
+    id_, record, status = changes[0]
+    assert status == ("Succeeded" if approve else "Denied")
+    assert record["proposal"]["change"] == {
+        "target": {"kind": "module", "id": "recovery_policy", "version": 1},
+        "operation": "replace", "scope": "interactive-runtime",
+        "payload": {"selection": "bounded-retry"},
+    }
+    facts = read_facts(state)
+    switch = next(f for f in facts if f["kind"] == "module.recovery.replace" and f["operation_id"] == id_)
+    assert (switch["status"], switch["data"]["version"]) == (("ok", 2) if approve else ("denied", 1))
+    assert switch["data"]["decision_id"] == id_
+    actual_exec = [f for f in facts if f["kind"] == "execution.apply" and f["operation_id"] == id_]
+    if approve:
+        assert len(actual_exec) == 1 and actual_exec[0]["status"] == "ok"
+        assert actual_exec[0]["session_id"].startswith("executor-")
+        assert actual_exec[0]["data"]["target_kind"] == "module"
+    else:
+        assert not actual_exec
+    actions = [f for f in facts if f["kind"] == "module.recovery.action"]
+    assert [(f["data"]["version"], f["data"]["action"]) for f in actions] == (
+        [(1, "give_up"), (2, "retry"), (2, "retry"), (2, "give_up")] if approve
+        else [(1, "give_up"), (1, "give_up")])
+    for action in actions:
+        data = action["data"]
+        assert action["run_id"]
+        assert data["decision_id"] == (id_ if data["version"] == 2 else None)
+        assert any(f["kind"] == "model.attempt.ended" and f["run_id"] == action["run_id"]
+                   and f["status"] == "error" for f in facts), action
+    retries = [f for f in facts if f["kind"] == "model.retry_scheduled"]
+    assert len(retries) == (2 if approve else 0)
+
+    saved = json.loads((state / "recovery-policy.json").read_text(encoding="utf-8"))
+    assert saved == ({"selection": "bounded-retry", "version": 2, "decision_id": id_}
+                     if approve else {"selection": "no-retry", "version": 1, "decision_id": None})
+    if not approve:
+        return
+    prior = records(state)
+    instance_path = state / "execution.json"
+    first = json.loads(instance_path.read_text(encoding="utf-8"))
+    last_id = max(f["id"] for f in facts)
+
+    def after_restart(step, request, _state):
+        user = next(m["content"] for m in reversed(request["messages"]) if m["role"] == "user")
+        assert user == "Transient."
+        if step == 0:
+            return None
+        assert step == 1
+        return answer("Restored strategy recovered.")
+
+    # Recovery is selected from durable state on the next run.
+    out = chat(program, env, state, after_restart, 2, "Transient.\n/exit\n")
+    assert "Restored strategy recovered." in out
+    assert prior == records(state)
+    second = json.loads(instance_path.read_text(encoding="utf-8"))
+    assert first["generation"] == second["generation"] == 1
+    assert first["active_pid"] != second["active_pid"]
+    facts = [f for f in read_facts(state) if f["id"] > last_id]
+    rerun = [f for f in facts if f["kind"] == "module.recovery.action"]
+    assert len(rerun) == 1
+    assert rerun[0]["data"]["version"] == 2 and rerun[0]["data"]["decision_id"] == id_
+    assert rerun[0]["data"]["action"] == "retry"
+    assert any(f["kind"] == "model.retry_scheduled" and f["run_id"] == rerun[0]["run_id"] for f in facts)
+
 def main():
     bin_dir = Path(sys.argv[1]).resolve()
     program = bin_dir / "examples" / ("interactive_agent.exe" if os.name == "nt" else "interactive_agent")
@@ -374,6 +487,9 @@ def main():
             assert API_KEY.encode() not in path.read_bytes()
         evidence_run(program, env, state / "repair", policy, allow_repair=True)
         evidence_run(program, env, state / "denial", policy, allow_repair=False)
+        recovery_replacement(program, env, state / "module-allowed", policy, approve=True)
+        recovery_replacement(program, env, state / "module-denied", policy, approve=False)
+    print("Governed recovery: retry counts, approval, denial, observations and restart passed.")
     print("Evidence repair: genuine failure, approval, retry, duplicate rejection and policy denial passed.")
     print("Governed interactive runtime: creation, update, restart, denial and degraded dialogue passed.")
 
