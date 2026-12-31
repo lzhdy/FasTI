@@ -1,5 +1,7 @@
 //! Optional, domain-independent dispatch of authorized changes.
 #[cfg(feature = "execution-ipc")]
+pub mod handover;
+#[cfg(feature = "execution-ipc")]
 pub mod ipc;
 
 use crate::authority_contracts::{
@@ -108,6 +110,12 @@ impl<'a> ExecutionAuthority<'a> {
         }
         let result = if millis() >= grant.expires_at_ms {
             Err(reject("delivery", "授权在交付期间过期，未执行变更"))
+        } else if self
+            .decisions
+            .confirm_execution_instance(grant.execution_instance.as_ref())
+            .is_err()
+        {
+            Err(reject("delivery", "执行实例已失效，未实施变更"))
         } else {
             let result = capability.apply(&actual, &grant.acceptance);
             if !confirmed() {

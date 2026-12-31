@@ -11,7 +11,7 @@ use crate::decision_authority::new_id;
 use crate::execution_authority::{Capability, ExecutionAuthority, ExecutionObserver};
 
 #[cfg(feature = "execution-ipc")]
-use crate::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
+use crate::execution_authority::ipc::{CapabilityRegistry, ExecutionClient, ExecutionEntry};
 
 use super::{ToolCatalog, ToolDefinition, CREATE, UPDATE};
 
@@ -30,7 +30,7 @@ pub(super) struct Gate {
     #[cfg(feature = "execution-authority")]
     observer: Option<Arc<dyn ExecutionObserver>>,
     #[cfg(feature = "execution-ipc")]
-    worker: Option<Arc<ExecutionClient>>,
+    worker: Option<Arc<dyn ExecutionEntry>>,
     scope: String,
     versions: BTreeMap<String, u64>,
     pub(super) sealed: bool,
@@ -186,15 +186,24 @@ impl ToolCatalog {
     /// to in-process execution on a network, authentication or worker error.
     #[cfg(feature = "execution-ipc")]
     pub fn set_execution_client(&self, client: Arc<ExecutionClient>) -> Result<(), String> {
+        let entry: Arc<dyn ExecutionEntry> = client;
+        self.set_execution_entry(entry)
+    }
+
+    /// Install the runtime execution entry. The entry may route to a replaceable
+    /// execution domain, but once installed this catalog never falls back to
+    /// in-process execution.
+    #[cfg(feature = "execution-ipc")]
+    pub fn set_execution_entry(&self, entry: Arc<dyn ExecutionEntry>) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         let gate = state.gate.as_mut().ok_or("需要受管理目录")?;
         if gate.sealed || gate.worker.is_some() {
             return Err("仅在初始装配时选择执行服务".into());
         }
         if let Some(observer) = &gate.observer {
-            client.set_observer(observer.clone());
+            entry.set_observer(observer.clone());
         }
-        gate.worker = Some(client);
+        gate.worker = Some(entry);
         Ok(())
     }
 
@@ -244,6 +253,15 @@ impl ToolCatalog {
                 let mut registry = CapabilityRegistry::default();
                 registry.register("tool_catalog", &capability)?;
                 return client.execute(authorization, gate.authority()?, &registry);
+            }
+            match gate.authority()?.execution_instance() {
+                Ok(Some(_)) => {
+                    return Err("绑定执行实例时禁止进程内执行，须通过独立执行进程".into());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!("决策服务不可用，变更已暂停：{error}"));
+                }
             }
             let decisions: &dyn crate::authority_contracts::DecisionPort = gate.authority()?;
             let mut execution = ExecutionAuthority::new(decisions);

@@ -2,8 +2,10 @@
 //! the existing separate decision service as well.
 use super::*;
 use fasthi_loop::authority_contracts::{
-    Authorization, Decision, DecisionPort, ExecutionReport, Receipt,
+    Authorization, Decision, DecisionPort, ExecutionActivation, ExecutionInstance,
+    ExecutionReport, Receipt,
 };
+use fasthi_loop::decision_authority::{Authority, Evaluation, Policy, SqliteDecisionStore};
 use fasthi_loop::execution_authority::ipc::{CapabilityRegistry, ExecutionClient};
 use fasthi_loop::observability::{AgentObservation, Observation, ObservationConfig};
 use std::io::{BufRead, BufReader, Write};
@@ -18,6 +20,10 @@ struct Worker {
 
 impl Worker {
     fn start(observer: &ObserverProcess) -> Self {
+        Self::start_with_instance(observer, None)
+    }
+
+    fn start_with_instance(observer: &ObserverProcess, instance: Option<ExecutionInstance>) -> Self {
         let mut key = [0; 32];
         getrandom::fill(&mut key).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-executor"));
@@ -25,6 +31,12 @@ impl Worker {
         // Winsock loads its local service provider relative to SystemRoot.
         #[cfg(windows)]
         command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        if let Some(instance) = instance {
+            command.env(
+                "FASTI_EXECUTION_INSTANCE",
+                serde_json::to_string(&instance).unwrap(),
+            );
+        }
         let mut child = command
             .env("FASTI_EXECUTION_OBSERVER", &observer.addr)
             .stdin(Stdio::piped())
@@ -379,6 +391,23 @@ impl DecisionPort for LoseConsumeAck<'_> {
         Err("simulated lost consume acknowledgment".into())
     }
 
+    fn consume_for_instance(
+        &self,
+        grant: &Authorization,
+        actual: &Change,
+    ) -> Result<Receipt, String> {
+        self.decisions.consume_for_instance(grant, actual)?;
+        self.worker.stop();
+        Err("simulated lost consume acknowledgment".into())
+    }
+
+    fn confirm_execution_instance(
+        &self,
+        expected: Option<&ExecutionInstance>,
+    ) -> Result<(), String> {
+        self.decisions.confirm_execution_instance(expected)
+    }
+
     fn report(&self, report: ExecutionReport) -> Result<(), String> {
         self.decisions.report(report)
     }
@@ -401,6 +430,41 @@ impl DecisionService for LoseConsumeAck<'_> {
         limit: usize,
     ) -> Result<Vec<fasthi_loop::decision_authority::DecisionRecord>, String> {
         self.decisions.recent(limit)
+    }
+
+    fn execution_instance(&self) -> Result<Option<ExecutionInstance>, String> {
+        self.decisions.execution_instance()
+    }
+
+    fn activate_execution_instance(
+        &self,
+        grant: &Authorization,
+    ) -> Result<ExecutionInstance, String> {
+        self.decisions.activate_execution_instance(grant)
+    }
+
+    fn pause_execution_admission(&self) -> Result<(), String> {
+        self.decisions.pause_execution_admission()
+    }
+
+    fn resume_execution_admission(&self) -> Result<(), String> {
+        self.decisions.resume_execution_admission()
+    }
+
+    fn pause_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.decisions.pause_execution_admission_for(grant)
+    }
+
+    fn resume_execution_admission_for(&self, grant: &Authorization) -> Result<(), String> {
+        self.decisions.resume_execution_admission_for(grant)
+    }
+
+    fn execution_admission_paused(&self) -> Result<bool, String> {
+        self.decisions.execution_admission_paused()
+    }
+
+    fn execution_in_flight(&self) -> Result<bool, String> {
+        self.decisions.execution_in_flight()
     }
 }
 
@@ -562,4 +626,162 @@ fn ambiguous_consume_is_unknown_without_fabricating_apply_failure() {
         decisions.get(&grant.id).unwrap().unwrap().status,
         Status::Consumed
     );
+}
+
+struct InstancePolicy;
+
+impl Policy for InstancePolicy {
+    fn decider(&self) -> Principal {
+        Principal::new("policy", "instance-test")
+    }
+
+    fn version(&self) -> &str {
+        "instance-test-1"
+    }
+
+    fn evaluate(&self, proposal: &Proposal) -> Result<Evaluation, String> {
+        let approved = match proposal.proposer.kind.as_str() {
+            "model" => {
+                proposal.proposer == Principal::new("model", "agent-model")
+                    && proposal.change.target.kind == "tool"
+                    && proposal.change.target.id == "scale"
+                    && matches!(
+                        proposal.change.operation.as_str(),
+                        "create_tool" | "update_tool"
+                    )
+            }
+            "operator" => ExecutionActivation::parse(&proposal.change).is_ok(),
+            _ => false,
+        };
+        Ok(Evaluation {
+            approved,
+            reason: if approved { "allowed" } else { "denied" }.into(),
+        })
+    }
+}
+
+fn switch_instance(decisions: &Authority, instance: &ExecutionInstance, expected_generation: u64) {
+    let proposal = Proposal {
+        proposer: Principal::new("operator", "instance-test"),
+        change: ExecutionActivation {
+            identity: instance.identity.clone(),
+            version: instance.version.clone(),
+            expected_generation,
+        }
+        .change(),
+        references: References::default(),
+    };
+    let grant = decisions
+        .decide(proposal)
+        .unwrap()
+        .authorization
+        .expect("switch should be approved");
+    if expected_generation > 0 {
+        decisions
+            .pause_execution_admission_for(&grant)
+            .unwrap();
+    }
+    assert_eq!(
+        decisions.activate_execution_instance(&grant).unwrap(),
+        *instance
+    );
+    if expected_generation > 0 {
+        decisions
+            .resume_execution_admission_for(&grant)
+            .unwrap();
+    }
+}
+
+#[test]
+fn stale_worker_instance_is_rejected_before_consume_and_apply() {
+    let dir = Scratch::new("instance-worker");
+    let observer = ObserverProcess::spawn(&dir.0.join("facts"));
+    let decisions = Authority::new(
+        SqliteDecisionStore::open(dir.0.join("decisions.sqlite")).unwrap(),
+        InstancePolicy,
+        Duration::from_secs(60),
+    );
+    let v1 = ExecutionInstance {
+        identity: "executor-v1".into(),
+        version: "v1".into(),
+        generation: 1,
+    };
+    let v2 = ExecutionInstance {
+        identity: "executor-v2".into(),
+        version: "v2".into(),
+        generation: 2,
+    };
+    switch_instance(&decisions, &v1, 0);
+    let worker_v1 = Worker::start_with_instance(&observer, Some(v1.clone()));
+    switch_instance(&decisions, &v2, 1);
+    let worker_v2 = Worker::start_with_instance(&observer, Some(v2.clone()));
+    assert!(worker_v1
+        .process
+        .lock()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_none());
+    assert!(worker_v2
+        .process
+        .lock()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_none());
+
+    let grant = decisions
+        .decide(update_proposal())
+        .unwrap()
+        .authorization
+        .unwrap();
+    assert_eq!(grant.execution_instance.as_ref(), Some(&v2));
+    let probe = Probe {
+        applies: Cell::new(0),
+        stop_after_apply: None,
+    };
+    let mut registry = CapabilityRegistry::default();
+    registry.register("probe", &probe).unwrap();
+
+    let v1_client = worker_v1.client().with_instance(v1.clone());
+    let error = v1_client
+        .execute(&grant, &decisions, &registry)
+        .unwrap_err();
+    assert!(error.contains("执行实例"), "{error}");
+    assert_eq!(probe.applies.get(), 0);
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert!(worker_v1
+        .process
+        .lock()
+        .unwrap()
+        .try_wait()
+        .unwrap()
+        .is_none());
+
+    let mismatched_client =
+        ExecutionClient::new(worker_v1.addr, worker_v1.key).with_instance(v2.clone());
+    let error = mismatched_client
+        .execute(&grant, &decisions, &registry)
+        .unwrap_err();
+    assert!(error.contains("执行实例"), "{error}");
+    assert_eq!(probe.applies.get(), 0);
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    let v2_client = worker_v2.client().with_instance(v2.clone());
+    let outcome = v2_client.execute(&grant, &decisions, &registry).unwrap();
+    assert!(outcome.result.is_ok());
+    assert!(outcome.record_error.is_none());
+    assert_eq!(probe.applies.get(), 1);
+    assert_eq!(
+        decisions.get(&grant.id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert!(v2_client.execute(&grant, &decisions, &registry).is_err());
+    assert_eq!(probe.applies.get(), 1);
 }

@@ -37,9 +37,17 @@ jobs:
       - run: cargo test --offline --locked
       - run: python scripts/check_boundaries.py
 
+  decision-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - name: Standalone decision process and named-pipe IPC
+        run: cargo test --offline --locked --no-default-features --features decision-ipc,observability --test decision_windows
+
   governance:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: cargo fetch --locked
-      - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration
+      - run: cargo test --offline --locked --no-default-features --features decision-ipc,execution-ipc,quickjs,observability --test decision_ipc --test governance_integration --test execution_handover --test execution_instance
