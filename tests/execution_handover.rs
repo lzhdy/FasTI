@@ -3675,8 +3675,6 @@ fn concurrent_processes_racing_stale_recovery_only_one_succeeds() {
     assert_eq!(recovered.active_pid, winner_pid);
     assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
     assert!(owner_path.exists());
-    let owner_content = std::fs::read_to_string(&owner_path).unwrap();
-    assert!(!owner_content.contains("stale"), "{owner_content}");
 
     if first_line.starts_with("ok ") {
         first.send_line("exit-without-drop");
@@ -3687,6 +3685,8 @@ fn concurrent_processes_racing_stale_recovery_only_one_succeeds() {
         assert!(second.wait().success());
         assert!(first.wait().success());
     }
+    let owner_content = std::fs::read_to_string(&owner_path).unwrap();
+    assert!(!owner_content.contains("stale"), "{owner_content}");
     kill_pid(winner_pid);
     wait_pid_gone(winner_pid);
     assert!(owner_path.exists());
