@@ -50,7 +50,7 @@ jobs:
           code=$?
           cat decision-windows-output.txt
           if [ $code -ne 0 ]; then
-            detail=$(tail -c 8000 decision-windows-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
+            detail=$(tail -c 2500 decision-windows-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
             printf '::error title=decision-windows::%s\n' "$detail"
           fi
           exit $code
@@ -97,7 +97,7 @@ jobs:
           code=$?
           cat governed-output.txt
           if [ $code -ne 0 ]; then
-            detail=$(tail -c 8000 governed-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
+            detail=$(tail -c 2500 governed-output.txt | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS="%0A" } { print }')
             printf '::error title=governed-runtime::%s\n' "$detail"
           fi
           exit $code
