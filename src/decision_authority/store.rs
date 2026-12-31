@@ -1,5 +1,5 @@
 use super::{
-    AdmissionBinding, BindAdmissionOutcome, ApplicationStatus, ConsumeOutcome, DecisionRecord,
+    AdmissionBinding, ApplicationStatus, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord,
     DecisionStore, ExecutionInstance, GrowthApplicationRecord, GrowthFeedback,
     GrowthFeedbackStatus, ResumeAdmissionOutcome, Status,
 };
@@ -637,10 +637,7 @@ impl DecisionStore for SqliteDecisionStore {
             .map_err(|e| e.to_string())
     }
 
-    fn get_growth_application(
-        &self,
-        id: &str,
-    ) -> Result<Option<GrowthApplicationRecord>, String> {
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
         self.connection()?
             .query_row(
                 "SELECT record, status FROM growth_applications WHERE id=?1",
@@ -659,9 +656,7 @@ impl DecisionStore for SqliteDecisionStore {
     ) -> Result<Vec<GrowthApplicationRecord>, String> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare(
-                "SELECT record, status FROM growth_applications ORDER BY rowid ASC LIMIT ?1",
-            )
+            .prepare("SELECT record, status FROM growth_applications ORDER BY rowid ASC LIMIT ?1")
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([limit.min(10_000) as i64], status_row)

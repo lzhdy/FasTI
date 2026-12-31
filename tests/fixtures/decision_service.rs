@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use fasthi_loop::decision_authority::ipc::{DecisionServer, ServerCredential};
 use fasthi_loop::decision_authority::{
-    AdmissionBinding, Authority, BindAdmissionOutcome, ConsumeOutcome, DecisionRecord,
-    DecisionStore, Evaluation, Policy, Principal, Proposal, ResumeAdmissionOutcome,
-    SqliteDecisionStore, Status,
+    AdmissionBinding, ApplicationStatus, Authority, BindAdmissionOutcome, ConsumeOutcome,
+    DecisionRecord, DecisionStore, Evaluation, GrowthApplication, GrowthApplicationRecord,
+    GrowthFeedback, GrowthFeedbackStatus, GrowthPermission, Policy, Principal, Proposal,
+    ResumeAdmissionOutcome, SqliteDecisionStore, Status,
 };
 
 struct FixturePolicy;
@@ -48,6 +49,29 @@ impl Policy for FixturePolicy {
             }
             .into(),
         })
+    }
+
+    fn evaluate_growth_application(
+        &self,
+        application: &GrowthApplication,
+    ) -> Result<Evaluation, String> {
+        let approved = application.implementation_version == "approve"
+            && application.change.target.kind == "tool"
+            && application.change.target.id == "scale";
+        Ok(Evaluation {
+            approved,
+            reason: if approved {
+                "fixture growth approved"
+            } else {
+                "fixture growth rejected"
+            }
+            .into(),
+        })
+    }
+
+    fn acceptance_growth_application(&self, application: &GrowthApplication) -> serde_json::Value {
+        let next = application.change.target.version.unwrap_or(0) + 1;
+        serde_json::json!({"generation": next})
     }
 }
 
@@ -152,6 +176,45 @@ impl DecisionStore for CrashAfterConsume {
         }
         Ok(changed)
     }
+
+    fn insert_growth_application(&self, record: &GrowthApplicationRecord) -> Result<(), String> {
+        self.0.insert_growth_application(record)
+    }
+
+    fn update_growth_application(
+        &self,
+        record: &GrowthApplicationRecord,
+        expected: ApplicationStatus,
+    ) -> Result<bool, String> {
+        self.0.update_growth_application(record, expected)
+    }
+
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
+        self.0.get_growth_application(id)
+    }
+
+    fn list_growth_applications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GrowthApplicationRecord>, String> {
+        self.0.list_growth_applications(limit)
+    }
+
+    fn insert_growth_feedback(&self, feedback: &GrowthFeedback) -> Result<(), String> {
+        self.0.insert_growth_feedback(feedback)
+    }
+
+    fn update_growth_feedback(
+        &self,
+        feedback: &GrowthFeedback,
+        expected: GrowthFeedbackStatus,
+    ) -> Result<bool, String> {
+        self.0.update_growth_feedback(feedback, expected)
+    }
+
+    fn list_growth_feedback(&self, limit: usize) -> Result<Vec<GrowthFeedback>, String> {
+        self.0.list_growth_feedback(limit)
+    }
 }
 
 fn required(name: &str) -> Result<String, String> {
@@ -219,6 +282,9 @@ fn run() -> Result<(), String> {
     }
     let store = SqliteDecisionStore::open(&database)
         .map_err(|error| format!("打开决策数据库失败：{error}"))?;
+    let screening = fasthi_loop::tool_management::tool_growth_screening()
+        .with_permission(GrowthPermission::new("tool", "create"))
+        .with_permission(GrowthPermission::new("tool", "update"));
     let authority = if crash_after.is_some() {
         Authority::new(
             CrashAfterConsume(store),
@@ -227,7 +293,8 @@ fn run() -> Result<(), String> {
         )
     } else {
         Authority::new(store, FixturePolicy, Duration::from_secs(ttl))
-    };
+    }
+    .with_growth_screening(screening);
     let server = DecisionServer::bind(
         &socket,
         authority,

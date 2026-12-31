@@ -81,13 +81,13 @@ required-features = ["host", "llm", "jsonl"]
 [[bin]]
 name = "fasti-decision"
 path = "src/bin/fasti-decision.rs"
-required-features = ["decision-ipc"]
+required-features = ["decision-ipc", "tool-management"]
 
 [[bin]]
 name = "fasti-decision-fixture"
 path = "tests/fixtures/decision_service.rs"
 test = false
-required-features = ["decision-ipc"]
+required-features = ["decision-ipc", "tool-management"]
 
 [[bin]]
 name = "fasti-handover-recovery-fixture"

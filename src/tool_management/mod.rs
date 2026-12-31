@@ -51,6 +51,12 @@ use serde_json::{json, Value};
 
 const CREATE: &str = "create_tool";
 const UPDATE: &str = "update_tool";
+const GROWTH_SUBMIT: &str = "submit_growth_application";
+const GROWTH_CANDIDATES: &str = "growth_candidates";
+
+fn is_reserved_tool_name(name: &str) -> bool {
+    matches!(name, CREATE | UPDATE | GROWTH_SUBMIT | GROWTH_CANDIDATES)
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +148,7 @@ impl Revision {
             || !name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || matches!(name.as_str(), CREATE | UPDATE)
+            || is_reserved_tool_name(name)
         {
             return Err(
                 "工具名须为 1–64 个 ASCII 字母、数字、下划线或连字符，且不能使用管理工具名".into(),

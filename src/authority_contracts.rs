@@ -262,10 +262,7 @@ pub trait DecisionService: DecisionPort + Send + Sync {
         Err("决策服务不支持成长申请".into())
     }
 
-    fn get_growth_application(
-        &self,
-        _id: &str,
-    ) -> Result<Option<GrowthApplicationRecord>, String> {
+    fn get_growth_application(&self, _id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
         Err("决策服务不支持成长申请".into())
     }
 
@@ -287,10 +284,7 @@ pub trait DecisionService: DecisionPort + Send + Sync {
         Err("决策服务不支持成长申请评审".into())
     }
 
-    fn review_pending_growth_applications(
-        &self,
-        _limit: usize,
-    ) -> Result<Vec<Decision>, String> {
+    fn review_pending_growth_applications(&self, _limit: usize) -> Result<Vec<Decision>, String> {
         Err("决策服务不支持成长申请评审".into())
     }
 
@@ -305,6 +299,12 @@ pub trait DecisionService: DecisionPort + Send + Sync {
     /// Attempt delivery of pending feedback through the configured adapter. Feedback
     /// stays pending when no active session is attached; this never wakes a model.
     fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
+        Err("决策服务不支持成长反馈".into())
+    }
+
+    /// Acknowledge that one pending feedback was handed to an active session's
+    /// existing message path. The durable store claims Pending -> Delivered once.
+    fn mark_growth_feedback_delivered(&self, _id: &str) -> Result<bool, String> {
         Err("决策服务不支持成长反馈".into())
     }
 

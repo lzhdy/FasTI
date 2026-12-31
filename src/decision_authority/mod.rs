@@ -205,10 +205,7 @@ pub trait DecisionStore: Send + Sync {
     /// Durable growth applications, candidates and pending feedback share the
     /// existing decision store. Stores without these records keep the legacy
     /// decision-only behavior.
-    fn insert_growth_application(
-        &self,
-        _record: &GrowthApplicationRecord,
-    ) -> Result<(), String> {
+    fn insert_growth_application(&self, _record: &GrowthApplicationRecord) -> Result<(), String> {
         Err("决策存储不支持成长申请".into())
     }
 
@@ -220,10 +217,7 @@ pub trait DecisionStore: Send + Sync {
         Err("决策存储不支持成长申请".into())
     }
 
-    fn get_growth_application(
-        &self,
-        _id: &str,
-    ) -> Result<Option<GrowthApplicationRecord>, String> {
+    fn get_growth_application(&self, _id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
         Err("决策存储不支持成长申请".into())
     }
 
@@ -324,10 +318,7 @@ impl Authority {
     }
 
     pub fn with_growth_screening(mut self, screening: GrowthScreening) -> Self {
-        self.growth
-            .get_mut()
-            .expect("成长状态锁中毒")
-            .screening = screening;
+        self.growth.get_mut().expect("成长状态锁中毒").screening = screening;
         self
     }
 
@@ -335,10 +326,7 @@ impl Authority {
         mut self,
         delivery: Arc<dyn GrowthFeedbackDelivery>,
     ) -> Self {
-        self.growth
-            .get_mut()
-            .expect("成长状态锁中毒")
-            .delivery = Some(delivery);
+        self.growth.get_mut().expect("成长状态锁中毒").delivery = Some(delivery);
         self
     }
 
@@ -766,8 +754,8 @@ impl Authority {
         application: GrowthApplication,
     ) -> Result<ApplicationReceipt, String> {
         self.check_available()?;
-        let document = serde_json::to_value(&application)
-            .map_err(|e| format!("成长申请无法序列化：{e}"))?;
+        let document =
+            serde_json::to_value(&application).map_err(|e| format!("成长申请无法序列化：{e}"))?;
         let issues = self.screen_growth_application(&application)?;
         let status = if issues.is_empty() {
             ApplicationStatus::PendingReview
@@ -841,6 +829,20 @@ impl Authority {
             .collect())
     }
 
+    pub fn mark_growth_feedback_delivered(&self, id: &str) -> Result<bool, String> {
+        self.check_available()?;
+        let pending = self.pending_growth_feedback(10_000)?;
+        let Some(mut feedback) = pending.into_iter().find(|feedback| feedback.id == id) else {
+            return Ok(false);
+        };
+        feedback.status = GrowthFeedbackStatus::Delivered;
+        feedback.delivered_at_ms = Some(millis());
+        self.durable(
+            self.store
+                .update_growth_feedback(&feedback, GrowthFeedbackStatus::Pending),
+        )
+    }
+
     pub fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
         self.check_available()?;
         let pending = self.pending_growth_feedback(10_000)?;
@@ -887,10 +889,7 @@ impl Authority {
         if record.status != ApplicationStatus::PendingReview {
             return Err(format!("成长申请 {application_id} 不在待评审状态"));
         }
-        let application = record
-            .application
-            .clone()
-            .ok_or("成长申请缺少契约内容")?;
+        let application = record.application.clone().ok_or("成长申请缺少契约内容")?;
         let execution_instance = self.durable(self.store.execution_instance())?;
         let id = new_id("decision");
         let proposal = application.proposal();
@@ -931,7 +930,12 @@ impl Authority {
             }
         };
         let approved = decision.record.evaluation.approved;
-        self.emit(&id, &recorded, "decided", if approved { "approved" } else { "denied" });
+        self.emit(
+            &id,
+            &recorded,
+            "decided",
+            if approved { "approved" } else { "denied" },
+        );
         let now = millis();
         let review = ReviewResult {
             approved,
@@ -1296,10 +1300,7 @@ impl DecisionService for Authority {
         self.submit_growth_application_document(document)
     }
 
-    fn get_growth_application(
-        &self,
-        id: &str,
-    ) -> Result<Option<GrowthApplicationRecord>, String> {
+    fn get_growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
         self.get_growth_application(id)
     }
 
@@ -1319,10 +1320,7 @@ impl DecisionService for Authority {
         self.review_next_growth_application()
     }
 
-    fn review_pending_growth_applications(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<Decision>, String> {
+    fn review_pending_growth_applications(&self, limit: usize) -> Result<Vec<Decision>, String> {
         self.review_pending_growth_applications(limit)
     }
 
@@ -1336,6 +1334,10 @@ impl DecisionService for Authority {
 
     fn deliver_pending_growth_feedback(&self) -> Result<Vec<GrowthFeedback>, String> {
         self.deliver_pending_growth_feedback()
+    }
+
+    fn mark_growth_feedback_delivered(&self, id: &str) -> Result<bool, String> {
+        self.mark_growth_feedback_delivered(id)
     }
 
     fn growth_application_grant(

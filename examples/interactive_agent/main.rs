@@ -129,13 +129,40 @@ async fn run_interactive(
 
 fn tool_command(catalog: &ToolCatalog, line: &str) -> Option<Result<String, String>> {
     let mut args = line.split_whitespace();
-    let command @ ("/pin" | "/unpin" | "/unload") = args.next()? else {
+    let command @ ("/pin" | "/unpin" | "/unload" | "/growth-load") = args.next()? else {
         return None;
     };
     let Some(name) = args.next().filter(|_| args.next().is_none()) else {
-        return Some(Err(format!("用法：{command} <工具名>")));
+        return Some(Err(format!(
+            "用法：{command} <{}>",
+            if command == "/growth-load" {
+                "申请 ID 或工具名"
+            } else {
+                "工具名"
+            }
+        )));
     };
     Some((|| {
+        #[cfg(feature = "decision-authority")]
+        if command == "/growth-load" {
+            if !catalog.is_managed() {
+                return Err("/growth-load 需要受管理目录".into());
+            }
+            let execution = match catalog.growth_application(name)? {
+                Some(record) => catalog.load_approved_growth_candidate(&record.id)?,
+                None => catalog.load_approved_growth_candidate_by_tool(name)?,
+            };
+            execution.result?;
+            return Ok(match execution.record_error {
+                Some(error) => format!("已加载获准成长候选 {name}，但决策回报异常：{error}"),
+                None => format!("已加载获准成长候选 {name}"),
+            });
+        }
+        #[cfg(not(feature = "decision-authority"))]
+        if command == "/growth-load" {
+            let _ = name;
+            return Err("/growth-load 需要受管理目录".into());
+        }
         #[cfg(feature = "decision-authority")]
         if catalog.is_managed() {
             use fasthi_loop::decision_authority::Principal;

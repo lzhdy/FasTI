@@ -65,7 +65,7 @@ impl GrowthApplicationValidator for ToolApplicationContract {
                 || !name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-                || matches!(name, CREATE | UPDATE)
+                || super::is_reserved_tool_name(name)
             {
                 issues.push(ScreeningIssue::invalid_contract(
                     "change.payload.name",
@@ -115,10 +115,7 @@ impl ToolCatalog {
             .submit_growth_application(fields.into_application(change))
     }
 
-    pub fn growth_application(
-        &self,
-        id: &str,
-    ) -> Result<Option<GrowthApplicationRecord>, String> {
+    pub fn growth_application(&self, id: &str) -> Result<Option<GrowthApplicationRecord>, String> {
         let gate = self.gate().ok_or("需要受管理目录")?;
         gate.authority()?.get_growth_application(id)
     }
@@ -167,7 +164,8 @@ impl ToolCatalog {
             return Err(format!("成长候选 {application_id} 尚未获准，禁止加载"));
         }
         let application = record.application.ok_or("成长候选缺少申请内容")?;
-        if application.change.target.kind != "tool" || application.change.target.id.trim().is_empty()
+        if application.change.target.kind != "tool"
+            || application.change.target.id.trim().is_empty()
         {
             return Err("成长候选不是工具变更".into());
         }
@@ -187,5 +185,27 @@ impl ToolCatalog {
             return Err("成长候选授权与申请不匹配".into());
         }
         self.execute_authorized(request, &grant)
+    }
+
+    /// Load the most recent approved candidate whose change targets this tool
+    /// name. Rejected or stale candidates are skipped with their errors kept
+    /// when nothing can be loaded.
+    pub fn load_approved_growth_candidate_by_tool(&self, name: &str) -> Result<Execution, String> {
+        let gate = self.gate().ok_or("需要受管理目录")?;
+        let authority = gate.authority()?;
+        let candidates = authority.growth_candidates(10_000)?;
+        let mut last_error = None;
+        for candidate in candidates.iter().rev() {
+            if candidate.status != ApplicationStatus::Approved
+                || candidate.application.change.target.id != name
+            {
+                continue;
+            }
+            match self.load_approved_growth_candidate(&candidate.application_id) {
+                Ok(execution) => return Ok(execution),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| format!("找不到工具 {name} 已获准的成长候选")))
     }
 }

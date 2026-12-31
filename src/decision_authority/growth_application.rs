@@ -64,9 +64,21 @@ impl GrowthScreening {
         require_text(&mut issues, "applicant.kind", &application.applicant.kind);
         require_text(&mut issues, "applicant.id", &application.applicant.id);
         require_text(&mut issues, "goal", &application.goal);
-        require_text(&mut issues, "change.target.kind", &application.change.target.kind);
-        require_text(&mut issues, "change.target.id", &application.change.target.id);
-        require_text(&mut issues, "change.operation", &application.change.operation);
+        require_text(
+            &mut issues,
+            "change.target.kind",
+            &application.change.target.kind,
+        );
+        require_text(
+            &mut issues,
+            "change.target.id",
+            &application.change.target.id,
+        );
+        require_text(
+            &mut issues,
+            "change.operation",
+            &application.change.operation,
+        );
         require_text(&mut issues, "change.scope", &application.change.scope);
         require_text(
             &mut issues,
@@ -196,10 +208,7 @@ impl GrowthScreening {
         } else if application.change.target.kind != "decision_authority" {
             issues.push(ScreeningIssue::invalid_contract(
                 "change.target.kind",
-                format!(
-                    "未注册成长对象契约 {}",
-                    application.change.target.kind
-                ),
+                format!("未注册成长对象契约 {}", application.change.target.kind),
             ));
         }
         issues
@@ -240,7 +249,12 @@ const TOP_FIELDS: [&str; 10] = [
     "extension",
 ];
 
-fn missing_field(object: &Map<String, Value>, key: &str, path: &str, issues: &mut Vec<ScreeningIssue>) {
+fn missing_field(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+    issues: &mut Vec<ScreeningIssue>,
+) {
     if !object.get(key).is_some_and(|value| !value.is_null()) {
         issues.push(ScreeningIssue::missing(
             path,
@@ -249,12 +263,7 @@ fn missing_field(object: &Map<String, Value>, key: &str, path: &str, issues: &mu
     }
 }
 
-fn check_object_fields(
-    value: &Value,
-    path: &str,
-    keys: &[&str],
-    issues: &mut Vec<ScreeningIssue>,
-) {
+fn check_object_fields(value: &Value, path: &str, keys: &[&str], issues: &mut Vec<ScreeningIssue>) {
     let Some(object) = value.as_object() else {
         issues.push(ScreeningIssue::invalid_contract(
             path,
@@ -303,10 +312,7 @@ pub fn parse_growth_application(
     if let Some(references) = object.get("references").filter(|value| !value.is_null()) {
         check_object_fields(references, "references", &["evidence_ids"], &mut issues);
     }
-    if let Some(dependencies) = object
-        .get("dependencies")
-        .filter(|value| !value.is_null())
-    {
+    if let Some(dependencies) = object.get("dependencies").filter(|value| !value.is_null()) {
         if let Some(items) = dependencies.as_array() {
             for (index, item) in items.iter().enumerate() {
                 check_object_fields(
@@ -343,8 +349,12 @@ pub fn parse_growth_application(
     if !issues.is_empty() {
         return Err(issues);
     }
-    serde_json::from_value::<GrowthApplication>(document.clone())
-        .map_err(|error| vec![ScreeningIssue::invalid_contract("$", format!("成长申请契约无效：{error}"))])
+    serde_json::from_value::<GrowthApplication>(document.clone()).map_err(|error| {
+        vec![ScreeningIssue::invalid_contract(
+            "$",
+            format!("成长申请契约无效：{error}"),
+        )]
+    })
 }
 
 /// Routes decision feedback to an active session through its existing

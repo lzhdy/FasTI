@@ -34,6 +34,8 @@ pub struct ToolInfo {
 pub(super) enum StaticTool {
     Host(Arc<dyn Tool>),
     Edit(&'static str),
+    #[cfg(feature = "decision-authority")]
+    Growth(super::growth::GrowthToolKind),
     #[cfg(feature = "codemode")]
     CodeMode(super::DataLimits),
 }
@@ -63,6 +65,8 @@ impl Entry {
             Self::Static { tool, .. } => match tool {
                 StaticTool::Host(_) => ToolSource::Host,
                 StaticTool::Edit(_) => ToolSource::Management,
+                #[cfg(feature = "decision-authority")]
+                StaticTool::Growth(_) => ToolSource::Management,
                 #[cfg(feature = "codemode")]
                 StaticTool::CodeMode(_) => ToolSource::CodeMode,
             },

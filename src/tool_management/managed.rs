@@ -37,6 +37,8 @@ pub(super) struct Gate {
     scope: String,
     versions: BTreeMap<String, u64>,
     pub(super) sealed: bool,
+    pub(super) growth_applicant: Principal,
+    pub(super) growth_session_id: Option<String>,
 }
 
 impl Gate {
@@ -51,6 +53,8 @@ impl Gate {
             scope: new_id("tool-session"),
             versions: BTreeMap::new(),
             sealed: false,
+            growth_applicant: Principal::new("model", "agent-model"),
+            growth_session_id: None,
         }
     }
 
@@ -78,6 +82,24 @@ impl Gate {
             .ok_or_else(|| "决策权不可用，工具变更已暂停".into())
     }
 
+    pub(super) fn authority_arc(&self) -> Result<Arc<dyn DecisionService>, String> {
+        self.authority
+            .clone()
+            .ok_or_else(|| "决策权不可用，工具变更已暂停".into())
+    }
+
+    pub(super) fn references(&self, call_id: Option<&str>) -> References {
+        let mut references = self
+            .references
+            .as_ref()
+            .map_or_else(References::default, |source| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source(call_id)))
+                    .unwrap_or_default()
+            });
+        references.call_id = call_id.map(str::to_owned);
+        references
+    }
+
     pub(super) fn authorize(
         &self,
         change: Change,
@@ -95,16 +117,7 @@ impl Gate {
         {
             return Err("执行服务异常，相关成长已暂停".into());
         }
-        let mut references = self
-            .references
-            .as_ref()
-            .map_or_else(References::default, |source| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source(call_id.as_deref())
-                }))
-                .unwrap_or_default()
-            });
-        references.call_id = call_id;
+        let references = self.references(call_id.as_deref());
         let decision = self.authority()?.decide(Proposal {
             proposer,
             change,
