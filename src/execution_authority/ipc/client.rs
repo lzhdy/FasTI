@@ -200,6 +200,15 @@ impl ExecutionClient {
             .is_some()
     }
 
+    /// Restore a durable unresolved delivery interruption after a runtime restart.
+    /// The client stays paused until the decision is reconciled or replaced.
+    pub(crate) fn interrupt_for_recovery(&self, decision_id: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .interrupted = Some(decision_id.to_string());
+    }
+
     /// Authenticate the configured worker and verify its bound execution instance
     /// without submitting any work or consuming an authorization.
     pub fn authenticate(&self) -> Result<(), String> {

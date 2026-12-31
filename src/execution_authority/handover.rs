@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const TARGET_KIND: &str = crate::authority_contracts::EXECUTION_DOMAIN_TARGET_KIND;
@@ -160,6 +160,12 @@ pub trait HandoverStore: Send + Sync {
         }
         self.save(next)
     }
+
+    /// Optional sidecar path used to serialize controller ownership across restarts.
+    /// Stores that do not expose one rely on the default recovery checks.
+    fn ownership_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 pub struct FileHandoverStore {
@@ -253,6 +259,12 @@ impl HandoverStore for FileHandoverStore {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+
+    fn ownership_path(&self) -> Option<PathBuf> {
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push(".owner");
+        Some(PathBuf::from(path))
     }
 }
 
@@ -530,9 +542,16 @@ struct Shared {
     mutable: Mutex<Mutable>,
     drained: Condvar,
     control: Mutex<()>,
+    _owner: Option<OwnerLock>,
 }
 
 impl Shared {
+    fn gate(self: &Arc<Self>) -> Arc<dyn ExecutionGate> {
+        Arc::new(SharedGate {
+            shared: Arc::downgrade(self),
+        })
+    }
+
     fn state(&self) -> HandoverState {
         self.mutable
             .lock()
@@ -703,6 +722,30 @@ impl Shared {
         }
         mutable.in_flight += 1;
         Ok(active)
+    }
+}
+
+struct SharedGate {
+    shared: Weak<Shared>,
+}
+
+impl ExecutionGate for SharedGate {
+    fn enter(
+        &self,
+        pid: u32,
+        grant: &Authorization,
+        decisions: &dyn DecisionService,
+    ) -> Result<(), String> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Err("执行实例已失效".into());
+        };
+        ExecutionGate::enter(shared.as_ref(), pid, grant, decisions)
+    }
+
+    fn leave(&self, pid: u32) {
+        if let Some(shared) = self.shared.upgrade() {
+            ExecutionGate::leave(shared.as_ref(), pid);
+        }
     }
 }
 
@@ -926,6 +969,11 @@ pub struct HandoverController {
 }
 
 impl HandoverController {
+    /// Start a fresh execution domain, or recover one from its durable record
+    /// after a normal or abnormal termination. Recovery verifies the record
+    /// against the decision authority's effective instance, restores the
+    /// matching worker without advancing or resetting the generation, and
+    /// refuses duplicate active controllers.
     pub fn start(
         decisions: &dyn DecisionService,
         store: Arc<dyn HandoverStore>,
@@ -933,11 +981,9 @@ impl HandoverController {
         initial_version: &str,
         config: HandoverConfig,
     ) -> Result<Self, String> {
+        let owner = acquire_owner(store.as_ref())?;
         if let Some(existing) = store.load_existing()? {
-            return Err(format!(
-                "交接域已存在持久记录（generation={}, active_version={}），拒绝启动",
-                existing.generation, existing.version
-            ));
+            return recover_existing(decisions, store, programs, config, existing, owner);
         }
         let instance = decisions
             .execution_instance()?
@@ -979,37 +1025,17 @@ impl HandoverController {
             drop(process);
             return Err(error);
         }
-        let shared = Arc::new(Shared {
+        Ok(build_controller(
             store,
             programs,
-            observer: config.observer,
-            execution_observer: Mutex::new(config.execution_observer),
-            worker_observer_address: config.worker_observer_address,
-            drain_timeout: config.drain_timeout,
-            startup_timeout: config.startup_timeout,
-            mutable: Mutex::new(Mutable {
-                state,
-                active: process,
-                active_handle: handle,
-                retired: Vec::new(),
-                paused: false,
-                in_flight: 0,
-                last_interruption: None,
-            }),
-            drained: Condvar::new(),
-            control: Mutex::new(()),
-        });
-        {
-            let gate: Arc<dyn ExecutionGate> = shared.clone();
-            shared
-                .mutable
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .active_handle
-                .client
-                .set_gate(gate);
-        }
-        Ok(Self { shared })
+            config,
+            state,
+            process,
+            handle,
+            false,
+            None,
+            owner,
+        ))
     }
 
     pub fn state(&self) -> HandoverState {
@@ -1451,7 +1477,7 @@ impl<'a> ControlSession<'a> {
                 return Err(format!("执行进程 {to_version} 启动失败：{error}"));
             }
         };
-        let gate: Arc<dyn ExecutionGate> = self.shared.clone();
+        let gate: Arc<dyn ExecutionGate> = self.shared.gate();
         new_handle.client.set_gate(gate);
         if let Err(error) = new_handle.client.authenticate() {
             drop(new_process);
@@ -1851,6 +1877,415 @@ impl Drop for ControlSession<'_> {
     fn drop(&mut self) {
         self.new_process.take();
     }
+}
+
+struct OwnerLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.path) {
+            if content == self.token {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn acquire_owner(store: &dyn HandoverStore) -> Result<Option<OwnerLock>, String> {
+    let Some(path) = store.ownership_path() else {
+        return Ok(None);
+    };
+    let directory = path
+        .parent()
+        .ok_or_else(|| "交接域所有权记录缺少目录".to_string())?;
+    fs::create_dir_all(directory).map_err(|e| format!("创建交接域目录失败：{e}"))?;
+    let token = format!("{}\n{}", std::process::id(), unique_suffix());
+    for _ in 0..8 {
+        let temporary = sibling_path(&path, &format!(".tmp-{}", unique_suffix()));
+        write_synced(&temporary, token.as_bytes())?;
+        match fs::hard_link(&temporary, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temporary);
+                if let Ok(directory) = File::open(directory) {
+                    let _ = directory.sync_all();
+                }
+                return Ok(Some(OwnerLock { path, token }));
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temporary);
+                let content = fs::read_to_string(&path).unwrap_or_default();
+                let owner_pid = content
+                    .lines()
+                    .next()
+                    .and_then(|line| line.trim().parse::<u32>().ok());
+                if owner_pid.is_some_and(|pid| pid == std::process::id() || process_exists(pid))
+                {
+                    return Err(format!(
+                        "交接域已有活动执行实例（pid={}），拒绝重复启动",
+                        owner_pid.unwrap_or_default()
+                    ));
+                }
+                let _ = fs::remove_file(&path);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(format!("创建交接域所有权记录失败：{error}"));
+            }
+        }
+    }
+    Err("无法取得交接域所有权，拒绝启动".into())
+}
+
+fn unique_suffix() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn process_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").exists() {
+            return Path::new("/proc").join(pid.to_string()).exists();
+        }
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+            .unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_controller(
+    store: Arc<dyn HandoverStore>,
+    programs: BTreeMap<String, WorkerProgram>,
+    config: HandoverConfig,
+    state: HandoverState,
+    process: WorkerProcess,
+    handle: ExecutionHandle,
+    paused: bool,
+    last_interruption: Option<(ExecutionInstance, String)>,
+    owner: Option<OwnerLock>,
+) -> HandoverController {
+    let shared = Arc::new(Shared {
+        store,
+        programs,
+        observer: config.observer,
+        execution_observer: Mutex::new(config.execution_observer),
+        worker_observer_address: config.worker_observer_address,
+        drain_timeout: config.drain_timeout,
+        startup_timeout: config.startup_timeout,
+        mutable: Mutex::new(Mutable {
+            state,
+            active: process,
+            active_handle: handle,
+            retired: Vec::new(),
+            paused,
+            in_flight: 0,
+            last_interruption,
+        }),
+        drained: Condvar::new(),
+        control: Mutex::new(()),
+        _owner: owner,
+    });
+    {
+        let gate: Arc<dyn ExecutionGate> = shared.gate();
+        shared
+            .mutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .active_handle
+            .client
+            .set_gate(gate);
+    }
+    HandoverController { shared }
+}
+
+fn recover_existing(
+    decisions: &dyn DecisionService,
+    store: Arc<dyn HandoverStore>,
+    programs: BTreeMap<String, WorkerProgram>,
+    config: HandoverConfig,
+    existing: HandoverState,
+    owner: Option<OwnerLock>,
+) -> Result<HandoverController, String> {
+    if existing.identity.is_empty() || existing.version.is_empty() || existing.generation == 0 {
+        return Err("交接记录无效，拒绝恢复".into());
+    }
+    if existing.active_pid != 0 && process_exists(existing.active_pid) {
+        return Err(format!(
+            "交接域已有活动执行实例（pid={}），拒绝重复启动",
+            existing.active_pid
+        ));
+    }
+    let effective = decisions
+        .execution_instance()?
+        .ok_or_else(|| "决策端尚未激活执行实例，拒绝恢复".to_string())?;
+    if effective.identity.is_empty() || effective.version.is_empty() || effective.generation == 0 {
+        return Err("有效执行实例配置无效".into());
+    }
+    let (state, reconciled) = if existing.instance() == effective {
+        validate_confirmed_state(decisions, &existing)?;
+        (existing.clone(), false)
+    } else {
+        (
+            confirmed_revert_state(decisions, &existing, &effective)?,
+            true,
+        )
+    };
+    let admission_paused = decisions.execution_admission_paused()?;
+    let unresolved = unresolved_execution(decisions, &effective)?;
+    let paused = admission_paused || unresolved.is_some();
+    let program = programs
+        .get(&state.version)
+        .cloned()
+        .ok_or_else(|| format!("恢复执行进程 {} 未配置", state.version))?;
+    if program.identity != state.identity {
+        return Err("恢复执行进程身份与持久记录不匹配".into());
+    }
+    let (handle, process) = spawn_worker(
+        &program,
+        &state.instance(),
+        config.worker_observer_address.as_deref(),
+        config.execution_observer.clone(),
+        config.startup_timeout,
+    )
+    .map_err(|error| format!("恢复执行进程 {} 失败：{error}", state.version))?;
+    if let Err(error) = handle.client.authenticate() {
+        drop(process);
+        return Err(format!("恢复执行进程 {} 认证失败：{error}", state.version));
+    }
+    let mut next = state.clone();
+    next.active_pid = handle.pid;
+    let saved = store
+        .save_if_unchanged(&existing, &next)
+        .and_then(|()| match store.load() {
+            Ok(loaded) if loaded == next => Ok(()),
+            Ok(_) => Err("恢复交接记录未生效".into()),
+            Err(error) => Err(error),
+        });
+    if let Err(error) = saved {
+        drop(process);
+        return Err(format!("恢复交接记录失败：{error}"));
+    }
+    let last_interruption = unresolved.map(|id| {
+        let id = id.unwrap_or_default();
+        handle.client.interrupt_for_recovery(&id);
+        (effective.clone(), id)
+    });
+    let controller = build_controller(
+        store,
+        programs,
+        config,
+        next.clone(),
+        process,
+        handle,
+        paused,
+        last_interruption,
+        owner,
+    );
+    controller.shared.emit(
+        "handover.recovered",
+        "ok",
+        None,
+        vec![
+            ("identity", json!(state.identity)),
+            ("version", json!(state.version)),
+            ("generation", json!(state.generation)),
+            ("pid", json!(next.active_pid)),
+            ("reconciled", json!(reconciled)),
+            ("paused", json!(paused)),
+        ],
+    );
+    Ok(controller)
+}
+
+fn validate_confirmed_state(
+    decisions: &dyn DecisionService,
+    state: &HandoverState,
+) -> Result<(), String> {
+    let Some(id) = state.handover_decision_id.as_deref() else {
+        return Ok(());
+    };
+    let record = decisions
+        .get(id)?
+        .ok_or_else(|| "找不到持久记录对应的交接决策，拒绝自动恢复".to_string())?;
+    if record.status != Status::Succeeded || !record.evaluation.approved {
+        return Err("交接记录与决策状态不一致，拒绝自动恢复".into());
+    }
+    let activation = ExecutionActivation::parse(&record.proposal.change)
+        .map_err(|_| "交接记录与决策激活目标不一致，拒绝自动恢复".to_string())?;
+    let expected = record
+        .execution_instance
+        .as_ref()
+        .ok_or_else(|| "交接决策缺少执行实例绑定，拒绝自动恢复".to_string())?;
+    if expected.generation.checked_add(1) != Some(state.generation)
+        || activation.identity != state.identity
+        || activation.version != state.version
+        || activation.expected_generation != expected.generation
+        || state
+            .previous_version
+            .as_deref()
+            .is_some_and(|previous| previous != expected.version)
+    {
+        return Err("交接记录与决策激活目标不一致，拒绝自动恢复".into());
+    }
+    Ok(())
+}
+
+fn confirmed_revert_state(
+    decisions: &dyn DecisionService,
+    current: &HandoverState,
+    effective: &ExecutionInstance,
+) -> Result<HandoverState, String> {
+    let mismatch = || state_mismatch(current, effective);
+    let id = current.handover_decision_id.as_deref().ok_or_else(mismatch)?;
+    let record = decisions.get(id)?.ok_or_else(mismatch)?;
+    if record.status != Status::Ready || !record.evaluation.approved {
+        return Err(mismatch());
+    }
+    if record.execution_instance.as_ref() != Some(effective) {
+        return Err(mismatch());
+    }
+    let activation = ExecutionActivation::parse(&record.proposal.change).map_err(|_| mismatch())?;
+    if activation.identity != current.identity
+        || activation.version != current.version
+        || activation.expected_generation != effective.generation
+        || current.generation != effective.generation.checked_add(1).ok_or_else(mismatch)?
+        || current.previous_version.as_deref() != Some(effective.version.as_str())
+    {
+        return Err(mismatch());
+    }
+    let mut state = reconstruct_state(decisions, effective)?;
+    state.active_pid = 0;
+    Ok(state)
+}
+
+fn state_mismatch(current: &HandoverState, effective: &ExecutionInstance) -> String {
+    format!(
+        "交接记录（generation={}, version={}）与决策端有效执行实例（generation={}, version={}）不一致，无法确认实际代次，拒绝自动恢复",
+        current.generation, current.version, effective.generation, effective.version
+    )
+}
+
+fn reconstruct_state(
+    decisions: &dyn DecisionService,
+    effective: &ExecutionInstance,
+) -> Result<HandoverState, String> {
+    let mut previous_version = None;
+    let mut handover_decision_id = None;
+    let mut rollback_scope = Vec::new();
+    for record in decisions.recent(10_000)? {
+        if record.status != Status::Succeeded || !record.evaluation.approved {
+            continue;
+        }
+        let Ok(activation) = ExecutionActivation::parse(&record.proposal.change) else {
+            continue;
+        };
+        let Some(expected) = record.execution_instance.as_ref() else {
+            continue;
+        };
+        if expected.generation.checked_add(1) != Some(effective.generation)
+            || activation.identity != effective.identity
+            || activation.version != effective.version
+            || activation.expected_generation != expected.generation
+        {
+            continue;
+        }
+        if let Ok(plan) = RollbackPlan::parse(&record.proposal.change) {
+            if plan.identity == effective.identity
+                && plan.version == effective.version
+                && plan.from_version == expected.version
+                && plan.expected_generation == expected.generation
+            {
+                previous_version = Some(expected.version.clone());
+                handover_decision_id = Some(record.id);
+                rollback_scope = Vec::new();
+                break;
+            }
+        } else if let Ok(plan) = HandoverPlan::parse(&record.proposal.change) {
+            if plan.identity == effective.identity
+                && plan.version == effective.version
+                && plan.from_version == expected.version
+                && plan.expected_generation == expected.generation
+            {
+                previous_version = Some(expected.version.clone());
+                handover_decision_id = Some(record.id);
+                rollback_scope = plan.rollback_scope;
+                break;
+            }
+        }
+    }
+    Ok(HandoverState {
+        generation: effective.generation,
+        identity: effective.identity.clone(),
+        version: effective.version.clone(),
+        active_pid: 0,
+        previous_version,
+        handover_decision_id,
+        rollback_scope,
+    })
+}
+
+fn unresolved_execution(
+    decisions: &dyn DecisionService,
+    effective: &ExecutionInstance,
+) -> Result<Option<Option<String>>, String> {
+    if !decisions.execution_in_flight()? {
+        return Ok(None);
+    }
+    let id = decisions
+        .recent(10_000)?
+        .into_iter()
+        .find(|record| {
+            record.status == Status::Consumed
+                && record.execution_instance.as_ref() == Some(effective)
+        })
+        .map(|record| record.id);
+    Ok(Some(id))
 }
 
 fn validate_control_grant(

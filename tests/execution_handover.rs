@@ -405,6 +405,46 @@ fn programs() -> BTreeMap<String, WorkerProgram> {
     programs
 }
 
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_live_worker(instance: &ExecutionInstance) -> ChildGuard {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-executor"));
+    command.env_clear();
+    command.env(
+        "FASTI_EXECUTION_INSTANCE",
+        serde_json::to_string(instance).unwrap(),
+    );
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("启动独立执行进程失败");
+    {
+        use std::io::{BufRead, Write};
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&[7u8; 32]).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("fasti-executor listening "), "{line}");
+    }
+    ChildGuard(child)
+}
+
 fn definition(factor: u64) -> ToolDefinition {
     ToolDefinition {
         name: "scale".into(),
@@ -2639,4 +2679,800 @@ fn bypass_paths_and_overlapping_consumption_are_rejected() {
     );
     observation.flush().unwrap();
     assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_restores_persisted_instance_without_resetting_generation() {
+    let scratch = Scratch::new("restart-normal");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let first_handle = first.active();
+    assert_eq!(first_handle.version, "v1");
+    assert_eq!(first_handle.generation, 1);
+    let (first_change_id, first_change_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 3, "restart-session"),
+    );
+    let first_applies = Arc::new(AtomicUsize::new(0));
+    let first_capability = CountingCapability {
+        actual: first_change_grant.change.clone(),
+        applies: first_applies.clone(),
+        gate: None,
+    };
+    let outcome = first
+        .execute_change(
+            &first_handle,
+            &first_change_grant,
+            decisions.as_ref(),
+            &first_capability,
+        )
+        .unwrap();
+    outcome.result.unwrap();
+    assert_eq!(first_applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        decisions.get(&first_change_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    let persisted = first.state();
+    drop(first);
+    wait_pid_gone(first_handle.pid);
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        persisted
+    );
+
+    let second = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 1);
+    assert_eq!(state.identity, "executor-v1");
+    assert_eq!(state.version, "v1");
+    assert_eq!(state.previous_version, None);
+    assert_ne!(state.active_pid, first_handle.pid);
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert!(second.active_alive());
+    assert!(!second.is_paused());
+    let second_handle = second.active();
+    assert_eq!(second_handle.pid, state.active_pid);
+    assert_eq!(second_handle.generation, 1);
+    assert_eq!(second_handle.version, "v1");
+
+    let (fresh_id, fresh_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 4, "restart-session"),
+    );
+    let fresh_applies = Arc::new(AtomicUsize::new(0));
+    let fresh_capability = CountingCapability {
+        actual: fresh_grant.change.clone(),
+        applies: fresh_applies.clone(),
+        gate: None,
+    };
+    let outcome = second
+        .execute_change(
+            &second_handle,
+            &fresh_grant,
+            decisions.as_ref(),
+            &fresh_capability,
+        )
+        .unwrap();
+    outcome.result.unwrap();
+    assert_eq!(fresh_applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        decisions.get(&fresh_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+
+    observation.flush().unwrap();
+    let recovered = wait_fact(&observer.addr, "handover", |fact| {
+        fact.kind == "handover.recovered" && fact.data["pid"] == json!(second_handle.pid)
+    });
+    assert_eq!(recovered.status, "ok");
+    assert_eq!(recovered.data["generation"], json!(1));
+    assert_eq!(recovered.data["version"], json!("v1"));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_after_handover_restores_target_version_generation() {
+    let scratch = Scratch::new("restart-handover");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let v1_handle = first.active();
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        first.handover_proposal(handover_plan()),
+    );
+    let outcome = first
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let v2_handle = first.active();
+    let persisted = first.state();
+    assert_eq!(persisted.generation, 2);
+    assert_eq!(persisted.version, "v2");
+    drop(first);
+    wait_pid_gone(v2_handle.pid);
+    wait_pid_gone(v1_handle.pid);
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        persisted
+    );
+
+    let second = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 2);
+    assert_eq!(state.identity, "executor-v2");
+    assert_eq!(state.version, "v2");
+    assert_eq!(state.previous_version.as_deref(), Some("v1"));
+    assert_eq!(state.rollback_scope, vec!["v1".to_string()]);
+    assert_eq!(
+        state.handover_decision_id.as_deref(),
+        Some(handover_id.as_str())
+    );
+    assert_eq!(state.active_pid, second.active().pid);
+    assert_ne!(state.active_pid, v2_handle.pid);
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v2", "v2", 2))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert!(second.active_alive());
+    assert!(!second.is_paused());
+    let restored = second.active();
+    assert_eq!(restored.identity, "executor-v2");
+    assert_eq!(restored.version, "v2");
+    assert_eq!(restored.generation, 2);
+
+    let (change_id, change_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(2, 5, "restart-session"),
+    );
+    let applies = Arc::new(AtomicUsize::new(0));
+    let capability = CountingCapability {
+        actual: change_grant.change.clone(),
+        applies: applies.clone(),
+        gate: None,
+    };
+    let stale_error = second
+        .execute_change(
+            &v1_handle,
+            &change_grant,
+            decisions.as_ref(),
+            &capability,
+        )
+        .unwrap_err();
+    assert!(stale_error.contains("失效"), "{stale_error}");
+    assert_eq!(applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&change_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    let outcome = second
+        .execute_change(&restored, &change_grant, decisions.as_ref(), &capability)
+        .unwrap();
+    outcome.result.unwrap();
+    assert_eq!(applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        decisions.get(&change_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+
+    observation.flush().unwrap();
+    let recovered = wait_fact(&observer.addr, "handover", |fact| {
+        fact.kind == "handover.recovered" && fact.data["pid"] == json!(restored.pid)
+    });
+    assert_eq!(recovered.data["generation"], json!(2));
+    assert_eq!(recovered.data["version"], json!("v2"));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn duplicate_start_while_controller_active_is_rejected() {
+    let scratch = Scratch::new("duplicate");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (_observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let handle = first.active();
+    let persisted = first.state();
+    let error = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .err()
+    .expect("重复启动必须被拒绝");
+    assert!(error.contains("重复启动"), "{error}");
+    assert!(error.contains("已有活动执行实例"), "{error}");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        persisted
+    );
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert!(first.active_alive());
+    assert_eq!(first.active().pid, handle.pid);
+
+    let (change_id, change_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 3, "duplicate-session"),
+    );
+    let applies = Arc::new(AtomicUsize::new(0));
+    let capability = CountingCapability {
+        actual: change_grant.change.clone(),
+        applies: applies.clone(),
+        gate: None,
+    };
+    let outcome = first
+        .execute_change(&handle, &change_grant, decisions.as_ref(), &capability)
+        .unwrap();
+    outcome.result.unwrap();
+    assert_eq!(applies.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        decisions.get(&change_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        first.state()
+    );
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_recovers_confirmed_takeover_failure_and_rolls_back() {
+    let scratch = Scratch::new("restart-confirmed");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let hook = Arc::new(KillOnActivated::new(handover_facts.clone()));
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            hook.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let old_v1 = first.active();
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        first.handover_proposal(handover_plan()),
+    );
+    let error = first
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap_err();
+    assert!(error.contains("执行进程接管失败"), "{error}");
+    let killed_v2 = hook.killed_pid().expect("未在激活后杀死 V2");
+    let failed_state = first.state();
+    assert_eq!(failed_state.generation, 2);
+    assert_eq!(failed_state.version, "v2");
+    assert!(first.is_paused());
+    drop(first);
+    wait_pid_gone(killed_v2);
+    wait_pid_gone(old_v1.pid);
+
+    let second = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let recovered_state = second.state();
+    assert_eq!(recovered_state.generation, 2);
+    assert_eq!(recovered_state.identity, "executor-v2");
+    assert_eq!(recovered_state.version, "v2");
+    assert_eq!(
+        recovered_state.handover_decision_id.as_deref(),
+        Some(handover_id.as_str())
+    );
+    assert_ne!(recovered_state.active_pid, killed_v2);
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        recovered_state
+    );
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v2", "v2", 2))
+    );
+    assert!(second.is_paused());
+    assert!(second.active_alive());
+    assert!(decisions.execution_admission_paused().unwrap());
+    let recovered_v2 = second.active();
+    assert_eq!(recovered_v2.version, "v2");
+    assert_eq!(recovered_v2.generation, 2);
+
+    let (blocked_id, blocked_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(2, 3, "restart-session"),
+    );
+    let blocked_applies = Arc::new(AtomicUsize::new(0));
+    let blocked_capability = CountingCapability {
+        actual: blocked_grant.change.clone(),
+        applies: blocked_applies.clone(),
+        gate: None,
+    };
+    let paused = second
+        .execute_change(
+            &recovered_v2,
+            &blocked_grant,
+            decisions.as_ref(),
+            &blocked_capability,
+        )
+        .unwrap_err();
+    assert!(paused.contains("暂停"), "{paused}");
+    assert_eq!(blocked_applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&blocked_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    let (rollback_id, rollback_grant) = decide_grant(
+        decisions.as_ref(),
+        second.rollback_proposal(rollback_plan("v2", "v1", 2, &handover_id)),
+    );
+    let outcome = second
+        .execute_control(&rollback_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 3);
+    assert_eq!(state.identity, "executor-v1");
+    assert_eq!(state.version, "v1");
+    assert_eq!(state.previous_version.as_deref(), Some("v2"));
+    assert_eq!(
+        state.handover_decision_id.as_deref(),
+        Some(rollback_id.as_str())
+    );
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 3))
+    );
+    assert_eq!(
+        decisions.get(&rollback_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert!(second.active_alive());
+    assert!(!second.is_paused());
+    wait_pid_gone(recovered_v2.pid);
+
+    observation.flush().unwrap();
+    let completed = wait_fact(&observer.addr, "handover", |fact| {
+        fact.operation_id == rollback_id && fact.kind == "handover.rollback.completed"
+    });
+    assert_eq!(completed.data["driver_pid"], json!(recovered_v2.pid));
+    assert_eq!(completed.data["generation"], json!(3));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_preserves_unknown_execution_and_blocks_replay() {
+    let scratch = Scratch::new("restart-unknown");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(5),
+        ),
+    )
+    .unwrap();
+    let old_handle = first.active();
+    let (unknown_id, unknown_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 3, "restart-session"),
+    );
+    let applies = Arc::new(AtomicUsize::new(0));
+    let capability = CountingCapability {
+        actual: unknown_grant.change.clone(),
+        applies: applies.clone(),
+        gate: None,
+    };
+    let lossy = LoseConsumeAck {
+        decisions: decisions.clone(),
+        controller: first.clone(),
+    };
+    let error = first
+        .execute_change(&old_handle, &unknown_grant, &lossy, &capability)
+        .unwrap_err();
+    assert!(!error.is_empty());
+    drop(lossy);
+    assert_eq!(applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&unknown_id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+    drop(first);
+    wait_pid_gone(old_handle.pid);
+
+    let second = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(5),
+        ),
+    )
+    .unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 1);
+    assert_eq!(state.version, "v1");
+    assert_ne!(state.active_pid, old_handle.pid);
+    assert!(second.active_alive());
+    assert!(second.is_paused());
+    let restored = second.active();
+
+    let replay_error = second
+        .execute_change(
+            &restored,
+            &unknown_grant,
+            decisions.as_ref(),
+            &capability,
+        )
+        .unwrap_err();
+    assert!(replay_error.contains("暂停"), "{replay_error}");
+    assert_eq!(applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&unknown_id).unwrap().unwrap().status,
+        Status::Consumed
+    );
+
+    let (fresh_id, fresh_grant) = decide_grant(
+        decisions.as_ref(),
+        tool_proposal(1, 4, "restart-session"),
+    );
+    let fresh_applies = Arc::new(AtomicUsize::new(0));
+    let fresh_capability = CountingCapability {
+        actual: fresh_grant.change.clone(),
+        applies: fresh_applies.clone(),
+        gate: None,
+    };
+    let paused_error = second
+        .execute_change(
+            &restored,
+            &fresh_grant,
+            decisions.as_ref(),
+            &fresh_capability,
+        )
+        .unwrap_err();
+    assert!(paused_error.contains("暂停"), "{paused_error}");
+    assert_eq!(fresh_applies.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        decisions.get(&fresh_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        second.handover_proposal(handover_plan()),
+    );
+    let error = second
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap_err();
+    assert!(error.contains("结果未知"), "{error}");
+    assert_eq!(second.state().generation, 1);
+    assert_eq!(second.state().version, "v1");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        second.state()
+    );
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    observation.flush().unwrap();
+    let blocked = wait_fact(&observer.addr, "handover", |fact| {
+        fact.operation_id == handover_id && fact.kind == "handover.blocked"
+    });
+    assert_eq!(blocked.data["error"], json!("当前执行实例结果未知，禁止切换"));
+    assert!(!remote_facts(&observer.addr, "handover").iter().any(|fact| {
+        fact.operation_id == handover_id && fact.kind == "handover.worker_ready"
+    }));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_reverts_confirmed_unapplied_handover_record() {
+    let scratch = Scratch::new("restart-revert");
+    let observer = ObserverProcess::spawn(&scratch.0.join("facts"));
+    let decisions = authority(&scratch.0);
+    activate_initial(decisions.as_ref(), &instance("executor-v1", "v1", 1));
+    let (observation, handover_facts, sink) = observe(&observer.addr);
+    let state_path = scratch.0.join("state.json");
+    let first = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts.clone(),
+            sink.clone(),
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let old_v1 = first.active();
+    let (handover_id, handover_grant) = decide_grant(
+        decisions.as_ref(),
+        first.handover_proposal(handover_plan()),
+    );
+    drop(first);
+    wait_pid_gone(old_v1.pid);
+
+    decisions
+        .pause_execution_admission_for(&handover_grant)
+        .unwrap();
+    let crashed = HandoverState {
+        generation: 2,
+        identity: "executor-v2".into(),
+        version: "v2".into(),
+        active_pid: old_v1.pid,
+        previous_version: Some("v1".into()),
+        handover_decision_id: Some(handover_id.clone()),
+        rollback_scope: vec!["v1".into()],
+    };
+    FileHandoverStore::new(&state_path)
+        .save(&crashed)
+        .unwrap();
+
+    let second = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        handover_config(
+            handover_facts,
+            sink,
+            &observer.addr,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 1);
+    assert_eq!(state.identity, "executor-v1");
+    assert_eq!(state.version, "v1");
+    assert_ne!(state.active_pid, old_v1.pid);
+    assert_eq!(state.previous_version, None);
+    assert_eq!(state.handover_decision_id, None);
+    assert!(state.rollback_scope.is_empty());
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v1", "v1", 1))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Ready
+    );
+    assert!(second.is_paused());
+    assert!(second.active_alive());
+    let reverted_v1 = second.active();
+    assert_eq!(reverted_v1.version, "v1");
+    assert_eq!(reverted_v1.generation, 1);
+
+    let outcome = second
+        .execute_control(&handover_grant, decisions.as_ref())
+        .unwrap();
+    outcome.result.unwrap();
+    let state = second.state();
+    assert_eq!(state.generation, 2);
+    assert_eq!(state.identity, "executor-v2");
+    assert_eq!(state.version, "v2");
+    assert_eq!(FileHandoverStore::new(&state_path).load().unwrap(), state);
+    assert_eq!(
+        decisions.execution_instance().unwrap(),
+        Some(instance("executor-v2", "v2", 2))
+    );
+    assert_eq!(
+        decisions.get(&handover_id).unwrap().unwrap().status,
+        Status::Succeeded
+    );
+    assert!(second.active_alive());
+    assert!(!second.is_paused());
+    wait_pid_gone(reverted_v1.pid);
+
+    observation.flush().unwrap();
+    let recovered = wait_fact(&observer.addr, "handover", |fact| {
+        fact.kind == "handover.recovered" && fact.data["reconciled"] == json!(true)
+    });
+    assert_eq!(recovered.data["generation"], json!(1));
+    assert_eq!(recovered.data["version"], json!("v1"));
+    assert_no_credentials(&observer.addr);
+}
+
+#[test]
+fn restart_rejects_second_worker_while_persisted_pid_is_alive() {
+    let scratch = Scratch::new("restart-orphan");
+    let decisions = authority(&scratch.0);
+    let initial = instance("executor-v1", "v1", 1);
+    activate_initial(decisions.as_ref(), &initial);
+    let state_path = scratch.0.join("state.json");
+    let orphan = spawn_live_worker(&initial);
+    let state = HandoverState {
+        generation: 1,
+        identity: "executor-v1".into(),
+        version: "v1".into(),
+        active_pid: orphan.pid(),
+        previous_version: None,
+        handover_decision_id: None,
+        rollback_scope: Vec::new(),
+    };
+    let store = FileHandoverStore::new(&state_path);
+    let owner_path = store.ownership_path().unwrap();
+    store.save(&state).unwrap();
+
+    let error = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        HandoverConfig::default(),
+    )
+    .err()
+    .expect("旧执行进程仍存活时必须拒绝重复启动");
+    assert!(error.contains("已有活动执行实例"), "{error}");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        state
+    );
+    assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
+    assert!(!owner_path.exists());
+}
+
+#[test]
+fn restart_rejects_unconfirmed_record_mismatch() {
+    let scratch = Scratch::new("restart-mismatch");
+    let decisions = authority(&scratch.0);
+    let initial = instance("executor-v1", "v1", 1);
+    activate_initial(decisions.as_ref(), &initial);
+    let state_path = scratch.0.join("state.json");
+    let state = HandoverState {
+        generation: 2,
+        identity: "executor-v2".into(),
+        version: "v2".into(),
+        active_pid: 0,
+        previous_version: Some("v1".into()),
+        handover_decision_id: Some("missing-handover".into()),
+        rollback_scope: vec!["v1".into()],
+    };
+    let store = FileHandoverStore::new(&state_path);
+    let owner_path = store.ownership_path().unwrap();
+    store.save(&state).unwrap();
+
+    let error = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        HandoverConfig::default(),
+    )
+    .err()
+    .expect("无法确认代次的记录必须拒绝自动恢复");
+    assert!(error.contains("无法确认实际代次"), "{error}");
+    assert_eq!(
+        FileHandoverStore::new(&state_path).load().unwrap(),
+        state
+    );
+    assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
+    assert!(!owner_path.exists());
 }
