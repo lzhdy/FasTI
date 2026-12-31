@@ -19,8 +19,8 @@ use crate::authority_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1880,24 +1880,20 @@ impl Drop for ControlSession<'_> {
 }
 
 struct OwnerLock {
-    path: PathBuf,
-    token: String,
+    file: File,
 }
 
 impl Drop for OwnerLock {
     fn drop(&mut self) {
-        if let Ok(content) = fs::read_to_string(&self.path) {
-            if content == self.token {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }
 
-fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
 }
 
 fn acquire_owner(store: &dyn HandoverStore) -> Result<Option<OwnerLock>, String> {
@@ -1908,50 +1904,35 @@ fn acquire_owner(store: &dyn HandoverStore) -> Result<Option<OwnerLock>, String>
         .parent()
         .ok_or_else(|| "交接域所有权记录缺少目录".to_string())?;
     fs::create_dir_all(directory).map_err(|e| format!("创建交接域目录失败：{e}"))?;
-    let token = format!("{}\n{}", std::process::id(), unique_suffix());
-    for _ in 0..8 {
-        let temporary = sibling_path(&path, &format!(".tmp-{}", unique_suffix()));
-        write_synced(&temporary, token.as_bytes())?;
-        match fs::hard_link(&temporary, &path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&temporary);
-                if let Ok(directory) = File::open(directory) {
-                    let _ = directory.sync_all();
-                }
-                return Ok(Some(OwnerLock { path, token }));
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&temporary);
-                let content = fs::read_to_string(&path).unwrap_or_default();
-                let owner_pid = content
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("打开交接域所有权记录失败：{e}"))?;
+    if let Err(error) = fs2::FileExt::try_lock_exclusive(&file) {
+        if is_lock_contended(&error) {
+            let owner_pid = fs::read_to_string(&path).ok().and_then(|content| {
+                content
                     .lines()
                     .next()
-                    .and_then(|line| line.trim().parse::<u32>().ok());
-                if owner_pid.is_some_and(|pid| pid == std::process::id() || process_exists(pid))
-                {
-                    return Err(format!(
-                        "交接域已有活动执行实例（pid={}），拒绝重复启动",
-                        owner_pid.unwrap_or_default()
-                    ));
-                }
-                let _ = fs::remove_file(&path);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(format!("创建交接域所有权记录失败：{error}"));
-            }
+                    .and_then(|line| line.trim().parse::<u32>().ok())
+            });
+            return Err(match owner_pid {
+                Some(pid) => format!("交接域已有活动执行实例（pid={pid}），拒绝重复启动"),
+                None => "交接域已有活动执行实例，拒绝重复启动".into(),
+            });
         }
+        return Err(format!("锁定交接域所有权记录失败：{error}"));
     }
-    Err("无法取得交接域所有权，拒绝启动".into())
-}
-
-fn unique_suffix() -> String {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
+    let token = format!("{}\n", std::process::id());
+    file.set_len(0)
+        .and_then(|()| file.seek(SeekFrom::Start(0)).map(|_| ()))
+        .and_then(|()| file.write_all(token.as_bytes()))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("写入交接域所有权记录失败：{e}"))?;
+    Ok(Some(OwnerLock { file }))
 }
 
 fn process_exists(pid: u32) -> bool {

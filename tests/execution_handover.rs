@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fasthi_loop::authority_contracts::{
@@ -423,6 +423,10 @@ impl Drop for ChildGuard {
 fn spawn_live_worker(instance: &ExecutionInstance) -> ChildGuard {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-executor"));
     command.env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
     command.env(
         "FASTI_EXECUTION_INSTANCE",
         serde_json::to_string(instance).unwrap(),
@@ -443,6 +447,83 @@ fn spawn_live_worker(instance: &ExecutionInstance) -> ChildGuard {
         assert!(line.starts_with("fasti-executor listening "), "{line}");
     }
     ChildGuard(child)
+}
+
+struct RecoveryChild {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl RecoveryChild {
+    fn spawn(state_path: &Path, database: &Path, instance: &ExecutionInstance) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fasti-handover-recovery-fixture"));
+        command
+            .env("FASTI_RECOVERY_STATE", state_path)
+            .env("FASTI_RECOVERY_DB", database)
+            .env(
+                "FASTI_RECOVERY_WORKER",
+                env!("CARGO_BIN_EXE_fasti-executor"),
+            )
+            .env("FASTI_RECOVERY_IDENTITY", &instance.identity)
+            .env("FASTI_RECOVERY_VERSION", &instance.version)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command.spawn().expect("启动交接恢复夹具失败");
+        let stdin = child.stdin.take().expect("交接恢复夹具 stdin");
+        let stdout = child.stdout.take().expect("交接恢复夹具 stdout");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            lines: receiver,
+        }
+    }
+
+    fn line(&self, label: &str) -> String {
+        self.lines
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("等待交接恢复夹具 {label} 输出超时"))
+    }
+
+    fn send_line(&mut self, line: &str) {
+        if let Some(stdin) = self.stdin.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(stdin, "{line}");
+            let _ = stdin.flush();
+        }
+    }
+
+    fn wait(mut self) -> std::process::ExitStatus {
+        self.stdin.take();
+        self.child
+            .take()
+            .expect("夹具进程已回收")
+            .wait()
+            .expect("等待交接恢复夹具退出失败")
+    }
+}
+
+impl Drop for RecoveryChild {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn definition(factor: u64) -> ToolDefinition {
@@ -3436,7 +3517,17 @@ fn restart_rejects_second_worker_while_persisted_pid_is_alive() {
         state
     );
     assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
-    assert!(!owner_path.exists());
+    assert!(owner_path.exists());
+    let again = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        HandoverConfig::default(),
+    )
+    .err()
+    .expect("祖先进程仍存活时再次恢复仍须拒绝");
+    assert!(again.contains("已有活动执行实例"), "{again}");
 }
 
 #[test]
@@ -3474,5 +3565,144 @@ fn restart_rejects_unconfirmed_record_mismatch() {
         state
     );
     assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
-    assert!(!owner_path.exists());
+    assert!(owner_path.exists());
+    let again = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        HandoverConfig::default(),
+    )
+    .err()
+    .expect("代次不一致时再次恢复仍须拒绝");
+    assert!(again.contains("无法确认实际代次"), "{again}");
+}
+
+#[test]
+fn concurrent_processes_racing_stale_recovery_only_one_succeeds() {
+    let scratch = Scratch::new("restart-race");
+    let decisions = authority(&scratch.0);
+    let initial = instance("executor-v1", "v1", 1);
+    activate_initial(decisions.as_ref(), &initial);
+    let state_path = scratch.0.join("state.json");
+    let decision_db = scratch.0.join("decisions.sqlite");
+
+    let old_worker = spawn_live_worker(&initial);
+    let dead_pid = old_worker.pid();
+    drop(old_worker);
+    wait_pid_gone(dead_pid);
+
+    let state = HandoverState {
+        generation: 1,
+        identity: "executor-v1".into(),
+        version: "v1".into(),
+        active_pid: dead_pid,
+        previous_version: None,
+        handover_decision_id: None,
+        rollback_scope: Vec::new(),
+    };
+    let store = FileHandoverStore::new(&state_path);
+    store.save(&state).unwrap();
+    let owner_path = store.ownership_path().unwrap();
+    std::fs::write(&owner_path, format!("{dead_pid}\nstale\n")).unwrap();
+
+    let mut first = RecoveryChild::spawn(&state_path, &decision_db, &initial);
+    assert_eq!(first.line("first"), "ready");
+    let mut second = RecoveryChild::spawn(&state_path, &decision_db, &initial);
+    assert_eq!(second.line("second"), "ready");
+
+    {
+        let first_stdin = first.stdin.as_mut().unwrap();
+        let second_stdin = second.stdin.as_mut().unwrap();
+        let barrier = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                use std::io::Write;
+                barrier.wait();
+                let _ = writeln!(first_stdin, "go");
+                let _ = first_stdin.flush();
+            });
+            let two = scope.spawn(|| {
+                use std::io::Write;
+                barrier.wait();
+                let _ = writeln!(second_stdin, "go");
+                let _ = second_stdin.flush();
+            });
+            barrier.wait();
+            one.join().unwrap();
+            two.join().unwrap();
+        });
+    }
+
+    let first_line = first.line("first");
+    let second_line = second.line("second");
+    let mut succeeded = Vec::new();
+    let mut rejected = Vec::new();
+    for line in [&first_line, &second_line] {
+        if line.starts_with("ok ") {
+            succeeded.push(line.as_str());
+        } else if line.starts_with("error ") {
+            rejected.push(line.as_str());
+        } else {
+            panic!("意外的交接恢复夹具输出：{line}");
+        }
+    }
+    assert_eq!(
+        succeeded.len(),
+        1,
+        "必须只有一个进程恢复成功：{first_line:?} / {second_line:?}"
+    );
+    assert_eq!(
+        rejected.len(),
+        1,
+        "另一个进程必须被拒绝：{first_line:?} / {second_line:?}"
+    );
+    assert!(rejected[0].contains("已有活动执行实例"), "{}", rejected[0]);
+
+    let mut fields = succeeded[0].split_whitespace();
+    assert_eq!(fields.next(), Some("ok"));
+    let winner_pid: u32 = fields.next().unwrap().parse().unwrap();
+    let winner_generation: u64 = fields.next().unwrap().parse().unwrap();
+    let winner_version = fields.next().unwrap();
+    assert_eq!(winner_generation, 1);
+    assert_eq!(winner_version, "v1");
+    assert_ne!(winner_pid, dead_pid);
+
+    let recovered = FileHandoverStore::new(&state_path).load().unwrap();
+    assert_eq!(recovered.generation, 1);
+    assert_eq!(recovered.identity, "executor-v1");
+    assert_eq!(recovered.version, "v1");
+    assert_eq!(recovered.active_pid, winner_pid);
+    assert_eq!(decisions.execution_instance().unwrap(), Some(initial));
+    assert!(owner_path.exists());
+    let owner_content = std::fs::read_to_string(&owner_path).unwrap();
+    assert!(!owner_content.contains("stale"), "{owner_content}");
+
+    if first_line.starts_with("ok ") {
+        first.send_line("exit-without-drop");
+        assert!(first.wait().success());
+        assert!(second.wait().success());
+    } else {
+        second.send_line("exit-without-drop");
+        assert!(second.wait().success());
+        assert!(first.wait().success());
+    }
+    kill_pid(winner_pid);
+    wait_pid_gone(winner_pid);
+    assert!(owner_path.exists());
+
+    let restarted = HandoverController::start(
+        decisions.as_ref(),
+        Arc::new(FileHandoverStore::new(&state_path)),
+        programs(),
+        "v1",
+        HandoverConfig::default(),
+    )
+    .unwrap();
+    let restored_pid = restarted.state().active_pid;
+    assert_eq!(restored_pid, restarted.active().pid);
+    assert_eq!(restarted.state().generation, 1);
+    drop(restarted);
+    wait_pid_gone(restored_pid);
+    assert!(owner_path.exists());
 }

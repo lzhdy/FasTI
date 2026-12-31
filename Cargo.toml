@@ -14,7 +14,7 @@ observability = ["dep:fs2"]
 decision-authority = ["dep:rusqlite", "dep:getrandom"]
 decision-ipc = ["decision-authority", "dep:hmac", "dep:sha2"]
 execution-authority = []
-execution-ipc = ["execution-authority", "dep:ring"]
+execution-ipc = ["execution-authority", "dep:ring", "dep:fs2"]
 task-runtime = []
 jsonl = ["dep:fs2"]
 sqlite = ["task-runtime", "dep:rusqlite"]
@@ -81,6 +81,12 @@ name = "fasti-decision-fixture"
 path = "tests/fixtures/decision_service.rs"
 test = false
 required-features = ["decision-ipc"]
+
+[[bin]]
+name = "fasti-handover-recovery-fixture"
+path = "tests/fixtures/handover_recovery.rs"
+test = false
+required-features = ["decision-authority", "execution-ipc"]
 
 [[bin]]
 name = "fasti-host"
