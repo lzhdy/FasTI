@@ -1218,9 +1218,10 @@ fn windows_powershell() -> PathBuf {
 #[tokio::test]
 async fn real_windows_powershell_executes_script_protocol_and_environment_isolation() {
     let interpreter = windows_powershell();
+    // Use the host's normal budget for cold startup and the first JSON cmdlet.
+    // The dedicated timeout case below sets a 200 ms budget explicitly.
     let config = ScriptExecutorConfig::new(&interpreter)
         .enable()
-        .with_timeout(Duration::from_secs(15))
         .with_output_limit(64 * 1024);
     let executor = real_powershell_executor(config.clone());
 
